@@ -544,9 +544,9 @@ test("创建:固定流程登记回执、vault 与开场上下文照旧", async (
     assert.deepEqual(
       vault.credentials(created.id, created.environment!.credential_ref)
         .map((account) => account.username),
-      ["sopuser", "ossuser", "ossadm"]);
+      ["operator", "serviceaccount", "administrator"]);
     assert.equal(vault.credential(created.id,
-      created.environment!.credential_ref, "sopuser")?.password,
+      created.environment!.credential_ref, "operator")?.password,
       "env-shared-secret");
     const stateFile = readFileSync(
       join(dataDir, "issues", created.id, "issue.json"), "utf-8");
@@ -1967,7 +1967,7 @@ test("环境台账快照(#150):登记收 environment_id——服务端解密快�
     assert.ok(!JSON.stringify(created).includes("backend-explicit"));
     const vault = new IssueEnvironmentVault(dataDir);
     assert.equal(vault.credential(created.id,
-      created.environment!.credential_ref, "sopuser")?.password,
+      created.environment!.credential_ref, "operator")?.password,
       "backend-explicit");
     assert.deepEqual(vault.credential(created.id,
       created.environment!.root_credential_ref!),
@@ -1985,7 +1985,7 @@ test("环境台账快照(#150):登记收 environment_id——服务端解密快�
       "继承态不落独立 root 凭据,会话行为与现状一致");
     assert.equal(second.environment?.environment_source_ip, "10.0.0.9");
     assert.equal(vault.credential(second.id,
-      second.environment!.credential_ref, "sopuser")?.password,
+      second.environment!.credential_ref, "operator")?.password,
       "backend-inherit");
 
     // 元信息出口(root_password 只在显式存在时):
@@ -2000,13 +2000,13 @@ test("环境台账快照(#150):登记收 environment_id——服务端解密快�
     assert.equal(registry.secrets(explicit.id)?.backendPassword, "rotated",
       "台账自身确已改变(对照)");
     assert.equal(vault.credential(created.id,
-      created.environment!.credential_ref, "sopuser")?.password,
+      created.environment!.credential_ref, "operator")?.password,
       "backend-explicit", "会话快照不随台账轮换漂移");
     assert.equal(vault.credential(created.id,
       created.environment!.root_credential_ref!, "root")?.password,
       "root-explicit");
     assert.equal(vault.credential(second.id,
-      second.environment!.credential_ref, "sopuser")?.password,
+      second.environment!.credential_ref, "operator")?.password,
       "backend-inherit", "台账条目删除后,已拷贝会话照常解出");
 
     // 登记快照的未知条目:人话打回,不烧会话号。
@@ -2090,7 +2090,7 @@ test("env_needed 闸快照与手动沉淀(#150):environment_id 作答即台账�
     assert.equal(ok.body.environment?.env_type, "k8s");
     assert.equal(ok.body.environment?.environment_source_ip, "10.0.0.66");
     assert.equal(vault.credential("issue-1",
-      ok.body.environment.credential_ref, "sopuser")?.password,
+      ok.body.environment.credential_ref, "operator")?.password,
       "snapshot-secret");
     await until(() => service.get("issue-1").status === "idle"
       ? 1 : undefined, "快照作答的平台回合收口");

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { TaskService } from "../src/taskService.ts";
@@ -461,7 +461,7 @@ test("下单与分析仓准备均拒绝有路径分隔符的单号，分析材�
   assert.equal(existsSync(code), false);
 });
 
-test("单仓转开发以原子替换保存人工决定，不改动同名链接指向的文件", async t => {
+test("单仓转开发拒绝写入同名符号链接，并提示核对原始决定记录", async t => {
   const f = fixture(t);
   const summary = await f.confirm();
   const directory = join(f.code, ".mae-flow-work", "REQ-DELIVERY");
@@ -470,7 +470,9 @@ test("单仓转开发以原子替换保存人工决定，不改动同名链接�
   writeFileSync(external, "原文件");
   const destination = join(directory, "inherited-decisions.json");
   symlinkSync(external, destination);
-  assert.match(mainTaskDeliveryContext(summary, f.code), /历次人工答复和插话原文/);
+  const opening = mainTaskDeliveryContext(summary, f.code);
+  assert.match(opening, /历史决定投影写入失败/);
+  assert.match(opening, /waiting\.json 与 events\.jsonl/);
+  assert.equal(lstatSync(destination).isSymbolicLink(), true);
   assert.equal(readFileSync(external, "utf8"), "原文件");
-  assert.ok(JSON.parse(readFileSync(destination, "utf8")).records.length);
 });

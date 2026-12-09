@@ -89,6 +89,8 @@ import { GateService } from "../gateService.ts";
 import { HumanGate, renderDecision, type WaitingRecord } from "../humanGate.ts";
 import {
   IssueEnvironmentVault,
+  PRIMARY_ENVIRONMENT_USER,
+  STANDARD_ENVIRONMENT_USERS,
   type IssueEnvironmentInput as VaultEnvironmentInput,
 } from "../issueEnvironment.ts";
 import {
@@ -476,7 +478,7 @@ export interface IssueEnvironmentInput {
    * 台账显式设置时由服务端解析带入)。缺席/空 = 不落独立 root 凭据,
    * 会话行为与现状完全一致(ADR-0020)。 */
   rootPassword?: string;
-  /** 服务后台密码(playbook 契约:sopuser/ossuser/ossadm 同密码)。 */
+  /** 服务后台账号共用的密码。 */
   backendPassword?: string;
   /** 环境形态(虚拟化/容器化 K8s):登记页面下拉或 env_needed 卡下拉
    * 人工选定,决定日志抓取走哪套引擎;AI 只读不猜。 */
@@ -559,8 +561,7 @@ export function issueToolKnowledgeContext(state: IssueSessionState): KnowledgeCo
   };
 }
 
-/** vault 行·后台凭据:playbook 契约三个系统账号同密码,按形状存三套,
- * vault 校验与工具取密(sopuser)都不用特判。 */
+/** 服务后台账号共用密码，凭据存储按账号保留各自的登录记录。 */
 function backendVaultRow(
   name: string,
   host: string,
@@ -572,7 +573,7 @@ function backendVaultRow(
     purpose: "both",
     host,
     port,
-    accounts: ["sopuser", "ossuser", "ossadm"].map((username) =>
+    accounts: STANDARD_ENVIRONMENT_USERS.map((username) =>
       ({ username, password })),
   };
 }
@@ -2854,13 +2855,13 @@ export class IssueFlowService {
 
   /** 登记元信息的服务凭据明文(ADR-0003:服务口令允许进 AI 上下文):
    * 开场词/续聊词的渲染与 get_issue_meta 工具共用同一解密路。
-   * 当前台账只保存后台 sopuser 与可选 root 凭据，不再采集服务页面账号；
+   * 当前台账保存后台密码与可选的 root 凭据。
    * 老数据若在同一凭据组里还有其他账号，只在与 backend 不同时以 page 兼容带入。 */
   private environmentCredentials(live: LiveIssue): IssueEnvCredentials {
     const env = live.state.environment;
     if (!env) return {};
     const backend = env.credential_ref
-      ? this.vault.credential(live.id, env.credential_ref, "sopuser")?.password
+      ? this.vault.credential(live.id, env.credential_ref, PRIMARY_ENVIRONMENT_USER)?.password
       : undefined;
     // 独立 root 凭据只在显式存在时解出(继承后台密码的会话没有这一组,
     // 元信息出口自然不带——缺席即缺省)。
@@ -2868,8 +2869,7 @@ export class IssueFlowService {
       ? this.vault.credential(live.id, env.root_credential_ref, "root")
         ?.password
       : undefined;
-    // 老凭据组的兼容口：无用户名时取 accounts[0]。新台账组里只有
-    // sopuser，解出的与 backend 相同，按同值去重后不会伪造 page 凭据。
+    // 兼容旧凭据组。新组的第一个账号是后台主账号，密码重复时省略页面凭据。
     const page = this.vault.credential(live.id, env.credential_ref)?.password;
     return {
       ...(backend ? { backend } : {}),
@@ -5129,7 +5129,7 @@ export class IssueFlowService {
       environmentPassword: () => {
         const ref = live.state.environment?.credential_ref;
         return ref
-          ? service.vault.credential(live.id, ref, "sopuser")?.password
+          ? service.vault.credential(live.id, ref, PRIMARY_ENVIRONMENT_USER)?.password
           : undefined;
       },
       // 独立 root 密码(#150,ADR-0003 同一条明文进上下文的口):只在

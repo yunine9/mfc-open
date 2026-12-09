@@ -20,6 +20,7 @@
  */
 
 import { Client } from "ssh2";
+import { PRIMARY_ENVIRONMENT_USER } from "./issueEnvironment.ts";
 import {
   EnvironmentNotFoundError,
   type EnvironmentProbeFailureReason,
@@ -28,7 +29,7 @@ import {
 } from "./environmentRegistry.ts";
 
 /** 探测账号恒为 operator(ADR-0020:root 密码不参与探测)。 */
-export const PROBE_USERNAME = "operator";
+export const PROBE_USERNAME = PRIMARY_ENVIRONMENT_USER;
 
 /** 连接超时:认证不回音/网络黑洞时的兜底上限(~5 秒,可容私有网络抖动)。 */
 export const PROBE_CONNECT_TIMEOUT_MS = 5_000;

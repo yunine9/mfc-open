@@ -1,4 +1,5 @@
 import { resourceBlocked } from "../repositoryResourcePolicy.ts";
+import { STANDARD_ENVIRONMENT_USERS } from "../issueEnvironment.ts";
 /**
  * 问题会话的首轮提示词与 playbook 改编技能。
  *
@@ -139,7 +140,7 @@ function copyPackage(from: string, to: string): void {
  * 由持有 vault 的服务层做,这里只收解出的明文。解不出(闸未补配/
  * 凭据组缺席)按缺省,对应字段不出现。 */
 export interface IssueEnvCredentials {
-  /** 服务后台密码(sopuser/ossuser/ossadm 共用)。 */
+  /** 服务后台账号共用的密码。 */
   backend?: string;
   /** 独立 root 密码(#150,ADR-0020):只在显式凭据组在场时由服务层
    * 解出;继承后台密码的会话缺席,出口按"没有独立 root"处理。 */
@@ -279,7 +280,7 @@ function environmentLines(meta: IssueRegistrationMeta): string[] {
       ? [`    - 环境形态: ${ENV_TYPE_LABELS[env.env_type]}(决定日志抓取用哪套引擎,见技能 fetch-logs)`]
       : []),
     ...(env.backend_password
-      ? [`    - 服务后台密码(sopuser/ossuser/ossadm 共用): ${env.backend_password}`]
+      ? [`    - 服务后台密码（${STANDARD_ENVIRONMENT_USERS.join("、")} 共用）: ${env.backend_password}`]
       : []),
     ...(env.root_password
       ? [`    - root 密码(独立设置;与后台密码不同): ${env.root_password}`]

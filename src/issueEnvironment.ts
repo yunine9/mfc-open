@@ -91,7 +91,8 @@ interface Envelope {
 
 const MAX_ENVIRONMENTS = 3;
 const MAX_ACCOUNTS_PER_ENVIRONMENT = 8;
-const STANDARD_ENVIRONMENT_USERS = ["operator", "serviceaccount", "administrator"] as const;
+export const PRIMARY_ENVIRONMENT_USER = "operator";
+export const STANDARD_ENVIRONMENT_USERS = [PRIMARY_ENVIRONMENT_USER, "serviceaccount", "administrator"] as const;
 const KEY_BYTES = 32;
 
 function requiredText(
@@ -160,7 +161,7 @@ function normalize(
       const expected = [...STANDARD_ENVIRONMENT_USERS].sort();
       if (JSON.stringify(usernames) !== JSON.stringify(expected)) {
         throw new Error(
-          `第 ${index + 1} 组环境必须配置 operator、serviceaccount、administrator 三个账号`);
+          `第 ${index + 1} 组环境必须配置 ${STANDARD_ENVIRONMENT_USERS.join("、")} 三个账号`);
       }
     }
     return {

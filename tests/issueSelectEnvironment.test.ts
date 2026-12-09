@@ -349,8 +349,9 @@ test("拒绝台账在场的会话挂载成功即解锢:整册清除,回执报告
 
 test("无命中:回执如实说明并引导走环境管理,不举卡、不手造环境", async () => {
   const dataDir = mfcTemp("mfc-issue-selenv-miss-");
+  const missingIp = "192.0.2.9";
   const script: Scene[] = [
-    { tool: { name: "select_environment", input: { ip: "192.0.2.9" } } },
+    { tool: { name: "select_environment", input: { ip: missingIp } } },
     { text: "已告知用户去环境管理补录,本回合到此。" },
   ];
   const model = new ScriptedModelServer(script, "scripted-v1", { linear: true });
@@ -358,12 +359,12 @@ test("无命中:回执如实说明并引导走环境管理,不举卡、不手造
   const created = seedIssue(dataDir);
   const service = new IssueFlowService(baseOptions(dataDir, model));
   try {
-    service.reply(created.id, "服务环境用 192.0.2.9");
+    service.reply(created.id, `服务环境用 ${missingIp}`);
     await until(() =>
       service.get(created.id).status === "idle" ? 1 : undefined, "回合收口");
     const receipt = receiptsOf(dataDir, created.id, "select_environment")[0];
     assert.equal(receipt.is_error, true, "无命中是如实失败,不是成功收口");
-    assert.match(String(receipt.result), /10\.9\.9\.9/, "回执点名用户给的 IP");
+    assert.ok(String(receipt.result).includes(missingIp), "回执点名用户给的 IP");
     assert.match(String(receipt.result), /环境管理/, "回执引导走环境管理补录");
     const issue = service.get(created.id);
     assert.equal(issue.environment, undefined, "没有手造环境");
