@@ -1,5 +1,7 @@
+import { DATA_INTEGRITY_NOTICE, dataIntegrityNotices, reportDataIntegrity } from "./dataIntegrity.ts";
 import { DomainArchiveProgressStore, copyDomainArchiveState, copyDomainPublication } from "./domainArchiveProgress.ts";
 import { resolveBusinessModuleId, resolveBusinessModuleIds } from "./businessModuleIdentity.ts";
+import { plKnowledgePublications } from "./plGroupAnalytics.ts";
 import { DomainKnowledgeStore } from "./domainKnowledgeStore.ts";
 import { KnowledgeTaskCapacity } from "./knowledgeTaskCapacity.ts";
 import { componentArchiveFiles, componentArchiveParts, componentArchivePath } from "./componentKnowledgeArchiveFormat.ts";
@@ -229,8 +231,11 @@ interface DomainRunning {
 export class DomainKnowledgeExtraction {
   private jobs = new Map<string, DomainKnowledgeJob>();
   private running = new Map<string, DomainRunning>();
-  private readWarnings: string[] = [];
-  private store = new DomainKnowledgeStore(message => this.readWarnings.push(message));
+  private store = new DomainKnowledgeStore((message, path) => this.integrity(path, message, "恢复研究记录"));
+
+  private integrity(path: string, error: unknown, operation: string, job?: Pick<DomainKnowledgeJob, "id" | "module_id">) {
+    reportDataIntegrity(this.dataDir, path, error, { area: "domain-extraction", operation, task_id: job?.id, module_id: job?.module_id });
+  }
   private publishing = new Map<string, symbol>();
   private archiving = new Map<string, Promise<void>>();
   private stopped = false;
@@ -273,7 +278,7 @@ export class DomainKnowledgeExtraction {
             let formal;
             try { formal = document.deleted ? readKnowledgeArchiveVersion(this.dataDir, document.knowledge_document_id, document.published_revision).document : readKnowledgeDocument(this.dataDir, document.knowledge_document_id); }
             catch (error) {
-              if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (!(error instanceof Error) || error.message !== "知识已删除")) this.readWarnings.push(`请检查损坏的知识记录：knowledge-documents/${document.knowledge_document_id}.json；其余任务照常可用`);
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (!(error instanceof Error) || error.message !== "知识已删除")) this.integrity(`knowledge-documents/${document.knowledge_document_id}.json`, error, "读取正式知识", job);
               return false;
             }
             if (formal.revision !== document.published_revision) return false;
@@ -296,9 +301,9 @@ export class DomainKnowledgeExtraction {
         }
         if (changed) this.persist(job);
         this.jobs.set(job.id, job);
-      } catch {
-        // repros/r8 实测：单条坏文件不能阻断其他记录，不删除或重写现场。
-        this.readWarnings.push(`请检查损坏的知识记录：domain-extraction/${name}/job.json；其余任务照常可用`);
+      } catch (error) {
+        // 单条坏文件不能阻断其他记录，保留原文件供排查。
+        this.integrity(path, error, "恢复领域萃取", { id: name });
       }
     }
     queueMicrotask(() => this.pump());
@@ -341,7 +346,7 @@ export class DomainKnowledgeExtraction {
   }
   private indexPublished(id: string) {
     try { this.options.onIndexed?.(); }
-    catch (error) { this.readWarnings.push(`知识已发布，索引更新失败：domain-extraction/${id}/job.json；${error instanceof Error ? error.message : String(error)}`); }
+    catch (error) { this.integrity(join(this.root(id), "job.json"), error, "更新已发布知识索引", this.jobs.get(id)); }
   }
   private erasePublishedDocument(document: ReturnType<typeof readKnowledgeDocument>, operator: string) {
     const previous = readKnowledgeDeletion(this.dataDir, document.id);
@@ -351,7 +356,7 @@ export class DomainKnowledgeExtraction {
       index_ids: [document.id], index_state: "pending" });
     eraseKnowledgeDocument(this.dataDir, document.id);
   }
-  warnings() { return [...this.readWarnings]; }
+  warnings() { return dataIntegrityNotices(this.dataDir, "domain-extraction"); }
   private confirmedDocumentDeletion(document: DomainDocument) {
     return !!document.deleted && document.published_document_revision === document.revision
       && !!document.knowledge_document_id && knowledgeDeleted(this.dataDir, document.knowledge_document_id);
@@ -395,15 +400,13 @@ export class DomainKnowledgeExtraction {
           ? readKnowledgeArchiveVersionFacts(this.dataDir, document.knowledge_document_id, document.published_revision)
           : readKnowledgeDocumentFacts(this.dataDir, document.knowledge_document_id);
         if (job.component_research_id && "component_archive_valid" in formal && formal.component_archive_valid === false) {
-          const warning = `请检查损坏的组件知识结构：knowledge-documents/${document.knowledge_document_id}.json；其余任务照常可用`;
-          if (!this.readWarnings.includes(warning)) this.readWarnings.push(warning);
+          this.integrity(`knowledge-documents/${document.knowledge_document_id}.json`, "组件知识结构无效", "读取正式知识", job);
           continue;
         }
         current[formal.id] = formal.revision;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof Error && error.message === "知识已删除") continue;
-        const warning = `请检查损坏的知识记录：knowledge-documents/${document.knowledge_document_id}.json；其余任务照常可用`;
-        if (!this.readWarnings.includes(warning)) this.readWarnings.push(warning);
+        this.integrity(`knowledge-documents/${document.knowledge_document_id}.json`, error, "读取正式知识", job);
       }
     }
     return current;
@@ -412,10 +415,10 @@ export class DomainKnowledgeExtraction {
     const readWork = summaryOnly ? readSkillWorkDocumentSummaries : readSkillWorkDocuments;
     const work_documents = job.turns.flatMap(turn => {
       if (!/^[a-f0-9-]{36}$/.test(turn.id)) return [];
-      try { return readWork(join(this.root(job.id), "skill-runs", turn.id, "work.json")).map(document => ({ ...document, turn_id: turn.id })); }
+      const path = join(this.root(job.id), "skill-runs", turn.id, "work.json");
+      try { return readWork(path).map(document => ({ ...document, turn_id: turn.id })); }
       catch (error) {
-        const warning = `过程文稿读取失败：${job.id}/${turn.id}；${error instanceof Error ? error.message : String(error)}`;
-        if (!this.readWarnings.includes(warning)) this.readWarnings.push(warning);
+        this.integrity(path, error, "读取过程文稿", job);
         return [];
       }
     });
@@ -449,6 +452,10 @@ export class DomainKnowledgeExtraction {
       ...domainKnowledgeTask(this.view(job, true)),
     }));
   }
+  publicationRecords() {
+    return plKnowledgePublications(this.jobs.values()).map(row => ({ ...row,
+      module_id: row.module_id ? resolveBusinessModuleId(this.dataDir, row.module_id) : undefined }));
+  }
   list() {
     return [...this.jobs.values()].filter(job => !job.component_research_id && !job.deleted_at)
       .sort((a, b) => b.created_at.localeCompare(a.created_at)).map(job => {
@@ -474,9 +481,8 @@ export class DomainKnowledgeExtraction {
         : readKnowledgeDocument(this.dataDir, document.knowledge_document_id); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof Error && error.message === "知识已删除") return [];
-        const warning = `请检查损坏的知识记录：knowledge-documents/${document.knowledge_document_id}.json；其余任务照常可用`;
-        if (!this.readWarnings.includes(warning)) this.readWarnings.push(warning);
-        if (strict) throw new Error(warning);
+        this.integrity(`knowledge-documents/${document.knowledge_document_id}.json`, error, "读取正式知识", job);
+        if (strict) throw new Error(DATA_INTEGRITY_NOTICE);
         return [];
       }
       if (this.legacyModuleDeletion(job, document, formal)) return [];
@@ -492,10 +498,9 @@ export class DomainKnowledgeExtraction {
       }
       let parts;
       try { parts = { content: confirmedPathChange ? document.content : job.component_research_id ? componentArchiveParts(formal.content).content : formal.content }; }
-      catch {
-        const warning = `请检查损坏的组件知识结构：knowledge-documents/${document.knowledge_document_id}.json；其余任务照常可用`;
-        if (!this.readWarnings.includes(warning)) this.readWarnings.push(warning);
-        if (strict) throw new Error(warning);
+      catch (error) {
+        this.integrity(`knowledge-documents/${document.knowledge_document_id}.json`, error, "读取组件归档结构", job);
+        if (strict) throw new Error(DATA_INTEGRITY_NOTICE);
         return [];
       }
       const outgoing = { ...structuredClone({ ...document, ...parts, history: [] }), title: confirmedPathChange ? document.title : formal.title, selected: true,
@@ -793,8 +798,7 @@ export class DomainKnowledgeExtraction {
     await Promise.allSettled(selected.map(async job => {
       try { await this.refreshPublications(job.id, job.operator); }
       catch (error) {
-        const message = `MR 状态刷新失败：${job.id}；${error instanceof Error ? error.message : String(error)}`;
-        if (!this.readWarnings.includes(message)) this.readWarnings.push(message);
+        this.integrity(join(this.root(job.id), "job.json"), error, "刷新 MR 状态", job);
       }
     }));
   }
@@ -900,7 +904,7 @@ export class DomainKnowledgeExtraction {
         this.assertPublicationOwner(job.id, owner);
         const candidate = copyDomainArchiveState(this.live(job.id)); update(candidate, candidate.archive_batches!.find(batch => batch.id === batchId)!);
         Object.assign(this.live(job.id), { archive_batches: candidate.archive_batches, publications: candidate.publications });
-        this.readWarnings.push(`人工归档失败记录保存失败：domain-extraction/${job.id}/archive-progress.json；${error instanceof Error ? error.message : String(error)}；请检查磁盘后手动重试`);
+        this.integrity(join(this.root(job.id), "archive-progress.json"), error, "保存人工归档失败记录", job);
       }
     };
     const work = (async () => {
@@ -1537,7 +1541,10 @@ export class DomainKnowledgeExtraction {
       const path = join(this.dataDir, "component-research", job.component_research_id, "record.json");
       if (existsSync(path)) {
         try { status = JSON.parse(readFileSync(path, "utf8")).status; }
-        catch { throw new Error(`请检查损坏的知识记录：component-research/${job.component_research_id}/record.json`); }
+        catch (error) {
+          this.integrity(path, error, "读取组件研究状态", job);
+          throw new Error("组件研究状态暂时无法读取");
+        }
       }
     }
     if (["queued", "running"].includes(status)) throw new Error("研究进行中：请先停止，或等本轮结束后再改");
@@ -1614,11 +1621,9 @@ export class DomainKnowledgeExtraction {
           entry.turn.status = "failed"; entry.turn.error = STOP_TIMEOUT;
           try { this.persist(job); }
           catch (error) {
-            const code = (error as NodeJS.ErrnoException)?.code;
-            const reason = `${code ? `${code}：` : ""}${error instanceof Error ? error.message : String(error)}`;
-            job.error = `${STOP_TIMEOUT}；状态记录保存失败：${reason}`;
+            job.error = `${STOP_TIMEOUT}；状态记录保存失败`;
             entry.turn.error = job.error;
-            this.readWarnings.push(`请检查状态记录保存失败：domain-extraction/${job.id}/job.json；${reason}；并发槽位已释放`);
+            this.integrity(join(this.root(job.id), "job.json"), error, "保存停止状态", job);
           }
         }
       } finally { this.capacity.wake(); }
@@ -1668,7 +1673,7 @@ export class DomainKnowledgeExtraction {
       try { this.persist(job); }
       catch (error) {
         errors.push(error);
-        this.readWarnings.push(`请检查关停记录保存失败：domain-extraction/${job.id}/job.json；${error instanceof Error ? error.message : String(error)}`);
+        this.integrity(join(this.root(job.id), "job.json"), error, "保存关停记录", job);
       }
     }
     for (const [id, entry] of this.running) this.stopExecution(this.jobs.get(id)!, entry);
@@ -1694,7 +1699,7 @@ export class DomainKnowledgeExtraction {
           }
         }
         try { this.persist(job); }
-        catch { this.readWarnings.push(`请检查归档停止记录的保存失败：domain-extraction/${job.id}/job.json`); }
+        catch (error) { this.integrity(join(this.root(job.id), "job.json"), error, "保存归档停止记录", job); }
       }
     }
     if (errors.length) throw new AggregateError(errors, "领域知识关停记录保存失败，执行体与发布器已停止等待");

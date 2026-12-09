@@ -1,5 +1,5 @@
 /**
- * CodeHub 适配层的契约:配置模板→CLI→三端点 JSON,进内网只填命令行。
+ * CodeHub 适配层的契约:配置模板→CLI→三端点 JSON,进私有网络只填命令行。
  * 裁判用真件:假 CLI 是真的子进程(node 脚本),模板套值、JSON/正则
  * 抽取、状态映射、诚实 502 全部走真调用链。
  *
@@ -47,7 +47,7 @@ else if(mode === 'create-crash') { console.error(args.join(' ')); process.exit(2
 else if(mode === 'lookup' || mode === 'lookup-after-create' && existsSync(${JSON.stringify(marker)})) console.log(JSON.stringify(mr));
 else if(mode === 'legacy-update') { console.error('must not update participants'); process.exit(2); }
 else console.log('{}');`);
-  const requested = { reviewers: ["l00000000", "l00900222"], approval_approvers: ["l00777123"] };
+  const requested = { reviewers: ["l00899311", "l00900222"], approval_approvers: ["l00777123"] };
   const base = {
     token: "fixture-secret", mr_create: { command: [process.execPath, cli, "create", "--token", "{token}"],
       participant_flags: { reviewers: "--review-people", approval_approvers: "--approve-people" }, url: { json: "url" }, id: { json: "iid" } },
@@ -77,13 +77,13 @@ test("创建 MR 直接传两类账号，接受参数即记录成功，之后不�
   assert.deepEqual(history().map(row => row.mode), ["members", "create"]);
   assert.deepEqual(history()[0].args.slice(0, 2), [input.repo, "personal-token"]);
   assert.deepEqual(history().filter(row => row.mode !== "members"), [{ mode: "create", args: ["--token", "personal-token",
-    "--review-people", "l00000000,l00900222", "--approve-people", "l00777123"] }]);
+    "--review-people", "l00899311,l00900222", "--approve-people", "l00777123"] }]);
 });
 
 test("创建 MR 仅追加非空角色，未配人员保持原命令且不返回人员状态", async t => {
   const { base, adapter, input, history } = participantFixture(t);
   const instance = adapter({ mr_participants: undefined });
-  for (const participants of [{ reviewers: ["l00000000"], approval_approvers: [] },
+  for (const participants of [{ reviewers: ["l00899311"], approval_approvers: [] },
     { reviewers: [], approval_approvers: ["l00777123"] }, { reviewers: [], approval_approvers: [] }, undefined]) {
     const result = await instance.handle("POST", "/mr", new URLSearchParams(), { ...input, participants }, {});
     assert.equal(result.status, 201);
@@ -91,7 +91,7 @@ test("创建 MR 仅追加非空角色，未配人员保持原命令且不返回�
   }
   assert.equal(history().filter(row => row.mode === "members").length, 1, "空审批人不查成员");
   assert.deepEqual(history().filter(row => row.mode !== "members"), [
-    { mode: "create", args: ["--token", "fixture-secret", "--review-people", "l00000000"] },
+    { mode: "create", args: ["--token", "fixture-secret", "--review-people", "l00899311"] },
     { mode: "create", args: ["--token", "fixture-secret", "--approve-people", "l00777123"] },
     { mode: "create", args: ["--token", "fixture-secret"] },
     { mode: "create", args: ["--token", "fixture-secret"] },
@@ -101,7 +101,7 @@ test("创建 MR 仅追加非空角色，未配人员保持原命令且不返回�
     participant_flags: { reviewers: "--knowledge-reviewers", approval_approvers: "--knowledge-approvers" } } });
   await knowledge.handle("POST", "/mr", new URLSearchParams(), { ...input, purpose: "knowledge", dts_no: "REQ479" }, {});
   assert.deepEqual(history().at(-1)?.args, ["--token", "fixture-secret", "--associated-issue", "REQ479",
-    "--knowledge-reviewers", "l00000000,l00900222", "--knowledge-approvers", "l00777123"]);
+    "--knowledge-reviewers", "l00899311,l00900222", "--knowledge-approvers", "l00777123"]);
   const report = await knowledge.selftest({ repo: input.repo, sha: "fixture-sha" });
   assert.match(report, /mr_create\.participant_flags:.*--review-people.*--approve-people/);
   assert.match(report, /mr_create_knowledge\(只印不执行\):.*--associated-issue/);
@@ -125,7 +125,7 @@ test("创建 MR 缺少人员参数映射时保留链接并记录失败，只传�
   }
   assert.deepEqual(history(), [
     { mode: "create", args: ["--token", "fixture-secret"] },
-    { mode: "create", args: ["--token", "fixture-secret", "--review-people", "l00000000,l00900222"] },
+    { mode: "create", args: ["--token", "fixture-secret", "--review-people", "l00899311,l00900222"] },
     { mode: "create", args: ["--token", "fixture-secret"] },
   ]);
 });
@@ -151,8 +151,21 @@ test("创建异常或输出不可解析只查询恢复 MR，不去掉人员参�
     assert.equal((result.payload as any).participants.status, "skipped");
     assert.deepEqual(history().map(row => row.mode), ["lookup-after-create", "members", mode, "lookup-after-create"]);
     assert.deepEqual(history()[2].args, ["--token", "fixture-secret",
-      "--review-people", "l00000000,l00900222", "--approve-people", "l00777123"]);
+      "--review-people", "l00899311,l00900222", "--approve-people", "l00777123"]);
   }
+});
+
+test("创建异常后查到 MR 时保留链接，并如实报告描述写入情况未知", async t => {
+  const { base, adapter, input, history, lookup } = participantFixture(t);
+  const result = await adapter({ mr_lookup: lookup("lookup-after-create"),
+    mr_create: { ...base.mr_create, description_flag: "--description",
+      command: base.mr_create.command.map(arg => arg === "create" ? "create-crash" : arg) } })
+    .handle("POST", "/mr", new URLSearchParams(), { ...input, description: "根因 {token}\n修复" }, {});
+  assert.equal((result.payload as any).id, "7");
+  assert.deepEqual((result.payload as any).description, { status: "unknown" });
+  const creates = history().filter(row => row.mode === "create-crash");
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].args[creates[0].args.indexOf("--description") + 1], "根因 {token}\n修复");
 });
 
 test("创建失败且查不到 MR 如实失败，令牌脱敏，不重试创建或调用旧补设端点", async t => {
@@ -172,7 +185,7 @@ test("创建失败且查不到 MR 如实失败，令牌脱敏，不重试创建�
 
 test("审批人按仓过滤 Committer 权限，排除作者，原配置保留且不跨仓缓存", async t => {
   const { base, adapter, input, history } = participantFixture(t);
-  const people = { reviewers: ["l00000000"], approval_approvers: ["low", "committer", "maintainer", "author", "outsider"] };
+  const people = { reviewers: ["l00899311"], approval_approvers: ["low", "committer", "maintainer", "author", "outsider"] };
   const rows = [{ username: "low", access_level: 30 }, { username: "committer", access_level: 35 },
     { username: "maintainer", access_level: "40" }, { username: "author", access_level: 50 }];
   const otherRepo = "https://codehub.test/g/other.git";
@@ -192,7 +205,7 @@ test("审批人按仓过滤 Committer 权限，排除作者，原配置保留且
   assert.deepEqual(history().filter(row => row.mode === "members-by-repo").map(row => row.args.slice(0, 2)),
     [[input.repo, "personal-secret"], [otherRepo, "personal-secret"]]);
   assert.deepEqual(history().filter(row => row.mode === "create").map(row => row.args),
-    ["committer,maintainer", "maintainer"].map(names => ["--token", "personal-secret", "--review-people", "l00000000", "--approve-people", names]));
+    ["committer,maintainer", "maintainer"].map(names => ["--token", "personal-secret", "--review-people", "l00899311", "--approve-people", names]));
 });
 
 test("成员查询缺席、失败、超时或无合法审批人时省略审批参数，检视人和 MR 创建保留", async t => {
@@ -211,7 +224,7 @@ test("成员查询缺席、失败、超时或无合法审批人时省略审批�
     assert.deepEqual((response.payload as any).participants.requested, input.participants);
     assert.doesNotMatch(JSON.stringify(response.payload), /personal-secret|fixture-secret/);
     assert.deepEqual(history().filter(row => row.mode === "create"), [{ mode: "create",
-      args: ["--token", "personal-secret", "--review-people", "l00000000,l00900222"] }]);
+      args: ["--token", "personal-secret", "--review-people", "l00899311,l00900222"] }]);
   }
 });
 
@@ -295,7 +308,7 @@ function fakeCli(dir: string): string {
     const sub = args[0];
     if (sub === "mr") {
       console.log(JSON.stringify({ data: { web_url:
-        "https://codehub.example.com/mr/42", argv: args } }));
+        "https://git.example.test/mr/42", argv: args } }));
     } else if (sub === "trigger") {
       console.log(JSON.stringify({ data: { state: "RUNNING", jobs: [
         { quality: "COMPILE", state: "RUNNING", name: "compile" },
@@ -337,7 +350,7 @@ function fakeCli(dir: string): string {
       } }));
     } else if (sub === "mrlist") {
       console.log(JSON.stringify({ data: args.includes("--found")
-        ? [{ web_url: "https://codehub.example.com/mr/7", iid: 7 }] : [] }));
+        ? [{ web_url: "https://git.example.test/mr/7", iid: 7 }] : [] }));
     } else if (sub === "listnotes") {
       console.log(JSON.stringify({ data: { items: [{
         id: "discussion-9", revision: 3,
@@ -412,16 +425,16 @@ test("三端点走真 CLI:模板套值、抽取、状态映射、多 run 全对"
   const adapter = makeAdapter(dir, fakeCli(dir));
 
   const mr = await adapter.handle("POST", "/mr", new URLSearchParams(), {
-    repo: "https://codehub.example.com/g/demo.git",
+    repo: "https://git.example.test/g/demo.git",
     source_branch: "master_bot_REQ9", target_branch: "master",
     title: "REQ9: 修复通知模板 变量缺失",   // 带空格,argv 直传不走 shell
-    // E2E 单号关联(内网诉求):单号必须以独立参数走 --e2e-issues,
+    // E2E 单号关联(私有网络诉求):单号必须以独立参数走 --e2e-issues,
     // 只拼进 title 平台看不见。REQ/DTS 同一个参数,平台不分型。
     dts_no: "DTS2026081800001",
   }, {});
   assert.equal(mr.status, 201);
-  assert.equal((mr.payload as any).url, "https://codehub.example.com/mr/42");
-  // {repo_path}:从 https://codehub.example.com/g/demo.git 自动派生
+  assert.equal((mr.payload as any).url, "https://git.example.test/mr/42");
+  // {repo_path}:从 https://git.example.test/g/demo.git 自动派生
   // URL 编码路径 g%2Fdemo——CodeHub REST 按路径定位仓,不用手抄项目 id
   const argv = JSON.parse(
     readFileSync(join(dir, "last-argv.json"), "utf-8")) as string[];
@@ -466,7 +479,7 @@ test("身份:个人令牌头压过服务账号;没带头回落服务账号", asy
 
   // 带个人令牌头:CLI 收到的必须是个人的,不是服务账号的
   const personal = await adapter.handle("POST", "/mr", new URLSearchParams(), {
-    repo: "https://codehub.example.com/g/demo.git",
+    repo: "https://git.example.test/g/demo.git",
     source_branch: "s", target_branch: "t", title: "x", dts_no: "REQ1",
   }, { "x-mfc-git-token": encodeURIComponent("glpat-personal-7777"),
        "x-mfc-git-user": "zhang.san" });
@@ -591,7 +604,7 @@ test("报告后新口子:平铺布尔门禁、先查后建、两步回复/解决
   // 先查后建:查到已开 MR 直接复用(创建命令根本不跑),iid 一并带回
   const reused = await adapter.handle("POST", "/mr", new URLSearchParams(),
     { repo: "r", source_branch: "s", target_branch: "t", title: "x" }, {});
-  assert.equal((reused.payload as any).url, "https://codehub.example.com/mr/7");
+  assert.equal((reused.payload as any).url, "https://git.example.test/mr/7");
   assert.equal((reused.payload as any).id, "7");
   assert.ok(lastArgv().includes("mrlist"), "复用时不该执行创建命令");
 
@@ -599,7 +612,7 @@ test("报告后新口子:平铺布尔门禁、先查后建、两步回复/解决
   const created = await makeConfig(false).handle("POST", "/mr",
     new URLSearchParams(),
     { repo: "r", source_branch: "s", target_branch: "t", title: "x" }, {});
-  assert.equal((created.payload as any).url, "https://codehub.example.com/mr/42");
+  assert.equal((created.payload as any).url, "https://git.example.test/mr/42");
 
   // 回复默认一步:resolve 未带/false 时只跑 reply 命令
   await adapter.handle("POST", "/mr/discussions/d-1/reply",
@@ -881,6 +894,7 @@ test("知识 MR 必须传入关联单号，专用模板及普通模板都实际�
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   makeAdapter(dir, cli);
   const path = join(dir, "adapter.json"), config = JSON.parse(readFileSync(path, "utf8"));
+  config.mr_create.description_flag = "--description";
   config.mr_create_knowledge = { ...config.mr_create };
   writeFileSync(path, JSON.stringify(config));
   const adapter = new PlatformAdapter(path, () => {});
@@ -889,9 +903,11 @@ test("知识 MR 必须传入关联单号，专用模板及普通模板都实际�
   await adapter.handle("POST", "/mr", new URLSearchParams(), { ...body, purpose: "knowledge", dts_no: "REQ-knowledge" }, {});
   const knowledgeArgs = JSON.parse(readFileSync(join(dir, "last-argv.json"), "utf8"));
   assert.equal(knowledgeArgs[knowledgeArgs.indexOf("--e2e-issues") + 1], "REQ-knowledge");
+  assert.ok(!knowledgeArgs.includes("--description"));
   await adapter.handle("POST", "/mr", new URLSearchParams(), { ...body, dts_no: "REQ-fixture" }, {});
   const ordinaryArgs = JSON.parse(readFileSync(join(dir, "last-argv.json"), "utf8"));
   assert.equal(ordinaryArgs[ordinaryArgs.indexOf("--e2e-issues") + 1], "REQ-fixture");
+  assert.ok(!ordinaryArgs.includes("--description"));
   config.mr_create_knowledge.command = config.mr_create.command.filter((arg: string) => !["--e2e-issues", "{dts_no}"].includes(arg));
   writeFileSync(path, JSON.stringify(config));
   const withoutAssociation = new PlatformAdapter(path, () => {});
@@ -997,4 +1013,44 @@ test("适配层调用账(#408):每请求一行带 parent_request_id,异常也记
   assert.equal(errorRow.level, "error");
   assert.match(errorRow.error, /\{mr\}/);
   assert.equal(errorRow.parent_request_id, "mrr-1");
+});
+
+test("按版本回复使用唯一有条件写入命令，拒绝新版讨论和降级发布", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "mfc-mr-atomic-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "adapter.json");
+  const cli = join(directory, "reply.cjs");
+  const observed = join(directory, "observed.json");
+  const revision = join(directory, "current-revision");
+  writeFileSync(revision, "2");
+  writeFileSync(cli, [
+    'const { readFileSync, writeFileSync } = require("node:fs");',
+    'const [revision, observed, repo, mr, id, expected, body, resolve, key] = process.argv.slice(2);',
+    'if (expected !== readFileSync(revision, "utf8")) console.log(JSON.stringify({ matched: false }));',
+    'else { writeFileSync(observed, JSON.stringify({ repo, mr, id, expected, body, resolve, key }));',
+    'console.log(JSON.stringify({ matched: true, replied: true, resolved: resolve === "true" })); }',
+  ].join("\n"));
+  const base = {
+    token: "fixture",
+    mr_create: { command: [process.execPath, cli] },
+    pipeline_trigger: { observe_only: true },
+    pipeline_status: { command: [process.execPath, cli] },
+    discussion_reply: { command: [process.execPath, cli] },
+  };
+  const request = { repo: "fixture-repo", mr: 8, body: "核对结果", expected_revision: 1, resolve: true, idempotency_key: "mfc-reply-1" };
+  const execute = (adapter: PlatformAdapter) => adapter.handle("POST", "/mr/discussions/thread/reply-versioned", new URLSearchParams(), request, {});
+  writeFileSync(path, JSON.stringify(base));
+  assert.equal((await execute(new PlatformAdapter(path, () => {}))).status, 501);
+  assert.equal(existsSync(observed), false);
+  writeFileSync(path, JSON.stringify({ ...base, discussion_reply_versioned: { command: [process.execPath, cli, revision, observed,
+    "{repo}", "{mr}", "{id}", "{expected_revision}", "{body}", "{resolve}", "{idempotency_key}"] } }));
+  const adapter = new PlatformAdapter(path, () => {});
+  assert.equal((await execute(adapter)).status, 409);
+  assert.equal(existsSync(observed), false);
+  request.expected_revision = 2;
+  const done = await execute(adapter);
+  assert.deepEqual(done.payload, { replied: true, resolved: true });
+  assert.deepEqual(JSON.parse(readFileSync(observed, "utf8")), {
+    repo: request.repo, mr: "8", id: "thread", expected: "2", body: request.body, resolve: "true", key: request.idempotency_key,
+  });
 });

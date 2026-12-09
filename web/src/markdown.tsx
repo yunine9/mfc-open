@@ -225,7 +225,7 @@ export function Markdown({
       continue;
     }
     // 有序列表:连续 "1." / "1)" 行。内核与 CHAIN 文档满篇编号步骤,
-    // 不认它们的后果就是整屏"没渲染的文本"(内网实锤)。编号用原文的,
+    // 不认它们的后果就是整屏"没渲染的文本"(私有网络实锤)。编号用原文的,
     // 不让浏览器重排——文档里"步骤 3"必须和屏上的 3 对得上。
     const firstOrderedItem = line.match(/^\s*(\d+)[.)]\s+(.*)$/);
     if (firstOrderedItem) {

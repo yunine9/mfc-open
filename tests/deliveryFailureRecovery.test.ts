@@ -64,6 +64,33 @@ test("502 后常规轮询恢复即可清除旧错误，不必再次推送", asyn
   assert.equal(saved.summary.delivery.skipped, undefined);
 });
 
+test("重启后立即查询已有提交的流水线，后续轮询仍使用配置间隔", async t => {
+  const paths: string[] = [];
+  const server = createServer((req, res) => {
+    paths.push(req.url ?? "");
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ runs: [{ sha: "head", status: "running" }] }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
+  const delivery = { platformUrl: `http://127.0.0.1:${(server.address() as any).port}`, pollIntervalMs: 5_000 };
+  const { service, task, dir } = fixture(t, { delivery });
+  task.summary.delivery.pipeline = "running";
+  service.persist(task);
+  await service.shutdown();
+  const restored: any = new TaskService({ dataDir: dir, provider: "test", model: "test",
+    modelsJson: {}, maxConcurrent: 0, delivery });
+  t.after(() => restored.shutdown());
+  restored.recover();
+  const deadline = Date.now() + 800;
+  while (paths.length === 0 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(paths, ["/pipeline/status?sha=head"]);
+  assert.equal(restored.get(task.summary.id).delivery.pipeline, "running");
+});
+
 test("核销成功后不再展示旧错误，迟到旧版本结果不能清除当前错误", async t => {
   const { service, task } = fixture(t);
   service.recordPipelineEvidence = async () => ({ verdict: "PASS" });

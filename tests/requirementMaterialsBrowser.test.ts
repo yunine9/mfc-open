@@ -7,7 +7,11 @@ import { build } from "../web/node_modules/esbuild/lib/main.js";
 import { browserResultDump } from "./fixtures/browserResultDump.ts";
 const chrome = process.env.MFC_TEST_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
-for (const scenario of ["materials", "module"]) test(scenario === "module"
+for (const scenario of ["materials", "module", "ar-fixed", "ar-single", "ar-multi", "supplement"]) test(scenario === "supplement"
+  ? "先选模块再核对绑定仓，按需补充代码仓并采用平台默认执行设置"
+  : scenario.startsWith("ar-")
+  ? `需求下单不收 AR：${scenario} 忽略旧草稿且可直接提交`
+  : scenario === "module"
   ? "需求下单：知识跟随所属模块，恢复、切换、提交和清空保持一致"
   : "需求多资料桌面上传：全部预览、失败可见、补充与草稿保留、原件可下载", {
   skip: !existsSync(chrome) && "需要真实 Chrome；设置 MFC_TEST_CHROME 后运行",
@@ -25,7 +29,11 @@ for (const scenario of ["materials", "module"]) test(scenario === "module"
       `--user-data-dir=${join(dir, "profile")}`, "--window-size=1920,1080", "--virtual-time-budget=16000", "--dump-dom", `file://${html}?scenario=${scenario}`], dump);
     const result = readFileSync(dump, "utf8").match(/<pre id="result">([^<]+)<\/pre>/)?.[1];
     assert.ok(result, "桌面浏览器未完成验证");
-    assert.deepEqual(JSON.parse(result), scenario === "module"
+    assert.deepEqual(JSON.parse(result), scenario === "supplement"
+      ? { moduleFirst: true, boundReadOnly: true, supplementSubmitted: true, defaults: true, width: 1920 }
+      : scenario.startsWith("ar-")
+      ? { arAbsent: true, legacyDraftIgnored: true, submittedWithoutAr: true, repositories: scenario === "ar-multi" ? 2 : scenario === "ar-single" ? 1 : 0, width: 1920 }
+      : scenario === "module"
       ? { moduleFollowsSelection: true, restoredDraft: true, submittedScope: true, clearedScope: true, width: 1920 }
       : { multiUpload: true, retainedSupplement: true, failedFileVisible: true, completePreview: true, restoredDraft: true, sourceDownloads: true, failedResearchBlocked: true, uploadLifecycle: true, width: 1920 });
   } finally { rmSync(dir, { recursive: true, force: true }); }

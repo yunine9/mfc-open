@@ -6,12 +6,13 @@
  * 直接停摆、流水线登记失败被误诊成"索引损坏"、宿主命令一次超时就等于
  * 整轮停摆。本周 17 条 fix 都在补这类误诊(2026-09-04 盘账)。
  *
- * 分类只有三档,对应三条出路:
+ * 分类对应四条出路:
  * - `retry`    基础设施/瞬时故障。原样重放有意义:挂起,按既有预算自愈;
  * - `stall`    契约坏了或确定性 4xx。同一请求再发一百次还是这个结果,
  *              不烧重试预算,当场如实停下喊人;
  * - `dispatch` 这活儿压根还没人做过。不是失败,是派单没落地:重新派给
  *              修复会话,别拿"Agent 没留回执"把任务停在那等人。
+ * - `repair`   Agent 能按具体原因补正回执。交回原会话或恢复原任务工作区。
  *
  * 红线口径(README「不许卡死」勘误):门禁与证据登记不是旁路,分不出类
  * 的一律按 `retry` 走**有预算**的自愈——预算烧完仍由调用方 fail-closed
@@ -21,15 +22,15 @@
 import { KERNEL_UNAVAILABLE } from "./kernelDelivery.ts";
 import type { StallClass } from "./stallPolicy.ts";
 
-export type FailureDisposition = "retry" | "stall" | "dispatch";
+export type FailureDisposition = "retry" | "stall" | "dispatch" | "repair";
 
 /**
  * 失败是谁产生的。**认不出来的故障,两条路的默认出路相反**——这个差别
  * 原来只隐含在两处 else 分支里,没人写下来,收敛时差点被抹平:
  * - `platform` 外部交付平台/网络。没见过的错多半是一阵子的事,按瞬时
  *   故障走带预算的自愈;
- * - `receipt`  Agent 留在工作区的回执材料。没见过的错就是这份材料不
- *   合格,原样重读一百次还是不合格,当场停下喊人。
+ * - `receipt`  Agent 留在工作区的回执材料。已识别的输入问题交给 Agent；
+ *   无法确认能由 Agent 修复的错误保留原因后停止。
  */
 export type FailureSource = "platform" | "receipt";
 
@@ -57,8 +58,14 @@ const COMMIT_REJECTED = [
   "提交说明不符合仓库规范",
 ] as const;
 
-/** 这批反馈还没被任何修复会话处理过——派单被打断,不是回执不合格。 */
+/** 回执缺失和内容可补正都能由 Agent 接续。 */
 export const FEEDBACK_RESULT_MISSING = "本批逐条反馈回执尚未落盘";
+export const FEEDBACK_RESULT_INVALID = "本批逐条反馈回执需要补正";
+
+/** Extract only the kernel diagnostic, including its receipt and recovery instructions. */
+export function ownerDecisionConflict(error: unknown): string | undefined {
+  return String(error).match(/责任人目标或暂缓决定与最新宿主收据不一致[^\r\n]*/)?.[0];
+}
 
 export function classifyDeliveryFailure(
   cause: string,
@@ -70,11 +77,21 @@ export function classifyDeliveryFailure(
   if (text.startsWith(KERNEL_UNAVAILABLE)) {
     return { disposition: "retry", why: "内核基础设施故障,重放有意义", stall_class: "infrastructure" };
   }
-  if (text.includes("缺少 Cloud 宿主权威收据") || text.startsWith("内核状态不可读")) {
+  if (ownerDecisionConflict(text) || text.includes("缺少 Cloud 宿主权威收据") || text.startsWith("内核状态不可读")
+      || text.startsWith("宿主反馈回执路径异常")) {
     return { disposition: "stall", why: "宿主可信状态异常，Agent 改写回复无法修复", stall_class: "safety" };
   }
   if (text.startsWith(FEEDBACK_RESULT_MISSING)) {
-    return { disposition: "dispatch", why: "本批反馈还没有被处理过", stall_class: "evidence_missing" };
+    return { disposition: "dispatch", why: "本批尚未登记逐条处理结果", stall_class: "evidence_missing" };
+  }
+  if (text.startsWith(FEEDBACK_RESULT_INVALID)) {
+    return { disposition: "repair", why: "Agent 可以按明确的问题补正结果", stall_class: "evidence_invalid" };
+  }
+  if (text.startsWith("等待你决定以下反馈的处理方案")) {
+    return { disposition: "stall", why: "已登记的反馈需要由人决定", stall_class: "contract" };
+  }
+  if (text.startsWith("内核拒绝逐条反馈回执")) {
+    return { disposition: "stall", why: "宿主登记已被内核拒绝", stall_class: "contract" };
   }
   if (CONTRACT_BROKEN.some((prefix) => text.startsWith(prefix))) {
     return { disposition: "stall", why: "平台契约或提交本身有问题,重放不会自愈", stall_class: "contract" };
@@ -98,7 +115,7 @@ export function commitSideRejection(cause: string): boolean {
 /** 交付失败在页面上的归属前缀。停摆与挂起共用同一套措辞规则。 */
 export function deliveryFailureMessage(cause: string, reason: string): string {
   const text = String(cause ?? "").trim();
-  if (commitSideRejection(text)) return reason;
+  if (commitSideRejection(text) || ownerDecisionConflict(text)) return reason;
   // 连接不上是最常见的一类瞬时故障,值得一句"不用你操作"的人话,
   // 否则页面上写着"等待权威流水线"人会去查流水线。
   if (text.startsWith("交付平台暂时连接不上")) {

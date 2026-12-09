@@ -1,5 +1,5 @@
 /**
- * 内网五网关 tools/list 的真实参数契约。Python 脚本是部署执行面，
+ * 私有网络五网关 tools/list 的真实参数契约。Python 脚本是部署执行面，
  * 不能只靠 TypeScript typecheck；这里用假客户端直接跑策略函数，证明
  * 状态链和 artifacts 链发出的 tools/call 参数都不再是旧猜法。
  */
@@ -14,6 +14,7 @@ const HARNESS = String.raw`
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import sys
@@ -190,12 +191,17 @@ assert client.calls[-1] == (
 class StatusClient(FakeContext):
     received_token = None
     received_w3token = None
+    pipeline = None
     def __init__(self, token='', w3token='', **kwargs):
         super().__init__()
         StatusClient.received_token = token
         StatusClient.received_w3token = w3token
     def initialize(self):
         pass
+    def _answer(self, tool):
+        if tool == 'get_merge_request_actual_head_pipeline' and self.pipeline is not None:
+            return self.pipeline
+        return super()._answer(tool)
 
 
 with tempfile.TemporaryDirectory() as raw:
@@ -217,6 +223,23 @@ with tempfile.TemporaryDirectory() as raw:
             assert status.main() == 0
         assert StatusClient.received_token == 'mcp-gateway-token'
         assert StatusClient.received_w3token == ''
+        for raw, expected in [(False, False), (' FALSE ', False), ('0', False), (1, True), ('yes', True)]:
+            StatusClient.pipeline = {'data': {'id': '9', 'status': 'success'}, 'is_valid': raw}
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                assert status.main() == 0
+            assert json.loads(out.getvalue())['runs'][0]['is_valid'] is expected
+        StatusClient.pipeline = {'data': None, 'is_valid': 'false'}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert status.main() == 0
+        assert json.loads(out.getvalue()) == {'runs': []}
+        StatusClient.pipeline = {'data': {'id': '9', 'status': 'success'}, 'is_valid': 'unknown'}
+        try:
+            status.main()
+            raise AssertionError('无法识别的有效性标记不能生成成功记录')
+        except status.McpHttpError:
+            pass
     finally:
         status.McpHttpClient = original_status_client
         sys.argv = original_argv
@@ -244,14 +267,14 @@ class Context:
     def __init__(self):
         self.writes = {}
     def mcp_call(self, gateway, tool, arguments, timeout=60):
-        return 'No data found for jobId: CodeCheck20-fixture'
+        return 'No data found for jobId: CodeCCP20-fixture'
     def write_json(self, name, value):
         self.writes[name] = value
     def redact(self, value):
         return str(value)
 
 data = pipeline_log.PipelineData('group/repo', 'a' * 40, '', '')
-data.ut_job_ids = ['CodeCheck20-fixture']
+data.ut_job_ids = ['CodeCCP20-fixture']
 ctx = Context()
 try:
     pipeline_log.strategy_coverage(data, ctx)
@@ -259,8 +282,8 @@ try:
 except pipeline_log.StrategySkipped as error:
     assert '未产生覆盖率' in str(error)
 assert ctx.writes['coverage_summary.json'] == {
-    'CodeCheck20-fixture':
-        'empty: No data found for jobId: CodeCheck20-fixture'}
+    'CodeCCP20-fixture':
+        'empty: No data found for jobId: CodeCCP20-fixture'}
 `;
 
 test("CodeCov 带 jobId 的 No data found 记为未产生", () => {
@@ -328,9 +351,9 @@ with tempfile.TemporaryDirectory() as raw:
         ]
         codehub = ctx.mcp_call('codehub', 'get_project_info', {})
         assert codehub == {'token_seen': 'fresh-mcp-token'}
-        codecheck = ctx.mcp_call('codecheck', 'query_mr_info', {})
+        codeccp = ctx.mcp_call('codeccp', 'query_mr_info', {})
         codecov = ctx.mcp_call('codecov', 'CodeCovDiffCoverageTool', {})
-        assert codecheck == {'token_seen': 'fresh-mcp-token'}
+        assert codeccp == {'token_seen': 'fresh-mcp-token'}
         assert codecov == {'token_seen': 'fresh-mcp-token'}
         assert ctx.token == 'codehub-personal-token'
 

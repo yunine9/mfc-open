@@ -66,7 +66,7 @@ test("outbox 恢复发送强制匹配 push 收据 SHA，旧版回复不能借新
   const platform = new FakeGitPlatform();
   platform.initBare(makeSourceRepo(), mkdtempSync(join(tmpdir(), "mfc-p-")));
   platform.seedDiscussion({
-    id: "d-recovery-sha", file: "a.txt", line: 1, severity: "major",
+    id: "d-recovery-sha", revision: 1, file: "a.txt", line: 1, severity: "major",
     author: "乙", body: "恢复场景意见",
   });
   await platform.start();
@@ -83,11 +83,11 @@ test("outbox 恢复发送强制匹配 push 收据 SHA，旧版回复不能借新
     const internal = (service as any).tasks.get(id);
     const expectedSha = "a".repeat(40);
     const otherSha = "b".repeat(40);
-    internal.summary.delivery = { git_push: { sha: otherSha } };
+    internal.summary.delivery = { mr_id: 1, git_push: { sha: otherSha } };
     const outbox = new DeliveryOutbox(join(
       internal.summary.workspace, "delivery-outbox.jsonl"));
     const item = outbox.enqueueReviewReply({
-      discussion_id: "d-recovery-sha", body: "已修复", repo: platform.barePath,
+      discussion_id: "d-recovery-sha", source_revision: 1, mr: 1, body: "已修复", repo: platform.barePath,
       resolve: false, expected_sha: expectedSha,
     });
 
@@ -110,7 +110,7 @@ test("outbox 恢复发送强制匹配 push 收据 SHA，旧版回复不能借新
     // 启动恢复与合入 watcher 可能同拍请求 flush；单飞必须保证同一动作
     // 只产生一次 attempt / 网络副作用，不能由本地竞态制造假 stalled。
     const concurrent = outbox.enqueueReviewReply({
-      discussion_id: "d-recovery-sha", body: "并发恢复", repo: platform.barePath,
+      discussion_id: "d-recovery-sha", source_revision: 1, mr: 1, body: "并发恢复", repo: platform.barePath,
       resolve: false, expected_sha: expectedSha,
     });
     await Promise.all([

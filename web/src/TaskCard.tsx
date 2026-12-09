@@ -1,6 +1,9 @@
+import { hasCurrentReviewReport } from "../../src/reviewDecisionContract";
+import { isBoardReviewAnswer, isFinalCodeReview, visibleDecisionOptions, waitingAnswerMode } from "./taskWaiting";
 import { taskProgressTimestamp } from "../../src/taskProgressTime";
+import { requirementRevisionActive, taskAwaitingDecision } from "../../src/requirementRevisionState";
 import { pipelineLabel } from "./pipelinePresentation";
-import { confirmsRequirementGraph as confirmsChainOption } from "../../src/requirementDecisionContract";
+import { confirmsRequirementGraph as confirmsChainOption, isRequirementGraphConfirmation } from "../../src/requirementDecisionContract";
 import { Button } from "./components/ui/button";
 import { Badge } from "./components/ui/badge";
 import { Alert, AlertDescription, AlertTitle } from "./components/Alert";
@@ -21,7 +24,8 @@ import { DeliveryFileList } from "./DeliveryFileList";
 
 import { memo, useMemo, useEffect, useState, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDownIcon } from "lucide-react";
+import { ArrowRightIcon, ChevronDownIcon, EllipsisIcon, FilesIcon, RotateCwIcon, Trash2Icon } from "lucide-react";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./components/ui/dropdown-menu";
 import { cn } from "cn";
 import { taskOverviewRelationship } from "./taskHierarchy";
 import { TaskOverviewRow } from "./TaskOverviewRow";
@@ -30,6 +34,7 @@ import { clearDecisionChoice, isDecisionTextDrag, isAdjustmentAnswer, isPushConf
 import { confirmDialog } from "./ConfirmDialog";
 import {
   decide,
+  generateDeliveryReport,
   listActions,
   rerunTaskFromStart,
   listTimeline,
@@ -41,6 +46,7 @@ import {
   type SemanticEvent,
   type SseConnectionState,
   type TaskSummary,
+  type WaitingQuestion,
   type TimelineEntry,
   type PushReviewPresentation,
 } from "./api";
@@ -96,20 +102,24 @@ export function TaskCard({
   relatedTasks?: TaskSummary[];
 }) {
   const showDecisionForm = !compact && decisionMode === "form";
+  const revisingRequirement = requirementRevisionActive(task);
+  const awaitingDecision = taskAwaitingDecision(task);
+  const displayStatus = revisingRequirement ? "running" : task.status;
+  const displayStatusText = revisingRequirement ? "正在修改需求" : statusText(task);
   const [expanded, setExpanded] = useState(
-    (showDecisionForm && task.status === "waiting_for_human") || focused,
+    (showDecisionForm && awaitingDecision) || focused,
   );
 
   useEffect(() => {
-    if ((showDecisionForm && task.status === "waiting_for_human") || focused) {
+    if ((showDecisionForm && awaitingDecision) || focused) {
       setExpanded(true);
     }
-  }, [task.status, focused, showDecisionForm]);
+  }, [awaitingDecision, focused, showDecisionForm]);
 
   const mrUrl = task.delivery?.final_mr?.url ?? task.delivery?.mr_url;
   const waitingQuestions = task.waiting?.question?.questions?.length ?? 0;
   const chainReview = showDecisionForm
-    && task.status === "waiting_for_human"
+    && awaitingDecision
     && ((task.requirement_graph?.repositories.length ?? 0) > 1
       // 单仓分析单在拆出多单元前也走同一套 Chain 检视语义。
       || task.requirement_analysis_requested === true);
@@ -129,10 +139,10 @@ export function TaskCard({
   const { parent: parentTask, childCount } = taskOverviewRelationship(task, relatedTasks);
   if (compact && onOpenArtifacts) return <TaskOverviewRow
     id={task.id} ticket={task.ticket} title={task.title ?? task.requirement}
-    status={task.status} statusLabel={task.status === "waiting_for_human" ? "待决定"
+    status={displayStatus} statusLabel={awaitingDecision ? "待决定"
       : task.status === "verifying" ? (repairStopped(task) ? "需介入" : "验证中")
       : task.status === "await_merge" ? "待合入"
-      : task.status === "coordinating" ? "子任务推进" : statusText(task)}
+      : task.status === "coordinating" ? "子任务推进" : displayStatusText}
     owner={responsibleOf(task)} updatedAt={taskProgressTimestamp(task)} timeLabel="最近进展"
     detail={task.focus?.next_action ?? task.detail} child={!!task.parent_task_id}
     attention={repairStopped(task)} focused={focused} onOpen={onOpenArtifacts} childCount={childCount}
@@ -156,7 +166,7 @@ export function TaskCard({
         onClick={() => setExpanded((open) => !open)}
         aria-expanded={expanded}
       >
-        <span aria-hidden className={cn("absolute inset-y-0 left-0 w-[3px]", TASK_STATUS_RAIL[task.status])} />
+        <span aria-hidden className={cn("absolute inset-y-0 left-0 w-[3px]", TASK_STATUS_RAIL[displayStatus])} />
         <span className="min-w-0 flex-1">
           <span className="mb-1 flex flex-wrap items-center gap-2.5 text-xs">
             {task.parent_task_id
@@ -165,12 +175,12 @@ export function TaskCard({
                 ? <span className="font-medium text-muted-foreground">主任务</span> : null}
             {task.ticket && <span className="font-mono font-medium tracking-wide text-text-strong">{task.ticket}</span>}
             <span className="font-mono text-xs text-faint" title="平台内部编号">{task.id}</span>
-            <TaskStatusBadge status={task.status}>
-              {decisionMode === "signal" && task.status === "waiting_for_human"
+            <TaskStatusBadge status={displayStatus}>
+              {decisionMode === "signal" && awaitingDecision
                 ? "待拍板"
-                : statusText(task)}
+                : displayStatusText}
             </TaskStatusBadge>
-            <WaitBadge task={task} personal={showDecisionForm} />
+            {!revisingRequirement && <WaitBadge task={task} personal={showDecisionForm} />}
             <span className="ml-auto tabular-nums text-faint">{formatLocalDateTime(task.created_at)}</span>
           </span>
           <strong className={cn("block leading-relaxed font-semibold tracking-tight text-text-strong [overflow-wrap:anywhere]",
@@ -329,7 +339,7 @@ export function TaskCard({
         </div>
       )}
 
-      {decisionMode === "signal" && task.status === "waiting_for_human" && (
+      {decisionMode === "signal" && awaitingDecision && (
         <div className="mx-4 mb-3 flex flex-wrap items-center gap-2.5 rounded-lg border border-line bg-surface-2 px-3 py-2">
           <i aria-hidden className="size-2 shrink-0 rounded-full bg-attention" />
           <strong className="text-sm">等待负责人拍板</strong>
@@ -393,7 +403,7 @@ export function TaskCard({
           {task.notify?.settled === true && !task.notify.delivered
             && task.notify.attempts > 0 && (
             <Alert variant="destructive" className="mb-3">
-              <AlertTitle>通知服务通知未送达</AlertTitle>
+              <AlertTitle>小协作平台通知未送达</AlertTitle>
               <AlertDescription>
                 已完成 {task.notify.attempts} 次发送仍未送达
                 {notifyHttpError ? `（${notifyHttpError}）` : ""}。
@@ -468,8 +478,10 @@ export function TaskCard({
             </div>
           )}
           {showDecisionForm && decides && !chainReview
-            && task.status === "waiting_for_human" && task.waiting && (
-            isPushConfirmation(task.waiting) ? (
+            && awaitingDecision && task.waiting && (
+            isStageReviewWaiting(task) ? (
+              <Button type="button" onClick={onOpenArtifacts}>打开工作台检视</Button>
+            ) : isPushConfirmation(task.waiting) ? (
               /* 列表保留入口，工作台展示完整代码与意见。 */
               <div className="grid gap-1.5 rounded-lg border border-line bg-surface-2 p-3 text-sm">
                 <span className="font-mono text-xs font-bold tracking-wide text-ink">交付检视</span>
@@ -486,7 +498,7 @@ export function TaskCard({
                 participant={!canOperate} />
             )
           )}
-          {showDecisionForm && !decides && task.status === "waiting_for_human" && (
+          {showDecisionForm && !decides && awaitingDecision && (
             <div className="rounded-md bg-surface-2 px-3 py-2.5 text-[13px] leading-relaxed text-muted-foreground">
               {canDecide
                 ? `这一步由责任人 ${task.luban_account ?? "其他成员"} 拍板；你可以在工作台批注插话。`
@@ -623,35 +635,16 @@ export function TaskProgress({
  * 全部候选仓均无需修改时只确认分析结论。 */
 export function isChainReviewWaiting(task: TaskSummary): boolean {
   const graph = task.requirement_graph;
-  return graph?.stage === "analysis"
-    && (task.waiting?.question?.questions?.some((question) =>
-      question.options?.some(confirmsChainOption)) ?? false);
+  return graph?.stage === "analysis" && isRequirementGraphConfirmation(task.waiting?.question);
 }
 
-/** 检视卡上"把意见送回 Agent 继续改"的那一项:choice_effects 标了
- * handles_feedback 的选项;没标就取不关闭检视的选项里最像"需要调整"的。
- * WaitingCard 的返工文案和批注面板的"提交并返工"共用这一个判据,别各抄
- * 一份。没有 choice_effects 的卡(普通澄清、Chain 方案)不算。 */
-export function reworkChoiceOf(
-  task: TaskSummary,
-): { question: string; option: string } | undefined {
-  const effects = task.waiting?.choice_effects ?? [];
-  if (!effects.length) return undefined;
-  const feedbackAnswers = new Set(effects
-    .filter((effect) => effect.handles_feedback).flatMap((effect) => effect.answers));
-  const closingAnswers = new Set(effects
-    .filter((effect) => effect.closes_feedback).flatMap((effect) => effect.answers));
-  const allAnswers = new Set(effects.flatMap((effect) => effect.answers));
-  for (const item of task.waiting?.question?.questions ?? []) {
-    const options = item.options ?? [];
-    if (!options.some((option) => allAnswers.has(option))) continue;
-    const exact = options.find((option) => feedbackAnswers.has(option));
-    if (exact) return { question: item.question, option: exact };
-    const nonClosing = options.filter((option) => !closingAnswers.has(option));
-    const option = nonClosing.find(isAdjustmentAnswer);
-    if (option) return { question: item.question, option };
-  }
-  return undefined;
+export function isStageReviewWaiting(task: TaskSummary): boolean {
+  const waiting = task.waiting;
+  if (!waiting || task.status !== "waiting_for_human" || isClarificationWaiting(task)
+      || waitingAnswerMode(waiting) !== "general") return false;
+  return waiting.step === "cloud_requirement_analysis_confirm" || isChainReviewWaiting(task)
+    || (waiting.question?.questions?.length === 1 && (waiting.choice_effects?.some(effect => effect.closes_feedback)
+        || waiting.question.questions[0].options?.some(answer => isBoardReviewAnswer(waiting, answer)) === true));
 }
 
 /** 拍板类卡只认责任人:进不进分析、拆不拆。受邀参与讨论的人能答澄清题,
@@ -660,8 +653,9 @@ export function isOwnerOnlyWaiting(task: TaskSummary): boolean {
   const step = task.waiting?.step;
   return step === "cloud_requirement_analysis_confirm"
     || step === "cloud_split_proposal"
+    || step === "cloud_analysis_repository"
     || step === "cloud_mr_description"
-    || step === "cloud_push_confirm";
+    || isPushConfirmation(task.waiting);
 }
 
 /** 澄清卡:Agent 处理检视意见时缺信息,单独问人。它不是"要不要通过",
@@ -673,6 +667,7 @@ export function isClarificationWaiting(task: TaskSummary): boolean {
 function waitingStepTitle(task: TaskSummary): string | undefined {
   const step = task.waiting?.step ?? "";
   if (step === "cloud_mr_description") return "填写 AR 描述，用于 MR 标题";
+  if (step === "cloud_analysis_repository") return "确认补充代码仓";
   if (step === "cloud_requirement_analysis_confirm") {
     return "确认需求";
   }
@@ -686,6 +681,18 @@ function waitingStepTitle(task: TaskSummary): string | undefined {
   return undefined;
 }
 
+function CodeReviewEvidence({ task, reviewDocumentLinks, onLocateDelivery }: { task: TaskSummary; reviewDocumentLinks?: ReactNode; onLocateDelivery?: () => void }) {
+  const context = [task.waiting?.preface, task.waiting?.context].filter(Boolean).join("\n\n");
+  return <div className="mt-1 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
+    {reviewDocumentLinks}
+    {onLocateDelivery && <button type="button" className="text-primary hover:underline" onClick={onLocateDelivery}>查看交付改动</button>}
+    {context && <details className="min-w-0 basis-auto open:basis-full">
+      <summary className="cursor-pointer text-muted-foreground">交付清单与检视结果</summary>
+      <Markdown text={rewritePanelPath(context, task.id)} />
+    </details>}
+  </div>;
+}
+
 function DecisionFooterMount({ target, children }: { target?: HTMLElement | null; children: ReactNode }) {
   return target ? createPortal(children, target) : children;
 }
@@ -693,16 +700,15 @@ function DecisionFooterMount({ target, children }: { target?: HTMLElement | null
 export function WaitingCard({
   task,
   onDecided,
-  annotationIds,
-  unresolvedAnnotationCount,
+  onRefresh = onDecided,
   queuedAnnotationIds = [],
-  pendingReviewAnnotationIds = [],
+  canGiveFeedback = false,
   attachment,
   repositorySkillSelection,
   repositoryAssigneeSelection,
   pushReview,
   onLocateDelivery,
-  activeDeliveryScope,
+  reviewDocumentLinks,
   participant = false,
   presentation = "default",
   footerTarget,
@@ -711,12 +717,9 @@ export function WaitingCard({
   presentation?: "default" | "studio";
   footerTarget?: HTMLElement | null;
   onDecided: () => void;
-  /** 本次仍待发送的 draft 批注；sent 已经送达，不能重复附带。 */
-  annotationIds?: string[];
-  /** 尚未闭环的 draft + sent 数量，用于检视引导和关闭分支门禁提示。 */
-  unresolvedAnnotationCount?: number;
+  onRefresh?: () => void;
   queuedAnnotationIds?: string[];
-  pendingReviewAnnotationIds?: string[];
+  canGiveFeedback?: boolean;
   /** 批注块。挂在提交按钮正上方而不是卡片外面:选项标签是内核的
    * (它按标签给这次选择记账,前端改写会让记下的选择对不上用户点的),
    * 所以"这次会带上哪几处"只能摆在人按下提交的那一眼里。 */
@@ -728,21 +731,18 @@ export function WaitingCard({
   /** 当前待推送代码为什么需要再检视，以及两种阅读范围。 */
   pushReview?: PushReviewPresentation;
   /** 跳到工作台的代码差异；不传则不显示跳转按钮。 */
-  onLocateDelivery?: (scope?: "changes" | "full") => void;
-  /** 当前已经摆在左侧的检视范围。相同范围必须显示成状态,不能继续
-   * 假装是一个点了会有动作的按钮。 */
-  activeDeliveryScope?: "changes" | "full";
+  onLocateDelivery?: () => void;
+  reviewDocumentLinks?: ReactNode;
   /** 受邀参与讨论的人在答卡:能答题、能选"需要修改",但"确认并生成任务"
    * 这一项锁住——拆单由责任人拍板(服务端同口径拒绝,这里别让人白点)。 */
   participant?: boolean;
 }) {
-  const [picked, setPicked] = useState<Record<string, string>>({});
+  const [manualChoices, setPicked] = useState<Record<string, string>>({});
   const [custom, setCustom] = useState<Record<string, string>>({});
   const [customOpen, setCustomOpen] = useState<Record<string, boolean>>({});
   const [notes, setNotes] = useState("");
   const [replyText, setReplyText] = useState("");
   const optionPress = useRef<{ x: number; y: number } | undefined>(undefined);
-  const replyInput = useRef<HTMLTextAreaElement>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
   const [conflict, setConflict] = useState("");
@@ -760,31 +760,28 @@ export function WaitingCard({
     setConflict("");
   }, [task.waiting?.waiting_id]);
   const questions = task.waiting?.question?.questions ?? [];
+
   const requirementAnalysisConfirmation = task.waiting?.step
     === "cloud_requirement_analysis_confirm";
   const clarification = isClarificationWaiting(task);
-  const mrDescription = task.waiting?.step === "cloud_mr_description";
+  const mode = waitingAnswerMode(task.waiting);
+  const mrDescription = mode === "mrTitle";
+  const fixedChoice = mode === "config" || mode === "push" || mode === "choice";
   const clarificationTargets = task.waiting?.question?.annotation_ids?.length ?? 0;
   const chainReview = isChainReviewWaiting(task);
-  const unifiedReply = (presentation === "studio" || mrDescription) && questions.length === 1
-    && !requirementAnalysisConfirmation;
+  const stageReview = isStageReviewWaiting(task);
+  const stageQuestion = stageReview && !requirementAnalysisConfirmation && questions.length === 1 ? questions[0] : undefined;
+  const stageOptions = stageQuestion && visibleDecisionOptions(task.waiting, stageQuestion.options);
+  const directAnswer = stageOptions?.length === 1 ? stageOptions[0] : undefined;
+  const picked = directAnswer && stageQuestion ? { [stageQuestion.question]: directAnswer } : manualChoices;
+  const directLabel = directAnswer?.replace(/^.+?无需再调整[，,]\s*(?=确认)/, "");
+  const unifiedReply = (presentation === "studio" || mrDescription) && questions.length === 1 && !stageReview && !fixedChoice;
+  const customAllowed = !stageReview && !fixedChoice && !unifiedReply;
   const choiceEffects = task.waiting?.step === "host_push_confirm" ? [] : task.waiting?.choice_effects ?? [];
   const closingAnswers = new Set(choiceEffects
     .filter((effect) => effect.closes_feedback)
     .flatMap((effect) => effect.answers));
   const allChoiceAnswers = new Set(choiceEffects.flatMap((effect) => effect.answers));
-  const reworkChoice = reworkChoiceOf(task);
-  const feedbackOption = reworkChoice?.option;
-  // 第一条入队时预选返工；保留用户已有选择及自定义草稿，刷新不反复改选。
-  const queuedKey = queuedAnnotationIds.join("\0");
-  useEffect(() => {
-    if (!queuedKey || !reworkChoice || replyText.trim() || Object.values(custom).some(value => value.trim())) return;
-    setPicked(current => Object.values(current).some(Boolean) ? current
-      : { ...current, [reworkChoice.question]: reworkChoice.option });
-  }, [queuedKey, task.waiting?.waiting_id]);
-  const feedbackLabel = feedbackOption?.replace(/[（(].*$/, "") ?? "需要调整";
-  const attachmentCount = unresolvedAnnotationCount
-    ?? annotationIds?.length ?? 0;
   const pushConfirmation = isPushConfirmation(task.waiting);
   const answerOf = (question: string) => picked[question] ?? "";
   const optional = (question: string) =>
@@ -794,13 +791,6 @@ export function WaitingCard({
   const chainProjectionReady = task.requirement_graph?.projection_state === "ready";
   const reworksChainChoice = chainReview && Object.values(picked).some((answer) =>
     answer.includes("需要修改"));
-  const reviewChoiceConflict = attachmentCount > 0
-    && questions.some((item) => {
-    const options = item.options ?? [];
-    if (!options.some((option) => allChoiceAnswers.has(option))) return false;
-    const answer = answerOf(item.question);
-    return Boolean(answer) && closingAnswers.has(answer);
-  });
   const selectedAnswers = Object.values(picked).filter(Boolean);
   const selectedReviewAnswer = questions
     .filter((item) => (item.options ?? []).some((option) =>
@@ -813,37 +803,36 @@ export function WaitingCard({
   // 而当前卡展示成“需要调整代码（按清单返工）”。服务端允许这种别名，
   // 前端也必须从 diff 卡的明确返工文案兜底识别，不能仍承诺“推送”。
   const selectedHandlesFeedback = Boolean(selectedEffect?.handles_feedback)
-    || ((pushConfirmation || task.waiting?.step === "host_push_confirm")
+    || (pushConfirmation
       && selectedAnswers.some(isAdjustmentAnswer));
-  const hasCustomPrimaryAnswer = (unifiedReply && !picked[questions[0]?.question] && !!replyText.trim()) || questions.some((item) =>
-    (item.options?.length ?? 0) > 0
-    && !picked[item.question]
-    && !!customOpen[item.question]
-    && !!custom[item.question]?.trim());
+  const adjustmentInput = (mode === "config" && selectedAnswers.some(isAdjustmentAnswer))
+    || (mode === "push" && selectedHandlesFeedback);
+  function freeAnswer(item: WaitingQuestion): string {
+    if (picked[item.question]) return "";
+    if (unifiedReply) return replyText.trim();
+    if ((mode === "config" && !item.options?.length) || (customAllowed && customOpen[item.question])) {
+      return custom[item.question]?.trim() ?? "";
+    }
+    return "";
+  }
+  const hasCustomPrimaryAnswer = !fixedChoice && questions.some(item => freeAnswer(item));
   const isReviewDecision = pushConfirmation
     || choiceEffects.some((effect) => effect.closes_feedback);
-  const ready = (requirementAnalysisConfirmation || questions.every((item) => {
-    const options = item.options ?? [];
-    const answered = unifiedReply ? Boolean(picked[item.question] || replyText.trim()) : options.length
-      ? picked[item.question]
-        || (customOpen[item.question] && custom[item.question]?.trim())
-      : customOpen[item.question] && custom[item.question]?.trim();
-    return optional(item.question) || Boolean(answered);
-  }))
+  const ready = (requirementAnalysisConfirmation || questions.every(item =>
+    Boolean(picked[item.question] || freeAnswer(item)) || (!fixedChoice && optional(item.question))
+      || (mode === "config" && !item.options?.length && optional(item.question))))
     && !repositorySkillSelection?.scanning
     && (!repositorySkillSelection?.scanned
       || !!repositorySkillSelection.catalogToken)
     && (!confirmsChainChoice || chainProjectionReady)
     && (!confirmsChainChoice || !repositoryAssigneeSelection
       || repositoryAssigneeSelection.ready)
-    && (!requirementAnalysisConfirmation
-      || (attachmentCount === 0
-        && task.requirement_revision?.state !== "running"))
-    && !reviewChoiceConflict
+    && (!requirementAnalysisConfirmation || task.requirement_revision?.state !== "running")
+    && !(participant && confirmsChainChoice)
     && !submitting;
 
   function pickOption(question: string, option: string) {
-    setPicked((current) => toggleDecisionChoice(current, question, option));
+    setPicked(current => toggleDecisionChoice(current, question, option));
     // 给定选项与自定义答复是同一题的两个分支。切回给定选项时收起
     // 自定义编辑框；草稿仍保留，之后再切回来不会丢字。
     setCustomOpen((current) => {
@@ -880,9 +869,7 @@ export function WaitingCard({
       if (options.length && selected) {
         selectedOptions[item.question] = selected;
       }
-      const explanation = unifiedReply
-        ? unifiedDecisionReply(selected, replyText).freeResponse
-        : customOpen[item.question] ? custom[item.question]?.trim() : "";
+      const explanation = freeAnswer(item);
       if (explanation) freeResponses[item.question] = explanation;
     }
     const confirmsChain = Object.values(selectedOptions).some((answer) =>
@@ -896,6 +883,8 @@ export function WaitingCard({
           selectedIds: repositorySkillSelection.selectedIds,
         }
       : undefined;
+    const comment = unifiedReply ? unifiedDecisionReply(picked[questions[0].question], replyText).notes
+      : adjustmentInput ? replyText.trim() : customAllowed ? notes : "";
     setSubmitting(true);
     setConflict("");
     try {
@@ -904,15 +893,17 @@ export function WaitingCard({
         task.waiting!.state_version,
         selectedOptions,
         freeResponses,
-        unifiedReply ? unifiedDecisionReply(picked[questions[0].question], replyText).notes : notes,
-        annotationIds,
+        comment,
+        undefined,
         repositorySkills,
         confirmsChain ? repositoryAssigneeSelection?.assignments : undefined,
         confirmsChain ? repositoryAssigneeSelection?.tickets : undefined,
         task.waiting!.waiting_id,
       );
-      if (result.conflict) setConflict(result.conflict);
-      onDecided();
+      if (result.conflict) {
+        setConflict(result.conflict);
+        onRefresh();
+      } else onDecided();
     } catch (reason) {
       setConflict(reason instanceof Error ? reason.message : "决定提交失败，请重试");
     } finally {
@@ -921,11 +912,12 @@ export function WaitingCard({
   }
 
   const submitLabel = submitting ? "正在提交…"
-    : mrDescription ? "保存描述并继续创建 MR"
+    : mrDescription ? "保存并继续"
     : task.waiting?.step === "host_push_confirm"
       ? selectedAnswers.includes("先调整") ? "交给 Agent 先调整" : selectedAnswers.includes("确认推送") ? "确认推送" : "提交决定"
+    : mode === "config" && selectedAnswers.length ? adjustmentInput ? "提交修改要求" : "确认配置"
     : clarification ? "发送答复"
-    : requirementAnalysisConfirmation ? "需求已确认，进入需求分析"
+    : requirementAnalysisConfirmation ? "确认并开始分析"
     // 按钮说清楚按下去会发生什么：按模块建任务、确认无需改动，或退回。
     : chainReview && confirmsChainChoice
       ? !chainProjectionReady
@@ -937,13 +929,100 @@ export function WaitingCard({
     : reworksChainChoice ? "退回修改方案"
     : repositorySkillSelection?.scanning ? "等待能力读取"
       : hasCustomPrimaryAnswer ? "提交自定义处理方式"
+        : directLabel ? directLabel
         : selectedHandlesFeedback
           ? selectedAnswers.includes("先调整") ? "交给 Agent 先调整" : "发送并继续修改"
-          : pushConfirmation ? "确认推送" : "提交决定";
+          : pushConfirmation && selectedAnswers.length ? "确认推送" : "提交决定";
+
+  const finalReview = isFinalCodeReview(task.waiting);
+  const report = task.delivery_report;
+  if (finalReview && !hasCurrentReviewReport(report, task.waiting?.waiting_id)) {
+    return <section className="stage-confirmation" role="status">
+      {report?.status === "failed" ? "交付报告生成失败" : "正在准备交付报告"}
+      {report?.status !== "running" && <Button type="button" size="sm" variant="link" disabled={submitting} onClick={async () => {
+        setSubmitting(true);
+        try { await generateDeliveryReport(task.id); onRefresh(); }
+        catch (error) { setConflict(String(error)); }
+        finally { setSubmitting(false); }
+      }}>重新生成</Button>}
+      {conflict && <Alert variant="destructive">{conflict}</Alert>}
+    </section>;
+  }
+  if ((presentation === "studio" || finalReview) && directLabel && !chainReview && !attachment) {
+    return <section className="stage-confirmation" aria-labelledby={`decision-${task.id}`}>
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div>
+          <h3 id={`decision-${task.id}`} className="m-0 text-base font-semibold text-text-strong">{finalReview ? "交付检视" : `${directLabel}？`}</h3>
+          {finalReview ? <CodeReviewEvidence task={task} reviewDocumentLinks={reviewDocumentLinks} onLocateDelivery={onLocateDelivery} /> : reviewDocumentLinks}
+          {canGiveFeedback && <p className="m-0 mt-1 text-xs text-muted-foreground">如需修改，可继续提意见。</p>}
+        </div>
+        <Button type="button" size="sm" disabled={!ready} onClick={() => submit()}>{submitLabel}</Button>
+      </div>
+      {conflict && <Alert variant="destructive" role="alert" className="mt-2">{conflict}</Alert>}
+    </section>;
+  }
+
+  const footer = (
+    <DecisionFooterMount target={footerTarget}>
+    <footer className="decision-footer">
+      {mrDescription ? <label className="decision-unified-reply">
+        <span>MR 标题</span>
+        <Input value={replyText} disabled={submitting} placeholder={`从 ${questions[0]?.question.match(/\bAR[\w-]+/i)?.[0] ?? "AR 单"} 复制准确描述`}
+          onChange={event => setReplyText(event.target.value)} />
+      </label> : adjustmentInput ? <label className="decision-unified-reply">
+        <span>修改要求</span>
+        <Textarea value={replyText} disabled={submitting} rows={2} onChange={event => setReplyText(event.target.value)} />
+      </label> : unifiedReply && <div className="decision-unified-reply">
+        <span>{clarification ? "回复 Agent" : picked[questions[0].question] ? "补充所选决定的说明" : "自定义答复"}</span>
+        <Textarea className="min-h-0 resize-y" value={replyText} disabled={submitting} aria-label={clarification ? "回复 Agent" : "决定回复"}
+          placeholder={clarification ? "补充 Agent 需要的信息…" : picked[questions[0].question] ? "补充选择原因或处理要求…" : "选项都不合适时，在这里填写答复…"}
+          onChange={(event) => setReplyText(event.target.value)} />
+      </div>}
+      {customAllowed && <div className="decision-notes">
+        {!notesOpen ? (
+          <Button type="button" variant="link" size="sm"
+            className="h-auto justify-start px-0 text-left text-muted-foreground hover:text-text-strong"
+            onClick={() => setNotesOpen(true)}>
+            {isReviewDecision ? "+ 补充检视说明" : "+ 添加整卡备注"}
+          </Button>
+        ) : (
+          <label>
+            <span>{isReviewDecision
+              ? "检视说明（可选，不改变上方分支）"
+              : "决策备注（可选）"}</span>
+            <Input
+              type="text"
+              placeholder={isReviewDecision
+                ? "补充修改原因或处理要求；流程走向以上方选项为准"
+                : "随本次决定一起记录"}
+              value={notes}
+              autoFocus
+              onChange={(change) => setNotes(change.target.value)}
+            />
+          </label>
+        )}
+      </div>}
+      {/* 报错紧贴提交按钮上方(role=alert 读屏即播):原来渲在整卡
+          最底沿,长卡时落在视口外,人以为点了没反应。 */}
+      {clarification && !mrDescription && queuedAnnotationIds.length > 0 && <p className="decision-dock-notice" role="status">
+        本次答复会一并送出已交办的 {queuedAnnotationIds.length} 条意见。
+      </p>}
+      {conflict && <Alert variant="destructive" role="alert" className="mb-3">{conflict}</Alert>}
+      <div className={cn("flex items-center justify-end gap-2", requirementAnalysisConfirmation && "requirement-confirm-actions", canGiveFeedback && "col-span-full")}>
+        {canGiveFeedback && <span className="mr-auto text-xs leading-snug text-muted-foreground">如需修改，可继续提意见。</span>}
+        <Button type="button" disabled={!ready} onClick={() => submit()}
+          className={requirementAnalysisConfirmation ? "ml-auto h-9 gap-2 rounded-md px-3.5 text-[13px]" : undefined}>
+          {submitLabel}{requirementAnalysisConfirmation && <ArrowRightIcon aria-hidden />}
+        </Button>
+      </div>
+    </footer>
+    </DecisionFooterMount>
+  );
 
   return (
-    <section className={`decision-card${chainReview ? " is-module-confirmation" : ""}`} aria-labelledby={`decision-${task.id}`}>
-      <header className="decision-head">
+    <section className={`decision-card${fixedChoice || mrDescription ? " is-inline-choice" : ""}${chainReview ? " is-module-confirmation" : ""}`} aria-labelledby={`decision-${task.id}`}>
+      <header className={cn("decision-head", mrDescription ? "sr-only" : presentation === "studio" &&
+        (questions.length === 1 && (fixedChoice || !waitingStepTitle(task)) && !directAnswer ? "sr-only" : "px-4 pt-3"))}>
         <div>
           {presentation !== "studio" && <span className="decision-kicker">
             {mrDescription ? "创建 MR 前需要补充" : clarification ? "Agent 在追问" : "需要你决定"}
@@ -952,7 +1031,7 @@ export function WaitingCard({
               不再印给人看——认不出的类型就只保留通用标题,卡的正文
               自会说明这是什么决定。 */}
           <h3 id={`decision-${task.id}`}>
-            {waitingStepTitle(task) ?? "需要你的决策"}
+            {waitingStepTitle(task) ?? (directLabel ? `${directLabel}？` : "需要你的决策")}
             {chainReview && (task.requirement_graph?.repositories.length ?? 0) > 0
               ? ` · 建议${task.requirement_graph!.repositories.length === 1 ? "不拆分" : "拆分"}`
               : null}
@@ -963,12 +1042,12 @@ export function WaitingCard({
           <span className="decision-count">{questions.length} 个问题</span>
         )}
       </header>
-      {clarification && (
+      {clarification && !mrDescription && clarificationTargets > 0 && (
         /* 澄清卡与最终验收分开说:答复只是把缺的信息给 Agent,它接着处理;
            意见是否修好仍由提出人在最终卡上逐条确认。 */
         <p className="decision-clarification-note">
           Agent 处理{clarificationTargets > 0 ? ` ${clarificationTargets} 条` : ""}检视意见时缺少信息，
-          答复后它会继续处理并重新登记回执。这不是最终验收，意见是否修好仍由提出人确认。
+          答复后它会继续处理并重新登记回执。这不是最终验收，处理结果由任务责任人逐条核对。
         </p>
       )}
 
@@ -1006,14 +1085,11 @@ export function WaitingCard({
         </div>
       )}
 
-      {!chainReview && task.waiting?.context && (() => {
+      {!mrDescription && !chainReview && !requirementAnalysisConfirmation && !directAnswer && (task.waiting?.context || task.waiting?.preface) && (() => {
         /* 提交前完整清单直接展示，其他长背景仍可按需展开。
            preface = 举卡前 Agent 刚展示的完整清单:卡上写"上述配置
            是否正确"时,"上述"必须就在卡里(MFC-028 盲签)。 */
-        const preface = task.waiting.preface
-          ? rewritePanelPath(task.waiting.preface, task.id) : undefined;
-        const contextText = (preface ? `${preface}\n\n---\n\n` : "")
-          + rewritePanelPath(task.waiting.context, task.id);
+        const contextText = rewritePanelPath([task.waiting.preface, task.waiting.context].filter(Boolean).join("\n\n---\n\n"), task.id);
         const contextLines = contextText.split("\n").length;
         const collapsible = !pushConfirmation && contextLines > 16;
         const block = (
@@ -1048,16 +1124,9 @@ export function WaitingCard({
       {pushConfirmation && task.waiting?.question?.delivery_files && <DeliveryFileList
         key={task.waiting.waiting_id} files={task.waiting.question.delivery_files} manifest={task.waiting.question.push_file_list} />}
 
-      {!requirementAnalysisConfirmation && <div className="question-list">
-        {!chainReview && questions.some((item) => (item.options?.length ?? 0) > 0) && (
-          <p className="option-hint" role="status" aria-live="polite">
-            {submitting ? "正在提交答复…" : selectedAnswers.length > 0
-              ? <><strong>已选择，尚未提交。</strong>可补充说明，再点击下方提交按钮。</>
-              : "选中选项不会立即发送；请在下方提交答复。"}
-          </p>
-        )}
+      {!mrDescription && !requirementAnalysisConfirmation && !directAnswer && <div className={cn("question-list", presentation === "studio" && "p-4")}>
         {questions.map((item, index) => {
-          const options = item.options ?? [];
+          const options = visibleDecisionOptions(task.waiting, item.options);
           const compact = options.length <= 4
             && options.every((option) => option.length <= 14);
           const customActive = !!customOpen[item.question];
@@ -1066,7 +1135,7 @@ export function WaitingCard({
             allChoiceAnswers.has(option));
           return (
             <fieldset className="question" key={item.question}>
-              <legend>
+              <legend className={presentation === "studio" ? "mb-2 font-semibold text-text-strong" : undefined}>
                 {questions.length > 1 && <span className="question-number">
                   {String(index + 1).padStart(2, "0")}
                 </span>}
@@ -1075,7 +1144,7 @@ export function WaitingCard({
                 </span>
                 {skippable && <span className="q-optional">可跳过</span>}
               </legend>
-              <div className={`options ${compact ? "compact" : "cards"}`}>
+              <div className={`options ${compact ? "compact" : "cards"}`} data-count={options.length}>
                 {options.map((option) => {
                   const chosen = picked[item.question] === option;
                   const locked = participant && confirmsChainOption(option);
@@ -1084,7 +1153,9 @@ export function WaitingCard({
                     candidate.answers.includes(option));
                   const inferredAdjustment = !effect && reviewQuestion
                     && !closingAnswers.has(option) && /需要.*(?:调整|修改)|返工|补充/.test(option);
-                  const consequence = effect?.closes_feedback
+                  const consequence = pushConfirmation && (effect?.key === "confirm" || option === "确认推送")
+                    ? "推送当前提交，检视意见继续在看板处理"
+                    : effect?.closes_feedback
                     ? "将关闭本轮检视并进入下一步"
                     : effect?.handles_feedback && effect.allows_source_edit
                       ? "将进入返工，处理意见后重新检视"
@@ -1110,7 +1181,8 @@ export function WaitingCard({
                     <button
                       type="button"
                       key={option}
-                      className={`option${chosen ? " picked" : ""}${locked ? " locked" : ""}`}
+                      className={cn("option", chosen && "picked", locked && "locked", presentation === "studio"
+                        && "gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-left hover:border-line-strong hover:bg-surface-2 aria-checked:border-primary aria-checked:bg-accent-soft")}
                       role="radio"
                       aria-checked={chosen}
                       title={locked ? "由责任人确认"
@@ -1149,7 +1221,7 @@ export function WaitingCard({
                     </button>
                   );
                 })}
-                {!unifiedReply && <button
+                {customAllowed && <button
                   type="button"
                   className={`option custom-entry${customActive ? " picked" : ""}`}
                   role={options.length ? "radio" : undefined}
@@ -1171,7 +1243,9 @@ export function WaitingCard({
                     </span>
                 </button>}
               </div>
-              {customOpen[item.question] && (
+              {mode === "config" && !options.length && <Input aria-label={item.question} value={custom[item.question] ?? ""}
+                onChange={event => setCustom({ ...custom, [item.question]: event.target.value })} />}
+              {customAllowed && customOpen[item.question] && (
                 <div className="custom-answer">
                   <Textarea
                     className={`min-h-24 resize-y${customActive ? " border-foreground" : ""}`}
@@ -1201,21 +1275,6 @@ export function WaitingCard({
         </fieldset>
       )}
 
-      {attachmentCount > 0 && isReviewDecision && (
-        <div className={`review-decision-guidance${
-          reviewChoiceConflict ? " conflict" : ""
-        }`} role={reviewChoiceConflict ? "alert" : "status"}>
-          <strong>当前有 {attachmentCount} 条检视意见未闭环</strong>
-          <span>{!feedbackOption
-            ? "当前卡片缺少调整选项，请用“自定义答复”明确要求继续调整。"
-            : reviewChoiceConflict
-            ? `建议选择“${feedbackLabel}”。当前选项会关闭本轮检视，不会处理这些意见。`
-            : selectedReviewAnswer === feedbackOption
-              ? `已选择“${feedbackLabel}”，提交后会继续处理这些意见。`
-              : `建议选择“${feedbackLabel}”，提交后会继续处理这些意见。`}</span>
-        </div>
-      )}
-
       {requirementAnalysisConfirmation
         && task.requirement_revision?.state === "running" && (
         <div className="review-decision-guidance" role="status">
@@ -1224,69 +1283,8 @@ export function WaitingCard({
         </div>
       )}
 
-      {requirementAnalysisConfirmation
-        && task.requirement_revision?.state !== "running"
-        && attachmentCount > 0 && (
-        <div className="review-decision-guidance conflict" role="alert">
-          <strong>还有 {attachmentCount} 条需求检视意见未闭环</strong>
-          <span>请由意见提出人核对 Agent 修改结果并逐条确认，全部闭环后即可通过。</span>
-        </div>
-      )}
-
-      <DecisionFooterMount target={footerTarget}>
-      <footer className="decision-footer">
-        {unifiedReply && <div className="decision-unified-reply">
-          <span>{mrDescription ? "AR 单上的准确描述" : chainReview ? (picked[questions[0].question] ? "补充说明（可选）" : "其他处理意见")
-            : picked[questions[0].question] ? "补充所选决定的说明" : "自定义答复"} <small>{mrDescription ? "将原样用作 MR 标题" : chainReview
-              ? (picked[questions[0].question] ? "随所选决定提交" : "也可直接选择上方选项")
-              : picked[questions[0].question] ? "再次点击已选项可取消，改填自定义答复" : "也可以选择上方选项"}</small></span>
-          <Textarea ref={replyInput} className="min-h-0 resize-y" value={replyText} aria-label="决定回复"
-            rows={chainReview ? 3 : undefined}
-            placeholder={mrDescription ? "从 AR 单复制准确描述，请勿额外添加单号或前后缀" : pushConfirmation && !picked[questions[0].question]
-              ? "直接说明调整意见，例如：移除 build.log，把缺少的测试文件补上"
-              : picked[questions[0].question] ? "补充选择原因或处理要求…" : "选项都不合适时，在这里填写答复…"}
-            onChange={(event) => setReplyText(event.target.value)} />
-        </div>}
-        {!requirementAnalysisConfirmation && !unifiedReply && <div className="decision-notes">
-          {!notesOpen ? (
-            <Button type="button" variant="link" size="sm"
-              className="h-auto justify-start px-0 text-left text-muted-foreground hover:text-text-strong"
-              onClick={() => setNotesOpen(true)}>
-              {isReviewDecision ? "+ 补充检视说明" : "+ 添加整卡备注"}
-            </Button>
-          ) : (
-            <label>
-              <span>{isReviewDecision
-                ? "检视说明（可选，不改变上方分支）"
-                : "决策备注（可选）"}</span>
-              <Input
-                type="text"
-                placeholder={isReviewDecision
-                  ? "补充修改原因或处理要求；流程走向以上方选项为准"
-                  : "随本次决定一起记录"}
-                value={notes}
-                autoFocus
-                onChange={(change) => setNotes(change.target.value)}
-              />
-            </label>
-          )}
-        </div>}
-        {/* 报错紧贴提交按钮上方(role=alert 读屏即播):原来渲在整卡
-            最底沿,长卡时落在视口外,人以为点了没反应。 */}
-        {footerTarget && (reviewChoiceConflict || (requirementAnalysisConfirmation && attachmentCount > 0)) && (
-          <p className="decision-dock-notice" role="status">还有 {attachmentCount} 条检视意见未闭环，请先处理后再确认通过。</p>
-        )}
-        {pendingReviewAnnotationIds.length > 0 && <div className="decision-dock-notice flex items-center gap-2" role="status">
-          <span>{selectedHandlesFeedback
-            ? `将把剩余 ${pendingReviewAnnotationIds.length} 条检视意见随本次决定一并送给 Agent`
-            : `还有 ${pendingReviewAnnotationIds.length} 条意见：请先删除无效意见，或自行答复无需改动的意见；其余会在选择“仍需调整”后一起送给 Agent`}</span>
-        </div>}
-        {conflict && <Alert variant="destructive" role="alert" className="mb-3">{conflict}</Alert>}
-        <div className="flex justify-end">
-          <Button type="button" disabled={!ready} onClick={() => submit()}>{submitLabel}</Button>
-        </div>
-      </footer>
-      </DecisionFooterMount>
+      {reviewDocumentLinks}
+      {footer}
       {pushReview && <details className="decision-evidence">
         <summary>改动摘要与推送范围</summary>
       {pushReview && (
@@ -1339,20 +1337,7 @@ export function WaitingCard({
           )}
           {onLocateDelivery && (
             <div className="push-review-actions">
-              {pushReview.has_focused_changes && (
-                activeDeliveryScope === "changes"
-                  ? <span className="current" role="status">正在看这次改的</span>
-                  : <Button type="button" size="sm"
-                      onClick={() => onLocateDelivery("changes")}>
-                      看这次改的
-                    </Button>
-              )}
-              {activeDeliveryScope === "full"
-                ? <span className="current" role="status">正在看全部改动</span>
-                : <Button type="button" variant="outline" size="sm"
-                    onClick={() => onLocateDelivery("full")}>
-                    看全部改动
-                  </Button>}
+              <Button type="button" variant="outline" size="sm" onClick={onLocateDelivery}>查看代码改动</Button>
             </div>
           )}
         </section>
@@ -1378,60 +1363,60 @@ export function RetryButton({
   onDone,
   allowFromStart = false,
   label = "重跑续推",
+  children,
+  onInspectFiles,
 }: {
   taskId: string;
   onDone: () => void;
   allowFromStart?: boolean;
   label?: string;
+  children?: ReactNode;
+  onInspectFiles?: () => void;
 }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<"retry" | "rerun" | "">("");
+  async function run(mode: "retry" | "rerun") {
+    if (busy) return;
+    if (mode === "rerun" && !await confirmDialog({
+      title: "清空并从头重跑",
+      message: `将清空 ${taskId} 的旧工作区、流程、事件和交付记录，并用同一任务编号从第一步重跑。此操作不可撤销。`,
+      confirmLabel: "清空并重跑",
+      danger: true,
+    })) return;
+    setBusy(mode);
+    setError("");
+    try {
+      const result = await (mode === "retry" ? retryTask(taskId) : rerunTaskFromStart(taskId));
+      setError(result.error ?? "");
+      if (!result.error) onDone();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy("");
+    }
+  }
+
   return (
-    <div className="flex flex-wrap items-start gap-2">
-      <Button type="button" size="sm" disabled={Boolean(busy)} onClick={async () => {
-        setBusy("retry");
-        try {
-          const result = await retryTask(taskId);
-          setError(result.error ?? "");
-          if (!result.error) onDone();
-        } catch (cause) {
-          setError(cause instanceof Error ? cause.message : String(cause));
-        } finally {
-          setBusy("");
-        }
-      }}>
-        <svg viewBox="0 0 20 20" aria-hidden>
-          <path d="M15.5 7A6 6 0 1 0 16 12M15.5 3v4h-4" />
-        </svg>
-        {busy === "retry" ? "正在尝试…" : label}
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {children}
+      <Button type="button" variant={children ? "outline" : "default"} size="sm"
+        disabled={!!busy} onClick={() => void run("retry")}>
+        <RotateCwIcon aria-hidden />{busy === "retry" ? "正在尝试…" : label}
       </Button>
-      {allowFromStart && (
-        <Button variant="destructive" size="sm" type="button" disabled={Boolean(busy)}
-          onClick={async () => {
-            if (!await confirmDialog({
-              title: "清空并从头重跑",
-              message: `将清空 ${taskId} 的旧工作区、流程、事件和交付记录，`
-                + "并用同一任务编号从第一步重跑。此操作不可撤销。",
-              confirmLabel: "清空并重跑",
-              danger: true,
-            })) return;
-            setBusy("rerun");
-            try {
-              const result = await rerunTaskFromStart(taskId);
-              setError(result.error ?? "");
-              if (!result.error) onDone();
-            } catch (cause) {
-              setError(cause instanceof Error ? cause.message : String(cause));
-            } finally {
-              setBusy("");
-            }
-          }}>
-          <svg viewBox="0 0 20 20" aria-hidden>
-            <path d="M4 5h12M7 5V3h6v2m-7 3 .7 8h6.6L14 8M8.5 9.5v4m3-4v4" />
-          </svg>
-          {busy === "rerun" ? "正在清空重跑…" : "清空并从头重跑"}
-        </Button>
-      )}
+      {(onInspectFiles || allowFromStart) && <DropdownMenu>
+        <DropdownMenuTrigger render={<Button type="button" variant="ghost" size="icon-sm"
+          aria-label="更多恢复操作" title="更多恢复操作" disabled={!!busy} />}>
+          <EllipsisIcon aria-hidden />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-max min-w-44">
+          {onInspectFiles && <DropdownMenuItem onClick={onInspectFiles}><FilesIcon />查看代码与未提交文件</DropdownMenuItem>}
+          {onInspectFiles && allowFromStart && <DropdownMenuSeparator />}
+          {allowFromStart && <DropdownMenuItem variant="destructive" onClick={() => void run("rerun")}>
+            <Trash2Icon />清空并从头重跑
+          </DropdownMenuItem>}
+        </DropdownMenuContent>
+      </DropdownMenu>}
+      {busy === "rerun" && <span role="status" className="text-xs text-muted-foreground">正在清空重跑…</span>}
       {error && <Alert variant="destructive" className="basis-full">{error}</Alert>}
     </div>
   );
@@ -1696,13 +1681,15 @@ function FollowPaused({ behind, onResume }: {
   );
 }
 
-function EventTail({ taskId, active }: { taskId: string; active: boolean }) {
+export function EventTail({ taskId, defaultFilter = "messages", action }: {
+  taskId: string; defaultFilter?: EventFilter; action?: ReactNode;
+}) {
   const PAGE_SIZE = 120;
   const [events, setEvents] = useState<SemanticEvent[]>([]);
   const [connection, setConnection] = useState<SseConnectionState>("connecting");
   // 默认只看对话(2026-09-08 用户拍板:展开卡片要的是聊天,不是工具
   // 调用噪音);原始事件流用筛选器一键可达,备查不丢。
-  const [filter, setFilter] = useState<EventFilter>("messages");
+  const [filter, setFilter] = useState<EventFilter>(defaultFilter);
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
   const [detail, setDetail] = useState<EventDetailSelection>();
   const filtered = useMemo(() => filterEvents(events, filter), [events, filter]);
@@ -1713,15 +1700,14 @@ function EventTail({ taskId, active }: { taskId: string; active: boolean }) {
   useEffect(() => {
     setEvents([]);
     setConnection("connecting");
-    setFilter("messages");
+    setFilter(defaultFilter);
     setVisibleLimit(PAGE_SIZE);
     setDetail(undefined);
-  }, [taskId]);
+  }, [taskId, defaultFilter]);
 
   useEffect(() => setVisibleLimit(PAGE_SIZE), [filter]);
 
   useEffect(() => {
-    if (!active) return;
     const buffer = new ExecutionEventBuffer();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const flush = () => {
@@ -1739,18 +1725,18 @@ function EventTail({ taskId, active }: { taskId: string; active: boolean }) {
     });
     return () => { stop(); clearTimeout(timer); };
 
-  }, [active, taskId]);
+  }, [taskId]);
 
   return (
     <div className="event-panel-body">
       <div className={`event-live-state ${connection}`}>
         <i aria-hidden />
-        <span>{!active ? "实时连接已暂停"
-          : connection === "ended" ? "执行记录已读取"
+        <span>{connection === "ended" ? "执行记录已读取"
             : connection === "live" ? "实时接收中"
             : connection === "reconnecting" ? "连接中断，正在自动重连"
               : "正在连接任务现场"} · {events.length} 条
           {follow.paused ? " · 已暂停跟随" : ""}</span>
+        {action}
       </div>
       <div className="event-filters" role="group" aria-label="筛选原始事件">
         {([
@@ -1861,7 +1847,7 @@ export function ExecutionPanel({
       </button>
       {expanded && (
         <div className="min-w-0 p-2 pt-0">
-          <EventTail taskId={task.id} active={expanded} />
+          <EventTail taskId={task.id} />
         </div>
       )}
     </section>
@@ -1872,10 +1858,13 @@ const EVENT_KIND_LABEL: Record<string, string> = {
   session_started: "会话开始",
   user_message: "用户指令",
   assistant_message: "Agent 回复",
+  model_usage: "模型用量",
   tool_requested: "调用工具",
   tool_finished: "工具结果",
   turn_finished: "本轮结束",
   task_status_changed: "状态变化",
+  codecheck_progress: "CodeCheck 自查",
+  git_push_receipt: "已确认远端推送",
 };
 
 const EVENT_FIELD_LABEL: Record<string, string> = {
@@ -1888,6 +1877,13 @@ const EVENT_FIELD_LABEL: Record<string, string> = {
   is_error: "执行异常",
   resume: "恢复会话",
   call_id: "调用编号",
+  thinking_level: "思考强度",
+  reasoning_tokens: "思考 Token 数",
+  duration_ms: "耗时（毫秒）",
+  purpose: "请求用途",
+  provider: "模型服务",
+  model: "模型",
+  stop_reason: "结束原因",
 };
 
 function eventTone(event: SemanticEvent): string {

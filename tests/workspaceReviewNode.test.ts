@@ -76,7 +76,7 @@ test("修复轮中途举卡:读回执、认出确认项就自动交卷;歧义题
     const kernelNode = await (service as any).workspaceReviewNodeAnswer(internal);
     assert.deepEqual(kernelNode?.answers,
       { "修改范围是否确认?": "修改范围无需再调整，确认进入编码" });
-    assert.match(kernelNode.notes, /每条意见仍需任务责任人逐条处置/);
+    assert.match(kernelNode.notes, /任务责任人可以在检视看板逐条核对/);
     assert.match(kernelNode.why, /1 条需意见作者补充说明/);
     const after = service.listAnnotations(id).items;
     assert.equal(after.find((item) => item.id === second.id)?.response?.outcome, "fixed",
@@ -84,11 +84,18 @@ test("修复轮中途举卡:读回执、认出确认项就自动交卷;歧义题
     assert.deepEqual(notified.map((row) => [row.account, row.status]),
       [["reviewer-a", "review_clarification"]]);
 
-    // 模型自造的"检视结果确认"卡:按措辞认确认项。
+    // Agent 提出的业务问题仍由人决定，即使选项有“确认”或“继续”。
     card([{ question: "9 条意见已全部闭环,是否确认?", options: ["确认", "需要调整"] }],
       "no_such_step");
     const modelNode = await (service as any).workspaceReviewNodeAnswer(internal);
-    assert.equal(modelNode?.answers["9 条意见已全部闭环,是否确认?"], "确认");
+    assert.equal(modelNode, undefined);
+    const generated = { questions: [{ question: "沿用旧行为吗?", options: ["继续沿用", "切换到新版"] }] };
+    card(generated.questions, "inspect");
+    assert.deepEqual((service as any).waitingReviewContract(internal, internal.summary.waiting).question, { ...generated, purpose: "clarification" });
+    assert.equal(await (service as any).workspaceReviewNodeAnswer(internal), undefined);
+    card([{ question: "内部确认?", options: ["修改范围无需再调整，确认进入编码"] },
+      { question: "还需保留兼容模式吗?", options: ["修改范围无需再调整，确认进入编码", "保留"] }]);
+    assert.equal(await (service as any).workspaceReviewNodeAnswer(internal), undefined);
 
     // 真歧义题:认不出确认项,留给人。
     card([{ question: "空值按入参处理还是按返回值处理?", options: ["入参", "返回值"] }],

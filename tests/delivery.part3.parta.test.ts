@@ -44,16 +44,13 @@ test("修复环默认 20 轮兜底:三连红仍一路修到绿", async () => {
     assert.equal(task.delivery?.loop?.round, 3, "第三轮才绿,老默认早断头了");
     assert.equal(task.delivery?.loop?.max, 20, "默认预算必须真实进入修复账");
     assert.equal(task.delivery?.loop?.state, "green");
-    // 使命升级在场:分诊、专职分派、诊断出口;第 2 轮起带上一轮失败对比
     const seen = model.requests
       .flatMap((request) => (request as any).messages ?? [])
       .map((message: any) => JSON.stringify(message.content ?? ""))
       .join("\n");
-    assert.match(seen, /先分诊再动手/);
-    assert.match(seen, /定位先于修改/, "定位这一步必须写死在使命里");
-    assert.match(seen, /定位依据/, "定位要交依据,不许凭猜改");
-    assert.match(seen, /专职质量子 agent/);
-    assert.match(seen, /诊断出口/);
+    assert.match(seen, /BUILD FAILURE: 覆盖率 62% 未达标/);
+    assert.match(seen, /如需人工处理.*AskUserQuestion/);
+    assert.doesNotMatch(seen, /先分诊再动手|按类分头修|两类修改合进同一次提交/);
     assert.match(seen, /上一轮修复后流水线仍红/);
     // 本夹具只有 README/a.txt，没有可提取符号的源码；
     // 空地图按产品契约不上桌，不能用这条交付测试强造一张假地图。
@@ -93,7 +90,7 @@ test("修复环:明确预算耗尽 → 保留会话记录并通知人工", async
   });
   try {
     const id = service.create("交付 REQ9:修复环刹车",
-      { account: "developer" }).id;
+      { account: "demo-owner" }).id;
     await until(() =>
       service.get(id)!.delivery?.loop?.state === "exhausted", "刹车落账");
     const task = service.get(id)!;

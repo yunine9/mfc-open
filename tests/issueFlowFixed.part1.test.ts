@@ -16,10 +16,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { Readable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ScriptedModelServer, type Scene } from "../src/scriptedModel.ts";
 import { IssueFlowService } from "../src/issueFlow/service.ts";
+import { handleIssueRoutes } from "../src/issueFlow/routes.ts";
+import type { AuthUser } from "../src/auth.ts";
 import { listAnalysisVersions } from "../src/issueFlow/analysisVersions.ts";
 import { createIssueTools, type IssueToolContext } from "../src/issueFlow/tools.ts";
 import { IssueEnvironmentVault } from "../src/issueEnvironment.ts";
@@ -97,14 +100,14 @@ test("固定流程有单全链:拉单→分析闸→修改→UT→MR 红转绿�
     { tool: { name: "report_ut", input: { passed: true, summary: "12/12 通过" } } },
     { tool: { name: "complete_stage", input: { note: "连接池超时回收已实现,UT 12/12 通过" } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "MR 已申报", mrs: [origin] } } },
     { text: "MR 已创建并申报,等待流水线。" },
     // 第 3 回合(流水线红了,平台携失败项开回合):修复 → 同分支再推 →
     // 再建 MR → 重新申报。
     { tool: { name: "bash", input: { command: commit(`[${TICKET}][fix] 补充修复告警`) } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "MR 重新申报", mrs: [origin] } } },
     { text: "已修复再推,等待流水线。" },
     // 第 4 回合(#246 绿灯切换):流水线全绿+已申报,监看器收口只发送
@@ -122,7 +125,7 @@ test("固定流程有单全链:拉单→分析闸→修改→UT→MR 红转绿�
     { tool: { name: "complete_stage", input: { note: "竞态保护补丁,二轮 UT 15/15 通过" } } },
     { tool: { name: "bash", input: { command: commit(`[${TICKET}][fix] 回收竞态保护`) } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "二轮 MR 已申报", mrs: [origin] } } },
     { text: "二轮修复已提交,等待流水线。" },
     // 第 7 回合(二轮流水线绿,#246):监看器收口发送全绿事实——AI 举卡。
@@ -151,7 +154,7 @@ test("固定流程有单全链:拉单→分析闸→修改→UT→MR 红转绿�
       repoUrl: origin,
       baseline: "br_V100R026C10_release",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -308,7 +311,7 @@ test("固定流程有单全链:拉单→分析闸→修改→UT→MR 红转绿�
 
     // ⑤ 归档出口=合入即自动归档(ADR-0034):本桩无合入事实端点,
     // 全链的合入→自动归档结论由 issueMergeFact 覆盖;此处收在二轮
-    // 验证卡在场的等待现场。登记元信息进上下文(ADR-0003):网管口令
+    // 验证卡在场的等待现场。登记元信息进上下文(ADR-0003):服务口令
     // 是现场公开默认值,明文随元信息块出现;平台凭据(git 令牌)的
     // 铁律不变。
     assert.equal(reopenedRound2.gate?.kind, "env_verify", "二轮验证卡在场");
@@ -323,7 +326,7 @@ test("固定流程有单全链:拉单→分析闸→修改→UT→MR 红转绿�
 });
 
 
-test("固定流程无单闭环:结论是问题→直接归档出提单模板(ADR-0048);结论非问题→直接归档留报告", async () => {
+test("新登记确认是问题后保留代码检出并生成提单模板", async () => {
   const dataDir = mfcTemp("mfc-issue-noticket-");
   const origin = bareOrigin(dataDir);
   const script: Scene[] = [
@@ -337,14 +340,15 @@ test("固定流程无单闭环:结论是问题→直接归档出提单模板(ADR
   ];
   const model = new ScriptedModelServer(script);
   await model.start();
-  const service = new IssueFlowService({
+  const serviceOptions = {
     dataDir, provider: "maeflow", model: "scripted-v1",
     modelsJson: model.modelsJson(),
-  });
+  };
+  let service = new IssueFlowService(serviceOptions);
   try {
     seedModule(dataDir, origin);
     const created = service.create({
-      account: "dev", title: "列表导出超时", repoUrl: origin,
+      account: "tester", assignee: "dev", title: "列表导出超时", repoUrl: origin,
       moduleId: MODULE_ID, environment: NO_TICKET_ENV,
     });
     assert.equal(created.scenario, "no_ticket", "无单登记=无单三节点");
@@ -356,18 +360,21 @@ test("固定流程无单闭环:结论是问题→直接归档出提单模板(ADR
         ? issue : undefined;
     }, "结论确认闸");
     assert.equal(gate.gate?.proposal?.conclusion, "issue");
-    service.answer(created.id, {
-      state_version: gate.gate!.state_version,
-      code: "issue",
+    const path = `/issues/${created.id}`;
+    const request = (method: string, url: string, username: string, role: AuthUser["role"] = "developer", body?: object) =>
+      issueRoute(service, method, url, username, role, body);
+    const reviews = join(dataDir, "issues", created.id, "reviews");
+    mkdirSync(reviews, { recursive: true });
+    writeFileSync(join(reviews, "issue-analysis@20260919T000000Z.md"), "# 报告初版\n\n初步排查到导出队列。");
+    const decided = await request("POST", `${path}/decision`, "dev", "developer", {
+      state_version: gate.gate!.state_version, code: "issue",
     });
-    // ADR-0048:确认是问题直接闭环归档,不再挂起;报告与提单模板都
-    // 留在会话目录(过程记录,永不回收)。
-    const archived = await until(() => {
-      const issue = service.get(created.id);
-      return issue.status === "archived" ? issue : undefined;
-    }, "确认是问题直接归档");
-    assert.equal(archived.stage_states?.[2], "done", "确定结论节点完成");
-    assert.equal(archived.conclusion?.kind, "issue");
+    assert.equal(decided.status, 200);
+    const waiting = JSON.parse(decided.text);
+    assert.equal(waiting.status, "waiting_dts_continuation");
+    assert.equal(waiting.stage_states?.[2], "done", "确定结论节点完成");
+    assert.equal(waiting.conclusion?.kind, "issue");
+    assert.ok(existsSync(join(dataDir, "issues", created.id, "repo", "origin", ".git")));
     assert.ok(existsSync(join(dataDir, "issues", created.id, "issue-analysis.md")),
       "非交付收口也要留分析报告");
     const template = readFileSync(
@@ -376,11 +383,68 @@ test("固定流程无单闭环:结论是问题→直接归档出提单模板(ADR
     assert.match(template, /是问题\(索引缺失导致全表扫描\)/, "「参考:问题根因」抠自分析报告");
     assert.match(template, /补索引/, "「参考:修改方案」抠自分析报告");
     assert.match(template, /不应直接采信/, "防采信说明随模板走");
+    const conclusion = waiting.conclusion!;
+    const checkout = join(dataDir, "issues", created.id, "repo", "origin", ".git");
+    assert.deepEqual(await request("GET", `${path}/ticket-template`, "tester"), { status: 200, text: template });
+    const nextMs = new Date(Date.parse(conclusion.at) + 1).toISOString();
+    const statsPath = `/issues/registration-stats?completed_from=${conclusion.at}&completed_before=${nextMs}`;
+    const before = await request("GET", statsPath, "tester");
+    assert.equal(before.status, 200);
+    assert.equal(JSON.parse(before.text).total, 1);
+    assert.equal(JSON.parse(before.text).per_session[0].concluded_at, conclusion.at);
+    assert.equal(JSON.parse(before.text).per_session[0].report_version_count, 2);
+    const history = await request("GET", `${path}/analysis-versions`, "tester");
+    assert.equal(JSON.parse(history.text).versions.length, 2);
+
+    await service.shutdown();
+    const callsBeforeRestart = model.requests.length;
+    service = new IssueFlowService(serviceOptions);
+    await service.sweepTerminalRepos();
+    assert.equal(JSON.parse((await request("GET", path, "tester")).text).status, "waiting_dts_continuation");
+    assert.ok(existsSync(checkout), "重启并清扫后仍保留原代码检出");
+    assert.equal(model.requests.length, callsBeforeRestart, "重启后不会重新启动 AI");
+    assert.deepEqual(await request("GET", `${path}/ticket-template`, "tester"), { status: 200, text: template });
+    for (const [action, body] of [
+      ["reply", { text: "请再分析" }],
+      ["reviews", { line: 3, anchor: "问题现象", note: "补充日志" }],
+      ["control", { action: "cancel" }],
+    ] as const) {
+      assert.equal((await request("POST", `${path}/${action}`, "dev", "developer", body)).status, 409, action);
+    }
+
+    const endPath = `${path}/end-registration-wait`;
+    assert.equal((await request("POST", endPath, "tester")).status, 403);
+    assert.equal((await request("POST", endPath, "dev", "admin")).status, 403);
+    assert.ok(existsSync(checkout));
+    const end = await request("POST", endPath, "dev");
+    assert.equal(end.status, 200);
+    assert.equal(JSON.parse(end.text).status, "archived");
+    assert.equal((await request("POST", endPath, "dev")).status, 409);
+    await until(() => !existsSync(checkout) ? true : undefined, "归档回收代码检出");
+    assert.deepEqual(JSON.parse((await request("GET", path, "tester")).text).conclusion, conclusion);
+    assert.deepEqual(await request("GET", statsPath, "tester"), before);
+    assert.deepEqual(await request("GET", `${path}/ticket-template`, "tester"), { status: 200, text: template });
+    assert.deepEqual(await request("GET", `${path}/analysis-versions`, "tester"), history);
+    const report = await request("GET", `${path}/documents/read?name=issue-analysis.md`, "tester");
+    assert.equal(report.status, 200);
+    assert.match(report.text, /索引缺失导致全表扫描/);
   } finally {
     await service.shutdown().catch(() => undefined);
     await model.stop();
   }
 });
+
+function issueRoute(service: IssueFlowService, method: string, url: string, username: string, role: AuthUser["role"], body?: object): Promise<{ status: number; text: string }> {
+  const parts = url.split("?")[0].split("/").filter(Boolean);
+  return new Promise((resolve, reject) => {
+    let status = 0;
+    void handleIssueRoutes(
+      Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []), { method, url }) as any,
+      { writeHead: (code: number) => { status = code; }, end: (text = "") => resolve({ status, text }) } as any,
+      parts, { issueFlow: service, authEnabled: true, viewer: { username, role } },
+    ).catch(reject);
+  });
+}
 
 
 test("固定流程无单闭环:结论非问题,用户确认后自动归档", async () => {
@@ -407,7 +471,7 @@ test("固定流程无单闭环:结论非问题,用户确认后自动归档", asy
       account: "dev", title: "疑似黑屏", repoUrl: origin,
       moduleId: MODULE_ID,
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -527,7 +591,7 @@ test("举卡裁决协议化:闸卡带决策码,按码分派文案可变;旧文�
 });
 
 
-test("确认是问题即闭环出提单模板(ADR-0048):直接归档不挂起,转正退役", async () => {
+test("结束等待后保留含根因和修改方案的提单模板", async () => {
   const dataDir = mfcTemp("mfc-issue-assoc-");
   const origin = bareOrigin(dataDir);
   const script: Scene[] = [
@@ -564,7 +628,7 @@ test("确认是问题即闭环出提单模板(ADR-0048):直接归档不挂起,�
       account: "dev", title: "偶发死锁", repoUrl: origin,
       moduleId: MODULE_ID,
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -578,11 +642,8 @@ test("确认是问题即闭环出提单模板(ADR-0048):直接归档不挂起,�
       state_version: gate.gate!.state_version,
       code: "issue",
     });
-    // ADR-0048:确认是问题直接闭环归档——不再挂起,当场产出提单模板。
-    const closed = await until(() => {
-      const issue = service.get(created.id);
-      return issue.status === "archived" ? issue : undefined;
-    }, "确认是问题直接归档");
+    const closed = await service.endRegistrationWait(created.id);
+    assert.equal(closed.status, "archived");
     assert.equal(closed.conclusion?.kind, "issue",
       "确认是问题按 issue 结论闭环(ADR-0048)");
     const template = readFileSync(
@@ -711,7 +772,7 @@ test("create_mr 标题平台代笔(2026-09-07):标题=DTS 单据标题;拿不到
   try {
     // AI 即便自拟 title 也被无视:标题=单据标题,与会话登记标题
     // ("登录超时")无关、无 [单号] 前缀(CodeHub 精确相等)。
-    await byName().execute("x", { title: "AI 自拟标题" });
+    await byName().execute("x", { title: "AI 自拟标题", description: "修复登录超时" });
     const mrBody = platform.seen.find((entry) => entry.url === "/mr")?.body;
     assert.equal(mrBody?.title,
       "【DEV·模拟】订单列表导出超时(数据量大时必现)");
@@ -726,7 +787,7 @@ test("create_mr 标题平台代笔(2026-09-07):标题=DTS 单据标题;拿不到
       detail: async () => { throw new Error("DTS 网关超时"); },
       proxyFile: async () => ({ data: Buffer.alloc(0), contentType: "text/plain" }),
     };
-    await assert.rejects(() => byName(broken).execute("x", {}),
+    await assert.rejects(() => byName(broken).execute("x", { description: "修复登录超时" }),
       (error: Error) => /权威标题/.test(error.message)
         && /DTS 网关超时/.test(error.message));
     const blank: DtsGateway = {
@@ -734,7 +795,7 @@ test("create_mr 标题平台代笔(2026-09-07):标题=DTS 单据标题;拿不到
       detail: async (ticket) => ({ ticket, title: "   ", content: "stub" }),
       proxyFile: async () => ({ data: Buffer.alloc(0), contentType: "text/plain" }),
     };
-    await assert.rejects(() => byName(blank).execute("x", {}),
+    await assert.rejects(() => byName(blank).execute("x", { description: "修复登录超时" }),
       (error: Error) => /权威标题/.test(error.message)
         && /单据标题为空/.test(error.message));
     assert.equal(platform.seen.filter((entry) => entry.url === "/mr").length, 1,
@@ -779,17 +840,17 @@ test("create_mr 目标分支缺省=会话基线(#441):登记产品版本映射�
   try {
     // 有基线:AI 不传 target_branch 也打向基线,不再静默落 master
     // (2026-09-27 现场:26C10 会话的修复 MR 被默认打到 master)。
-    await build("br_V100R026C10_release").execute("x", {});
+    await build("br_V100R026C10_release").execute("x", { description: "修复登录超时" });
     assert.equal(platform.seen.find((entry) => entry.url === "/mr")?.body?.target_branch,
       "br_V100R026C10_release",
       "缺省目标=会话基线");
     // 无基线(直连接口/存量会话)如实拒绝,不猜目标。
-    await assert.rejects(() => build(undefined).execute("x", {}),
+    await assert.rejects(() => build(undefined).execute("x", { description: "修复登录超时" }),
       /会话没有基线分支/,
       "无基线不传参被拒,不静默落 master");
     // 显式传参仍然赢过缺省链(多目标交付是 AI 的裁量权,2026-08-28)。
     await build("br_V100R026C10_release").execute("x",
-      { target_branch: "br_V100R025C00_release" });
+      { target_branch: "br_V100R025C00_release", description: "修复登录超时" });
     assert.equal(
       platform.seen.filter((entry) => entry.url === "/mr").at(-1)?.body?.target_branch,
       "br_V100R025C00_release");
@@ -837,7 +898,7 @@ test("工读类放宽(2026-08-28):request_env 全程可调,dts_get_ticket 重查
   const raised = await byName("request_env").execute("x", {}) as {
     content: Array<{ type: string; text: string }>;
   };
-  assert.match(raised.content[0]?.text ?? "", /已向用户发起网管环境配置请求/,
+  assert.match(raised.content[0]?.text ?? "", /已向用户发起服务环境配置请求/,
     "request_env 应全程开放;此处是配置请求,不是阶段许可");
   // 闸已在场:重复发起幂等回报,不覆盖闸(gate id 换了,页面卡与手机
   // 通知按 waiting_id 对账就成第二张卡)。
@@ -1365,7 +1426,7 @@ test("模块开场即定局(ADR-0056):登记带模块与仓,AI 开场直拉;识�
       account: "dev", title: "转码失败",
       moduleId: "media-core",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -1441,7 +1502,7 @@ test("模块开场即定局(ADR-0056):登记带模块与仓,AI 开场直拉;识�
 });
 
 
-test("网管环境闸(2026-08-28):request_env 缺环境举 env_needed(scope=logs);配置走 vault 不进 issue.json,配置后指路技能", async () => {
+test("服务环境闸(2026-08-28):request_env 缺环境举 env_needed(scope=logs);配置走 vault 不进 issue.json,配置后指路技能", async () => {
   // 直调:env 缺席 → 举 env_needed 闸 + 成功收口(2026-09-08:发起
   // 请求本身完成了,不再借错误通道;硬拒绝才是 fail)。
   const gateState: IssueSessionState = {
@@ -1472,7 +1533,7 @@ test("网管环境闸(2026-08-28):request_env 缺环境举 env_needed(scope=logs
   const raised = await requestEnv.execute("x", {}) as {
     content: Array<{ type: string; text: string }>;
   };
-  assert.match(raised.content[0]?.text ?? "", /已向用户发起网管环境配置请求/);
+  assert.match(raised.content[0]?.text ?? "", /已向用户发起服务环境配置请求/);
   assert.equal(gateState.gate?.kind, "env_needed");
   assert.equal(gateState.gate?.scope, "logs", "闸带用途面,决策卡据此给表单文案");
 
@@ -1482,7 +1543,7 @@ test("网管环境闸(2026-08-28):request_env 缺环境举 env_needed(scope=logs
   const origin = bareOrigin(dataDir);
   const script: Scene[] = [
     { tool: { name: "request_env", input: {} } },
-    { text: "等待用户配置网管环境。" },
+    { text: "等待用户配置服务环境。" },
     { tool: { name: "request_env", input: {} } },
     { text: "环境已配置,按技能 fetch-logs 抓取日志。" },
   ];
@@ -1513,7 +1574,7 @@ test("网管环境闸(2026-08-28):request_env 缺环境举 env_needed(scope=logs
     // 配置入口(POST /issues/:id/environment 的服务本体):密码进 vault,
     // 状态只有引用;闸清掉,平台开回合让 AI 重试。
     const configured = service.attachEnvironment(created.id, {
-      hosts: ["192.0.2.8"], port: 22, backendPassword: "env-shared-secret",
+      hosts: ["10.0.0.8"], port: 22, backendPassword: "env-shared-secret",
     });
     assert.ok(configured.environment?.credential_ref, "状态里只有凭据引用");
     assert.equal(configured.gate, undefined, "配置即清闸");
@@ -1566,7 +1627,7 @@ test("环境形态贯通:登记/配置卡选定入状态与转移账,非法值�
       account: "dev", title: "登记带形态", repoUrl: origin,
       ticket: "DTS-2026-1001", source: "dts",
       environment: {
-        hosts: ["192.0.2.8"], backendPassword: "env-shared-secret",
+        hosts: ["10.0.0.8"], backendPassword: "env-shared-secret",
         envType: "virtualized",
       },
     });
@@ -1646,7 +1707,7 @@ test("环境拒绝(票 93):拒绝=清闸回落 idle+转移账带理由+平台回
     assert.deepEqual(persisted.env_declined?.scopes, ["logs"]);
     // 转移账:拒绝事实 + 人的理由逐字入账。
     assert.ok(persisted.transitions?.some((entry) =>
-      /网管环境配置被用户拒绝/.test(entry.note)
+      /服务环境配置被用户拒绝/.test(entry.note)
       && /无需拉日志/.test(entry.note)
       && entry.note.includes("问题在页面侧即可复现")), "转移账要带拒绝与理由");
 
@@ -1658,7 +1719,7 @@ test("环境拒绝(票 93):拒绝=清闸回落 idle+转移账带理由+平台回
     assert.ok(model.requests.length >= 4, "拒绝通知要开一个新回合");
     const declineTurn = JSON.stringify(model.requests[2]);
     assert.match(declineTurn, /用户已确认无需拉日志/);
-    assert.match(declineTurn, /不要再次请求网管环境/);
+    assert.match(declineTurn, /不要再次请求服务环境/);
     assert.match(declineTurn, /如实说明证据局限/);
     assert.match(declineTurn, /问题在页面侧即可复现/, "理由要随通知转给 AI");
     // 防纠缠的端到端面:被拒后 request_env 如实失败,闸保持清空。
@@ -1758,7 +1819,7 @@ test("环境拒绝解锢(票 93):拒绝后配置环境清除拒绝台账,request
 
     // 解锢:配置环境成功即整册清除拒绝台账(闸已不在场,配置照常生效)。
     const configured = service.attachEnvironment(created.id, {
-      hosts: ["192.0.2.8"], port: 22, backendPassword: "env-shared-secret",
+      hosts: ["10.0.0.8"], port: 22, backendPassword: "env-shared-secret",
     });
     assert.equal(configured.gate, undefined);
     await until(() => service.get(created.id).status === "idle" ? 1 : undefined,
@@ -1782,7 +1843,7 @@ test("环境拒绝解锢(票 93):拒绝后配置环境清除拒绝台账,request
     const requestEnv = tools.find((tool) => tool.name === "request_env")!;
     assert.ok(requestEnv);
     const receipt = await requestEnv.execute("x", {});
-    assert.match(String((receipt as any)?.content?.[0]?.text ?? ""), /网管环境已配置/,
+    assert.match(String((receipt as any)?.content?.[0]?.text ?? ""), /服务环境已配置/,
       "解锢后 request_env 走正常指路");
   } finally {
     await service.shutdown().catch(() => undefined);
@@ -1806,7 +1867,7 @@ test("环境拒绝 deploy 对称(票 93):deploy 闸拒绝按「换库部署」�
     gate: {
       id: "gate-d", kind: "env_needed", state_version: 0,
       question: { questions: [{
-        question: "获取日志/换库需要网管服务器地址与密码",
+        question: "获取日志/换库需要服务服务器地址与密码",
         options: [{ code: "fill", label: "填写并继续" }],
       }] },
       scope: "deploy",
@@ -1832,7 +1893,7 @@ test("环境拒绝 deploy 对称(票 93):deploy 闸拒绝按「换库部署」�
     assert.match(JSON.stringify(model.requests[0]), /用户已确认无需换库部署/);
     // 闸不在场如实打回:没有卡就无所谓拒绝。
     assert.throws(() => service.declineEnvironment("issue-d"),
-      /当前没有网管环境配置卡/);
+      /当前没有服务环境配置卡/);
   } finally {
     await service.shutdown().catch(() => undefined);
     await model.stop();
@@ -2058,9 +2119,9 @@ test("登记元信息块(ADR-0003):开场/续聊词渲染环境明文与模块/�
   const fixed = issueFixedOpeningPrompt(metaState(), META_CREDENTIALS);
   // 凭据明文:密码字面量就出现在渲染结果里(不脱敏)。页面凭据已
   // 废弃(2026-09-10),渲染行不再出现。
-  assert.match(fixed, /服务器地址: 192\.0\.2\.8, 192\.0\.2\.9/);
+  assert.match(fixed, /服务器地址: 10\.0\.0\.8, 10\.0\.0\.9/);
   assert.match(fixed, /环境形态: 虚拟化/);
-  assert.match(fixed, /网管后台密码.*: env-shared-secret/);
+  assert.match(fixed, /服务后台密码.*: env-shared-secret/);
   assert.doesNotMatch(fixed, /页面账号/);
   assert.doesNotMatch(fixed, /页面密码/);
   // 模块与多仓清单随登记渲染(仓走工作区相对路径)。
@@ -2069,24 +2130,24 @@ test("登记元信息块(ADR-0003):开场/续聊词渲染环境明文与模块/�
   assert.match(fixed, /repo\/y\//);
   // 续聊词(重启重建上下文)也不让元信息断档。
   const resume = issueResumePrompt(metaState(), "继续", META_CREDENTIALS);
-  assert.match(resume, /网管后台密码/);
+  assert.match(resume, /服务后台密码/);
   assert.match(resume, /业务模块: 支付核心/);
 
   // DTS 页签发起的会话:无模块无环境,段落整段缺席,不渲染空壳。
   const bare = issueFixedOpeningPrompt(fixedState());
   assert.doesNotMatch(bare, /业务模块/);
-  assert.doesNotMatch(bare, /网管环境「/);
+  assert.doesNotMatch(bare, /服务环境「/);
   assert.doesNotMatch(bare, /服务器地址/);
   assert.doesNotMatch(bare, /page-secret/);
 
   // env_needed 闸补配的环境只有后台凭据组:后台密码在场。
   const gateOnly = issueFixedOpeningPrompt(metaState({
     environment: {
-      credential_ref: "cred-1", name: "192.0.2.8",
-      hosts: ["192.0.2.8"], port: 22,
+      credential_ref: "cred-1", name: "10.0.0.8",
+      hosts: ["10.0.0.8"], port: 22,
     },
   }), { backend: "env-shared-secret" });
-  assert.match(gateOnly, /网管后台密码.*: env-shared-secret/);
+  assert.match(gateOnly, /服务后台密码.*: env-shared-secret/);
   assert.doesNotMatch(gateOnly, /页面账号/);
   assert.doesNotMatch(gateOnly, /页面密码/);
   // 形态没登记就不渲染(闸补配的存量环境),不造空壳。
@@ -2134,8 +2195,9 @@ test("get_issue_meta 工具(ADR-0003):元信息完整 JSON 与提示词同源、
     ticket: "DTS-2026-1001",
     repair_branch: FIX_BRANCH,
     environment: {
-      name: "192.0.2.8",
-      hosts: ["192.0.2.8", "192.0.2.9"],
+      name: "10.0.0.8",
+      hosts: ["10.0.0.8", "10.0.0.9"],
+      port: 22,
       env_type: "virtualized",
       backend_password: "env-shared-secret",
     },
@@ -2316,7 +2378,7 @@ test("红灯修复轮预算:0=关掉自动修复,红灯留痕请人工不再开�
     { tool: { name: "report_ut", input: { passed: true, summary: "3/3" } } },
     { tool: { name: "complete_stage", input: { note: "修复完成(UT 3/3)" } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "MR 已申报", mrs: [origin] } } },
     { text: "MR 已创建并申报,等待流水线。" },
   ];
@@ -2491,9 +2553,9 @@ test("红灯不可修:AI 在发送回合举 pipeline_unfixable 卡带事实,纯�
       "红灯反馈账本留痕(人在平台处理后由新绿灯闭环)");
     assert.ok(existsSync(join(dataDir, "issues", "issue-1",
       "pipeline", "build.log")), "取证镜像照做(不因举卡缺席)");
-    // 通知服务等待卡通知:卡面问题与 AI 补充(context)到达。
+    // 小协作平台等待卡通知:卡面问题与 AI 补充(context)到达。
     const messages = await until(() =>
-      luban.messages.length ? luban.messages : undefined, "通知服务通知");
+      luban.messages.length ? luban.messages : undefined, "小协作平台通知");
     assert.match(JSON.stringify(messages), /交付平台/);
     assert.match(JSON.stringify(messages), /SuperChecker/);
     // 认不得的答复打回(状态未动,闸还在)。
@@ -2993,9 +3055,9 @@ test("红灯 issue-28 形态:维度错配的质量门红灯照常发送,摘要�
   // 原样发送,错配怎么认、按什么修由 AI 读镜像全文现场判断。
   const platform = new LoopPlatform("failed");
   platform.firstFailure = {
-    log: "CodeCheck2.0 质量门未达标: js pass rate 99.7778 < 100, DT 缺陷 1",
+    log: "CodeCCP2.0 质量门未达标: js pass rate 99.7778 < 100, DT 缺陷 1",
     checks: [{ dimension: "CODECHECK", status: "failed",
-      tool: "CodeCheck2.0" }],
+      tool: "CodeCCP2.0" }],
   };
   platform.firstFailureArtifacts = issue28Artifacts();
   await platform.start();
@@ -3017,9 +3079,9 @@ test("红灯 issue-28 形态:维度错配的质量门红灯照常发送,摘要�
       model.requests.length ? JSON.stringify(model.requests) : undefined,
     "维度错配红灯照常发送(不再举卡)");
     assert.match(requestText, /流水线未通过/);
-    assert.match(requestText, /CodeCheck2\.0 质量门未达标/,
+    assert.match(requestText, /CodeCCP2\.0 质量门未达标/,
       "质量门摘要(log)原样下发");
-    assert.match(requestText, /CODECHECK\(tool=CodeCheck2\.0\)/,
+    assert.match(requestText, /CODECHECK\(tool=CodeCCP2\.0\)/,
       "平台报的维度原样点名");
     assert.match(requestText, /失败产物全文已镜像/);
     assert.match(requestText, /build_log_/,
@@ -3094,7 +3156,7 @@ test("名单未配置→照常发送事实派发修复(名单已整体退出问�
 // ---- notifyRepairStopped 同语义),盲输入并入证据回灌举卡路。 ----
 
 
-test("红灯修复轮预算耗尽→通知服务停机通知(标题/单号/原因/轮次/建议动作);同因恢复重放不重发", async () => {
+test("红灯修复轮预算耗尽→小协作平台停机通知(标题/单号/原因/轮次/建议动作);同因恢复重放不重发", async () => {
   const dataDir = mfcTemp("mfc-issue-budget-notify-");
   const origin = bareOrigin(dataDir);
   const platform = new LoopPlatform("failed", "failed");
@@ -3296,11 +3358,11 @@ test("盲输入形态:零 checks+链接式摘要+零产物→事实照发送,AI 
   const dataDir = mfcTemp("mfc-issue-blind-");
   const origin = bareOrigin(dataDir);
   const platform = new LoopPlatform("failed");
-  // 内网实锤形态:摘要=标签+链接(会话没登录态打不开),checks 缺席,
+  // 私有网络实锤形态:摘要=标签+链接(会话没登录态打不开),checks 缺席,
   // 产物零镜像。#578 在有限重试到期后发送缺口，
   // 由 AI 判断并举 pipeline_evidence 卡请人贴原文。
   platform.firstFailure = {
-    log: "FAILED stage=CodeCheck2.0 job=CodeCheck2.0  detail: "
+    log: "FAILED stage=CodeCCP2.0 job=CodeCCP2.0  detail: "
       + "https://loop.test/pipeline/1",
   };
   platform.firstFailureArtifacts = [];
@@ -3333,7 +3395,7 @@ test("盲输入形态:零 checks+链接式摘要+零产物→事实照发送,AI 
       model.requests.length ? JSON.stringify(model.requests) : undefined,
     "盲输入形态的红灯事实发送回合启动");
     assert.match(requestText, /流水线未通过/);
-    assert.match(requestText, /FAILED stage=CodeCheck2\.0/,
+    assert.match(requestText, /FAILED stage=CodeCCP2\.0/,
       "链接式摘要原样下发");
     assert.match(requestText, /\(平台未返回逐维度明细\)/,
       "checks 缺席如实说明");
@@ -3361,7 +3423,7 @@ test("盲输入形态:零 checks+链接式摘要+零产物→事实照发送,AI 
     assert.equal(gated.feedback?.at(-1)?.status, "repairing", "留痕照记");
     assert.equal(existsSync(join(dataDir, "issues", "issue-1",
       "pipeline", "build.log")), false, "零产物前提成立");
-    // 通知服务等待卡通知也带盲因(context),人不用开网页就知道要贴原文。
+    // 小协作平台等待卡通知也带盲因(context),人不用开网页就知道要贴原文。
     const messages = await until(() =>
       luban.messages.length ? luban.messages : undefined, "等待卡通知");
     assert.match(JSON.stringify(messages), /摘要只有链接且无产物/);

@@ -13,7 +13,7 @@
 保留或重新安装：
 
 - 当前准备验证的 Mae-Flow；
-- 内网版随包提供的 build-fix、AutoUT、java-autout；
+- 私有网络版随包提供的 build-fix、AutoUT、java-autout；
 - `@example/codecheckcli`（CodeCheck，可不卸载）。
 
 如果 OpenSpec、Comet 以前通过 npm 全局安装，再执行：
@@ -72,7 +72,7 @@ Get-Content "$env:TEMP\mae-flow-hook.log" -Tail 50
 /mae-flow:mae-flow ut
 ```
 
-CodeCheck 和 UT 都必须先展示文件范围、等待二次确认；CodeCheck 只检查业务代码，UT 必须真实调用内网
+CodeCheck 和 UT 都必须先展示文件范围、等待二次确认；CodeCheck 只检查业务代码，UT 必须真实调用私有网络
 AutoUT/java-autout 并运行测试。任一子 Agent 令牌异常时应提供风险出口，不能无限重跑。
 
 最后在流程中途发送 `/mae-flow:mae-flow exit`，退出后普通源码修改必须立即放行。以上全部通过，才说明干净环境验证完成。

@@ -71,7 +71,7 @@ export function bareOrigin(root: string): string {
 }
 
 /** 无单登记门禁(#17)要求模块+环境,各用例只关心流程本身——模块与
- * 网管环境四件套从这两个夹具取,别在每个测试里各写一遍。 */
+ * 服务环境四件套从这两个夹具取,别在每个测试里各写一遍。 */
 
 export const MODULE_ID = "pay-core";
 

@@ -1,4 +1,5 @@
 import { isReviewAdjustmentAnswer } from "../../src/reviewDecisionContract";
+import { queuedDecisionAnnotation } from "../../src/annotationPending";
 
 /**
  * 决策卡的选项不是一次性锁死的：再次点击当前选项即取消，点击别的
@@ -60,6 +61,5 @@ export function queuedDecisionAnnotationIds(items: readonly {
   id: string; status: string; sent_via?: string;
   response?: { revision: number }; rework?: number;
 }[]): string[] {
-  return items.filter(item => item.status === "sent" && item.sent_via === "queued_decision"
-    && item.response?.revision !== (item.rework ?? 0)).map(item => item.id);
+  return items.filter(queuedDecisionAnnotation).map(item => item.id);
 }

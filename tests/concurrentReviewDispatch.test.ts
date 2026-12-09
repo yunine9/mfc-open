@@ -134,6 +134,34 @@ test("需求 MR 会话尚未就绪：提交直接保存，不空等十秒，也�
   assert.equal(snapshot.annotations[0].id, note.id);
 });
 
+test("等待合入时工作台意见只登记一次；登记失败保留待交办，重试只启动一次修改", async () => {
+  const root = mfcTemp("workspace-review-repair-");
+  const store = new AnnotationStore(join(root, "annotations.jsonl"));
+  const note = store.add({ author: "owner", artifact: "diff", file: "main.ts", line: 2,
+    kind: "code", anchor: "return", note: "补充失败时的重试处理" });
+  const service: any = Object.create(TaskService.prototype);
+  let registrations = 0, starts = 0;
+  service.fetchGates = async () => ({ mrState: "open" });
+  service.repairBudget = () => 2;
+  service.reviewReceiptInstructionsFor = () => "逐条回应";
+  service.annotations = () => store;
+  service.openFeedbackBatch = () => { if (++registrations === 1) throw Error("登记失败"); };
+  let mission = "";
+  service.enqueueRepair = (_task: unknown, prompt: string) => { starts++; mission = prompt; };
+  const task = { summary: { id: "task-2", workspace: root, status: "await_merge",
+    delivery: { mr_url: "https://example.test/mr/2" } }, controlEpoch: 0 };
+  await assert.rejects(service.sendMergeRequestReview(task, [note], note.note, "owner"), /登记失败/);
+  assert.equal(store.list()[0].status, "draft");
+  assert.equal(starts, 0);
+  await service.sendMergeRequestReview(task, [note], note.note, "owner");
+  assert.equal(registrations, 2, "每次提交只登记一次");
+  assert.equal(starts, 1);
+  assert.equal(mission, service.mergeRequestReviewPrompt(task, note.note, [note]),
+    "等 MR 合入时新开会话和对运行中会话追加意见，收到同一份交办内容");
+  assert.doesNotMatch(mission, /accept-risk|ASKUSER|review\.md/);
+  assert.equal(store.list()[0].sent_via, "review_repair");
+});
+
 test("排队任务追加意见不绕过并发额度；已在修订分析时仍能交办下一批", () => {
   const queued = issue("queued");
   add(queued.service, "启动后一起处理");

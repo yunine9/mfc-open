@@ -123,7 +123,11 @@ function renderWorkspace(owner = true, admin = false) {
     canRequestReview={false} canOperate={owner || admin} onChanged={() => renderWorkspace(owner)} onClose={() => {}} />);
 }
 async function verifyCoverage() {
-  root.render(<main className="tw-root p-8"><DeliveryAnalytics onOpenTask={() => {}} /></main>);
+  root.render(<main className="tw-root p-8"><DeliveryAnalytics initialTab={scenario === "origin-team" ? "issue" : undefined} /></main>);
+  if (scenario === "origin-team") {
+    await until(() => [...document.querySelectorAll("button")].some(el => el.textContent === "需求交付"), "应能切换到需求交付");
+    button("需求交付").click();
+  }
   await until(() => document.querySelector(".delivery-task-link"), "团队交付分析应加载");
   const panel = document.querySelector<HTMLElement>('[aria-label="交付代码来源"]')!;
   const taskRow = (id: string) => {
@@ -163,14 +167,25 @@ async function verifyCoverage() {
   }
 }
 async function run() {
-  if (scenario === "local-snapshot") {
-    root.render(<main className="tw-root p-8"><DeliveryAnalytics onOpenTask={() => {}} /></main>);
+  if (scenario === "corrected-ticket") {
+    task.ticket_correction = { id: "c1", old_ticket: "REQ-1100", ticket: task.ticket!, title: task.title!,
+      actor: "chen", state: "completed", at: when, message: "", closed_mr_url: initialUrl };
+    task.delivery = { ...task.delivery, mr_url: finalUrl, mr_state: "opened" };
+    renderWorkspace();
+    await until(() => document.querySelector('button[aria-label="任务详情"]'), "应能打开任务详情");
+    button("任务详情").click();
+    await until(() => document.querySelector('[data-slot="dialog-content"]'), "任务详情应打开");
+    const dialog = document.querySelector('[data-slot="dialog-content"]')!;
+    assert(dialog.querySelector(`a[href="${finalUrl}"]`)?.textContent?.includes("初版 MR · opened"), "初版链接和状态均应指向换单后的 MR");
+    assert(dialog.querySelector(`a[href="${initialUrl}"]`)?.textContent?.includes("已废弃"), "旧 MR 应标明已废弃");
+  } else if (scenario === "local-snapshot") {
+    root.render(<main className="tw-root p-8"><DeliveryAnalytics /></main>);
     await until(() => document.querySelector('pre[aria-label="从本地快照到最终版代码"]'), "应展示本地快照文件差异");
     assert(document.body.textContent?.includes("关联最终 MR 时的本地快照"), "应解释内容比较基准");
     assert(!document.querySelector(".delivery-timeline"), "内容比较不显示空时间线");
     assert(document.querySelector('[aria-label="交付代码来源"]')?.textContent?.includes("首次实现"), "应显示三类来源");
   } else if (scenario === "platform-push") {
-    root.render(<main className="tw-root p-8"><DeliveryAnalytics onOpenTask={() => {}} /></main>);
+    root.render(<main className="tw-root p-8"><DeliveryAnalytics /></main>);
     await until(() => document.querySelector('pre[aria-label="从平台已推送版本到最终版代码"]'), "应显示平台推送版本到最终 MR 的差异");
     const panel = document.querySelector('[aria-label="平台已推送版本与最终版的代码差异"]')!;
     const delta = panel.querySelector("pre");
@@ -184,7 +199,7 @@ async function run() {
     assert(legend.join("|") === "首次实现7 行70.0%|流水线修复1 行10.0%|检视修改2 行20.0%", "三类占比应按最终保留的 7、1、2 行计算");
     panel.scrollIntoView({ block: "start" });
   } else if (scenario === "final-only-analysis") {
-    root.render(<main className="tw-root p-8"><DeliveryAnalytics onOpenTask={() => {}} /></main>);
+    root.render(<main className="tw-root p-8"><DeliveryAnalytics /></main>);
     await until(() => document.querySelector('pre[aria-label="相对目标分支的改动代码"]'), "只有最终 MR 时应自动显示代码改动");
     const panel = document.querySelector('[aria-label="最终 MR 的代码改动"]')!;
     assert(panel.textContent?.includes("+return retryOrder(id);") && !panel.textContent.includes("初版"), "只呈现最终 MR 有证据的内容");
@@ -192,7 +207,7 @@ async function run() {
   } else if (scenario.startsWith("origin-")) {
     await verifyCoverage();
   } else if (new URLSearchParams(location.search).has("deliveryTask")) {
-    root.render(<main className="tw-root p-8"><DeliveryAnalytics onOpenTask={() => {}} /></main>);
+    root.render(<main className="tw-root p-8"><DeliveryAnalytics /></main>);
     await until(() => document.querySelector('pre[aria-label="从初版到最终版代码"]'), "打开分析详情应自动展示首个变化文件");
     const panel = document.querySelector('[aria-label="初版与最终版的代码差异"]')!;
     assert(panel.textContent?.includes("-    return fail(response);") && panel.textContent?.includes("+    const retry"), "差异须含实际前后代码");
@@ -206,8 +221,8 @@ async function run() {
     const original: TaskSummary = { ...task, status: "running", status_label: "开发中", baseline: "main", delivery: undefined };
     task = original;
     renderWorkspace(false);
-    await until(() => [...document.querySelectorAll("button")].some(el => el.textContent?.startsWith("任务详情")), "无交付记录时也应能打开任务详情");
-    button("任务详情 ↗").click();
+    await until(() => [...document.querySelectorAll("button")].some(el => el.getAttribute("aria-label") === "任务详情"), "无交付记录时也应能打开任务详情");
+    button("任务详情").click();
     await until(() => document.querySelector('[data-slot="dialog-content"]'), "任务详情应打开");
     const hasLinkAction = () => [...document.querySelectorAll("button")].some(item => item.textContent === "关联最终 MR");
     assert(!hasLinkAction(), "访客不能关联最终 MR");
@@ -237,10 +252,10 @@ async function run() {
       task = { ...task, status: "completed", status_label: "已完成", completed_at: when,
         delivery: { ...task.delivery, mr_state: "已合入", final_mr: { ...task.delivery!.final_mr!, state: "merged" } } };
       renderWorkspace(); await pause();
+      button("任务详情").click(); await pause();
       const continuation = document.querySelector('[aria-label="继续修改与交付历史"]');
       assert(continuation && !continuation.querySelector("button") && continuation.textContent?.includes("工作分支")
         && continuation.textContent.includes("main"), "尚无云端工作分支时，应显示从目标分支新建任务");
-      button("任务详情 ↗").click(); await pause();
       const analysis = document.querySelector('a[href="/?deliveryAnalysis=1&deliveryTask=task-orders"]');
       assert(analysis?.textContent?.includes("查看交付分析") && !analysis.textContent.includes("两版"), "只有最终版时应打开交付分析");
       assert(!document.querySelector('a[href="' + initialUrl + '"]') && !hasLinkAction(), "合入后不能补出初版或更换最终 MR");
@@ -248,8 +263,8 @@ async function run() {
   } else if (scenario === "task") {
     const initialTask = task;
     renderWorkspace();
-    await until(() => [...document.querySelectorAll("button")].some(el => el.textContent?.startsWith("任务详情")), "应能从工作台打开任务详情");
-    button("任务详情 ↗").click(); await until(() => document.querySelector('[data-slot="dialog-content"]'), "打开详情");
+    await until(() => [...document.querySelectorAll("button")].some(el => el.getAttribute("aria-label") === "任务详情"), "应能从工作台打开任务详情");
+    button("任务详情").click(); await until(() => document.querySelector('[data-slot="dialog-content"]'), "打开详情");
     button("关联最终 MR").click(); await pause();
     const field = document.querySelector<HTMLInputElement>('input[type="url"]')!;
     const form = field.closest("form")!;
@@ -285,7 +300,7 @@ async function run() {
       assert(!document.querySelector('[aria-label="交付验证"]') && !document.body.textContent?.includes("按原流程重试"), "关联后验证异常不可恢复原自动修复流程");
       assert(document.querySelector('a[href="' + finalUrl + '"]'), "故障时可查看已合入的最终 MR");
       assert(!document.querySelector('button[title^="取消后"]'), "已合入不能再取消任务");
-      button("任务详情 ↗").click(); await pause();
+      button("任务详情").click(); await pause();
       assert(![...document.querySelectorAll("button")].some(el => el.textContent === "更换最终 MR"), "已合入待登记不能随意改绑");
       button("关闭任务详情").click(); await pause();
     } else if (state !== "merged") {
@@ -294,7 +309,7 @@ async function run() {
       const line = mrLink?.parentElement;
       assert(line?.textContent?.includes(state === "closed" ? "最终 MR 已关闭" : "等待最终 MR 合入"), "最终 MR 链接旁应显示当前状态");
       assert(!line.querySelector("p"), "正常等待或关闭时，工作台不应重复显示操作说明");
-      button("任务详情 ↗").click(); await pause();
+      button("任务详情").click(); await pause();
       const mrRow = document.querySelector('[data-slot="dialog-content"] a[href="' + finalUrl + '"]')?.closest("dd");
       assert(mrRow?.textContent?.includes(state === "closed" ? "已关闭" : "待合入"), "任务详情应保留最终 MR 状态与链接");
       assert(!mrRow.querySelector("small, p") && !mrRow.textContent.includes("dev/retry-order"), "合入请求行不应附加分支和下一步说明");
@@ -305,14 +320,17 @@ async function run() {
         assert(!mrRow.querySelector("form p"), "更换表单不应附加只读或下一轮说明");
       }
     } else {
-      await until(() => document.querySelector('[aria-label="继续修改与交付历史"]'), "在任务完成页展示下一轮提示");
+      await until(() => [...document.querySelectorAll("button")].some(el => el.getAttribute("aria-label") === "任务详情"), "应能从已完成任务打开详情");
+      assert(!document.querySelector('[aria-label="继续修改与交付历史"]'), "已完成工作台不应展示追加修改栏");
+      button("任务详情").click();
+      await until(() => document.querySelector('[role="dialog"] [aria-label="继续修改与交付历史"]'), "可在任务详情中查看后续修改与交付历史");
       const panel = document.querySelector('[aria-label="继续修改与交付历史"]')!;
       if (scenario === "completed") {
         assert(panel.textContent?.includes("从 main 分支的最新版本开始"), "提示下一轮实际目标分支");
         renderWorkspace(false, true); await pause();
-        assert(![...panel.querySelectorAll("button")].some(item => item.textContent === "继续修改"), "管理员不能代责任人继续修改");
+        assert(![...panel.querySelectorAll("button")].some(item => item.textContent === "追加修改要求"), "管理员不能代责任人继续修改");
         renderWorkspace(); await pause();
-        button("继续修改").click(); await pause();
+        button("追加修改要求").click(); await pause();
         assert(panel.textContent?.includes("云端工作区未提交的代码修改") && panel.textContent.includes("远端仍有同名工作分支")
           && panel.textContent.includes("新建任务"), "开始下一轮前应说明云端会重建工作分支，以及远端分支保留时如何继续");
         button("取消").click(); await pause();
@@ -321,11 +339,10 @@ async function run() {
         const message = panel.textContent ?? "";
         assert(message.includes("main") && message.includes(target || "未知") && message.includes("创建新任务"), "必须解释分支差异和可执行的下一步");
       }
-      button("任务详情 ↗").click(); await pause();
       assert(document.querySelector('a[href="/?deliveryAnalysis=1&deliveryTask=task-orders"]'), "所有已合入最终 MR 均能查看差异");
       assert(!document.querySelector('input[type="url"]'), "已完成任务不可再次更换关联");
       button("关闭任务详情").click(); await pause();
-      if (scenario === "completed") { button("继续修改").click(); await pause(); }
+      assert(!document.querySelector('[aria-label="继续修改与交付历史"]'), "关闭详情后应回到已完成工作台");
     }
     assert(!calls.some(call => call.method === "POST"), "浏览提示不应启动交付或修改任务");
   }

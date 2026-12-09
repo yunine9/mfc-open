@@ -6,7 +6,7 @@ import time
 
 from ..runtime import ACTION_FILE, EXIT_FILE, FLOW_FILE
 
-# 转发壳的内容。它必须在插件入口失踪时自己把话说明白——内网实战反馈
+# 转发壳的内容。它必须在插件入口失踪时自己把话说明白——私有网络实战反馈
 # "明显报错了,不知道从哪来的",因为原来只会甩一句
 # `python: can't open file '...'`:既不说这是谁铺的文件,也不说怎么修。
 _BRIDGE_LINES = (
@@ -62,7 +62,7 @@ def wants_delivery(prompt):
     """这条用户消息像不像"要在这个仓开工"。
 
     宽判是有意的:铺一个转发壳的代价是过程目录多一个文件(已在 .gitignore 内),
-    判严的代价是用户开不了工——内网首战正是判据永远 False,模型只好自己去找
+    判严的代价是用户开不了工——私有网络首战正是判据永远 False,模型只好自己去找
     python 和插件路径。真正的"不写脏仓"由 install_launcher_when_active 那条
     铁律守着(它只在真有流程状态时铺);这里额外放宽的仅限"用户点名要交付"。
     """

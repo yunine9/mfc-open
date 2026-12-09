@@ -1,5 +1,5 @@
 /**
- * 个人模型网关(ADR-0068):成员在个人设置自配模型接入的四字段卡,
+ * 个人模型网关(ADR-0068):成员在个人设置自配模型接入,
  * 表单惯例与管理页模型网关(SettingsView.ModelsCard)同一套。
  *
  * 语义:四字段配齐即整体生效——本人名下任务的主模型调用都走这套
@@ -19,6 +19,7 @@ import {
   type SystemCheckResult,
 } from "./api";
 import { confirmDialog } from "./ConfirmDialog";
+import { ModelTokenLimitsFields, modelTokenLimitsDraft, modelTokenLimitsPatch } from "./ModelTokenLimitsFields";
 import { CheckItems, Feedback, useMessage } from "./SettingsView";
 import { cn } from "cn";
 import { Badge } from "@/components/ui/badge";
@@ -52,6 +53,7 @@ export function PersonalModelsCard({
   const [url, setUrl] = useState(initial?.url ?? "");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState(initial?.model ?? "");
+  const [limits, setLimits] = useState(() => modelTokenLimitsDraft(initial));
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useMessage();
   const [testing, setTesting] = useState(false);
@@ -65,6 +67,7 @@ export function PersonalModelsCard({
     onChanged?.({ personal_models: next });
     setUrl(next.url ?? "");
     setModel(next.model ?? "");
+    setLimits(modelTokenLimitsDraft(next));
     setApiFormat(next.api ?? "openai-completions");
     setApiKey("");
   }
@@ -78,6 +81,7 @@ export function PersonalModelsCard({
         api_key: apiKey.trim(),
         model: model.trim(),
         api: apiFormat,
+        ...modelTokenLimitsPatch(limits, model.trim() === saved.model),
       }));
       setMessage({ kind: "success",
         text: "已保存；你名下任务从下一个新会话起走这套接入，运行中的任务不受影响。可点「测试连通」验证。" });
@@ -138,8 +142,8 @@ export function PersonalModelsCard({
         <span className="text-[13px] font-medium text-muted-foreground">网关地址</span>
         <Input value={url} type="url" required spellCheck={false}
           placeholder={apiFormat === "anthropic-messages"
-            ? "例如：https://model-gateway.internal/api/anthropic"
-            : "例如：https://model-gateway.internal/v1"}
+            ? "例如：https://models.example.test/api/anthropic"
+            : "例如：https://models.example.test/v1"}
           onChange={(event) => setUrl(event.target.value)} />
         <small className="text-[13px] leading-normal text-muted-foreground">
           {apiFormat === "anthropic-messages"
@@ -160,7 +164,11 @@ export function PersonalModelsCard({
         <span className="text-[13px] font-medium text-muted-foreground">模型名称</span>
         <Input value={model} required spellCheck={false}
           placeholder="例如：glm-5.1"
-          onChange={(event) => setModel(event.target.value)} />
+          onChange={(event) => {
+            const next = event.target.value;
+            setModel(next);
+            setLimits(modelTokenLimitsDraft(next.trim() === saved.model ? saved : undefined));
+          }} />
       </label>
       <label className={fieldWrapClass}>
         <span className="text-[13px] font-medium text-muted-foreground">接口格式</span>
@@ -177,6 +185,7 @@ export function PersonalModelsCard({
         </Select>
         <small className="text-[13px] leading-normal text-muted-foreground">按网关实际提供的接口协议选择</small>
       </label>
+      <ModelTokenLimitsFields values={limits} onChange={setLimits} />
       <div className="col-span-full flex flex-wrap items-center gap-2.5">
         <Button type="submit" disabled={busy || testing}>
           {busy ? "正在保存…" : "保存个人网关"}</Button>

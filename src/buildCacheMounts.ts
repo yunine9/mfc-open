@@ -10,19 +10,28 @@
  * 本模块不做任何"顺手归一"。
  */
 
-import { mkdirSync } from "node:fs";
+import { accessSync, constants, mkdirSync, statSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { touchBuildCache, touchSharedBuildCache } from "./buildCache.ts";
 
 export const SHARED_MAVEN_DESTINATION = "/cache/maven/repository/.mfc-remote";
+export const CODECHECK_CLI_DESTINATION = "/usr1/codecheck/codecheckcli";
 const MAVEN_EXTENSION_DESTINATION = "/opt/mae-flow-cache";
 const MAVEN_EXTENSION_ASSETS = fileURLToPath(new URL("../assets/maven-shared-cache", import.meta.url));
 
+export interface ToolMount {
+  source: string;
+  destination: string;
+  homeEnv: string;
+}
+
 export interface PerRepoBuildCacheMountsInput {
-  /** 分仓构建缓存宿主根;缺席 = 该容器不挂平台缓存,只回种子环境
-   *  (任务侧此时仍要透传宿主身份,见 maeFlowHost)。 */
+  /** 分仓构建缓存宿主根。缺席时不挂分仓缓存。 */
   cacheRoot?: string;
+  /** 由运维预置、供容器只读使用的宿主工具目录。 */
+  toolMounts?: readonly ToolMount[];
+  log?: (message: string) => void;
   /** touchBuildCache 的分区键输入。两侧语义不同,由调用方定,这里只
    *  透传:任务侧=仓库 URL;问题流侧=会话首个仓 URL,缺了退会话 id。 */
   cacheKeySource: string;
@@ -48,6 +57,52 @@ export interface PerRepoBuildCacheMountsInput {
   maeFlowHost?: string;
 }
 
+function readableDirectory(path: string): boolean {
+  try {
+    if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) return false;
+    accessSync(path, constants.R_OK | constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function appendToolMounts(
+  volumes: string[],
+  environment: NodeJS.ProcessEnv,
+  input: PerRepoBuildCacheMountsInput,
+): string[] {
+  if (!input.toolMounts?.length) return volumes;
+  const result = [...volumes];
+  const destinations = volumes.map(volume => posix.resolve(volume.split(":")[1] ?? "/"));
+  const homeVariables = new Set<string>();
+  for (const mount of input.toolMounts) {
+    const { source, destination, homeEnv } = mount ?? {};
+    if (typeof source !== "string" || !posix.isAbsolute(source) || /[:\0]/.test(source)
+        || typeof destination !== "string" || !posix.isAbsolute(destination) || /[:\0]/.test(destination)
+        || typeof homeEnv !== "string" || !/^[A-Z][A-Z0-9_]*_HOME$/.test(homeEnv)) {
+      input.log?.("跳过格式无效的 container.toolMounts 配置");
+      continue;
+    }
+    const target = posix.resolve(destination);
+    if (!readableDirectory(source)) {
+      input.log?.(`跳过预置工具挂载，宿主目录缺失或不可读：${source}`);
+      continue;
+    }
+    if (homeVariables.has(homeEnv) || target === "/" || destinations.some(path =>
+      path === target || path.startsWith(`${target}/`) || target.startsWith(`${path}/`)
+    )) {
+      input.log?.(`跳过预置工具挂载，容器路径或环境变量重复：${target} (${homeEnv})`);
+      continue;
+    }
+    result.push(`${source}:${target}:ro`);
+    destinations.push(target);
+    homeVariables.add(homeEnv);
+    environment[homeEnv] = target;
+  }
+  return result;
+}
+
 /**
  * 组装单仓维度的构建缓存挂载与环境变量,返回 { volumes, environment },
  * 形状与两个调用方原先各自的返回完全一致。
@@ -62,7 +117,9 @@ export function perRepoBuildCacheMounts(
   if (input.maeFlowHost && !environment.MAE_FLOW_HOST) {
     environment.MAE_FLOW_HOST = input.maeFlowHost;
   }
-  if (!input.cacheRoot) return { volumes: input.volumes, environment };
+  if (!input.cacheRoot) {
+    return { volumes: appendToolMounts(input.volumes, environment, input), environment };
+  }
 
   const cppSdkDestination = input.cppSdkDestination;
   // 自定义挂载不能覆盖平台缓存目录:覆盖后容器写的缓存进不了分仓
@@ -76,7 +133,7 @@ export function perRepoBuildCacheMounts(
     const destination = volume.split(":")[1];
     const normalized = destination && posix.resolve(destination);
     if (normalized && (destinations.has(normalized)
-        || [SHARED_MAVEN_DESTINATION, MAVEN_EXTENSION_DESTINATION].some(path =>
+        || [SHARED_MAVEN_DESTINATION, MAVEN_EXTENSION_DESTINATION, CODECHECK_CLI_DESTINATION].some(path =>
           normalized === path || normalized.startsWith(`${path}/`) || path.startsWith(`${normalized}/`))
         || normalized === "/")) {
       throw new Error(`自定义挂载不能覆盖平台的分仓缓存目录: ${normalized}`);
@@ -91,18 +148,20 @@ export function perRepoBuildCacheMounts(
     ["npm", "/cache/npm"],
     ["ccache", "/cache/ccache"],
     ["xdg", "/cache/xdg"],
+    ["codecheck-cli", CODECHECK_CLI_DESTINATION],
     ...(cppSdkDestination
       ? [["cpp-sdk", cppSdkDestination] as [string, string]]
       : []),
   ];
   for (const [name] of caches) mkdirSync(join(cacheBase, name), { recursive: true });
+  mkdirSync(join(cacheBase, "codecheck-cli", "logs"), { recursive: true });
   // 提前建好嵌套挂载点，让属主准备包含其父目录；否则 Docker 会以 root 创建，
   // 非 root 的 Maven 无法在 repository 下 install 或写旧式元数据。
   mkdirSync(join(cacheBase, "maven", "repository", ".mfc-remote"), { recursive: true });
   const mavenOptions = String(environment.MAVEN_OPTS ?? "").trim();
   const existingExtensions = [...mavenOptions.matchAll(/(?:^|\s)-Dmaven\.ext\.class\.path=([^\s]+)/g)].at(-1)?.[1];
   const extensionPath = [existingExtensions, `${MAVEN_EXTENSION_DESTINATION}/extension.jar`].filter(Boolean).join(":");
-  return {
+  const mounts = {
     volumes: [
       ...input.volumes,
       ...caches.map(([name, destination]) =>
@@ -139,8 +198,8 @@ export function perRepoBuildCacheMounts(
       MFC_MAVEN_CACHE: "/cache/maven/repository",
       // 容器内 Node 信任系统 CA 存储(2026-09-04,现场 npm debug 日志
       // 实锤:部署镜像 v2-euleros-jdk21-mvn36-node18-node24 默认 node
-      // 是 v24.19.0,repository 默认走 npm@11)。内网端点(cmc npm 镜像)
-      // 签发链只在内网镜像的系统信任库里,Node 默认不信——npm install
+      // 是 v24.19.0,repository 默认走 npm@11)。私有网络端点(cmc npm 镜像)
+      // 签发链只在私有网络镜像的系统信任库里,Node 默认不信——npm install
       // 全量 UNABLE_TO_VERIFY_LEAF_SIGNATURE 重试到超时。与宿主 serve
       // 进程的 systemd drop-in 同款修复;该变量要求 Node ≥22.15/23.8,
       // 镜像若回退 node18 备用二进制会静默 no-op,届时换 NODE_EXTRA_CA_
@@ -153,9 +212,11 @@ export function perRepoBuildCacheMounts(
       ...(input.ccacheBaseDirSource
         ? { CCACHE_BASEDIR: dirname(resolve(input.ccacheBaseDirSource)) } : {}),
       CCACHE_NOHASHDIR: "1",
-      // 30w 行 C++ 仓一轮对象 5.7G(内网实测),默认 5G 上限会被
+      // 30w 行 C++ 仓一轮对象 5.7G(私有网络实测),默认 5G 上限会被
       // 自己的下一轮淘汰光;分仓缓存目录彼此隔离,放大到 20G。
       CCACHE_MAXSIZE: "20G",
     },
   };
+  mounts.volumes = appendToolMounts(mounts.volumes, mounts.environment, input);
+  return mounts;
 }

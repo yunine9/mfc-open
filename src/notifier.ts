@@ -1,5 +1,5 @@
 /**
- * 通知服务通知(主 spec §9/§14.4)——内网能力的可替换模拟。
+ * 小协作平台通知(主 spec §9/§14.4)——私有网络能力的可替换模拟。
  *
  * 语义三条,真假件共同遵守:
  * 1. WAITING_FOR_HUMAN 事件发送给任务创建时填写的账号,附审批链接;
@@ -12,7 +12,7 @@
  * 指令由代码追加,不归模板管——那是"每条消息说清激活前置"的承诺,
  * 交给配置等于允许被人不小心删掉。
  *
- * 真通知服务就绪时:换 endpoint 地址与鉴权头,本文件其余零改动;
+ * 真小协作平台就绪时:换 endpoint 地址与鉴权头,本文件其余零改动;
  * FakeLubanServer 只在测试与演示里出场。
  */
 
@@ -200,7 +200,7 @@ function waitingSummary(input: {
 }
 
 export interface NotifierOptions {
-  /** 通知服务发送端点(真件=内网地址,演示=FakeLubanServer)。 */
+  /** 小协作平台发送端点(真件=私有网络地址,演示=FakeLubanServer)。 */
   endpoint: string;
   /** 真件鉴权头(如 Authorization)。假件不需要;值是密钥,来自
    * 权限 600 的配置文件,不落日志。 */
@@ -208,18 +208,18 @@ export interface NotifierOptions {
   /** 运行时覆盖(管理页热改):每次发送现读,返回 endpoint/headers 的
    * 覆盖值,没有就回落静态配置。生效边界=下一条消息。 */
   live?: () => { endpoint?: string; headers?: Record<string, string> };
-  /** 发件人的通知令牌(通知服务以令牌对应的人的身份发消息,所以
+  /** 发件人的通知令牌(小协作平台以令牌对应的人的身份发消息,所以
    * 按发起人取,不是服务级配一个)。**只经请求头下发**——请求体会被外部
    * 动作台账原样记进投影,令牌进体等于把密钥写进数据库。 */
   personalToken?: (account: string) => string | undefined;
-  /** 端点是假通知服务(演示/试跑形态,serve 自己起的):假件收什么都行,
+  /** 端点是假小协作平台(演示/试跑形态,serve 自己起的):假件收什么都行,
    * 个人令牌在它面前没有意义。这个标记让配置门禁不去索要一个谁也用
-   * 不上的令牌——演示模式登进去第一件事就被"先配令牌"挡住,是内网
+   * 不上的令牌——演示模式登进去第一件事就被"先配令牌"挡住,是私有网络
    * agent 端到端验证实测撞上的假门。 */
   fake?: boolean;
   /** 有限退避重试的间隔(毫秒);长度即最大重试次数。 */
   backoffMs?: number[];
-  /** 通知服务真实入站回复已完成端到端验收时，才在通知里承诺手机入口。 */
+  /** 小协作平台真实入站回复已完成端到端验收时，才在通知里承诺手机入口。 */
   mobileApproval?: boolean;
   /** 为当前 waiting 生成短期审批码。密钥留在实现闭包中，不进通知器。 */
   approvalCode?: (input: {
@@ -239,6 +239,7 @@ export class Notifier {
   private records = new Map<string, NotifyRecord>();
   private pendingDeliveries = new Map<string, Promise<void>>();
   private latestApprovals = new Map<string, LubanApprovalNotification>();
+  private canceledDeliveries = new WeakSet<NotifyRecord>();
   private readonly templates: Required<NotificationTemplates>;
 
   constructor(readonly options: NotifierOptions) {
@@ -253,6 +254,17 @@ export class Notifier {
   latestApproval(account: string): LubanApprovalNotification | undefined {
     const found = this.latestApprovals.get(account);
     return found ? { ...found } : undefined;
+  }
+
+  /** 责任人变更后停止旧收件人的重试，并允许当前待办发给新责任人。 */
+  cancelTaskRecipient(taskId: string, account: string): void {
+    for (const [id, record] of this.records) {
+      if (record.task_id !== taskId || record.account !== account) continue;
+      this.canceledDeliveries.add(record);
+      this.records.delete(id);
+      this.pendingDeliveries.delete(id);
+    }
+    if (this.latestApprovals.get(account)?.taskId === taskId) this.latestApprovals.delete(account);
   }
 
   /** 原位重跑或彻底删除后，旧任务通知不能继续占用幂等键。发送中的
@@ -542,9 +554,7 @@ export class Notifier {
     return record;
   }
 
-  /** Agent 已按人的意见改完，回请意见提出人复检。revisionKey 绑定
-   * “这一批意见 + 这一版代码”，恢复重放不会重复轰炸；新一轮返工仍会
-   * 产生新提醒。 */
+  /** 提醒收件人核对检视结果。调用方提供同一次核对的稳定标识，供重试去重。 */
   async notifyReviewReady(input: {
     taskId: string;
     senderAccount: string;
@@ -629,6 +639,7 @@ export class Notifier {
     const backoff = this.options.backoffMs ?? [0, 2_000, 10_000];
     for (const delay of backoff) {
       if (delay) await new Promise((tick) => setTimeout(tick, delay));
+      if (this.canceledDeliveries.has(record)) return;
       record.attempts += 1;
       try {
         const { endpoint, headers } = this.target();
@@ -639,7 +650,7 @@ export class Notifier {
             "content-type": "application/json",
             ...headers,
             // 个人令牌走头不走体(密钥纪律,同交付链的 x-mfc-git-token):
-            // 桥拿它填进内网接口要的字段,宿主这边台账里不会留下明文。
+            // 桥拿它填进私有网络接口要的字段,宿主这边台账里不会留下明文。
             ...(personal
               ? { "x-mfc-luban-token": encodeURIComponent(personal) } : {}),
           },
@@ -685,7 +696,7 @@ export class Notifier {
   }
 }
 
-/** 假通知服务:收什么记什么,GET /messages 可查——演示与测试用。 */
+/** 假小协作平台:收什么记什么,GET /messages 可查——演示与测试用。 */
 export class FakeLubanServer {
   readonly messages: Array<Record<string, unknown>> = [];
   readonly requestHeaders: Array<

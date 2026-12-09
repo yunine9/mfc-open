@@ -1,3 +1,4 @@
+import { clearDataIntegrity, dataIntegrityNotices, reportDataIntegrity } from "./dataIntegrity.ts";
 import { resolveBusinessModuleIds } from "./businessModuleIdentity.ts";
 import { KnowledgeTaskCapacity } from "./knowledgeTaskCapacity.ts";
 import { projectKnowledgeProduction } from "./knowledgeProductionState.ts";
@@ -17,7 +18,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { durableWriteFileSync } from "./durableWrite.ts";
-import { recordArray, recordCheck, recordFields, recordObject, recordReadReason, recordStrings, KnowledgeRecordFormatError } from "./knowledgeRecordValidation.ts";
+import { recordArray, recordCheck, recordFields, recordObject, recordStrings, KnowledgeRecordFormatError } from "./knowledgeRecordValidation.ts";
 import {
   componentKey,
   componentRepositories,
@@ -309,10 +310,10 @@ interface RunningResearch {
   stopTimer?: ReturnType<typeof setTimeout>;
   review?: ResearchReviewTurn;
 }
+const RESTORE_RESEARCH_RECORD = "保存恢复后的组件研究记录";
 export class ComponentResearch {
   private records = new Map<string, ResearchRecord>();
   private running = new Map<string, RunningResearch>();
-  private readWarnings: string[] = [];
   private stopped = false;
   constructor(
     readonly dir: string,
@@ -334,7 +335,7 @@ export class ComponentResearch {
           if (!validResearchRecord(parsed, name)) throw new Error("组件研究记录格式无效");
           record = parsed;
         } catch (error) {
-          this.readWarnings.push(`记录损坏或无法读取：component-research/${name}/record.json；${recordReadReason(error)}`);
+          this.integrity(path, error, "读取组件研究记录", name);
           continue;
         }
         this.records.set(record.id, record);
@@ -352,14 +353,16 @@ export class ComponentResearch {
           }
         } catch (error) {
           // 记录已经读对，恢复保存失败不能把它藏起来，也不能在未保存状态时自动开跑。
-          const reason = recordReadReason(error);
-          Object.assign(record, { status: "failed", stage: "恢复研究记录失败", error: reason });
-          this.readWarnings.push(`恢复研究记录保存失败：component-research/${name}/record.json；${reason}`);
+          Object.assign(record, { status: "failed", stage: "恢复研究记录失败", error: "研究记录暂时无法保存" });
+          this.integrity(path, error, RESTORE_RESEARCH_RECORD, name);
         }
       }
     queueMicrotask(() => this.pump());
   }
-  warnings(): string[] { return [...this.readWarnings]; }
+  private integrity(path: string, error: unknown, operation: string, task_id: string) {
+    reportDataIntegrity(this.dir, path, error, { area: "component-research", operation, task_id });
+  }
+  warnings(): string[] { return dataIntegrityNotices(this.dir, "component-research"); }
   list(summaryOnly = false) {
     return [...this.records.values()]
       .filter(r => !r.deleted_at)
@@ -378,7 +381,7 @@ export class ComponentResearch {
           ...r.publication_intent.record, deleted_at: r.deleted_at, deleted_by: r.deleted_by,
           publication_intent: r.publication_intent,
         };
-      } catch { /* 正式文件缺失、损坏或已删除时保留原文稿，任务中心会点名坏文件。 */ }
+      } catch { /* 正式文件缺失、损坏或已删除时保留原文稿，读取端会记录诊断。 */ }
     }
     const formalId = record.document_id ?? record.update_document_id;
     const current_revisions: Record<string, string> = {};
@@ -386,8 +389,7 @@ export class ComponentResearch {
       try { current_revisions[formalId] = readKnowledgeDocumentFacts(this.dir, formalId).revision; }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !(error instanceof Error && error.message === "知识已删除")) {
-          const warning = `请检查知识记录：knowledge-documents/${formalId}.json；${error instanceof Error ? error.message : String(error)}`;
-          if (!this.readWarnings.includes(warning)) this.readWarnings.push(warning);
+          this.integrity(`knowledge-documents/${formalId}.json`, error, "读取正式知识", id);
         }
       }
     }
@@ -494,7 +496,7 @@ export class ComponentResearch {
     mkdirSync(root, { recursive: true });
     const path = join(root, "record.json");
     durableWriteFileSync(path, JSON.stringify(record), { mode: 0o600 });
-    this.readWarnings = this.readWarnings.filter(warning => !warning.startsWith(`恢复研究记录保存失败：component-research/${record.id}/record.json；`));
+    clearDataIntegrity(this.dir, path, { area: "component-research", operation: RESTORE_RESEARCH_RECORD, task_id: record.id });
   }
   private pump() {
     if (this.stopped) return;
@@ -636,11 +638,9 @@ export class ComponentResearch {
       try {
         this.update(record, { status: "failed", stage: "萃取失败", error: stopTimeoutReason, finished_at: new Date().toISOString() });
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException)?.code;
-        const reason = `${code ? `${code}：` : ""}${error instanceof Error ? error.message : String(error)}`;
-        record.error = `${stopTimeoutReason}；状态记录保存失败：${reason}`;
+        record.error = `${stopTimeoutReason}；状态记录保存失败`;
         if (entry.review) entry.review.error = record.error;
-        this.readWarnings.push(`记录保存失败：component-research/${record.id}/record.json；${reason}；并发槽位已释放`);
+        this.integrity(join(this.root(record.id), "record.json"), error, "保存超时后的停止状态", record.id);
       } finally {
         if (this.running.get(record.id) === entry) {
           this.running.delete(record.id);
@@ -884,8 +884,7 @@ export class ComponentResearch {
       if (!record.publication_intent || record.deleted_at) continue;
       try { this.finishPublication(record); }
       catch (error) {
-        const warning = `组件发布未完成：component-research/${record.id}/record.json；${error instanceof Error ? error.message : "请检查发布意图"}`;
-        if (!this.readWarnings.includes(warning)) this.readWarnings.push(warning);
+        this.integrity(join(this.root(record.id), "record.json"), error, "恢复组件发布", record.id);
       }
     }
   }
@@ -912,8 +911,7 @@ export class ComponentResearch {
     this.commitPublicationRecord(structuredClone(intent.record));
   }
   private warnStopWrite(record: ResearchRecord, error: unknown) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    this.readWarnings.push(`停止记录保存失败：component-research/${record.id}/record.json；${code ? `${code}：` : ""}${error instanceof Error ? error.message : String(error)}；执行已取消，请检查磁盘`);
+    this.integrity(join(this.root(record.id), "record.json"), error, "保存停止状态", record.id);
   }
   async shutdown() {
     this.stopped = true;

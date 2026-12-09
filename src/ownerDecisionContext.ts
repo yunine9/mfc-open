@@ -22,6 +22,9 @@ export const DECISION_SYNC_GUIDANCE = "责任人的最终决定优先；协作�
   + "交给现有检视核对最终决定与对应 BEH/TC 的语义；明确矛盾直接修，只有真实歧义才合并追问。"
   + "不因编号、格式、摘要变化新增门禁或重复检视，不重开配置、不换任务/分支/MR。";
 
+export const OWNER_MESSAGE_GUIDANCE = "按责任人最新原话判断影响。换方案或改行为时，在 decisions.md 标明被取代的结论，并同步受影响的规格、设计、代码和测试。局部修复直接改代码和相关测试。"
+  + "纯咨询时直接答复并保留原提交。如果当前有责任人交办的反馈，用 task_feedback_result 登记 explained，说明核对结果后结束。改码时提交实际修改，登记处理结果，再沿现有流程完成代码检视。";
+
 /** 工具结果带原始记录编号，避免只剩“执行/不执行”而丢失可引用来源。 */
 function originalAnswer(record: WaitingRecord): string {
   if (!Object.keys(record.answers ?? {}).length) return renderDecision(record);
@@ -29,14 +32,24 @@ function originalAnswer(record: WaitingRecord): string {
     + (record.notes ? `\n用户附言：${record.notes}` : "");
 }
 
-export function renderAgentDecision(record: WaitingRecord): string {
-  return `${originalAnswer(record)}\n\n[用户答复来源 ${record.waiting_id}；答复人 ${record.decided_by ?? "本地用户"}]\n${DECISION_SYNC_GUIDANCE}`;
+function automaticAnswer(record: WaitingRecord): boolean {
+  if (record.continuation?.decision_source === "automatic") return true;
+  // 存量系统答复没有签名人，固定说明和当时的记录一起保存。保留其他匿名人工答复。
+  return !record.decided_by && record.notes?.startsWith("系统自动交卷(")
+    && /非人工现场答复|非人工答复|工作台修复轮的内部确认节点/.test(record.notes);
+}
+
+export function renderAgentDecision(record: WaitingRecord, options?: { tsFlow?: boolean }): string {
+  if (automaticAnswer(record)) return `${renderDecision(record)}\n\n[系统依已有授权提交：${record.waiting_id}]`;
+  return `${originalAnswer(record)}\n\n[用户答复来源 ${record.waiting_id}；答复人 ${record.decided_by ?? "本地用户"}]\n${options?.tsFlow
+    ? "按责任人最新决定执行：改变业务范围或验收标准时同步 decisions.md 及受影响的 spec.md / story.md / implementation.md；局部实现调整直接修改并验证。"
+    : DECISION_SYNC_GUIDANCE}`;
 }
 
 export function collectOwnerInstructions(owner: string, recorded: OwnerInstruction[], decisions: WaitingRecord[]): OwnerInstruction[] {
-  const rows = recorded.map(row => ({ ...row, source: row.source ?? "message" }));
+  const rows = recorded.map(({ id, actor, text, at, source }) => ({ id, actor, text, at, source: source ?? "message" }));
   for (const record of decisions) {
-    if (record.status !== "resolved") continue;
+    if (record.status !== "resolved" || automaticAnswer(record)) continue;
     const actor = record.decided_by ?? "本地用户";
     // “方案二/同意上述方案”的含义在选项说明和举卡前文中；不能只留下选项名。
     const context = [record.preface, record.context, JSON.stringify(record.question, null, 2)].filter(Boolean).join("\n\n");

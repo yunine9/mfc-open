@@ -19,8 +19,8 @@ window.fetch = async (input, init) => {
     attempts++;
     if (attempts === 1) return new Response(JSON.stringify({ error: "暂时无法创建新任务，请重试" }), { status: 400 });
     value = next;
-  } else if (path === `${endpoint}/${original.id}`) value = original;
-  else if (path === `${endpoint}/${next.id}`) value = next;
+  } else if (path === `${endpoint}/${original.id}/reader`) value = original;
+  else if (path === `${endpoint}/${next.id}/reader`) value = next;
   else if (path.startsWith("/knowledge-review/")) value = { notes: [], submissions: {} };
   else if (path === "/technology-stacks") value = { stacks: [{ id: "cpp", name: "C++", enabled: true }] };
   else if (path === "/knowledge-tasks") value = { tasks: [], warnings: [], module_activity: [], summary: { running: 0, attention: 0, total: 0 } };
@@ -50,7 +50,7 @@ async function openReextract() {
   await until(() => !!document.querySelector('[role="dialog"]')?.textContent?.includes("暂时无法创建新任务"), "failed creation did not remain reviewable");
   check(new URLSearchParams(location.search).get("kbTask") === original.id, "failed creation left old task");
   await click("确认重新萃取");
-  await until(() => new URLSearchParams(location.search).get("kbTask") === next.id && requests.includes(`${endpoint}/${next.id}`), "did not navigate to replacement task");
+  await until(() => new URLSearchParams(location.search).get("kbTask") === next.id && requests.includes(`${endpoint}/${next.id}/reader`), "did not navigate to replacement task");
   await until(() => !document.querySelector('[role="dialog"]'), "confirmation stayed open after success");
   check(!!document.querySelector('[aria-label="研究过程记录"]'), "replacement should open research progress");
   check(attempts === 2, "unexpected number of creation attempts");

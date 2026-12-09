@@ -1,5 +1,7 @@
 import { pendingDecisionRecoveryPrompt } from "./pendingDecisionsPrompt.ts";
 
+export const CONTINUE_CURRENT_WORK = "收到补充要求时，自主安排处理顺序。处理后接着做当前阶段原本未完成的下一项。确实需要责任人决定时，说清具体卡点。只有责任人明确改变目标，才调整其余工作。";
+
 /** 工作安排交给 Agent；不新增阶段门禁或并发写工作区的执行器。 */
 export function concurrentWorkPrompt(): string {
   return [

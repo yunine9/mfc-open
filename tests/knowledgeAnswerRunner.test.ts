@@ -291,7 +291,7 @@ test("JSON与原句错误共用一次格式修复额度，不能获得第三次�
   assert.equal(f.input.record.answer, undefined);
 });
 
-test("提供方异常不透传认证、内网地址或模型草稿，仍清理连接", async () => {
+test("提供方异常不透传认证、私有网络地址或模型草稿，仍清理连接", async () => {
   const f = fixture({ run: async () => { throw new Error("api_key=SECRET https://private-endpoint request=DRAFT_ONLY"); } });
   await assert.rejects(f.runner(f.input), error => {
     assert.doesNotMatch(String(error), /SECRET|private-endpoint|DRAFT_ONLY/); return true;

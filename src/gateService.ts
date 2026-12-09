@@ -51,6 +51,11 @@ const HOST_LEDGER_DIRS = [".pi", ".claude"];
  * 同时,必须把这一格重新焊死,否则等于把密钥递到会话手上。 */
 const HOST_SECRET_DIRS = ["pi-agent"];
 
+function pathIsInside(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
 export interface GateServiceOptions {
   moonlight?: boolean;
   contract?: GateContract;
@@ -75,6 +80,7 @@ export interface GateServiceOptions {
   /** 正式任务的安全边界。开启后，门禁契约本身抛错会拒绝本次工具调用，
    * 不会悄悄落回宿主执行。缺省 false 仅为演练和旧调用兼容。 */
   failClosed?: boolean;
+  managedFeedbackReceipts?: boolean;
   log?: (message: string) => void;
 }
 
@@ -86,13 +92,18 @@ export class GateService {
   private readonly workspace?: string;
   private readonly cwd?: string;
   private readonly failClosed: boolean;
+  private readonly managedFeedbackReceipts: boolean;
   private readonly log: (message: string) => void;
+
+  get taskWorkspaceRoot(): string | undefined { return this.workspace; }
 
   constructor(options: GateServiceOptions = {}) {
     this.moonlight = Boolean(options.moonlight);
     this.contract = options.contract;
+    this.managedFeedbackReceipts = Boolean(options.managedFeedbackReceipts);
     this.ledgerDirs = [
       ...HOST_LEDGER_DIRS, ...(options.extraLedgerDirs ?? []),
+      ...(this.managedFeedbackReceipts ? ["feedback"] : []),
     ];
     this.ledgerFiles = [
       ...HOST_LEDGERS, ...(options.extraLedgerFiles ?? []),
@@ -122,6 +133,46 @@ export class GateService {
         reason: "任务安全门禁暂时不可用，本次工具调用已阻止。请**停止重试**"
           + "同类调用，把这次门禁故障如实写进收口发言，交由人工处理。",
       };
+    }
+  }
+
+  /** Pi 已完成别名及文件名解析；按真实执行路径检查范围和凭据目录。 */
+  resolveNativeReadPath(path: string): string {
+    const target = realpathSync(path);
+    if (!this.descendsFromWorkspace(target)) {
+      throw new Error("文件工具只能访问当前任务的工作区。");
+    }
+    if (this.hitsResolvedHostPath(target, HOST_SECRET_DIRS, [])) {
+      throw new Error("会话运行时目录里有宿主凭据，禁止访问。");
+    }
+    return target;
+  }
+
+  /** 需求只读子会话的原生文件工具使用这里确认过的绝对路径。 */
+  requirementReadOnlyPath(value: unknown, cwd: string, agentDir: string, recursive: boolean):
+    { path: string } | { reason: string } {
+    const requested = value === undefined || value === "" ? "." : value;
+    const unavailable = { reason: "只读子 Agent 只能访问任务工作区内可确认的普通文件或目录。请使用工作区内的相对路径。" };
+    // Pi 会重新解释 @、~、file URL、Unicode 空格及 Windows 盘符别名。
+    // 拒绝这些拼写，并把检查过的绝对路径交给工具，避免检查和执行各取一处。
+    const ambiguous = /^(?:@|~|file:|[A-Za-z]:|\/\/)|[\\\u0000-\u001f\u00a0\u2000-\u200a\u202f\u205f\u3000]/;
+    if (typeof requested !== "string" || ambiguous.test(requested)) return unavailable;
+    try {
+      const root = this.workspace ?? realpathSync(cwd);
+      const lexical = resolve(cwd, requested);
+      const target = realpathSync(lexical);
+      if (ambiguous.test(target) || !pathIsInside(root, target)) return unavailable;
+      const privateDirs = [realpathSync(agentDir), ...HOST_SECRET_DIRS.map(dir => join(root, dir))];
+      if (privateDirs.some(dir => pathIsInside(dir, lexical) || pathIsInside(dir, target))) {
+        return { reason: "会话运行目录包含宿主凭据。请使用任务工作区内的代码或资料路径。" };
+      }
+      if (recursive && privateDirs.some(dir => pathIsInside(target, dir))) {
+        return { reason: "这个目录的递归搜索会覆盖会话运行目录。请指定仓库或其中的子目录。" };
+      }
+      const stat = lstatSync(target);
+      return stat.isDirectory() || stat.isFile() ? { path: target } : unavailable;
+    } catch {
+      return unavailable;
     }
   }
 
@@ -178,6 +229,9 @@ export class GateService {
         const ledger = paths.find(
           (path) => this.hitsHostPath(path, this.ledgerDirs, this.ledgerFiles));
         if (ledger) {
+          if (this.managedFeedbackReceipts && this.hitsHostPath(ledger, ["feedback"], [])) {
+            return { action: "deny", reason: "请用 task_feedback_result 登记逐条反馈结果。用 task_context 的 feedback 视图核对当前批次和完整 ID。" };
+          }
           return {
             action: "deny",
             reason: `这是宿主的账本,不是你的产物,禁止写入: ${ledger}。`
@@ -242,9 +296,12 @@ export class GateService {
     dirs: readonly string[],
     files: readonly string[],
   ): boolean {
-    if (!this.workspace) return false;
     const target = this.realTarget(value);
-    if (!target) return false;
+    return target ? this.hitsResolvedHostPath(target, dirs, files) : false;
+  }
+
+  private hitsResolvedHostPath(target: string, dirs: readonly string[], files: readonly string[]): boolean {
+    if (!this.workspace) return false;
     const rel = relative(this.workspace, target);
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) return false;
     const parts = rel.split(sep);
@@ -258,9 +315,6 @@ export class GateService {
   }
 
   private descendsFromWorkspace(target: string): boolean {
-    if (!this.workspace) return false;
-    const rel = relative(this.workspace, target);
-    return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".."
-      && !isAbsolute(rel));
+    return Boolean(this.workspace && pathIsInside(this.workspace, target));
   }
 }

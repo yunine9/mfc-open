@@ -2,7 +2,7 @@
  * 容器用户选取的语义契约。
  *
  * 这条在 macOS 上永远看不到真故障(Colima 在 VM 边界做 uid 映射),
- * 但内网就是 Linux:容器 uid 和服务账号对不上时,Agent 干完活、宿主
+ * 但私有网络就是 Linux:容器 uid 和服务账号对不上时,Agent 干完活、宿主
  * 接手 git add/commit 才 EACCES——炸在最贵的位置。所以判据必须按
  * platform 显式参数化,不能依赖当前跑测试的机器。
  */

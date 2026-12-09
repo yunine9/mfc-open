@@ -83,7 +83,7 @@ test("环境管理:列表列锚点(主 IP/形态/端口/标签/状态/更新人/
 });
 
 test("环境管理:表单字段锚点(形态下拉、root 密码 placeholder、标签回车成签)", () => {
-  assert.match(editor, /虚拟化\(经网管节点\)/);
+  assert.match(editor, /虚拟化\(经服务节点\)/);
   assert.match(editor, /<SelectItem value="k8s">容器化\(经 OM 节点\)<\/SelectItem>/);
   // root 密码:placeholder 引导"留空时与后台密码相同"(数据层恒有有效值)。
   assert.match(editor,
@@ -213,7 +213,7 @@ test("环境管理:空态引导(还没有环境,点新增录入第一个)", () =
     page.indexOf("<Table "));
   assert.match(empty, /还没有环境/);
   assert.match(empty, /新增环境/);
-  assert.match(empty, /录入第一台网管环境/);
+  assert.match(empty, /录入第一台服务环境/);
 });
 
 test("环境管理:数据加载沿视图自取惯例——挂载拉取,增改删后刷新台账", () => {

@@ -5,10 +5,12 @@
  */
 
 import { instantMs } from "./time";
+import { taskAwaitingDecision } from "../../src/requirementRevisionState";
 
 type WaitableTask = {
   status: string;
-  waiting?: { created_at?: string } | null;
+  waiting?: { created_at?: string; step?: string } | null;
+  requirement_revision?: { state?: string } | null;
   created_at: string;
 };
 
@@ -24,7 +26,7 @@ export function waitingTimestamp(iso: string): number {
 
 /** 等待中的任务已等毫秒数;不在等待或没有时间戳返回 -1。 */
 export function waitedMs(task: WaitableTask): number {
-  if (task.status !== "waiting_for_human") return -1;
+  if (!taskAwaitingDecision(task)) return -1;
   const iso = task.waiting?.created_at;
   if (!iso) return -1;
   const started = waitingTimestamp(iso);

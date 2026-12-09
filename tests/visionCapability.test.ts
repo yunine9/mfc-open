@@ -37,6 +37,7 @@ test("InspectImage 只读工作区图片，缓存结果且不把图片字节写�
     mkdirSync(workspace);
     writeFileSync(join(workspace, "screen.png"), visionProbePng());
     let calls = 0;
+    const usage: Array<{ input_tokens: number; output_tokens: number }> = [];
     const runtime = {
       getModel: () => ({ id: "qwen-vl", input: ["text", "image"] }),
       completeSimple: async () => {
@@ -50,11 +51,14 @@ test("InspectImage 只读工作区图片，缓存结果且不把图片字节写�
       config: { choice: { provider: "qwen", model: "qwen-vl" }, cacheDir },
       state: createVisionToolState(),
       sessionId: "main",
+      onTokenUsage: sample => usage.push(sample),
     });
     const args = { images: [{ path: "screen.png" }], question: "有哪些颜色？" };
     const first = await (tool.execute as any)("one", args, undefined);
     const second = await (tool.execute as any)("two", args, undefined);
     assert.equal(calls, 1);
+    assert.deepEqual(usage.map(({ input_tokens, output_tokens }) => ({ input_tokens, output_tokens })),
+      [{ input_tokens: 2, output_tokens: 3 }], "缓存命中不重复计数");
     assert.equal(first.details.cache_hit, false);
     assert.equal(second.details.cache_hit, true);
     const cache = readFileSync(join(cacheDir, `${first.details.key}.json`), "utf-8");
@@ -102,6 +106,7 @@ test("InspectImage 连续失败两次后熔断，第三次不再请求模型", a
     mkdirSync(workspace);
     writeFileSync(join(workspace, "screen.png"), visionProbePng());
     let calls = 0;
+    let missingUsage = 0;
     const tool = createInspectImageTool({
       runtime: {
         getModel: () => ({ input: ["text", "image"] }),
@@ -115,12 +120,14 @@ test("InspectImage 连续失败两次后熔断，第三次不再请求模型", a
         cacheDir: join(root, "cache") },
       state: createVisionToolState(),
       sessionId: "main",
+      onTokenUsageMissing: () => { missingUsage += 1; },
     });
     const args = { images: [{ path: "screen.png" }], question: "看什么？" };
     await assert.rejects(() => (tool.execute as any)("1", args), /1\/2/);
     await assert.rejects(() => (tool.execute as any)("2", args), /2\/2/);
     const stopped = await (tool.execute as any)("3", args);
     assert.equal(calls, 2);
+    assert.equal(missingUsage, 2, "未返回用量的失败请求应标记不完整，熔断后不重复标记");
     assert.equal(stopped.details.circuit_open, true);
     assert.match(stopped.content[0].text, /停止重试/);
   } finally {

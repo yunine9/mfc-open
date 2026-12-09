@@ -37,9 +37,11 @@ const task: any = { id: "task-4", status: "verifying", title: "交付前编译�
     prepush: { state: "compiling", round: 2 }, prepush_runtime: { state: "running" } } };
 const check = (condition: unknown, message: string) => { if (!condition) throw new Error(message); };
 const text = () => document.getElementById("app")!.textContent ?? "";
-function journey(key: string) { root.render(<TaskJourney key={key} task={task} onLogs={() => {}} onTiming={() => {}} />); }
+function journey(key: string) { root.render(<TaskJourney key={key} task={task} onTiming={() => {}} />); }
 async function run() {
   journey("live"); await pause(200);
+  check(document.querySelector('.event-filters button[aria-pressed="true"]')?.textContent?.startsWith("全部") && document.querySelectorAll(".event-record").length === 3, "工作过程没有直接显示完整执行日志");
+  document.querySelector("summary")!.click(); await pause(200);
   check(text().includes("mvn compile") && text().includes("mvn test"), "journey must show both rounds with colliding IDs");
   const live = sources.at(-1)!;
   const body = document.querySelector<HTMLElement>(".prepush-live-body")!;
@@ -52,6 +54,7 @@ async function run() {
   journey("live"); await pause(200);
   check(live.closed && text().includes("streaming output"), "finish cleared visible progress");
   journey("reopened"); await pause(200);
+  document.querySelector("summary")!.click(); await pause(200);
   check(text().includes("mvn compile") && text().includes("历史记录"), "reopened completed journey has no history");
   check(sources.at(-1)!.closed, "history stream did not close on end");
   root.render(<ExecutionPanel task={task} defaultOpen />); await pause(200);

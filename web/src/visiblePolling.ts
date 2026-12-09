@@ -16,7 +16,7 @@ const defaultClock: PollingClock = {
 };
 
 /**
- * 内网多人同时开着工作台时，隐藏页签不应继续空转请求。重新可见时
+ * 私有网络多人同时开着工作台时，隐藏页签不应继续空转请求。重新可见时
  * 立即补一次，再恢复原周期；SSE 自己负责断线重放，不经过这里。
  */
 export function startVisiblePolling(
@@ -58,5 +58,74 @@ export function startVisiblePolling(
     stopped = true;
     clear();
     source.removeEventListener("visibilitychange", visibilityChanged);
+  };
+}
+
+/** Run one request at a time. An explicit refresh while busy queues one follow-up. */
+export function startVisibleRequestPolling(
+  poll: (signal: AbortSignal) => Promise<unknown>,
+  intervalMs: number,
+  source: VisibilitySource,
+): { refresh: () => Promise<void>; stop: () => void } {
+  const lifetime = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running = false;
+  let requested: { done: Promise<void>; finish: () => void } | undefined;
+  let delay = intervalMs;
+
+  const clear = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+  };
+
+  const run = () => {
+    clear();
+    if (lifetime.signal.aborted || source.visibilityState !== "visible" || running) return;
+    running = true;
+    const request = requested;
+    requested = undefined;
+    void Promise.resolve().then(() => {
+      if (!lifetime.signal.aborted && source.visibilityState === "visible") return poll(lifetime.signal);
+    }).then(() => { delay = intervalMs; }, () => {
+      delay = Math.min(delay * 2, intervalMs * 4);
+    }).finally(() => {
+      running = false;
+      request?.finish();
+      if (lifetime.signal.aborted || source.visibilityState !== "visible") return;
+      if (requested) run();
+      else timer = setTimeout(run, delay);
+    });
+  };
+
+  const refresh = (): Promise<void> => {
+    if (lifetime.signal.aborted || source.visibilityState !== "visible") return Promise.resolve();
+    if (!requested) {
+      let finish!: () => void;
+      const done = new Promise<void>(resolve => { finish = resolve; });
+      requested = { done, finish };
+    }
+    const { done } = requested;
+    run();
+    return done;
+  };
+  const visibilityChanged = () => {
+    if (source.visibilityState === "visible") void refresh();
+    else {
+      clear();
+      requested?.finish();
+      requested = undefined;
+    }
+  };
+  source.addEventListener("visibilitychange", visibilityChanged);
+  run();
+  return {
+    refresh,
+    stop: () => {
+      lifetime.abort();
+      clear();
+      requested?.finish();
+      requested = undefined;
+      source.removeEventListener("visibilitychange", visibilityChanged);
+    },
   };
 }

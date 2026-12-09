@@ -10,7 +10,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeGitPlatform } from "../src/gitPlatform.ts";
@@ -131,11 +131,26 @@ test("停机后的回程票:人工办完外部事项,重跑续推到绿灯收口
     const id = service.create("交付 REQ9:停机重跑").id;
     await until(() =>
       service.get(id)!.delivery?.loop?.state === "halted", "先停机");
+    const halted = service.get(id)!;
+    const dir = join(halted.workspace, "pipeline");
+    mkdirSync(dir, { recursive: true });
+    const oldLog = join(dir, "build_log_previous_run.txt");
+    writeFileSync(oldLog, "上一次流水线运行的失败原文");
+    const report = {
+      mode: "observe" as const, trigger: "manual" as const, status: "completed" as const,
+      checked_at: new Date().toISOString(), rules_digest: "component-check", checked_files: 3,
+      rules: 2, findings: [], warnings: [],
+    };
+    const saved = service.storedTaskSummary(id)!;
+    saved.delivery!.component_knowledge = report;
     service.retry(id);
     await until(() => service.get(id)!.status === "await_merge",
       "重跑后绿灯收口");
     const task = service.get(id)!;
     assert.equal(task.delivery?.pipeline, "success");
+    assert.equal(task.delivery?.sha, halted.delivery?.sha);
+    assert.deepEqual(task.delivery?.component_knowledge, report, "重新验证只更新流水线，保留组件检查报告");
+    assert.equal(existsSync(oldLog), false, "同 SHA 的新运行不会显示上一次的日志");
     assert.equal(task.delivery?.loop?.state, "green",
       "停机态已清，但修复轮历史要保留给持续检视审计");
   } finally {
@@ -172,18 +187,20 @@ test("Cloud 固有执行契约进每次会话开场,修复会话也不例外", a
     const latestUser = (at: number) => userTexts(at).at(-1) ?? "";
     // 首跑会话(请求 0)开场带环境事实
     assert.match(latestUser(0), /Cloud 执行契约/);
-    // 修复轮(请求 2):46ce8ad7 起宿主操作/首轮交付后在同一进程内续用原
+    // 46ce8ad7 起宿主操作/首轮交付后在同一进程内续用原
     // Pi 会话(docs/issue-395-session-continuity.md),不再重建会话重发整份
     // 启动提示——契约就在这条会话本进程下发的开场里。守的是"修复时模型
     // 眼前有契约 + 本轮修复使命",所以契约查整段上下文,使命查最新输入。
-    const repairContext = userTexts(2).join("\n");
-    assert.match(userTexts(2)[0] ?? "", /Cloud 执行契约/,
+    const repairRequest = model.requests.findIndex((_request, index) =>
+      index > 0 && /当前目标是处理本轮流水线失败/.test(latestUser(index)));
+    assert.ok(repairRequest > 0, "已向修复会话下发本轮失败");
+    const repairContext = userTexts(repairRequest).join("\n");
+    assert.match(userTexts(repairRequest)[0] ?? "", /Cloud 执行契约/,
       "修复轮续用原会话,本进程下发的开场契约仍在上下文");
     assert.match(repairContext, /分别如实记录.*不能互相冒充/);
     assert.match(repairContext, /无需先修完所有旧问题/);
     assert.doesNotMatch(repairContext, /也不要 push/);
     assert.match(repairContext, /不要编造命令、结果、数量或绿灯/);
-    assert.match(latestUser(2), /当前目标是处理本轮流水线失败/, "修复使命作为最新输入下发");
   } finally {
     await model.stop();
     await platform.stop();

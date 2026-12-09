@@ -127,15 +127,20 @@ class HookSourceMixin:
         return _core_empty_section(value)
 
 
-    def _changed_paths_since(self, head):
-        out = self._git_out(
+    def _changed_paths_since(self, head, *, reserve=None):
+        def git_out(command):
+            if reserve is None:
+                return self._git_out(command)
+            return self._git_out(command, reserve=reserve)
+
+        out = git_out(
             f"git -c core.quotepath=false diff --name-only --no-renames {head}..HEAD")
         paths = [x.strip() for x in out.splitlines() if x.strip()]
         paths.extend(
-            x.strip() for x in self._git_out(
+            x.strip() for x in git_out(
                 "git -c core.quotepath=false diff --name-only --no-renames HEAD"
             ).splitlines() if x.strip())
-        for line in self._git_out(
+        for line in git_out(
                 "git -c core.quotepath=false status --porcelain --untracked-files=all").splitlines():
             p = line.split(None, 1)
             if len(p) == 2:

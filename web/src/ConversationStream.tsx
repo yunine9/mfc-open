@@ -1,19 +1,18 @@
 import { TaskAttachmentMessage } from "./TaskAttachmentMessage";
-import { feedbackStatusLabel, feedbackSummary } from "./feedbackPresentation";
-import { DeliveryFileList } from "./DeliveryFileList";
+import { feedbackStatusLabel } from "./feedbackPresentation";
 /**
  * 会话流:右栏只回答"谁对谁说了什么、现在轮到谁"。
  *
  * 边界(2026-09-05 用户拍板):流里只有回合——Agent 说的话、举的卡、人的决定、
- * 插话、批注与回执、外部检视意见、会话起止;工具步骤折成回合下的一行
- * 计数,点开去「工作过程」看正本。定位靠 id 双向跳,不靠搜:批注抽屉
+ * 插话、批注与回执、外部检视意见、会话起止。工具记录从顶部「工作过程」查看。
+ * 定位靠 id 双向跳,不靠搜:批注抽屉
  * 里的一条意见 → 这里只看它的往来(线程视图);这里的一条意见 → 左侧
  * 材料原位 / 抽屉那条卡。
  *
  * 所有事实来自 /conversation 投影:这里不推断状态,只排版。
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ClampedText } from "./ClampedText";
 import { Markdown } from "./markdown";
 import { atBottom } from "./follow";
@@ -23,17 +22,17 @@ import {
   TASK_REQUIREMENT_ARTIFACT,
   type Annotation,
   type ConversationItem,
-  type ConversationSteps,
   type DeveloperAssistantToolRun,
   type FeedbackSource,
   type TaskSummary,
 } from "./api";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Empty, EmptyDescription } from "@/components/Empty";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { ConversationMessage, ReviewThreadEntry, annotationThreadItems, isReviewThreadEntry } from "./ReviewThread";
+export { itemAnnotationIds } from "./ReviewThread";
 import { cn } from "cn";
+import { requirementRevisionActive } from "../../src/requirementRevisionState";
+import { currentTaskWaiting } from "./taskWaiting";
 
-export type StreamFilter = "all" | "mine";
 
 /** 本页气泡词典(#232 换装):会话流气泡原白拿 conversation.css 的
  * conv-* 皮,改本页令牌工具类直译——同尺寸同色板,明暗自适应。与
@@ -45,11 +44,6 @@ export type StreamFilter = "all" | "mine";
  * 气泡的机构样式,类名被 conversationStream 契约钉住)、以及 ws-* 壳
  * (两域共用的栏架,不在本票范围)。 */
 const CONV = {
-  msg: "grid grid-cols-[24px_minmax(0,1fr)] gap-2.5 [scroll-margin-top:12px]",
-  body: "grid min-w-0 content-start gap-1.5",
-  who: "flex flex-wrap items-baseline gap-2 text-xs text-muted-foreground",
-  whoName: "font-semibold text-text-strong",
-  whoTime: "text-faint",
   tag: "inline-flex h-[18px] items-center rounded-[5px] px-1.5 text-xs font-medium not-italic",
   tagTone: {
     neutral: "bg-surface-3 text-muted-foreground",
@@ -63,7 +57,6 @@ const CONV = {
   earlierSummaryFaint: "cursor-pointer text-xs text-faint",
   earlierText: "mt-2 text-sm text-muted-foreground [&_.md>*:first-child]:mt-0 [overflow-wrap:anywhere]",
   act: "block w-full cursor-pointer truncate text-left text-xs text-muted-foreground hover:text-ink",
-  actArrow: "mr-1.5 text-faint",
   lead: "m-0 text-sm text-text",
   answer: "m-0 whitespace-pre-wrap text-base text-text [overflow-wrap:anywhere]",
   notes: "m-0 whitespace-pre-wrap text-sm text-muted-foreground",
@@ -74,14 +67,6 @@ const CONV = {
   quote: "grid w-full cursor-pointer gap-0.5 border-l-[3px] border-line-strong px-2.5 py-1 text-left text-sm leading-normal text-muted-foreground hover:border-ink hover:text-text",
   quoteCode: "font-mono text-[11px] font-medium text-faint",
   quoteNote: "[-webkit-box-orient:vertical] [-webkit-line-clamp:3] [display:-webkit-box] overflow-hidden",
-  threadLink: "cursor-pointer justify-self-start text-xs text-ink hover:underline",
-  receipts: "m-0 grid list-none gap-2 p-0",
-  receipt: "grid grid-cols-[18px_minmax(0,1fr)] items-start gap-2",
-  receiptIcon: "mt-[3px] grid size-4 place-items-center rounded-full text-[10px] not-italic text-white",
-  receiptBody: "grid min-w-0 gap-0.5",
-  receiptTitle: "cursor-pointer justify-self-start text-left text-sm leading-normal text-text hover:text-ink",
-  receiptNote: "text-xs leading-normal text-muted-foreground",
-  receiptCode: "font-mono text-[11px]",
   external: "m-0 grid list-none gap-1.5 p-0",
   externalRow: "flex flex-wrap items-baseline gap-1.5 border-l-[3px] border-line-strong pl-2.5 text-sm text-text",
   externalCode: "font-mono text-[11px] font-medium text-faint",
@@ -90,16 +75,10 @@ const CONV = {
   more: "cursor-pointer rounded-md border border-dashed border-line-strong bg-transparent px-2.5 py-2 text-xs text-muted-foreground hover:border-text-strong hover:text-text-strong",
   problem: "rounded-md bg-attention-soft px-2.5 py-2 text-left text-xs text-attention",
   empty: "px-3 py-6 text-center text-xs text-muted-foreground",
-  digest: "m-0 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 text-sm leading-[1.55] text-text",
-  digestNote: "text-xs text-attention",
   card: "overflow-hidden rounded-lg border",
   cardHead: "border-b border-line px-3.5 pb-2 pt-2.5",
   cardTitle: "mt-0.5 text-base font-semibold leading-snug text-text-strong",
-  question: "px-3.5 pb-1 pt-2",
   questionText: "m-0 mb-1.5 text-sm text-text",
-  options: "m-0 mb-1.5 grid list-none gap-1.5 p-0",
-  option: "rounded-md border border-line px-2.5 py-1.5 text-sm text-muted-foreground",
-  optionChosen: "border-ink bg-(--ink-soft) font-semibold text-ink after:ml-1 after:content-['✓']",
   cardFoot: "flex items-center gap-2 border-t border-line px-3.5 pb-2.5 pt-1.5 text-xs text-muted-foreground",
   cardFootAct: "cursor-pointer text-xs text-ink",
   sync: "grid gap-1",
@@ -120,24 +99,6 @@ const convCardClass = (waiting: boolean) =>
 const convKickerClass = (muted: boolean) =>
   muted ? "block text-xs font-medium text-faint" : "block text-xs font-medium text-attention";
 
-/** 回执点的结果色(原 .conv-receipts > li.outcome-* 色板直译)。 */
-const receiptIconTone = (outcome: string) =>
-  outcome === "fixed" ? "bg-success"
-    : outcome === "not_fixed" ? "bg-danger"
-    : outcome === "needs_clarification" ? "bg-attention" : "bg-faint";
-
-/** 发言人头像底色(#220 从 .conv-avatar CSS 迁为令牌工具类):
- * 默认 Agent=ink,你=text-strong,人=灰,系统=虚线透明,外部=active,
- * 助手=success;文字色/字号随 AvatarFallback 传参覆盖。 */
-const CONV_AVATAR_TONE = {
-  agent: "bg-(--ink)",
-  you: "bg-(--text-strong)",
-  person: "bg-(--muted)",
-  system: "border border-dashed border-(--line-strong) bg-transparent text-(--faint)",
-  external: "bg-(--active)",
-  assistant: "bg-(--success)",
-} as const;
-
 /** 一屏先渲最近这些条;更早的按需展开(run7 真现场主会话 145 段话)。 */
 const INITIAL_LIMIT = 50;
 
@@ -152,84 +113,40 @@ const SOURCE_LABEL: Record<FeedbackSource, string> = {
   push_confirmation: "推送确认",
 };
 
-const OUTCOME_LABEL: Record<string, string> = {
-  fixed: "已处理", not_fixed: "未处理", needs_clarification: "需要补充信息",
-};
-
-/** 一条流条目牵涉到哪些批注(线程视图与双向跳转都靠它)。 */
-export function itemAnnotationIds(item: ConversationItem): string[] {
-  switch (item.kind) {
-    case "card":
-    case "decision":
-      return item.annotation_ids;
-    case "annotations_sent":
-    case "receipts":
-      return item.items.map((entry) => entry.id);
-    case "owner_reply":
-    case "clarified":
-    case "withdrawal_requested":
-    case "verified":
-    case "reopened":
-    case "delivery_reset":
-    case "revised":
-      return [item.annotation.id];
-    default:
-      return [];
-  }
-}
-
-/** "需要我的" = 此刻还等我动手的事,不是"跟我有关的历史"。原来把所有卡、决定、
- * 插话、我提过的意见全算进来,点开和「全部」几乎没区别(用户 2026-09-06 实锤,
- * fixture 里只少了会话开始和一段过程话)。现在只剩三类:还开着的卡;我提的意见
- * 收到了当前版本的回执、而那条意见还没闭环(要我确认修好 / 退回 / 补充说明);
- * 收到的上下游通知。这是阅读筛选,不是权限判断——能不能答卡由决定卡自己说。 */
-function concernsViewer(
-  item: ConversationItem,
-  viewer: string,
-  settled: ReadonlySet<string>,
-  owner?: string,
-): boolean {
-  switch (item.kind) {
-    case "card":
-      return item.status === "waiting";
-    case "sync":
-      return item.direction === "received";
-    case "receipts":
-      return item.items.some((entry) => entry.current && (owner ?? entry.author) === viewer
-        && !settled.has(entry.id));
-    default:
-      return false;
-  }
-}
-
 export function visibleConversationItems(
   items: readonly ConversationItem[],
   options: {
-    filter: StreamFilter; thread?: string; viewer: string;
+    thread?: string;
     /** 已闭环(确认通过 / 删除)的意见 id:它们的回执不再需要我。 */
     settled?: ReadonlySet<string>;
-    owner?: string;
   },
 ): ConversationItem[] {
-  if (options.thread) {
-    const thread = options.thread;
-    return items.filter((item) => itemAnnotationIds(item).includes(thread));
+  if (options.thread) return annotationThreadItems(items, options.thread);
+  const visible: ConversationItem[] = [];
+  for (const item of items) {
+    if (item.kind === "receipts") {
+      const pending = item.items.filter(entry => entry.current && !options.settled?.has(entry.id) && entry.summary.trim());
+      if (pending.length) visible.push({ ...item, items: pending });
+      continue;
+    }
+    if (isReviewThreadEntry(item) && !(item.kind === "reopened" && item.request?.trim())) continue;
+    if (item.kind === "push_file_list" || item.kind === "revised"
+        || (item.kind === "turn" && !item.open && !item.texts.length)) continue;
+    if (item.kind === "external" && (item.source === "mr_discussion" || item.source === "workspace"
+        || !item.items.some(entry => entry.status === "needs_human"))) continue;
+    visible.push(item);
   }
-  if (options.filter === "mine") {
-    const settled = options.settled ?? new Set<string>();
-    return items.filter((item) => concernsViewer(item, options.viewer, settled, options.owner));
-  }
-  return [...items];
+  return visible;
 }
 
 /** 卡的标题按卡类型说话,与 WaitingCard 的口径一致;认不出的类型用第一问。 */
 export function conversationCardTitle(
   item: Extract<ConversationItem, { kind: "card" }>,
 ): string {
+  if (item.step === "cloud_mr_description") return "填写 MR 标题";
   if (item.purpose === "clarification") return "需要补充信息";
   if (item.step === "cloud_requirement_analysis_confirm") return "确认需求";
   if (item.step === "cloud_push_confirm") return "最终检视：确认这版代码可直接推送";
-  if (item.step === "cloud_mr_description") return "填写 AR 描述，用于 MR 标题";
   return item.questions[0]?.question || "需要你的决策";
 }
 
@@ -249,23 +166,6 @@ function waitedFor(since: string | undefined, now = Date.now()): string {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `等你 ${hours} 小时${minutes % 60 ? ` ${minutes % 60} 分` : ""}`;
   return `等你 ${Math.floor(hours / 24)} 天`;
-}
-
-function initial(name: string): string {
-  const trimmed = name.trim();
-  return trimmed ? [...trimmed][0]!.toUpperCase() : "?";
-}
-
-function stepsLine(steps: ConversationSteps): string {
-  const parts: string[] = [];
-  for (const entry of steps.sample) {
-    parts.push(entry.kind === "edit" ? `编辑 ${entry.subject}`
-      : entry.kind === "bash" ? `运行 ${entry.subject}` : `派子任务 ${entry.subject}`);
-  }
-  const total = steps.calls + steps.agents;
-  if (!parts.length && steps.reads) parts.push(`读取 ${steps.reads} 个文件`);
-  const tail = `共 ${total} 步${steps.errors ? ` · ${steps.errors} 步失败` : ""}`;
-  return parts.length ? `${parts.join(" · ")} · ${tail}` : tail;
 }
 
 /** 长话按渲染高度折叠——组件本体抽到 ClampedText.tsx,问题侧协作流
@@ -289,13 +189,15 @@ export function ConversationStream({
   unavailable,
   viewerUsername,
   people,
-  filter,
-  onFilterChange,
   thread,
+  followRequest,
+  actionNotice,
   onThreadChange,
   annotations,
   decides,
+  reviewFirst = false,
   awaitingYou,
+  awaitingDeliveryFeedback = 0,
   fallbackHeadline,
   fallbackDetail,
   currentCard,
@@ -306,7 +208,6 @@ export function ConversationStream({
   actor,
   onLocateAnnotation,
   onOpenReview,
-  onOpenSteps,
   highlightId,
   highlightCaption,
   highlightCardId,
@@ -319,16 +220,18 @@ export function ConversationStream({
   unavailable?: string;
   viewerUsername: string;
   people: readonly { username: string; display_name?: string }[];
-  filter: StreamFilter;
-  onFilterChange: (filter: StreamFilter) => void;
   /** 线程视图:只看这条批注的处理记录。 */
   thread?: string;
+  followRequest?: { message: string };
+  actionNotice?: string;
   onThreadChange: (id?: string) => void;
   annotations: readonly Annotation[];
   /** 当前卡由这位读者答(责任人/协作者/被追问的意见作者)。 */
   decides: boolean;
+  reviewFirst?: boolean;
   /** 等这位读者逐条确认的意见数(服务端 closures 的 mine 档)。 */
   awaitingYou: number;
+  awaitingDeliveryFeedback?: number;
   fallbackHeadline: string;
   fallbackDetail: string;
   /** 当前决定卡(WaitingCard)或只读说明;渲在流末尾的 Agent 气泡里。 */
@@ -343,7 +246,6 @@ export function ConversationStream({
   actor?: string;
   onLocateAnnotation: (id: string) => void;
   onOpenReview: (ids: string[]) => void;
-  onOpenSteps: () => void;
   /** 只读演示定位，不改变会话内容或真实状态。 */
   highlightId?: string;
   highlightCaption?: string;
@@ -357,24 +259,19 @@ export function ConversationStream({
   const pinned = useRef(true);
   const lastKey = useRef("");
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setLimit(INITIAL_LIMIT);
     pinned.current = true;
     setHasNew(false);
-  }, [task.id, filter, thread]);
+  }, [task.id, thread]);
 
   const settled = useMemo(() => new Set(annotations
     .filter((item) => item.status === "verified" || item.status === "dropped")
     .map((item) => item.id)), [annotations]);
-  const visible = useMemo(() => visibleConversationItems(items, {
-    filter, thread, viewer: viewerUsername, settled, owner: task.luban_account ?? "本地用户",
-  }), [items, filter, thread, viewerUsername, settled, task.luban_account]);
-  const decisions = useMemo(() => {
-    const map = new Map<string, Extract<ConversationItem, { kind: "decision" }>>();
-    for (const item of items) if (item.kind === "decision") map.set(item.waiting_id, item);
-    return map;
-  }, [items]);
-  const waiting = task.status === "waiting_for_human" ? task.waiting : undefined;
+  const mrTitleCards = useMemo(() => new Set(items.flatMap(item =>
+    item.kind === "card" && item.step === "cloud_mr_description" ? [item.waiting_id] : [])), [items]);
+  const visible = useMemo(() => visibleConversationItems(items, { thread, settled }), [items, thread, settled]);
+  const waiting = currentTaskWaiting(task);
   // 普通工作台把当前卡钉在流末尾:它举卡之后人还会提批注、插话,按时间排它会
   // 被埋在这些条目上面,人得往回翻才找得到选项(fixture 实测)。时间线上
   // 它原来的位置不重复渲。线程视图也钉:卡的提交区经 portal 挂在输入框里,
@@ -384,9 +281,12 @@ export function ConversationStream({
   const inlineDemoCard = !!currentCard && !!highlightCardId
     && visible.some(item => item.kind === "card" && item.id === highlightCardId);
   const pinnedCard = !!waiting && !!currentCard && !inlineDemoCard;
-  const chronological = waiting && currentCard
-    ? visible.filter((item) => !(item.kind === "card" && item.waiting_id === waiting.waiting_id && item.id !== highlightCardId))
-    : visible;
+  const chronological = visible.filter((item) => {
+    if (item.kind !== "card") return true;
+    if (waiting && currentCard && item.waiting_id === waiting.waiting_id && item.id !== highlightCardId) return false;
+    if (item.status !== "waiting" || waiting || item.id === highlightCardId) return true;
+    return task.status === "paused" && item.waiting_id === task.waiting?.waiting_id;
+  });
   const highlightedIndex = highlightId ? chronological.findIndex(item => item.id === highlightId) : -1;
   const highlightedCardIndex = highlightCardId ? chronological.findIndex(item => item.id === highlightCardId) : -1;
   const demoFocus = Boolean(highlightId || highlightCardId);
@@ -396,22 +296,25 @@ export function ConversationStream({
   const shown = hidden ? chronological.slice(hidden) : chronological;
 
   // 新条目到达:贴底就跟着滚,离开底部就亮"有新消息",不抢人正在读的位置。
-  const streamKey = `${shown.at(-1)?.id ?? ""}:${shown.length}:${waiting?.waiting_id ?? ""}`;
-  useEffect(() => {
+  const latest = shown.at(-1);
+  const latestText = latest?.kind === "turn" ? latest.texts.at(-1)?.text : undefined;
+  const streamKey = `${latest?.id ?? ""}:${shown.length}:${waiting?.waiting_id ?? ""}:${latestText ?? ""}`;
+  const previousRequest = useRef(followRequest);
+  useLayoutEffect(() => {
     const node = box.current;
     if (!node) return;
+    const submitted = previousRequest.current !== followRequest && !!followRequest;
+    previousRequest.current = followRequest;
     if (demoFocus) { pinned.current = false; lastKey.current = streamKey; setHasNew(false); return; }
-    if (pinned.current || !lastKey.current) {
+    if (submitted || pinned.current || !lastKey.current) {
       node.scrollTop = node.scrollHeight;
-      const frame = window.requestAnimationFrame(() => { node.scrollTop = node.scrollHeight; });
+      pinned.current = true;
       setHasNew(false);
-      lastKey.current = streamKey;
-      return () => window.cancelAnimationFrame(frame);
     } else if (lastKey.current !== streamKey) {
       setHasNew(true);
     }
     lastKey.current = streamKey;
-  }, [streamKey, loaded, demoFocus]);
+  }, [streamKey, loaded, demoFocus, followRequest, thread, task.status, task.progress?.step_id]);
 
   useLayoutEffect(() => {
     const container = box.current;
@@ -468,11 +371,17 @@ export function ConversationStream({
   /* ---- 待你处理锚条:一句话说清现在轮到谁、点一下就到 ---- */
   const anchor = (() => {
     const join = (...parts: Array<string | undefined>) => parts.filter(Boolean).join(" · ");
+    if (actionNotice) return { tone: "neutral" as const, text: actionNotice };
+    if (requirementRevisionActive(task)) {
+      return { tone: "neutral" as const, text: "Agent 正在修改需求文档",
+        detail: join(statusText, actor) };
+    }
+    if (waiting && reviewFirst) return { tone: "attention" as const, text: "阶段检视", detail: actor };
     if (waiting && decides) {
       const clarification = waiting.question?.purpose === "clarification";
       return {
         tone: "attention" as const,
-        text: clarification ? "Agent 在追问，等你补充信息"
+        text: waiting.step === "cloud_mr_description" ? "待填写 MR 标题" : clarification ? "Agent 在追问，等你补充信息"
           : "等你决定",
         detail: join(waitedFor(waiting.created_at), actor),
         action: { label: "跳到卡片", onClick: () => {
@@ -483,14 +392,11 @@ export function ConversationStream({
         } },
       };
     }
-    if (awaitingYou > 0) {
-      // #255 去重:不再自带「打开检视意见」。紧随其后的流内意见摘要行
-      // 每行已有带批注 id 的定向入口,材料栏还有常驻「检视意见」launcher;
-      // 锚条上再放一颗通用入口是三重重复(2026-09-14 审计 P1-2)。
+    if (awaitingYou > 0 || awaitingDeliveryFeedback > 0) {
       return {
         tone: "attention" as const,
-        text: `${awaitingYou} 条意见待你处理`,
-        detail: "查看逐条状态，转交 Agent 或核对答复后闭环",
+        text: join(awaitingYou > 0 ? `${awaitingYou} 条意见待你处理` : undefined,
+          awaitingDeliveryFeedback > 0 ? `${awaitingDeliveryFeedback} 项交付反馈需处理` : undefined),
       };
     }
     if (waiting) {
@@ -502,7 +408,9 @@ export function ConversationStream({
     }
     return {
       tone: "neutral" as const,
-      text: task.focus?.headline ?? fallbackHeadline,
+      text: task.status === "running" && task.progress?.step_id === "build" && !task.progress.milestone
+        && (!task.focus || task.focus.kind === "machine")
+        ? "Agent 正在写代码" : task.focus?.headline ?? fallbackHeadline,
       detail: join(statusText, actor, task.focus?.next_action ?? fallbackDetail),
     };
   })();
@@ -519,46 +427,24 @@ export function ConversationStream({
     );
   }
 
-  function threadButton(id: string) {
-    if (thread === id) return null;
-    return (
-      <button type="button" className={CONV.threadLink}
-        onClick={() => onThreadChange(id)}>看这条的处理记录</button>
-    );
-  }
-
   function message(options: {
     key: string; who: "agent" | "you" | "person" | "system" | "external" | "assistant";
     name: string; ts: string; tag?: ReactNode; ids?: string[]; children: ReactNode;
   }) {
-    const avatar = options.who === "agent" ? "A"
-      : options.who === "assistant" ? "助"
-      : options.who === "system" ? "⚙"
-      : options.who === "you" ? "你" : initial(options.name);
-    return (
-      <article className={cn(CONV.msg, (options.key === highlightId || options.key === highlightCardId) && "task-demo-message-highlight",
-        options.key === highlightId && options.key !== highlightCardId && "task-demo-reply-highlight")} key={options.key}
-        id={`conv-${options.key}`}
-        data-annotation-ids={options.ids?.join(" ") || undefined}>
-        <Avatar size="sm" aria-hidden className="after:hidden">
-          <AvatarFallback className={`rounded-[7px] text-[11px] font-bold text-white ${CONV_AVATAR_TONE[options.who]}`}>{avatar}</AvatarFallback>
-        </Avatar>
-        <div className={CONV.body}>
-          {options.key === highlightId && highlightCaption && <strong className="task-demo-message-tag">{highlightCaption}</strong>}
-          <div className={CONV.who}>
-            <b className={CONV.whoName}>{options.name}</b>
-            {options.tag}
-            <time className={CONV.whoTime} dateTime={options.ts} title={formatLocalDateTime(options.ts, { seconds: true, year: true })}>
-              {formatLocalClock(options.ts)}
-            </time>
-          </div>
-          {options.children}
-        </div>
-      </article>
-    );
+    const { key, ...props } = options;
+    return <ConversationMessage key={key} domId={`conv-${key}`} {...props}
+      className={highlightClass(key)} caption={key === highlightId ? highlightCaption : undefined} />;
+  }
+
+  function highlightClass(id: string) {
+    return cn((id === highlightId || id === highlightCardId) && "task-demo-message-highlight",
+      id === highlightId && id !== highlightCardId && "task-demo-reply-highlight");
   }
 
   function render(item: ConversationItem): ReactNode {
+    if (thread && isReviewThreadEntry(item)) return <ReviewThreadEntry key={item.id} domId={`conv-${item.id}`}
+      item={item} viewer={viewerUsername} personName={nameOf} quote={annotationChip} className={highlightClass(item.id)}
+      caption={item.id === highlightId ? highlightCaption : undefined} />;
     switch (item.kind) {
       case "session":
         return (
@@ -580,6 +466,7 @@ export function ConversationStream({
         const spoken = handoffs.length ? handoffs
           : (!echoedByCard && narrations.length ? [narrations[narrations.length - 1]] : []);
         const folded = narrations.filter((text) => !spoken.includes(text));
+        if (!item.open && !spoken.length && !folded.length) return null;
         const last = spoken.at(-1);
         const earlier = spoken.slice(0, -1);
         return message({
@@ -607,12 +494,6 @@ export function ConversationStream({
               </details>
             )}
             {last && <ClampedText text={last.text} />}
-            {(item.steps.calls > 0 || item.steps.agents > 0) && (
-              <button type="button" className={CONV.act} onClick={onOpenSteps}
-                title="到「工作过程」看每一步">
-                <span aria-hidden className={CONV.actArrow}>▸</span>{stepsLine(item.steps)}
-              </button>
-            )}
           </>,
         });
       }
@@ -621,36 +502,23 @@ export function ConversationStream({
         if (currentCard && ((isCurrent && !pinnedCard) || (inlineDemoCard && item.id === highlightCardId))) {
           return message({
             key: item.id, who: "agent", name: "Agent", ts: item.ts, ids: item.annotation_ids,
-            tag: <em className={cn(CONV.tag, CONV.tagTone.att)}>{item.purpose === "clarification" ? "在追问" : "等你决定"}</em>,
+            tag: <em className={cn(CONV.tag, CONV.tagTone.att)}>{reviewFirst ? "检视意见" : item.step === "cloud_mr_description" ? "待填写" : item.purpose === "clarification" ? "在追问" : "等你决定"}</em>,
             children: <div className="conv-card current">{currentCard}</div>,
           });
         }
-        const decision = decisions.get(item.waiting_id);
         const waitingNow = item.status === "waiting";
         return message({
           key: item.id, who: "agent", name: "Agent", ts: item.ts, ids: item.annotation_ids,
           tag: <em className={cn(CONV.tag, waitingNow ? CONV.tagTone.att : CONV.tagTone.neutral)}>
-            {waitingNow ? "等待决定" : item.status === "resolved" ? "已决定" : "已作废"}
+            {item.status === "superseded" ? "已作废" : item.step === "cloud_mr_description" ? (waitingNow ? "待填写" : "已填写") : waitingNow ? "等待决定" : "已决定"}
           </em>,
           children: <div className={convCardClass(waitingNow)}>
             <div className={CONV.cardHead}>
-              <span className={convKickerClass(!waitingNow)}>{item.purpose === "clarification" ? "追问" : "请你决定"}</span>
+              <span className={convKickerClass(!waitingNow)}>{item.step === "cloud_mr_description" ? "创建 MR" : item.purpose === "clarification" ? "追问" : "请你决定"}</span>
               <h4 className={CONV.cardTitle}>{conversationCardTitle(item)}</h4>
             </div>
-            {item.questions.map((question, index) => (
-              <div className={CONV.question} key={index}>
-                {item.questions.length > 1 && <p className={CONV.questionText}>{question.question}</p>}
-                {question.options.length > 0 && (
-                  <ul className={CONV.options}>
-                    {question.options.map((option) => {
-                      const chosen = decision?.answers?.[question.question] === option
-                        || (!decision?.answers && decision?.decision.split("\n").includes(option));
-                      return <li key={option}
-                        className={chosen ? cn(CONV.option, CONV.optionChosen) : CONV.option}>{option}</li>;
-                    })}
-                  </ul>
-                )}
-              </div>
+            {item.questions.length > 1 && item.questions.map((question, index) => (
+              <p className={CONV.questionText} key={index}>{question.question}</p>
             ))}
             {item.annotation_ids.length > 0 && (
               <div className={CONV.cardFoot}>
@@ -669,7 +537,7 @@ export function ConversationStream({
         return message({
           key: item.id, who: who === viewerUsername ? "you" : "person", name, ts: item.ts,
           ids: item.annotation_ids,
-          tag: <em className={cn(CONV.tag, CONV.tagTone.neutral)}>{item.purpose === "clarification" ? "答复了追问" : "作了决定"}</em>,
+          tag: <em className={cn(CONV.tag, CONV.tagTone.neutral)}>{mrTitleCards.has(item.waiting_id) ? "已填写 MR 标题" : item.purpose === "clarification" ? "答复了追问" : "作了决定"}</em>,
           children: <>
             {answers.filter(Boolean).map((answer, index) => (
               <p className={CONV.answer} key={index}>{answer}</p>
@@ -695,139 +563,33 @@ export function ConversationStream({
             )}
           </>,
         });
-      case "annotations_sent": {
-        const who = item.by ?? item.items[0]?.author;
-        if (!thread) {
-          return message({
-            key: item.id, who: who === viewerUsername ? "you" : "person",
-            name: nameOf(who) || "检视人", ts: item.ts, ids: item.items.map((entry) => entry.id),
-            children: digest(`提交了 ${item.items.length} 条意见给 Agent`, item.items.map((entry) => entry.id)),
-          });
-        }
+      case "receipts":
         return message({
-          key: item.id, who: who === viewerUsername ? "you" : "person",
-          name: nameOf(who) || "检视人", ts: item.ts, ids: item.items.map((entry) => entry.id),
-          children: <>
-            <p className={CONV.lead}>提交了 {item.items.length} 条批注给 Agent</p>
-            {item.items.map(annotationChip)}
-            {item.items.length === 1 && threadButton(item.items[0].id)}
-          </>,
+          key: item.id, who: "agent", name: "Agent", ts: item.ts, ids: item.items.map(entry => entry.id),
+          children: item.items.map(entry => <div key={entry.id}>
+            <p className={CONV.answer}>{entry.summary}</p>
+            <button type="button" className={CONV.act} onClick={() => onOpenReview([entry.id])}>
+              {entry.outcome === "needs_clarification" ? "补充说明" : "核对答复"}
+            </button>
+          </div>),
         });
-      }
-      case "receipts": {
-        if (!thread) {
-          const current = item.items.filter((entry) => entry.current);
-          const stale = item.items.length - current.length;
-          const count = (outcome: string) => current.filter((entry) => entry.outcome === outcome).length;
-          const parts = [
-            count("fixed") ? `${count("fixed")} 条已处理` : "",
-            count("not_fixed") ? `${count("not_fixed")} 条没有修改` : "",
-            count("needs_clarification") ? `${count("needs_clarification")} 条需要补充说明` : "",
-          ].filter(Boolean).join("、");
-          return message({
-            key: item.id, who: "agent", name: "Agent", ts: item.ts,
-            ids: item.items.map((entry) => entry.id),
-            children: digest(
-              current.length
-                ? `回了 ${current.length} 条意见的处理结果：${parts}`
-                : `回了 ${item.items.length} 条意见的处理结果`,
-              item.items.map((entry) => entry.id),
-              stale ? `另 ${stale} 条是旧版本回执，不算数` : undefined),
-          });
-        }
-        return message({
-          key: item.id, who: "agent", name: "Agent", ts: item.ts,
-          ids: item.items.map((entry) => entry.id),
-          children: <>
-            <p className={CONV.lead}>{item.items.length} 条意见的处理回执</p>
-            <ul className={CONV.receipts}>
-              {item.items.map((entry) => (
-                <li key={`${entry.id}:${entry.revision}`} className={CONV.receipt}>
-                  <i aria-hidden className={cn(CONV.receiptIcon, receiptIconTone(entry.outcome))}>
-                    {entry.outcome === "fixed" ? "✓"
-                      : entry.outcome === "not_fixed" ? "✕" : "?"}
-                  </i>
-                  <div className={CONV.receiptBody}>
-                    <button type="button" className={CONV.receiptTitle}
-                      onClick={() => onLocateAnnotation(entry.id)}>
-                      {entry.note}
-                    </button>
-                    <small className={CONV.receiptNote}>
-                      <b className="font-semibold text-text">{OUTCOME_LABEL[entry.outcome] ?? entry.outcome}</b>
-                      {entry.summary && <> · {entry.summary}</>}
-                      {entry.fixed_sha && <> · <code className={CONV.receiptCode}>{entry.fixed_sha.slice(0, 8)}</code></>}
-                    </small>
-                    {!entry.current && <em className={cn(CONV.tag, CONV.tagTone.att)}>旧版本回执，不算数</em>}
-                    {threadButton(entry.id)}
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </>,
-        });
-      }
-      case "owner_reply":
-        if (!thread) {
-          return message({
-            key: item.id, who: item.by === viewerUsername ? "you" : "person",
-            name: nameOf(item.by) || "责任人", ts: item.ts, ids: [item.annotation.id],
-            children: digest("答复了 1 条意见", [item.annotation.id]),
-          });
-        }
-        return message({
-          key: item.id, who: item.by === viewerUsername ? "you" : "person",
-          name: nameOf(item.by) || "责任人", ts: item.ts, ids: [item.annotation.id],
-          tag: <em className={cn(CONV.tag, CONV.tagTone.neutral)}>答复了意见</em>,
-          children: <>
-            {annotationChip(item.annotation)}
-            <p className={CONV.answer}>{item.text}</p>
-            {threadButton(item.annotation.id)}
-          </>,
-        });
-      case "clarified": {
-        const who = item.by ?? item.annotation.author;
-        if (!thread) {
-          return message({
-            key: item.id, who: who === viewerUsername ? "you" : "person",
-            name: nameOf(who) || "意见作者", ts: item.ts, ids: [item.annotation.id],
-            children: digest("答复了 Agent 对 1 条意见的追问", [item.annotation.id]),
-          });
-        }
-        return message({
-          key: item.id, who: who === viewerUsername ? "you" : "person",
-          name: nameOf(who) || "意见作者", ts: item.ts, ids: [item.annotation.id],
-          tag: <em className={cn(CONV.tag, CONV.tagTone.neutral)}>答复了追问</em>,
-          children: <>
-            {annotationChip(item.annotation)}
-            {item.question && <p className={CONV.questionEcho}>Agent 问：{item.question}</p>}
-            <p className={CONV.answer}>{item.answer}</p>
-            {threadButton(item.annotation.id)}
-          </>,
-        });
-      }
       case "withdrawal_requested":
         return message({
           key: item.id, who: item.by === viewerUsername ? "you" : "person",
           name: nameOf(item.by), ts: item.ts, ids: [item.annotation.id],
-          children: <><p className={CONV.answer}>申请撤回这条表达，等待责任人逐条处置。</p>{threadButton(item.annotation.id)}</>,
+          children: <p className={CONV.answer}>申请撤回这条表达，等待责任人逐条处置。</p>,
         });
       case "verified": {
-        const label = item.resolution ? ({ fixed: "责任人确认已修复", not_adopted: "责任人不采纳",
-          deferred: "责任人决定延期", accepted_risk: "责任人接受风险继续" })[item.resolution.outcome] : "确认通过";
-        const who = item.by ?? item.annotation.author;
-        if (!thread) {
-          return message({
-            key: item.id, who: who === viewerUsername ? "you" : "person",
-            name: nameOf(who) || "意见作者", ts: item.ts, ids: [item.annotation.id],
-            children: <>{digest(item.resolution ? label : "确认 1 条意见已修好", [item.annotation.id])}{item.resolution?.reason && <p className={CONV.answer}>{item.resolution.reason}</p>}</>,
-          });
-        }
-        return message({
-          key: item.id, who: who === viewerUsername ? "you" : "person",
-          name: nameOf(who) || "意见作者", ts: item.ts, ids: [item.annotation.id],
-          tag: <em className={cn(CONV.tag, CONV.tagTone.ok)}>{label}</em>,
-          children: <>{annotationChip(item.annotation)}{item.resolution?.reason && <p className={CONV.answer}>{item.resolution.reason}</p>}{threadButton(item.annotation.id)}</>,
-        });
+        const label = item.resolution ? ({ owner_confirmed: "已核对并闭环", fixed: "已确认修复", answered: "已接受说明",
+          not_adopted: "不采纳", deferred: "已延期", accepted_risk: "已接受风险" })[item.resolution.outcome] : "确认通过";
+        return <div key={item.id} id={`conv-${item.id}`} data-annotation-ids={item.annotation.id}
+          className={cn("grid min-w-0 gap-1 text-xs text-muted-foreground", highlightClass(item.id))}>
+          <div className="flex items-center gap-2">
+            <span>{label}</span>
+            <time dateTime={item.ts} title={formatLocalDateTime(item.ts, { seconds: true, year: true })}>{formatLocalClock(item.ts)}</time>
+          </div>
+          {annotationChip(item.annotation)}
+        </div>;
       }
       case "delivery_reset":
         return message({
@@ -837,43 +599,24 @@ export function ConversationStream({
             <p className={CONV.answer}>系统已将这条意见恢复为待提交，不计入人工退回次数。</p>
             <p className={CONV.answer}>{item.reason}</p>
             {thread && annotationChip(item.annotation)}
-            {threadButton(item.annotation.id)}
+
           </>,
         });
       case "reopened": {
         const who = item.by ?? item.annotation.author;
-        if (!thread) {
-          return message({
-            key: item.id, who: who === viewerUsername ? "you" : "person",
-            name: nameOf(who) || "意见作者", ts: item.ts, ids: [item.annotation.id],
-            children: digest(`退回 1 条意见，第 ${item.returned} 次要求再改`, [item.annotation.id]),
-          });
-        }
         return message({
           key: item.id, who: who === viewerUsername ? "you" : "person",
           name: nameOf(who) || "意见作者", ts: item.ts, ids: [item.annotation.id],
-          tag: <em className={cn(CONV.tag, CONV.tagTone.att)}>退回 · 第 {item.returned} 次</em>,
-          children: <>
-            {annotationChip(item.annotation)}
-            {item.note && <p className={CONV.answer}>{item.note}</p>}
-            {threadButton(item.annotation.id)}
-          </>,
+          children: <p className={CONV.answer}>{item.request}</p>,
         });
       }
       case "revised": {
         const who = item.annotation.author;
-        if (!thread) {
-          return message({
-            key: item.id, who: who === viewerUsername ? "you" : "person",
-            name: nameOf(who) || "意见作者", ts: item.ts, ids: [item.annotation.id],
-            children: digest("改写了 1 条意见，等重新提交", [item.annotation.id]),
-          });
-        }
         return message({
           key: item.id, who: who === viewerUsername ? "you" : "person",
           name: nameOf(who) || "意见作者", ts: item.ts, ids: [item.annotation.id],
           tag: <em className={cn(CONV.tag, CONV.tagTone.neutral)}>改了意见，待重新提交</em>,
-          children: <>{annotationChip(item.annotation)}{threadButton(item.annotation.id)}</>,
+          children: annotationChip(item.annotation),
         });
       }
       case "sync":
@@ -898,21 +641,18 @@ export function ConversationStream({
         });
       case "external": {
         if (!thread) {
-          const pipeline = ["pipeline", "build_fix"].includes(item.source);
-          const human = pipeline ? item.items.filter(entry => entry.status === "needs_human") : [];
+          const human = item.items.filter(entry => entry.status === "needs_human");
           return message({
             key: item.id, who: "external", name: item.author ?? SOURCE_LABEL[item.source] ?? item.source,
             ts: item.ts,
             tag: <em className={cn(CONV.tag, CONV.tagTone.src)}>{SOURCE_LABEL[item.source] ?? item.source}</em>,
-            children: human.length ? <section aria-label="流水线人工处理回执" className="grid min-w-0 gap-3">
+            children: <section aria-label={item.source === "pipeline" || item.source === "build_fix" ? "流水线人工处理回执" : "交付反馈待处理"} className="grid min-w-0 gap-3">
               <p className={CONV.lead}>{SOURCE_LABEL[item.source]}有 {human.length} 项需要人工判断</p>
               {human.map(entry => <article key={entry.id} className="grid gap-2 text-sm">
                 <p className="m-0 whitespace-pre-wrap break-words">{entry.summary}</p>
                 {entry.resolution && <div className="grid gap-1"><strong className="text-xs">Agent 的原因说明与处理建议</strong><p className="m-0 whitespace-pre-wrap break-words">{entry.resolution}</p></div>}
               </article>)}
-              <button type="button" className={CONV.act} onClick={() => onOpenReview([])}>查看流水线反馈</button>
-            </section> : digest(
-              `${item.source === "mr_discussion" ? "提了" : "收到"} ${item.items.length} 条${item.source === "mr_discussion" ? "代码检视意见" : pipeline ? "流水线反馈" : `${SOURCE_LABEL[item.source] ?? "交付"}反馈`}，${feedbackSummary(item.items)}`, []),
+            </section>,
           });
         }
         return message({
@@ -934,13 +674,6 @@ export function ConversationStream({
           </ul>,
         });
       }
-      case "push_file_list":
-        return message({
-          key: item.id, who: "system", name: "推送前清单", ts: item.ts,
-          children: item.manifest.files
-            ? <DeliveryFileList files={item.manifest.files} manifest={item.manifest} />
-            : <p className={CONV.problem}>{item.manifest.unavailable_reason ?? "本次推送清单暂不可读"}</p>,
-        });
       case "assistant":
         return message({
           key: item.id, who: item.role === "user" ? "you" : "assistant",
@@ -953,18 +686,6 @@ export function ConversationStream({
       default:
         return null;
     }
-  }
-
-  /** 流里的意见类条目在非线程视图只留一行:详情在左边的「检视意见」抽屉,
-   *  两边摊开同样的字是重复(用户 2026-09-06)。线程视图仍逐条完整。 */
-  function digest(lead: string, ids: string[], note?: string): ReactNode {
-    return (
-      <p className={CONV.digest}>
-        <span>{lead}</span>
-        {note && <small className={CONV.digestNote}>{note}</small>}
-        <button type="button" className={CONV.act} onClick={() => onOpenReview(ids)}>打开检视意见</button>
-      </p>
-    );
   }
 
   const rows: ReactNode[] = [];
@@ -982,27 +703,8 @@ export function ConversationStream({
 
   return (
     <div className="ws-stream-shell">
-      {/* 栏头一行:标题 + 筛选;状态与"轮到谁"并成锚条一行。原来栏头、状态行、
-          锚条、筛选四行摞着吃掉 180px,流只剩三百多像素(用户 2026-09-05:"都没
-          空间显示文字了")。 */}
       <header className="ws-collaboration-head">
         <strong>与 Agent 协作</strong>
-        {/* shadcn 化(#210):页签条交给 base-ui Tabs 原语(键盘左右箭头、
-            roving tabindex 归原语);线程视图打开时两签都不算选中,用
-            value=null 表达「无选中签」。旧 .ws-stream-filters 皮肤类挂在
-            TabsList 上,视觉与切换语义原样。 */}
-        <Tabs value={!thread ? filter : null} className="contents"
-          onValueChange={(value) => { onThreadChange(undefined); onFilterChange(value as StreamFilter); }}>
-          <TabsList variant="line" aria-label="会话流筛选" className="ws-stream-filters h-auto">
-            {([["all", "全部"], ["mine", "需要我的"]] as const)
-              .map(([key, label]) => (
-                <TabsTrigger key={key} value={key}
-                  className={`h-auto flex-none after:hidden${!thread && filter === key ? " on" : ""}`}>
-                  {label}
-                </TabsTrigger>
-              ))}
-          </TabsList>
-        </Tabs>
       </header>
       <div className={`ws-anchor ${anchor.tone}`} role="status">
         <i aria-hidden />
@@ -1015,16 +717,15 @@ export function ConversationStream({
         )}
       </div>
       {thread && (
-        <div className="ws-thread-head" role="note">
-          <span>
-            只看这条意见的处理记录
-            {threadAnnotation && <code>{shortPath(threadAnnotation.file)}:{threadAnnotation.line}</code>}
-            {threadAnnotation && <small>{threadAnnotation.note}</small>}
-          </span>
-          <button type="button" onClick={() => onThreadChange(undefined)} aria-label="关闭线程视图">×</button>
+        <div className="ws-thread-head" role="note" aria-label="单条意见处理记录">
+          <strong>处理记录</strong>
+          {threadAnnotation && <code title={`${threadAnnotation.file}:${threadAnnotation.line} · ${threadAnnotation.note}`}>
+            {shortPath(threadAnnotation.file)}:{threadAnnotation.line}
+          </code>}
+          <button type="button" onClick={() => onThreadChange(undefined)} aria-label="关闭线程视图" title="查看全部记录">×</button>
         </div>
       )}
-      <div className="ws-stream" role="log" aria-live="polite" aria-relevant="additions"
+      <div className="ws-stream [&_.md>.md-block-code]:max-h-none" role="log" aria-live="polite" aria-relevant="additions"
         ref={box}
         onScroll={(event) => { pinned.current = atBottom(event.currentTarget); if (pinned.current) setHasNew(false); }}>
         {hidden > 0 && (
@@ -1038,11 +739,10 @@ export function ConversationStream({
           <div className={CONV.problem} role="status" key={problem}>{problem}</div>
         ))}
         {!loaded && !unavailable && <div className={CONV.empty}>正在读取记录…</div>}
-        {loaded && !shown.length && !currentCard && (
+        {loaded && !shown.length && !currentCard && (thread || !tail) && (
           <Empty className="py-6" role="status">
             <EmptyDescription>{thread ? "这条意见还没有处理记录。"
-              : filter === "mine" ? "现在没有需要你处理的事。"
-              : "还没有记录。Agent 开始说话、举卡或你提交批注后，会按时间出现在这里。"}</EmptyDescription>
+              : "暂无协作消息。"}</EmptyDescription>
           </Empty>
         )}
         {rows}
@@ -1050,7 +750,7 @@ export function ConversationStream({
           message({
             key: `card-${waiting.waiting_id}`, who: "agent", name: "Agent",
             ts: waiting.created_at ?? new Date().toISOString(),
-            tag: <em className={cn(CONV.tag, CONV.tagTone.att)}>{waiting.question?.purpose === "clarification" ? "在追问" : decides ? "等你决定" : "等待答复"}</em>,
+            tag: <em className={cn(CONV.tag, CONV.tagTone.att)}>{reviewFirst ? "检视意见" : waiting.step === "cloud_mr_description" ? "待填写" : waiting.question?.purpose === "clarification" ? "在追问" : decides ? "等你决定" : "等待答复"}</em>,
             children: <div className="conv-card current">{currentCard}</div>,
           })
         )}

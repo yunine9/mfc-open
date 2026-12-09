@@ -8,10 +8,10 @@
  * 团队页现场不被带走。
  */
 import { TaskOverviewRow } from "../TaskOverviewRow";
-import { issueStageText, issueStatusText, type IssueSummary } from "../api";
+import { issueStageText, issueStatusText, type IssueListRow } from "../api";
 import { issueSessionPath } from "./issueLink";
 
-export function TeamIssueCard({ issue }: { issue: IssueSummary }) {
+export function TeamIssueCard({ issue }: { issue: IssueListRow }) {
   const stageLine = [
     issueStageText(issue),
     issue.round && issue.round > 1 ? ` · 第 ${issue.round} 轮` : "",

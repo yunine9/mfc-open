@@ -37,6 +37,30 @@ function fixture() {
   return { task, annotations, conversation, sandbox, reads, request, data };
 }
 
+test("回看历史设计阶段时，整体意见先留在看板，再由责任人交办", async () => {
+  const f = fixture();
+  const card = f.conversation.find(item => item.kind === "card")!;
+  const answer = "根据检视意见修改";
+  const sandbox = createTaskDemoSandbox({ task: f.task, actor: "admin", fetchRead: fetch,
+    conversation: [{ ...card, questions: [{ question: "设计可以通过吗？", options: ["通过", answer] }] }] });
+  try {
+    const waiting = sandbox.selectPhase("写设计").waiting!;
+    const url = "/tasks/" + sandbox.taskId + "/annotations";
+    const post = (path: string, body: unknown) => sandbox.fetch(path, { method: "POST", body: JSON.stringify(body) });
+    const saved = await post(url, { note: "加一个同量排序用例", overall_review: {
+      waiting_id: waiting.waiting_id, state_version: waiting.state_version, answer } });
+    assert.equal(saved.ok, true);
+    const note = await saved.json() as Annotation;
+    assert.equal(note.status, "draft");
+    assert.equal(sandbox.getTask().waiting?.waiting_id, waiting.waiting_id);
+    const receipt = await (await post(url + "/send", { ids: [note.id] })).json() as { sent: string[] };
+    assert.deepEqual(receipt.sent, [note.id]);
+  } finally {
+    sandbox.dispose();
+    f.sandbox.dispose();
+  }
+});
+
 test("副本深拷贝材料、人物和任务关系，阶段历史问题保留真实来源，切换阶段保留批注", async () => {
   const f = fixture(); const original = structuredClone(f.task); const notes = structuredClone(f.annotations);
   assert.equal(f.sandbox.task.luban_account, "admin");
@@ -142,7 +166,7 @@ test("拆分确认属于澄清需求，定制内核流程合并宿主分析步�
   withEntry.dispose(); withWaiting.dispose(); withHistory.dispose(); f.sandbox.dispose();
 });
 
-test("admin 以责任人完整体验批注的编辑、答复、闭环、重新处理、转交和删除，无写网络", async () => {
+test("admin 以责任人完整体验批注的编辑、答复、闭环、转交和删除，无写网络", async () => {
   const f = fixture(); f.sandbox.selectPhase("写设计");
   const initial = await f.data("/annotations"); const annotationId = initial.items[0].id;
   assert.equal(annotationId, "source-note");
@@ -153,20 +177,19 @@ test("admin 以责任人完整体验批注的编辑、答复、闭环、重新�
   let view = await f.data("/annotations");
   assert.equal(view.items[0].owner_reply.author, "admin");
   assert.equal(view.closures[0].can_resolve, true);
-  await f.request(`/annotations/${annotationId}/resolve`, "POST", { outcome: "fixed", revision: 1 });
+  assert.equal((await f.request(`/annotations/${annotationId}/resolve`, "POST", { outcome: "fixed", revision: 1 })).ok, false);
+  await f.request(`/annotations/${annotationId}/resolve`, "POST", { outcome: "answered", revision: 1 });
   assert.equal((await f.data("/annotations")).items[0].status, "verified");
-  await f.request(`/annotations/${annotationId}/reopen`, "POST");
-  view = await f.data("/annotations");
-  assert.equal(view.items[0].status, "draft"); assert.equal(view.items[0].resolution, undefined);
-  const receipt = await (await f.request("/annotations/send", "POST", { ids: [annotationId] })).json() as any;
+  assert.equal((await f.request(`/annotations/${annotationId}/reopen`, "POST")).status, 409);
+  const fresh = await (await f.request("/annotations", "POST", { artifact: "spec.md", note: "补充错误码" })).json() as any;
+  const receipt = await (await f.request("/annotations/send", "POST", { ids: [fresh.id] })).json() as any;
   assert.match(receipt.receipt, /演示反馈/);
   view = await f.data("/annotations");
-  assert.match(view.items[0].response.summary, /没有执行真实 Agent/);
-  assert.equal(view.closures[0].can_verify, true);
-  await f.request(`/annotations/${annotationId}/verify`, "POST");
-  await f.request(`/annotations/${annotationId}/reopen`, "POST");
-  await f.request(`/annotations/${annotationId}`, "DELETE");
-  assert.equal((await f.data("/annotations")).items.length, 0);
+  assert.match(view.items.find((row: any) => row.id === fresh.id).response.summary, /没有执行真实 Agent/);
+  assert.equal(view.closures.find((row: any) => row.id === fresh.id).can_verify, true);
+  await f.request(`/annotations/${fresh.id}/reopen`, "POST");
+  await f.request(`/annotations/${fresh.id}`, "DELETE");
+  assert.deepEqual((await f.data("/annotations")).items.map((row: any) => row.id), [annotationId]);
   assert.equal(f.annotations[0].status, "draft"); assert.equal(f.annotations[0].note, "超时怎么处理？");
   assert.deepEqual(f.reads, []);
 });

@@ -27,8 +27,6 @@ const annotations = readFileSync(
   resolve("web/src/AnnotationPanel.tsx"), "utf-8");
 const launch = readFileSync(
   resolve("web/src/LaunchWorkspace.tsx"), "utf-8");
-const issueFlowDoc = resolve("docs/issue-flow.md");
-const issueFlow = existsSync(issueFlowDoc) ? readFileSync(issueFlowDoc, "utf-8") : "";
 const environmentVault = readFileSync(resolve("src/issueEnvironment.ts"), "utf-8");
 const issueService = readFileSync(resolve("src/issueFlow/service.ts"), "utf-8");
 const issuePrompt = readFileSync(resolve("src/issueFlow/prompt.ts"), "utf-8");
@@ -41,6 +39,18 @@ const materials = readFileSync(
 // #233 改锚:手写样式收敛为唯一 tailwind.css,原 web/src/style.css 已退役
 // (存量:本文件曾仍指向旧路径,整文件在模块载入即 ENOENT 全红)。
 const css = readFileSync(resolve("web/src/tailwind.css"), "utf-8");
+
+test("需求下单的交付范围不再展示或要求 AR 单号", () => {
+  const start = launch.indexOf('<SectionHead step="2" title="交付范围"');
+  const end = launch.indexOf('</section>', start);
+  assert.ok(start >= 0 && end > start);
+  const location = launch.slice(start, end);
+  assert.match(location, /代码仓/);
+  assert.match(location, /所属业务模块/);
+  assert.match(location, /找不到目标模块？[\s\S]*去配置中心/);
+  assert.doesNotMatch(location, /AR|REQ 单号|ticket|Ticket/);
+  assert.doesNotMatch(launch, /repositoryTicketBlocked|ticketsDeferred|逐仓单号未完成/);
+});
 
 test("混合问题卡必须逐题完整作答", () => {
   // 手动输入选项:选了它后要求填了自定义文本才算答完(不再强制选给定选项)。
@@ -69,7 +79,7 @@ test("手工登记区分目录失败与空目录，并提供重试和真实必�
   // 环境侧(2026-09-10 走查裁定「只选不手填」;#230 改锚):页面凭据
   // 整体废弃,登记页不再有页面账号/页面密码采集面,未选台账条目就在
   // 提交时给指路文案。
-  assert.match(registration, /请从环境管理选择网管环境/);
+  assert.match(registration, /请从环境管理选择服务环境/);
   assert.doesNotMatch(registration, /页面账号 <i|页面密码 <i|envPageAccount/);
   assert.match(registration, /配置中心 → 模块与代码仓/);
   // 模块带仓不占版面(2026-08-31 拍板):常驻仓清单移除,选中后悬停
@@ -138,7 +148,7 @@ test("DTS 发起状态列:判定与拦截同尺单源,默认只看未发起(2026
   // 终态三元组在登记页只许住在这一处——发起查重、状态列、勾选禁用、
   // 默认过滤全走它,结构性保证"列上标已发起 ⇔ 此刻发起会被拦"。
   assert.match(registration,
-    /function liveIssueFor\(issues: IssueSummary\[\], ticketNo: string\)/);
+    /function liveIssueFor\(issues: IssueListRow\[\], ticketNo: string\)/);
   assert.match(registration,
     /!\["archived", "canceled", "failed"\]\.includes\(item\.status\)/);
   assert.equal(
@@ -234,10 +244,6 @@ test("隐私说明如实覆盖 AI 上下文，管理员旁路有明确入口", (
   // 无需在此填写"的说明替代;密码的唯一输入处是共用新建/编辑弹框。
   assert.match(decisions, /密码以选定时为准[\s\S]*密码无需在此填写/);
   assert.match(editor, /密码加密保存在服务端[\s\S]*明文提供给当前 AI 会话/);
-  if (issueFlow) {
-    assert.match(issueFlow, /网管环境口令的契约[\s\S]*AI 上下文[\s\S]*事件流/);
-    assert.doesNotMatch(issueFlow, /网管环境密码[\s\S]{0,120}不进模型上下文/);
-  }
   // 管理员旁路的开关由服务端下发(feedbackPolicy 唯一判定处),页面按
   // 结论开按钮;入口本身仍必须在面板上明确存在。(#230 改锚:旁路已
   // 统一成两段式「管理员代办」流程,代删口并入同一入口。)
@@ -364,17 +370,17 @@ test("页内确认弹框:共享 confirmDialog 取代原生框,键盘与危险档
   assert.match(app, /<ConfirmDialogHost \/>/);
 });
 
-test("月光档位切换二选一:双语义按钮替换确定/取消绕口令", () => {
+test("需求交付切换全自动:双语义按钮替换确定/取消绕口令", () => {
   const app = readFileSync(resolve("web/src/App.tsx"), "utf-8");
   assert.doesNotMatch(app, /window\.confirm\(/,
     "月光切换不得再借原生框的确定/取消表达业务二选一");
   assert.doesNotMatch(app, /选择“确定”|选择“取消”/);
-  assert.match(app, /title: "切换到「月光」档"/);
-  assert.match(app, /cancelLabel: "仅对后续节点生效"/);
-  assert.match(app, /confirmLabel: "连当前待办一起处理"/);
+  assert.match(app, /title: "切换到「全自动」"/);
+  assert.match(app, /cancelLabel: "仅对后续生效"/);
+  assert.match(app, /confirmLabel: "同时处理当前待办"/);
   // 两条分支的布尔语义不变:前者=includeCurrent,后者=仅后续。
   assert.match(app,
-    /includeCurrent = await confirmDialog\(\{[\s\S]*?confirmLabel: "连当前待办一起处理"/);
+    /includeCurrent = await confirmDialog\(\{[\s\S]*?confirmLabel: "同时处理当前待办"/);
   // 预览数字(可自动处理/检视拦截)必须完整出现在卡上。
   assert.match(app, /\{preview\.eligible\}/);
   assert.match(app, /\{preview\.blocked_annotations\}/);
@@ -426,7 +432,7 @@ test("环境形态字段:唯一落点是共用新建弹框,登记与闸卡只选
     resolve("web/src/issues/SessionView.tsx"), "utf-8");
   // 形态下拉(虚拟化/容器化)只在共用弹框(EnvironmentEditorDialog):
   // 形态随新建录入台账;登记页与 env 卡不再有手填面。
-  assert.match(editor, /<SelectItem value="virtualized">虚拟化\(经网管节点\)<\/SelectItem>/);
+  assert.match(editor, /<SelectItem value="virtualized">虚拟化\(经服务节点\)<\/SelectItem>/);
   assert.match(editor, /<SelectItem value="k8s">容器化\(经 OM 节点\)<\/SelectItem>/);
   assert.doesNotMatch(registration, /环境形态/);
   assert.doesNotMatch(registration, /env_type/);
@@ -982,20 +988,19 @@ test("右栏协作对话框(#124):协作头/聚合接口接线/轮询/当前卡�
   // 成员形状镜像服务端 IssueConversationItem 的六类成员(session/turn/
   // card/decision/steer/review/receipts);流组件消费它,不自己拼装。
   assert.match(apiTypes,
-    /export function getIssueConversation\(\s*\n\s*id: string,\s*\n\): Promise<IssueConversationView>/);
+    /export function getIssueConversation\(\s*id: string,\s*signal\?: AbortSignal,\s*\): Promise<IssueConversationView>/);
   assert.match(apiTypes,
-    /issueFetch\(`\/issues\/\$\{encodeURIComponent\(id\)\}\/conversation`\)/);
+    /issueFetch\(`\/issues\/\$\{encodeURIComponent\(id\)\}\/conversation`, \{ signal \}\)/);
   for (const kind of ["session", "turn", "card", "decision", "steer", "review",
     "receipts"]) {
     assert.match(apiTypes, new RegExp(`kind: "${kind}"`),
       `api.ts 协作流类型缺 ${kind} 成员`);
   }
-  assert.match(stream, /getIssueConversation\(id\)/);
-  // 轮询:会话视图可见时每 4 秒拉一次(任务侧同款节奏,visiblePolling),
-  // 换会话重置(流清空 + 序号作废半拍旧响应)。
-  assert.match(stream, /startVisiblePolling\(\(\) => load\(issueId\), 4000, document\)/);
+  assert.match(stream, /getIssueConversation\(issueId, signal\)/);
+  // 可见时串行读取。换会话时清空对话并停止旧请求。
+  assert.match(stream, /startVisibleRequestPolling\(async signal => \{[\s\S]*?\}, 4000, document\)/);
   assert.match(stream,
-    /useEffect\(\(\) => \{[\s\S]*setView\(\{ items: \[\], truncated: false, loaded: false \}\);[\s\S]*\}, \[issueId, load\]\)/);
+    /useEffect\(\(\) => \{[\s\S]*setView\(\{ items: \[\], truncated: false, loaded: false \}\);[\s\S]*polling\.stop\(\);[\s\S]*\}, \[issueId\]\)/);
   // 当前等待卡已入流(#125 卡座):卡由会话视图组装下传(决策卡/查看
   // 模式事实卡),钉在流末尾的 Agent 气泡内——卡座/dock 的契约为文末
   // #125 测试块钉住。
@@ -1100,13 +1105,10 @@ test("卡座(#125):当前卡钉在流末尾 Agent 气泡内,按 waiting_id 去�
   // #231 改锚:卡座气泡换本页 CONV 词典(conv-* 皮留给任务侧)。
   assert.match(stream,
     /children: <div className=\{cn\(CONV\.card, "border-line-strong"\)\}>\{currentCard\}<\/div>/);
-  // 去重键:流内同 waiting_id 的投影副本摘除防双卡;其余 waiting 投影
-  // (历史卡)不再整类过滤,照常只读回放——旧的整类过滤形状必须消失。
-  assert.match(stream,
-    /view\.items\.filter\(\(item\) =>\s*\n\s*!\(item\.kind === "card" && item\.waiting_id === waitingId\)\)/);
-  assert.doesNotMatch(stream,
-    /filter\(\(item\) => !\(item\.kind === "card" && item\.status === "waiting"\)\)/,
-    "流内 waiting 投影不得再按状态整类过滤(按 waiting_id 去重)");
+  // 当前卡按 id 去重；详情不再等待时，暂时隐藏协作流未刷新的等待卡。
+  // 已决定和作废的历史卡仍然保留。
+  assert.match(stream, /if \(pinnedCard && item\.waiting_id === waitingId\) return false/);
+  assert.match(stream, /return waiting \|\| item\.status !== "waiting"/);
   // 去重键来自会话视图下传的当前卡身份,不是流内推断。
   assert.match(sessionView, /waitingId=\{waiting\?\.waiting_id\}/);
   // 拆除:流上方临时容器「当前待你处理」(issue-conv-now)引用清零。
@@ -1233,8 +1235,7 @@ test("卡座(#126):三类卡换壳不碰会话流——历史卡只读回放与 
   // 卡座与去重(#125 的形状原样):当前卡钉在流末尾,流内同 waiting_id
   // 投影摘除防双卡,其余历史卡(含三类卡的已决定投影)照常只读回放。
   assert.match(stream, /const pinnedCard = Boolean\(waiting && currentCard\);/);
-  assert.match(stream,
-    /view\.items\.filter\(\(item\) =>\s*\n\s*!\(item\.kind === "card" && item\.waiting_id === waitingId\)\)/);
+  assert.match(stream, /if \(pinnedCard && item\.waiting_id === waitingId\) return false/);
   // #231 改锚:卡座气泡换本页 CONV 词典(conv-* 皮留给任务侧)。
   assert.match(stream,
     /children: <div className=\{cn\(CONV\.card, "border-line-strong"\)\}>\{currentCard\}<\/div>/);
@@ -1285,7 +1286,7 @@ test("人工接管:徽标/下传 takeover/三回调接线/composer 记录+交还
   assert.match(sessionView,
     /const takeoverNow = \(\) => perform\(\(\) => takeoverIssue\(detail\.id\)\);/);
   assert.match(sessionView,
-    /const sendTakeoverNote = \(text: string\) =>\s*\n\s*addIssueTakeoverNote\(detail\.id, text\)\.then\(\(\) => undefined\);/);
+    /const sendTakeoverNote = \(text: string\) =>\s*\n\s*addIssueTakeoverNote\(detail\.id, text\)\.then\(\(\) => \{\s*setConversationRevision/);
   assert.match(sessionView,
     /const resumeTakeover = \(note\?: string\) =>\s*\n\s*perform\(\(\) => resumeIssueTakeover\(detail\.id, note\)\);/);
   assert.match(sessionView, /onTakeover=\{takeoverNow\}/);
@@ -1443,7 +1444,7 @@ test("登记页从环境管理选(#150;只选不手填):常驻快选/提交 envi
   assert.match(registration, /environment_id: pickedEnv\.id/);
   assert.doesNotMatch(registration, /page_password:|页面账号 <i|页面密码 <i/);
   // 未选环境提交被拦,文案指路下拉里的「新增环境」。
-  assert.match(registration, /请从环境管理选择网管环境/);
+  assert.match(registration, /请从环境管理选择服务环境/);
 });
 
 test("问题列表卡:整卡新页签直达工作台(ADR-0040),展开态与逐卡轮询退役", () => {
@@ -1475,9 +1476,9 @@ test("问题列表卡:整卡新页签直达工作台(ADR-0040),展开态与逐�
   // 列表引用——这两类请求只属于工作台,列表不得回流。
   assert.match(issueBoard, /import \{ Card \} from "\.\.\/components\/ui\/card";/);
   assert.doesNotMatch(issueBoard, /IssueEventsPane|IssueCostPanel/);
-  // 轮询边界:列表 5s 可见轮询保留(列表活性唯一来源),工作台内 10s
-  // 详情跟随保留;除此之外没有别的循环请求。
-  assert.match(issueBoard, /startVisiblePolling\(refreshList, 5000, document\)/);
+  // 列表与工作台分别刷新。工作台打开时停止读取列表。
+  assert.match(issueBoard, /const needsList = !openId && childTab !== "register"/);
+  assert.match(issueBoard, /startVisibleRequestPolling\(async signal => \{\s*const rows = await listIssueCards\(scope, signal\)/);
   assert.match(issueBoard, /if \(!openId\) return;/);
   // 状态轨走令牌工具类(挂起状态已退役,轨映射不再有 suspended 键;
   // 令牌 --suspended 留给工作流归档弱底等色板消费,#233 改锚:令牌
@@ -1542,17 +1543,17 @@ test("DTS 单号在两个列表里都是门户超链接", () => {
   // 真实门户地址形态,拼错一个字符就该红。
   const dtsTicket = readFileSync(
     resolve("web/src/issues/dtsTicket.ts"), "utf-8");
-  assert.match(dtsTicket, /dts\.example\.com/);
-  assert.match(dtsTicket, /\/DTSPortal\/ticket\/\$\{encodeURIComponent\(ticket\)\}/);
+  assert.match(dtsTicket, /VITE_ISSUE_PORTAL_URL/);
+  assert.match(dtsTicket, /encodeURIComponent\(ticket\)/);
   // DTS 列表:单号格是真锚点(新开页签),不再是纯文字 span。
   assert.match(registration,
-    /href=\{dtsTicketUrl\(ticket\.ticket\)\}\s*target="_blank" rel="noreferrer"/);
+    /dtsTicketUrl\(ticket\.ticket\)/);
   assert.match(registration, /import \{ dtsTicketUrl \} from "\.\/dtsTicket";/);
   // 问题会话列表卡:单号链接与整卡拉伸锚点是兄弟(ADR-0040),单号
   // relative z-10 浮在锚点上方——点单号开 DTS,拉伸锚点不接事件,
   // 无需也不再有 stopPropagation。
   assert.match(issueBoard,
-    /task-ticket relative z-10[\s\S]{0,120}href=\{dtsTicketUrl\(issue\.ticket\)\}/);
+    /task-ticket relative z-10[\s\S]{0,120}href=\{ticketHref\}/);
   assert.match(issueBoard, /import \{ dtsTicketUrl \} from "\.\/dtsTicket";/);
 });
 
@@ -1581,14 +1582,14 @@ test("元信息页签居首(#239):登记四项只读、绑定标、终态只读�
   // 元信息字段(只读平铺,ADR-0026):「登记信息」壳已退役,四类字段
   // 直接平铺;标题/问题描述挂 detail.ticket 门——有单会话不渲染(单据
   // 页签是唯一权威出处,DTS 发起时描述只是单据标题的抄本),业务模块/
-  // 网管环境两场景都显。
+  // 服务环境两场景都显。
   assert.doesNotMatch(metaPane, /aria-label="登记信息"/);
   assert.match(metaPane,
     /\{!detail\.ticket && <>\s*\n\s*<MetaField label="标题">/);
-  for (const label of ["标题", "问题描述", "业务模块", "网管环境"]) {
+  for (const label of ["标题", "问题描述", "业务模块", "服务环境"]) {
     assert.ok(metaPane.includes(`>{label}</span>`), `元信息缺「${label}」行`);
   }
-  // 网管环境给名称+IP+端口+形态,形态中文与编辑弹框同源(import
+  // 服务环境给名称+IP+端口+形态,形态中文与编辑弹框同源(import
   // ENVIRONMENT_FORM_TEXT,不重抄);未配置如实示「尚未配置」加引导
   // (等 AI 举卡回填),不设第二编辑入口;空值如实降级(「(未填)」),
   // 凭据类字段零出现(含注释也不带字面量,防止将来顺手渲染)。
@@ -1596,12 +1597,13 @@ test("元信息页签居首(#239):登记四项只读、绑定标、终态只读�
   assert.match(metaPane, /ENVIRONMENT_FORM_TEXT\[envType\]/);
   assert.match(metaPane, /尚未配置/);
   assert.match(metaPane, /\(未填\)/);
-  // 日志的人读出口(#267,ADR-0026):「下载日志」挂在网管环境区,
-  // 判定信号 = 材料清单里的日志文件数(无独立状态位),整包 zip;
+  // 日志的人读出口(#267,ADR-0026):「下载日志」挂在服务环境区,
+  // 判定信号 = 材料清单里的日志文件数(无独立状态位),整包 zip
+  // 流式直下(服务端边读边发,超 ZIP 格式边界点击前给人话);
   // 下载是纯读,查看模式不收闸。
   assert.match(metaPane, /materials\.logs\.entries/);
   assert.match(metaPane, /materials\/logs\/archive/);
-  assert.match(metaPane, /"下载日志"/);
+  assert.match(metaPane, /onClick=\{\(\) => downloadLogs\(\)\}>\s*\n\s*下载日志\s*<\/Button>/);
   // 清单撞条数帽必须如实披露(打包以清单为界,旧日志页签同款诚实原则)。
   assert.match(metaPane, /可能不完整/);
   assert.doesNotMatch(metaPane, /credential_ref|password/i,
@@ -1811,7 +1813,7 @@ test("登记页责任人指派接线(ADR-0031):选人框进表单、缺省纯函
   assert.match(registration, /resolveAssignee\(\{\s*manualPick: assigneeManual,/);
   assert.match(registration,
     /<UserPicker value=\{assignee\} options=\{assigneeOptions\}\s*onChange=\{setAssigneeManual\} ariaLabel="责任人"/);
-  // 候选走 flow=issue 固定口径(只认 Git 凭据,不问通知服务令牌);
+  // 候选走 flow=issue 固定口径(只认 Git 凭据,不问小协作平台令牌);
   // 模块责任人+维护者置顶带标记。
   assert.match(registration, /listCollaborationAssignees\("issue"\)/);
   assert.match(registration, /"模块责任人"/);
@@ -1940,7 +1942,6 @@ test("发起即终止草稿+清空重填(2026-10-15 拍板)", () => {
 
 test("AI 润色退役反钉(#272,ADR-0030):入口与通路不回潮", () => {
   assert.doesNotMatch(registration, /润色|polish/i);
-  if (issueFlow) assert.doesNotMatch(issueFlow, /AI 润色|polish-description/);
 });
 
 test("工作区变更聚合视图按仓分段:服务端标记切片,聚焦视图不分段(ADR-0032)", () => {
@@ -2005,71 +2006,53 @@ test("DTS 列表列宽拖拽:TanStack 引擎,columnSizing 单一宽度源,记忆
   // DTS_COL_MAX 收口:版本/分支列随 ADR-0038 修订退役,介入档位列入
   // 列(ADR-0058,默认隐藏),少一列或多一列即这里红。
   assert.match(registration,
-    /select: 64, ticket: 150,\s*\n\s*launch: 96, remark: 180, module: 200, tier: 116,/);
+    /select: 64, ticket: 150,\s*\n\s*launch: 96, remark: 180, module: 200, continuation: 184, tier: 116,/);
   assert.match(registration,
-    /select: 48, ticket: 120, title: 160,\s*\n\s*launch: 88, remark: 140, module: 120, tier: 96,/);
+    /select: 48, ticket: 120, title: 160,\s*\n\s*launch: 88, remark: 140, module: 120, continuation: 132, tier: 96,/);
   assert.match(registration,
-    /select: 96, ticket: 320, title: 1200,\s*\n\s*launch: 220, remark: 800, module: 400, tier: 240,/);
+    /select: 96, ticket: 320, title: 1200,\s*\n\s*launch: 220, remark: 800, module: 400, continuation: 420, tier: 240,/);
 });
 
-// ---- DTS 概览:一次解决率环图第三片与口径标注(#542) ----
+// ---- DTS 和登记问题概览 ----
 
 const deliveryAnalytics = readFileSync(
   resolve("web/src/DeliveryAnalytics.tsx"), "utf-8");
 
-test("DTS 概览一次解决率环图第三片「用户终止(负面原因)」琥珀色,两图格局不动(#542)", () => {
+test("DTS 概览把用户终止显示为一次解决率的独立图例", () => {
   // 第三片:琥珀 CSS 变量(#540 复审收口 var(--attention-strong),亮暗
   // 同值 #d97706),与工作行环的「平台外」同源色;不再内联裸 hex。
-  assert.match(deliveryAnalytics, /label: "用户终止（负面原因）"/);
+  const overview = deliveryAnalytics.slice(
+    deliveryAnalytics.indexOf('cn("delivery-dts-overview"'),
+    deliveryAnalytics.indexOf('<IssueAnalyticsTable views='));
   assert.match(deliveryAnalytics,
-    /\{ label: "用户终止（负面原因）", color: "var\(--attention-strong\)", value: terminated \}/);
+    /\{ label: "用户终止", color: "var\(--attention-strong\)", value: terminated \}/);
   assert.match(
     readFileSync(resolve("web/src/tailwind.css"), "utf-8"),
     /--attention-strong: #d97706;/,
     "变量在主题里落值,亮暗同值");
   // 「未一次解决」片只数完成交付里的失败:分母减去一次解决与终止。
-  assert.match(deliveryAnalytics,
+  assert.match(overview,
     /value: Math\.max\(0, \(stats\?\.solved\.total \?\? 0\) - \(stats\?\.solved\.passed \?\? 0\) - terminated\)/);
-  // 概览不显示原因分布明细:原因词表不进概览(按会话页签的事,不越界)。
-  // (#543 起「终止原因」词表住按会话表,本断言收窄到概览区段;全文件
-  // 匹配会误伤按会话页签的正当用词。)
-  const overview = deliveryAnalytics.slice(
-    deliveryAnalytics.indexOf('className="delivery-overview-grid"'),
-    deliveryAnalytics.indexOf('role="tablist" aria-label="观察维度"'));
-  assert.doesNotMatch(overview, /分析不准确|速度太慢|指令不遵从/);
-  // 2026-10-20 拍板的两图格局:概览网格两处(需求交付+DTS),不加第三张卡。
-  assert.equal(
-    deliveryAnalytics.match(/delivery-overview-grid/g)?.length, 2);
+  assert.doesNotMatch(overview, /分析不准确|速度太慢|指令不遵从|负面原因/);
+  assert.match(overview, /isAdmin && <section>\s*<h2>首次生成占比/);
 });
 
-test("DTS 概览口径标注与页底统计口径文案:分母含主动终止,绝对日起算(#542,#540 复审)", () => {
-  // 卡片口径标注一行:起算日写绝对日期(与 ADR-0066 的 2026-10-21 一致),
-  // 相对措辞「上线起」不许回潮。
-  assert.match(deliveryAnalytics, /分母 = 完成交付会话 \+ 主动终止会话/);
-  assert.match(deliveryAnalytics, /自 2026-10-21 口径切换起/);
-  assert.doesNotMatch(deliveryAnalytics, /自终止原因收集上线起/);
-  assert.match(deliveryAnalytics, /选「问题已处理」或「业务模块绑错」的终止不参与统计/);
-  // help tooltip 同步:绝对日 + 主动终止记一次失败,两轴分母仍只含完成交付。
-  assert.match(deliveryAnalytics,
-    /主动终止\(负面原因\)会话\(自 2026-10-21 口径切换起\),主动终止记一次失败/);
-  assert.match(deliveryAnalytics, /两轴分母仍只含完成交付/);
-  // 页底「统计口径」details 同步改写。
-  assert.match(deliveryAnalytics,
-    /分母=完成交付会话\+主动终止\(负面原因\)会话,主动终止记一次失败/);
-  assert.match(deliveryAnalytics,
-    /终止时选「问题已处理」或「业务模块绑错」的会话与无原因取消\(历史数据\)不参与统计/);
+test("DTS 和登记问题移除页内口径说明与重复的表格标题", () => {
+  const issueTabs = deliveryAnalytics.slice(
+    deliveryAnalytics.indexOf("export function IssueAnalyticsTab"),
+    deliveryAnalytics.indexOf("export function DeliveryAnalytics"));
+  assert.doesNotMatch(issueTabs, /口径标注|delivery-method|<HelpCircle|<h2[^>]*>按(?:特性|会话|模块|登记人)/);
+  assert.equal(issueTabs.match(/<StatisticsDateFilter[^>]+label="完成日期" dateLabel="完成"/g)?.length, 2);
 });
 
 // ---- DTS 按会话表:负面终止行进表与终止原因列(#543) ----
 
-test("DTS 按会话表纳入负面终止行:照单渲染 canceled,不复判原因(#543)", () => {
-  // 「问题已处理」取消与无原因取消不产生行是服务端唯一口径
-  // (issueOnceGenerated 服务层测试钉住,#542);前端把 canceled 行纳入
-  // 渲染即可,行过滤里不得再读 cancel_reason 复判(第二套口径即漂移)。
+test("DTS 按会话表沿用接口给出的终止会话范围(#543)", () => {
+  // 服务端决定哪些终止会话进入统计，桌面回归覆盖终止行和交付行的呈现。
   const rowsMemo = deliveryAnalytics.slice(
-    deliveryAnalytics.indexOf("const tableRows = useMemo"),
-    deliveryAnalytics.indexOf("const moduleOptions = useMemo"));
-  assert.match(rowsMemo, /row\.state === "ok" \|\| row\.state === "canceled"/);
+    deliveryAnalytics.indexOf("const basePlatformRows = useMemo"),
+    deliveryAnalytics.indexOf("const moduleOptions = useMemo", deliveryAnalytics.indexOf("const basePlatformRows = useMemo")));
+  assert.match(rowsMemo, /allRows\.filter/);
   assert.doesNotMatch(rowsMemo, /cancel_reason/, "行过滤不得复判终止原因");
   // 数据侧镜像(#542 已带):canceled 是行状态的合法值,原因字段随行可选。
   const apiTypes = readFileSync(resolve("web/src/api.ts"), "utf-8");
@@ -2078,26 +2061,23 @@ test("DTS 按会话表纳入负面终止行:照单渲染 canceled,不复判原�
   assert.match(apiTypes, /cancel_reason\?: IssueCancelReason;/);
 });
 
-test("DTS 按会话表终止行语义:一次解决✗照旧、四列 — 占位、末列徽标或 —(#543)", () => {
+test("DTS 按会话表终止行语义：一次解决显示失败，末列显示终止原因(#543)", () => {
   const table = deliveryAnalytics.slice(
-    deliveryAnalytics.indexOf('dim === "session"'),
-    deliveryAnalytics.indexOf('details className="delivery-method"'));
+    deliveryAnalytics.indexOf("const renderContent ="),
+    deliveryAnalytics.indexOf("<Sheet open={selected !== null}"));
   // 表头末列新增「终止原因」;ADR-0065 三率修订后表头换 SortableTh
   // (排序+漏斗一体),终止原因列仍收尾。
   assert.match(table, /<SortableTh label="终止原因" sortKey="terminate"/);
-  assert.ok(table.indexOf('label="收口时间"') < table.indexOf('label="终止原因"'),
-    "终止原因列在收口时间之后收尾");
-  // 一次解决列:终止行显式红 ✗(#540 复审——终止行 solved_pass 已缺席,
-  // 不再靠假值隐式落 ✗);交付行按 solved_pass ✓/✗。
+  assert.ok(table.indexOf('label="完成日期"') < table.indexOf('label="终止原因"'),
+    "终止原因列跟在完成日期后");
+  // 终止行的一次解决记失败，定位与验证显示无判定。
   assert.match(table,
-    /\{canceledRow\s+\? <span className="font-semibold text-danger">✗<\/span>\s+: row\.solved_pass\s+\? <span className="font-semibold text-success">✓<\/span>\s+: <span className="font-semibold text-danger">✗<\/span>\}/);
-  // 终止行 — 占位恰好四处:一次定位/一次验证/首次生成占比/工作行
-  // (终止会话没有工作行事实,两轴不可判)。
-  assert.equal((table.match(/canceledRow \? "—" :/g) ?? []).length, 4,
-    "终止行的 — 占位应恰好四处");
+    /<IssueOutcomeMark passed=\{!canceledRow && !!row\.solved_pass\} \/>/);
+  assert.match(table, /passed=\{canceledRow \? null : !!row\.localization_pass\}/);
+  assert.match(table, /passed=\{canceledRow \? null : !!row\.verify_pass\}/);
   // 交付行的终止原因格 — 占位(没有终止这回事);终止行悬停即点行看原因。
   assert.match(table, /\{canceledRow \? <TerminateReasonBadge row=\{row\} \/> : "—"\}/);
-  assert.match(table, /title=\{canceledRow \? "查看终止原因" : "查看行归属证据"\}/);
+  assert.match(table, /canceledRow \? "查看终止原因" : "查看行归属证据"\}/);
   // 时间列复用 concluded_at 同一格式:终止行即取消时刻,交付行即收口时刻。
   assert.match(table, /new Date\(row\.concluded_at\)\.toLocaleDateString\("zh-CN"\)/);
 });
@@ -2121,7 +2101,8 @@ test("DTS 按会话表终止原因徽标:已定类红色系,其他琥珀系截�
   // label 走安全回退,不渲染 undefined。
   assert.match(badge, /!isNegativeCancelReason\(row\.cancel_reason\)/);
   assert.match(badge, /bg-danger-soft[^"]*text-danger/);
-  assert.match(badge, /终止 · \{cancelReasonLabel\(row\.cancel_reason\)\}/);
+  assert.match(badge, /\{cancelReasonLabel\(row\.cancel_reason\)\}/);
+  assert.doesNotMatch(badge, /终止 ·/);
   // other 与缺席/未知(字段纪律缺省处理)琥珀色系:「其他 · <说明>」,
   // max-width+truncate 省略号截断,title 悬停看全文。
   assert.match(badge, /bg-attention-soft[^"]*text-attention/);
@@ -2136,12 +2117,15 @@ test("DTS 按会话表点行:终止行开原因详情,交付行维持行归属�
     /selectedRow\?\.state === "canceled" \? "终止详情" : "首次生成归属"/);
   // 内容分叉:交付行原样(行归属证据面板),终止行原因详情。
   assert.match(deliveryAnalytics,
-    /<IssueCodeOriginPanel id=\{selected\} threshold=\{stats\?\.threshold_percent\} \/>/);
+    /useDtsSessionTable\(allRows, busy, stats\?\.threshold_percent\)/);
+  assert.match(deliveryAnalytics,
+    /<IssueCodeOriginPanel id=\{selected\} threshold=\{threshold\} \/>/);
   const detail = deliveryAnalytics.slice(
     deliveryAnalytics.indexOf("function TerminateReasonDetail"),
-    deliveryAnalytics.indexOf("/** 登记问题页签"));
+    deliveryAnalytics.indexOf("function useIssueAnalyticsStats"));
   assert.match(detail, /<h2>终止原因/);
-  assert.match(detail, /说明:\{text\}/, "其他原因完整原文要在详情侧栏可读");
+  assert.match(detail, /row\.cancel_reason === "other" && text && <p[^>]*>\{text\}/,
+    "其他原因完整原文要在详情侧栏可读");
   assert.match(detail, /toLocaleString\("zh-CN"\)/, "终止时刻带时分");
 });
 
@@ -2156,4 +2140,15 @@ test("DTS 按会话表发起人列显示姓名:映射增强,失败退回工号�
     deliveryAnalytics.indexOf("}, []);"));
   assert.match(load, /\.catch\(\(\) => \{\s*\}\)/);
   assert.doesNotMatch(load, /setError/);
+});
+
+test("归档会话的提单模板与发起时的参与人搜索都在页面上", () => {
+  const sessionView = readFileSync(resolve("web/src/issues/SessionView.tsx"), "utf-8");
+  const ticketCard = readFileSync(resolve("web/src/issues/TicketTemplateCard.tsx"), "utf-8");
+  const launchWorkspace = readFileSync(resolve("web/src/LaunchWorkspace.tsx"), "utf-8");
+  assert.match(sessionView, /detail\.status === "archived"[\s\S]{0,120}expected=\{detail\.conclusion\?\.kind === "issue"\}/);
+  assert.match(ticketCard, /本会话归档时未产出提单模板/);
+  assert.match(ticketCard, /aria-label="提单模板"/);
+  assert.match(launchWorkspace, /aria-label="搜索参与人"/);
+  assert.match(launchWorkspace, /visibleChoices\.map/);
 });

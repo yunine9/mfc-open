@@ -7,13 +7,14 @@ silently changes search semantics. No task workflow decisions are made here.
 import json
 import math
 import re
-from memory_runtime import phase, check_deadline
+from memory_runtime import phase, check_deadline, work_window, index_progress
 from memory_embedding import bounded_chunks
 
 # Conservative noise floor for the locally evaluated model only; not confidence.
 # Other models retain candidates until calibrated instead of borrowing this scale.
 BGE_MODEL = "gpahal/bge-m3-onnx-int8"
 BGE_NOISE_FLOOR = 0.50
+INDEX_WRITE_BATCH_SIZE = 32
 
 
 async def retrieve(ms, query, sources, limit, sections=False):
@@ -115,40 +116,75 @@ async def index_document(ms, path, checkpoint=None):
     'check validity'. Keep short experiences whole, and prefix document chunks
     with their subject. Original Markdown stays untouched.
     """
-    from memsearch.chunker import compute_chunk_id
-    from knowledge_chunks import index_sections, Section
-    text = path.read_text(encoding="utf-8")
-    body = re.sub(r"\A---\r?\n.*?\r?\n---(?:\r?\n|$)", "", text, count=1, flags=re.S)
-    title_match = re.search(r"^#\s+(.+)$", body, re.M)
-    title = title_match.group(1) if title_match else path.stem
-    source = str(path)
-    if re.fullmatch(r"c-[a-z0-9]+-[a-f0-9]+\.md", path.name):
-        start = text[:len(text) - len(body)].count('\n') + 1
-        sections = [Section(start, len(text.splitlines()), title, body)]
-    else:
-        sections = index_sections(text)
-    chunks = bounded_chunks(sections, source=source, title=title,
-                            token_count=getattr(ms._embedder, 'token_count', len))
-    model = ms._embedder.model_name
-    old = ms._store.hashes_by_source(source)
+    with work_window():
+        from memsearch.chunker import compute_chunk_id
+        from memsearch.core import _records_for_chunks, clean_content_for_embedding
+        from knowledge_chunks import index_sections, Section
+        stat = path.stat()
+        fingerprint = stat.st_mtime_ns, stat.st_size
+        text = path.read_text(encoding="utf-8")
+        body = re.sub(r"\A---\r?\n.*?\r?\n---(?:\r?\n|$)", "", text, count=1, flags=re.S)
+        title_match = re.search(r"^#\s+(.+)$", body, re.M)
+        title = title_match.group(1) if title_match else path.stem
+        source = str(path)
+        if re.fullmatch(r"c-[a-z0-9]+-[a-f0-9]+\.md", path.name):
+            start = text[:len(text) - len(body)].count('\n') + 1
+            sections = [Section(start, len(text.splitlines()), title, body)]
+        else:
+            sections = index_sections(text)
+        chunks = bounded_chunks(sections, source=source, title=title,
+                                token_count=getattr(ms._embedder, 'token_count', len))
+        model = ms._embedder.model_name
+    with work_window():
+        old = ms._store.hashes_by_source(source)
     def ident(chunk):
         return compute_chunk_id(chunk.source, chunk.start_line, chunk.end_line, chunk.content_hash, model)
     current = set()
-    count = 0
-    # 边分段边索引；超时前已经完成的片段可复用，不先展开整本手册。
-    for chunk in chunks:
-        check_deadline()
-        key = ident(chunk)
-        current.add(key)
-        if key in old:
-            continue
+    count, processed, batches = 0, 0, 0
+    pending = []
+
+    def flush():
+        nonlocal count, batches
+        if not pending:
+            return
+        with work_window(), phase('index_batch_ms'):
+            written = ms._store.upsert(pending)
+            if written != len(pending):
+                raise RuntimeError('索引批次未完整写入，保留旧片段等待重试')
+            count += written
+            batches += 1
+            pending.clear()
+        index_progress(processed, count, batches)
+
+    # 一次只推理一个受限片段，最多积累32条向量后合并写库；不逐片重建整份索引。
+    while True:
         if checkpoint:
             await checkpoint()
-        with phase("index_batch_ms"):
-            count += await ms._embed_and_store([chunk])
-    check_deadline()
+        with work_window():
+            chunk = next(chunks, None)
+            if chunk is None:
+                break
+            key = ident(chunk)
+            current.add(key)
+            processed += 1
+        if key not in old:
+            with work_window(), phase('embed_ms'):
+                embeddings = await ms._embedder.embed([clean_content_for_embedding(chunk.content)])
+                pending.extend(_records_for_chunks([chunk], embeddings, model))
+            if len(pending) >= INDEX_WRITE_BATCH_SIZE:
+                flush()
+        index_progress(processed, count, batches)
+    flush()
     # Only remove old chunks after replacement has been successfully indexed.
-    stale = old - current
-    if stale:
-        ms._store.delete_by_hashes(list(stale))
+    with work_window():
+        stat = path.stat()
+        if (stat.st_mtime_ns, stat.st_size) != fingerprint:
+            raise RuntimeError('索引期间文档已修改，需要按新版本重试')
+        stale = list(old - current)
+    for offset in range(0, len(stale), 128):
+        if checkpoint:
+            await checkpoint()
+        with work_window():
+            ms._store.delete_by_hashes(stale[offset:offset + 128])
+    index_progress(processed, count, batches)
     return count

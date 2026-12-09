@@ -661,7 +661,7 @@ test("自动档:检视重写窗口中的 Agent 卡永不代答(ADR-0007 口径�
 
 test("三档对齐:平台闸在场,Agent 问题卡被单卡互斥拒落,只有闸等真人", async () => {
   const dataDir = mfcTemp("mfc-issue-tier-gate-");
-  // 同一回合先举 env_needed 闸(拉日志缺网管环境,request_env 如实失败),
+  // 同一回合先举 env_needed 闸(拉日志缺服务环境,request_env 如实失败),
   // 再调 AskUserQuestion:ADR-0024 单卡互斥——闸在场时问题卡被宿主拦下
   // (纠偏文字作工具错误回给模型,不建卡不通知),模型收嘴结束回合,
   // 收口时只有闸等真人。两卡并存自 ADR-0024 起协议上不可能。
@@ -680,7 +680,7 @@ test("三档对齐:平台闸在场,Agent 问题卡被单卡互斥拒落,只有�
   await model.start();
   const service = new IssueFlowService({
     ...baseOptions(dataDir, model),
-    // opsTools 在场才会走到「缺网管环境举 env_needed 闸」这一步;
+    // opsTools 在场才会走到「缺服务环境举 env_needed 闸」这一步;
     // env 配置卡三档同举(2026-10-31 起,ADR-0019 增补),此处沿用
     // 该测试原有的三档前置。
     opsTools: {
@@ -717,7 +717,7 @@ test("三档对齐:平台闸在场,Agent 问题卡被单卡互斥拒落,只有�
 // ---- 环境配置卡三档同举(2026-10-31,ADR-0019 增补:环境地址与密码是
 // 只有人拿得到的事实,归入「办不到」而非「询问」,任何档位都举卡) ----
 
-/** 直调工具用的最小会话状态(未配网管环境,analyze 阶段)。 */
+/** 直调工具用的最小会话状态(未配服务环境,analyze 阶段)。 */
 function envGateState(): IssueSessionState {
   return {
     id: "issue-env", account: "dev",
@@ -823,7 +823,7 @@ test("直调三档:request_env 回执同款收口措辞;硬拒绝(票 93)优先�
     const again = await requestEnv.execute("y", {}) as {
       content: Array<{ type: string; text: string }>;
     };
-    assert.match(again.content[0]?.text ?? "", /已有一张网管环境配置卡/,
+    assert.match(again.content[0]?.text ?? "", /已有一张服务环境配置卡/,
       `${tier} 档:幂等回报保留`);
     assert.equal(state.gate?.kind, "env_needed");
   }
@@ -851,7 +851,7 @@ test("提示层四段:一/二档开场与续聊改为举配置卡即停,三档�
   } as unknown as IssueSessionState;
   for (const tier of ["1", "2"] as const) {
     const opening = issueFixedOpeningPrompt(state, {}, { tier });
-    assert.match(opening, /缺网管环境时调 request_env 举环境配置卡/,
+    assert.match(opening, /缺服务环境时调 request_env 举环境配置卡/,
       `${tier} 档开场:举配置卡口径在场`);
     assert.match(opening, /结束本回合等待用户补配或拒绝/,
       `${tier} 档开场:举卡即停`);
@@ -859,7 +859,7 @@ test("提示层四段:一/二档开场与续聊改为举配置卡即停,三档�
       /环境缺口写进报告|不发起环境配置请求|不发起配置请求/,
       `${tier} 档开场:旧劝阻口径退役`);
     const resume = issueResumePrompt(state, "继续", {}, { tier });
-    assert.match(resume, /缺网管环境时调 request_env 举环境配置卡/,
+    assert.match(resume, /缺服务环境时调 request_env 举环境配置卡/,
       `${tier} 档续聊:举配置卡口径在场`);
     assert.match(resume, /结束本回合等待/,
       `${tier} 档续聊:举卡即停`);
@@ -870,9 +870,9 @@ test("提示层四段:一/二档开场与续聊改为举配置卡即停,三档�
   // 三档文案不动:对齐档的介入节奏不举配置卡口径(阶段简报的工具
   // 清单与本断言无关——那里本来就列 request_env)。
   assert.doesNotMatch(issueFixedOpeningPrompt(state, {}, { tier: "3" }),
-    /缺网管环境时调 request_env|环境配置卡/, "三档开场不受影响");
+    /缺服务环境时调 request_env|环境配置卡/, "三档开场不受影响");
   assert.doesNotMatch(issueResumePrompt(state, "继续", {}, { tier: "3" }),
-    /缺网管环境时调 request_env|环境配置卡/, "三档续聊不受影响");
+    /缺服务环境时调 request_env|环境配置卡/, "三档续聊不受影响");
 });
 
 test("档位中途切换:已挂起的卡不追溯代答(只在卡落地时判定)", async () => {

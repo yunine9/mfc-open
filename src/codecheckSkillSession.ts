@@ -10,9 +10,24 @@ export async function runCodecheckSkillSession(
   owner: object,
   request: CodecheckRequest,
   options: Omit<CloudSessionOptions, "gate">,
+  hooks?: { onReady?: (driver: CloudSession) => void },
 ): Promise<string> {
   const epoch = auxiliarySessionEpoch(owner);
+  const bash = options.bashOperations;
+  const onScan = request.onScan;
   const driver = await CloudSession.create({ ...options,
+    bashOperations: bash && onScan ? {
+      ...bash,
+      exec: async (command, cwd, args) => {
+        if (!/\bincrecheck\s+--range(?:\s|=)/.test(command)) return bash.exec(command, cwd, args);
+        onScan("started");
+        try {
+          return await bash.exec(command, cwd, { ...args, onData: data => {
+            onScan("output"); args.onData(data);
+          } });
+        } finally { onScan("finished"); }
+      },
+    } : bash,
     resumeSession: false, sessionId: "codecheck", allowHumanQuestions: false,
     allowSubagents: false, extraTools: [], repositorySkillPaths: [request.skillPath],
     hostSkillsDir: undefined, hostHooks: undefined,
@@ -26,6 +41,7 @@ export async function runCodecheckSkillSession(
   });
   trackAuxiliarySession(owner, driver, epoch);
   try {
+    hooks?.onReady?.(driver);
     const outcome = await driver.start(request.prompt);
     if (auxiliarySessionEpoch(owner) !== epoch || outcome.status !== "turn_finished") {
       throw new Error(outcome.detail ?? outcome.reason ?? "CodeCheck 会话已停止");

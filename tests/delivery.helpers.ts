@@ -16,10 +16,10 @@ import { discoverKernelRoot } from "../src/kernelDiscovery.ts";
 import { managedFlowFixture } from "./support/managedFlowFixture.ts";
 
 // bootstrap 会真跑内核(INACTIVE 全放行),所以内核必须真找得到——
-// 内核固定用仓内自带的 kernel/,不再依赖兄弟目录。
+// worktree 里 cwd()/../mae-flow 不存在,手写路径曾让整批用例超时。
 function kernelRootOrDie(): string {
   const found = discoverKernelRoot(process.cwd());
-  if (!found) throw new Error("找不到内核(MAE_FLOW_HOME/仓内 kernel/ 皆无)");
+  if (!found) throw new Error("找不到内核(MAE_FLOW_HOME/../mae-flow/仓内 kernel/ 皆无)");
   return found;
 }
 export const KERNEL_ROOT = kernelRootOrDie();
@@ -105,6 +105,7 @@ export function deliveryModel(
 ): ScriptedModelServer {
   return new ScriptedModelServer(script, "scripted-v1", {
     linear: options.linear,
+    textOnlyReply: "已更新交付文件",
     beforeScene: managedFlowFixture(dataDir, {
       terminalStep: options.terminalStep,
       continuousReview: true,
@@ -139,6 +140,7 @@ export async function runTask(
     [...walkScript(push, platform.barePath), ...extraScenes],
     "scripted-v1", {
       linear,
+      textOnlyReply: "已更新交付文件",
       beforeScene: managedFlowFixture(dataDir, {
         continuousReview: true,
         ...(!push ? { takeRepositoryOffline: platform.barePath } : {}),
@@ -157,10 +159,11 @@ export async function runTask(
       return true;
     }
     if (current.status !== "verifying") return false;
-    // running 是稳定的宿主等待态；终态 success/failed 还要等内核登记
-    // 完成，避免在 pipelineVerdict 的异步窗口读到半份 delivery。
+    // 总体成功也可能有失败的单项。读取失败日志期间会写 waiting_on，
+    // 此时修复 Agent 还没调用模型。只有断开仓库的剧本在重试推送时返回。
     return current.delivery?.pipeline === "running"
-      || Boolean(current.delivery?.waiting_on)
+      || current.delivery?.attested?.startsWith("INCOMPLETE@") === true
+      || (!push && Boolean(current.delivery?.waiting_on))
       || ["halted", "exhausted"].includes(
         current.delivery?.loop?.state ?? "")
       || (effectiveRepairRounds === 0

@@ -12,7 +12,7 @@ export const DEFAULT_COMMIT_CONVENTION =
 
 const TYPES = "feat|fix|refactor|test|chore|docs|style";
 
-/** 与内网 CodeHub default hook 已取证的五个分支保持同形。 */
+/** 与私有网络 CodeHub default hook 已取证的五个分支保持同形。 */
 export const DEFAULT_CODEHUB_COMMIT_SUBJECT = new RegExp(
   "^(?:"
   + `\\[\\w+\\]\\[(?:${TYPES})\\]\\s*\\S.*`

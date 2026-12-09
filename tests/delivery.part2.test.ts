@@ -9,13 +9,14 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeGitPlatform } from "../src/gitPlatform.ts";
 import { userFacingDeliveryFailure } from "../src/taskService.ts";
 import { classifyDeliveryFailure } from "../src/deliveryFailure.ts";
 import {
+  git,
   makeSourceRepo,
   repairScenes,
   runTask,
@@ -30,7 +31,7 @@ test("交付连接与仓库权限异常只给人话，不泄露运行时类型�
     "交付平台响应不完整，未返回 MR 链接");
   const push = userFacingDeliveryFailure(new Error(
     "宿主推送失败: error: remote unpack failed: unable to create temporary object directory\n"
-    + "error: failed to push some refs to '/Users/alice/private/origin.git'"));
+    + "error: failed to push some refs to '/workspace/user/private/origin.git'"));
   assert.match(push, /远端代码仓暂时无法写入/);
   assert.doesNotMatch(push, /TypeError|\/Users\/alice/);
   assert.equal(classifyDeliveryFailure(
@@ -52,6 +53,7 @@ test("总体绿且精确 SHA、无逐项 Job → 按 execution_contract 聚合�
     assert.equal(task.delivery?.pipeline, "success");
     assert.equal(task.status, "await_merge", JSON.stringify(task.delivery));
     assert.equal(task.delivery?.checks, undefined, "没有伪造逐项 Job");
+    assert.doesNotMatch(task.detail ?? "", /CodeCheck|编译、UT/);
     assert.match(task.delivery?.attested ?? "", /^PASS@/);
   } finally {
     await platform.stop();
@@ -120,6 +122,14 @@ test("总体 success 但 typed UT 失败 → 按内核 RED 进入轻量修复处
       (item) => item.dimension === "UT")?.status, "failed");
     assert.notEqual(platform.pipelines[0].sha, platform.pipelines[1].sha);
     assert.match(task.delivery?.attested ?? "", /^PASS@/);
+    assert.equal(task.delivery?.git_push?.sha, platform.pipelines[1].sha);
+    assert.equal(git(platform.barePath, "show", `${platform.pipelines[1].sha}:a.txt`), "change\nfixed");
+    const feedbackDir = join(task.workspace, "feedback");
+    const receipts = readdirSync(feedbackDir).filter(name => /^result-.*\.json$/.test(name));
+    assert.equal(receipts.length, 1);
+    const receipt = JSON.parse(readFileSync(join(feedbackDir, receipts[0]), "utf8"));
+    assert.equal(receipt.results.length, 1);
+    assert.equal(receipt.results[0].status, "fixed");
   } finally {
     await platform.stop();
   }

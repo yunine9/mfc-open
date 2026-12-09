@@ -1,3 +1,4 @@
+import { ChevronDown } from "lucide-react";
 import { useEffect, useState } from "react";
 import { getBusinessModules, type BusinessModule, type TaskSummary } from "./api";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -28,8 +29,8 @@ export function RequirementBusinessModule({ task, onChanged }: { task: TaskSumma
   }
   const current = modules.find(m => m.id === task.business_module?.id)?.name ?? task.business_module?.name;
   return <Popover open={open} onOpenChange={setOpen}>
-    <PopoverTrigger className="h-8 rounded-md border border-line bg-surface px-3 text-sm font-medium text-text-strong hover:bg-surface-2">
-      业务模块：{current ?? "选择业务模块"} ▾
+    <PopoverTrigger className="ws-heading-action ws-module-trigger" aria-label={current ? `业务模块：${current}` : "选择业务模块"} title={current ?? "选择业务模块"}>
+      <span className="truncate">{current ?? "选择业务模块"}</span><ChevronDown size={12} aria-hidden />
     </PopoverTrigger>
     <PopoverContent className="w-80" align="start">
       <label className="grid gap-2 text-base font-medium">所属业务模块

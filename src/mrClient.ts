@@ -24,6 +24,7 @@ export interface MergeRequestCall {
   sourceBranch: string;
   targetBranch: string;
   title: string;
+  description?: string;
   /** 单号(REQ/DTS):适配层拿它填 CLI 的单号关联参数。 */
   dtsNo?: string;
   credential?: MergeRequestCredential;
@@ -43,6 +44,7 @@ export interface MergeRequestReceipt {
    * 把证据裁掉了,所以整体原样带出。 */
   raw: Record<string, unknown>;
   participants?: MrParticipantsResult;
+  description?: { status: "sent" | "skipped" | "unknown" };
 }
 
 function participantResult(requested: MrParticipants, raw: unknown): MrParticipantsResult {
@@ -95,6 +97,7 @@ export async function createMergeRequest(
         source_branch: call.sourceBranch,
         target_branch: call.targetBranch,
         title: call.title,
+        ...(call.description !== undefined ? { description: call.description } : {}),
         ...(call.dtsNo ? { dts_no: call.dtsNo } : {}),
         ...(call.purpose ? { purpose: call.purpose } : {}),
         ...(hasMrParticipants(participants) ? { participants } : {}),
@@ -121,11 +124,17 @@ export async function createMergeRequest(
     if (!url) {
       throw new Error(`平台返回里没有 MR 链接(url): ${JSON.stringify(body).slice(0, 300)}`);
     }
+    const resultStatus = (body.description as { status?: unknown } | undefined)?.status;
+    const descriptionStatus = resultStatus === "sent" || resultStatus === "skipped"
+      ? resultStatus : "unknown";
     return {
       url,
       ...(body.id !== undefined && body.id !== null && body.id !== ""
         ? { id: body.id as string | number } : {}),
       raw: body,
+      ...(call.description !== undefined ? {
+        description: { status: descriptionStatus },
+      } : {}),
       ...(hasMrParticipants(participants) ? { participants: participantResult(participants, body.participants) } : {}),
     };
   } finally {

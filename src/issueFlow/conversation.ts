@@ -16,7 +16,9 @@
  * 绝不抛错拖垮页面;触顶保留最新并如实标注。
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+import { IncrementalJsonlReader, type JsonlReaderOptions } from "../displayEvents.ts";
 import type { WaitingRecord } from "../humanGate.ts";
 import { cardQuestions } from "./documents.ts";
 import { registeredStageTools } from "./stageRegistry.ts";
@@ -44,6 +46,31 @@ export function readConversationEvents(path: string): IssueConversationEvent[] {
     }
   }
   return rows;
+}
+
+/** 旧会话的首次运行证据通常在开头，找到后无需读取后续工具输出。 */
+export function readIssueExecutionStart(path: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    const buffer = Buffer.alloc(16 * 1024);
+    const decoder = new StringDecoder("utf8");
+    let pending = "";
+    for (;;) {
+      const bytes = readSync(fd, buffer, 0, buffer.length, null);
+      if (!bytes) return;
+      const lines = (pending + decoder.write(buffer.subarray(0, bytes))).split("\n");
+      pending = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.includes('"session_started"')) continue;
+        try {
+          const event = JSON.parse(line) as IssueConversationEvent;
+          if (event.kind === "session_started" && Number.isFinite(Date.parse(event.ts ?? ""))) return event.ts;
+        } catch { /* 损坏的事件行不能证明会话已运行 */ }
+      }
+    }
+  } catch { return; }
+  finally { if (fd !== undefined) closeSync(fd); }
 }
 
 export interface IssueConversationQuestion {
@@ -109,8 +136,7 @@ export interface IssueConversationView {
 export interface IssueConversationOptions {
   /** 活会话尚未消费的消息，不把 steer 入队冒充已读取。 */
   pendingSteers?: string[];
-  /** 当前在场未作答的平台闸(从会话状态来,不在账本里):投影为流末尾
-   * 的 waiting 卡。闸在场即等待,不需要运行位。 */
+  /** 当前可展示的未作答平台卡(从会话状态来,不在账本里)。 */
   waitingCard?: {
     waiting_id?: string;
     step?: string;
@@ -156,10 +182,69 @@ function classifyTool(name: string): {
 
 /** 一行结果文本 → 回执摘要(首行,截断)。 */
 function receiptSummary(result: unknown): string {
-  const firstLine = String(result ?? "").split("\n")[0]?.trim() ?? "";
+  const text = String(result ?? "");
+  const end = text.indexOf("\n");
+  const firstLine = (end < 0 ? text : text.slice(0, end)).trim();
   return firstLine.length > RECEIPTS_SUMMARY_LIMIT
     ? firstLine.slice(0, RECEIPTS_SUMMARY_LIMIT) + "…"
     : firstLine;
+}
+
+function conversationEvent(value: unknown): IssueConversationEvent {
+  if (!value || typeof value !== "object") return {};
+  const { eventId, ts, kind, payload = {} } = value as IssueConversationEvent;
+  const event = { eventId, ts, kind };
+  if (!payload) return event;
+  switch (kind) {
+    case "session_started":
+      return { ...event, payload: { resume: payload.resume } };
+    case "session_ended":
+      return { ...event, payload: { detail: payload.detail } };
+    case "assistant_message":
+      return { ...event, payload: { text: payload.text } };
+    case "tool_requested": {
+      const input = payload.input as { command?: unknown; path?: unknown; file?: unknown } | undefined;
+      return { ...event, payload: { name: payload.name, input: {
+        command: String(input?.command ?? "").slice(0, 60),
+        path: input?.path, file: input?.file,
+      } } };
+    }
+    case "tool_finished":
+      return { ...event, payload: { name: payload.name, is_error: payload.is_error,
+        result: PLATFORM_TOOLS.has(String(payload.name ?? "")) ? receiptSummary(payload.result) : undefined } };
+    case "user_message":
+      return { ...event, payload: { text: payload.text, display: payload.display } };
+    case "human_decision": {
+      const gate = payload.gate as { questions?: unknown } | undefined;
+      return { ...event, payload: { waiting_id: payload.waiting_id, decision: payload.decision,
+        notes: payload.notes, gate: gate?.questions ? { questions: cardQuestions(gate) } : undefined } };
+    }
+    case "review_submitted":
+      return { ...event, payload: { count: payload.count, mode: payload.mode,
+        receipt: payload.receipt, text: payload.text } };
+    default:
+      return event;
+  }
+}
+
+export class IssueConversationReader {
+  private events: IncrementalJsonlReader<IssueConversationEvent>;
+  private views = new WeakMap<IssueConversationEvent[], { state: string; view: IssueConversationView }>();
+
+  constructor(options?: JsonlReaderOptions) {
+    this.events = new IncrementalJsonlReader(conversationEvent, options);
+  }
+
+  async read(path: string, currentOptions: () => IssueConversationOptions): Promise<IssueConversationView> {
+    const events = await this.events.read(path).catch(() => []);
+    const options = currentOptions();
+    const state = JSON.stringify(options);
+    const cached = this.views.get(events);
+    if (cached?.state === state) return cached.view;
+    const view = issueConversation(events, options);
+    this.views.set(events, { state, view });
+    return view;
+  }
 }
 
 /** 事件账本 → 协作流条目。纯函数:不读盘、不改状态,事件行由调用方
@@ -315,9 +400,7 @@ export function issueConversation(
     });
   }
 
-  // 在场未作答的平台闸:不在账本里(答了才落账),从会话状态投影为
-  // waiting 卡,钉在流末尾——协作流的"现在进行时"。闸在场即等待,
-  // 不看运行位。
+  // 可展示的未作答平台卡由调用方根据会话状态传入，放在流末尾。
   if (options.waitingCard) {
     items.push({ kind: "card", id: options.waitingCard.waiting_id || "live",
       ts: new Date().toISOString(),

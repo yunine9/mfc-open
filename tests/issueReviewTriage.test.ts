@@ -77,7 +77,7 @@ async function bootToConfirmGate() {
     source: "dts",
     repoUrl: origin,
     environment: {
-      hosts: ["192.0.2.8"],
+      hosts: ["10.0.0.8"],
       backendPassword: "env-shared-secret",
     },
   });
@@ -461,7 +461,7 @@ test("检视回复环(服务):意见处就地回复唤醒 AI 再答复——线�
     assert.equal(thread.author_replies?.[0].response.outcome, "needs_clarification");
 
     // 协作流留痕:回复以用户插话气泡回放。
-    const conversation = service.conversation(id);
+    const conversation = await service.conversation(id);
     assert.ok(conversation.items.some((item) =>
       item.kind === "steer" && item.text.includes("回复了意见1")),
     "回复在协作流留痕(steer 气泡)");

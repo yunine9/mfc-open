@@ -114,7 +114,8 @@ export function diffReviewRows(lines: string[]): DiffReviewRow[] {
       rows.push({ type: "hunk", text: line });
       continue;
     }
-    if (/^(?:diff --git |index |--- |\+\+\+ |new file mode |deleted file mode )/.test(line)) {
+    if ((!oldCursor && !newCursor && /^(?:--- |\+\+\+ )/.test(line))
+      || /^(?:diff --git |index |new file mode |deleted file mode )/.test(line)) {
       continue;
     }
     if (/^\\ No newline at end of file/.test(line)) {

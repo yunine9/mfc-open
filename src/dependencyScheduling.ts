@@ -170,35 +170,124 @@ export function dependencyScheduleContext(summary: TaskSummary): string {
     "- 这是责任人的调度决定，不代表上游已完成。按当前基线继续本任务，代码和接口情况据实处理；不要自行恢复已解除的等待。"].join("\n");
 }
 
-/** 同号只容许一个在途执行者；恢复出两个候选时按就绪队列顺序占用，不能互相等死。 */
-export function concurrentTicketConflict<T extends ScheduledTask>(host: DependencyHost<T>, task: T, queue: string[]): T | undefined {
-  const summary = task.summary;
-  if (!summary.ticket || !repo(summary) || !worker(summary)) return undefined;
-  const upstream = ancestors(host, summary.id);
-  return [...host.tasks.values()].find(other => other !== task && worker(other.summary)
-    && other.summary.ticket === summary.ticket && repo(other.summary) === repo(summary)
-    && !upstream.has(other.summary.id) && !ancestors(host, other.summary.id).has(summary.id)
-    && !host.completed(other)
-    && (other.summary.status !== "queued" || (
-      (other.summary.blocked_by ?? []).every(key => host.completed(host.tasks.get(key)))
-      && queue.indexOf(other.summary.id) >= 0 && queue.indexOf(other.summary.id) < queue.indexOf(summary.id))));
+interface TicketCandidate<T> {
+  task: T;
+  order: number;
 }
 
-/** 原来的依赖队列维护抽到同一模块，启动与提前开始共用同一份 blocked_by 事实。 */
+interface TicketGroup<T> {
+  members: Array<TicketCandidate<T>>;
+  eligible?: Array<TicketCandidate<T>>;
+  active?: Array<TicketCandidate<T>>;
+  earlierQueued?: TicketCandidate<T>;
+}
+
+/** 同一个队列视图共用分组和队列位置。只有同仓同号候选才检查传递依赖。 */
+export function createTicketConflictLookup<T extends ScheduledTask>(host: DependencyHost<T>, queue: string[]) {
+  const groups = new Map<string, TicketGroup<T>>();
+  const byTask = new Map<T, { group: TicketGroup<T>; candidate: TicketCandidate<T> }>();
+  for (const task of host.tasks.values()) {
+    if (!task.summary.ticket || !worker(task.summary)) continue;
+    const repository = repo(task.summary);
+    if (!repository) continue;
+    const key = JSON.stringify([task.summary.ticket, repository]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { members: [] };
+      groups.set(key, group);
+    }
+    const candidate = { task, order: byTask.size };
+    byTask.set(task, { group, candidate });
+    group.members.push(candidate);
+  }
+
+  const rank = new Map<string, number>();
+  const ready = new Set<T>();
+  const earlierQueued = new Map<T, TicketCandidate<T>>();
+  for (const id of queue) {
+    if (rank.has(id)) continue;
+    rank.set(id, rank.size);
+    const task = host.tasks.get(id);
+    const entry = task && byTask.get(task);
+    if (!task || !entry || entry.group.members.length < 2) continue;
+    const { group, candidate } = entry;
+    if (group.earlierQueued) earlierQueued.set(task, group.earlierQueued);
+    if (task.summary.status !== "queued"
+        || (task.summary.blocked_by ?? []).some(key => !host.completed(host.tasks.get(key)))) continue;
+    ready.add(task);
+    // 冲突原因沿用任务表的先后顺序，即使恢复后的队列顺序与它不同。
+    if (!group.earlierQueued || candidate.order < group.earlierQueued.order) group.earlierQueued = candidate;
+  }
+
+  const upstream = new Map<string, Set<string>>();
+  const hasAncestor = (task: T, id: string) => {
+    if (!task.summary.blocked_by?.length) return false;
+    let found = upstream.get(task.summary.id);
+    if (!found) {
+      found = ancestors(host, task.summary.id);
+      upstream.set(task.summary.id, found);
+    }
+    return found.has(id);
+  };
+  return (task: T): T | undefined => {
+    const group = byTask.get(task)?.group;
+    if (!group || group.members.length < 2) return undefined;
+    group.active ??= group.members.filter(({ task }) => task.summary.status !== "queued" && !host.completed(task));
+    const active = group.active[0]?.task === task ? group.active[1] : group.active[0];
+    const queued = earlierQueued.get(task);
+    const first = queued && (!active || queued.order < active.order) ? queued : active;
+    if (!first) return undefined;
+
+    const overlaps = (other: T) => !hasAncestor(task, other.summary.id) && !hasAncestor(other, task.summary.id);
+    if (overlaps(first.task)) return first.task;
+
+    // 同号任务可能属于同一条依赖链。只在首个候选有依赖关系时继续查组内候选。
+    const position = rank.get(task.summary.id) ?? -1;
+    if (!group.eligible) {
+      const activeTasks = new Set(group.active.map(candidate => candidate.task));
+      group.eligible = group.members.filter(({ task: candidate }) => activeTasks.has(candidate) || ready.has(candidate));
+    }
+    return group.eligible.find(({ task: other }) => other !== task
+      && (other.summary.status !== "queued" || rank.get(other.summary.id)! < position)
+      && overlaps(other))?.task;
+  };
+}
+
+/** 同号只容许一个在途执行者；恢复出两个候选时按就绪队列顺序占用。 */
+export function concurrentTicketConflict<T extends ScheduledTask>(host: DependencyHost<T>, task: T, queue: string[]): T | undefined {
+  return createTicketConflictLookup(host, queue)(task);
+}
+
+/** 启动与提前开始共用同一份 blocked_by 事实。 */
 export function refreshDependencyQueue<T extends ScheduledTask>(host: DependencyHost<T>, queue: string[]): void {
-  for (const id of [...queue]) {
+  if (!queue.length) return;
+  const removed = new Set<string>();
+  for (const id of queue) {
     const task = host.tasks.get(id);
     if (!task || task.summary.status !== "queued") continue;
     const dependencies = task.summary.blocked_by ?? [];
     const gone = dependencies.filter(key => !host.tasks.has(key) || host.tasks.get(key)!.summary.status === "canceled");
     if (gone.length) {
-      queue.splice(queue.indexOf(id), 1); task.summary.status = "failed";
+      removed.add(id); task.summary.status = "failed";
       task.summary.detail = `前置任务 ${gone.join("、")} 已取消或不存在,本任务不会启动`;
       host.persist(task, false); continue;
     }
+  }
+  if (removed.size) {
+    let next = 0;
+    for (const id of queue) {
+      if (!removed.delete(id)) queue[next++] = id;
+    }
+    queue.length = next;
+  }
+  const conflictFor = createTicketConflictLookup(host, queue);
+  for (const id of queue) {
+    const task = host.tasks.get(id);
+    if (!task || task.summary.status !== "queued") continue;
+    const dependencies = task.summary.blocked_by ?? [];
     const stuck = dependencies.filter(key => host.tasks.get(key)?.summary.status === "failed");
     const waiting = dependencies.filter(key => !host.completed(host.tasks.get(key)));
-    const conflict = concurrentTicketConflict(host, task, queue);
+    const conflict = conflictFor(task);
     const detail = conflict ? `AR ${task.summary.ticket} 正由同仓任务 ${conflict.summary.id} 使用，等待该任务完成或调整单号`
       : stuck.length ? `前置任务 ${stuck.join("、")} 失败,重试它后本任务自动启动;不打算修就取消本任务`
       : waiting.length ? `等待前置任务 ${waiting.join("、")} 完成` : undefined;
@@ -209,22 +298,45 @@ export function refreshDependencyQueue<T extends ScheduledTask>(host: Dependency
 /** 分工图显示运行中的真实等待关系；原始 Story 继续保留业务设计。 */
 export function scheduledGraphDependencies<T extends ScheduledTask>(host: DependencyHost<T>, graph: RequirementGraph) {
   const byTask = new Map(graph.repositories.filter(node => node.task_id).map(node => [node.task_id!, node.id]));
+  type Edge = RequirementGraph["dependencies"][number];
+  const edgesBySource = new Map<string, { edges: Edge[]; byTarget: Map<string, Edge> }>();
+  for (const edge of graph.dependencies) {
+    let group = edgesBySource.get(edge.from);
+    if (!group) {
+      group = { edges: [], byTarget: new Map() };
+      edgesBySource.set(edge.from, group);
+    }
+    group.edges.push(edge);
+    if (!group.byTarget.has(edge.to)) group.byTarget.set(edge.to, edge);
+  }
   return graph.repositories.flatMap(node => {
     const child = node.task_id ? host.tasks.get(node.task_id) : undefined;
-    if (!child) return graph.dependencies.filter(edge => edge.from === node.id);
+    const group = edgesBySource.get(node.id);
+    if (!child) return group?.edges ?? [];
     return (child.summary.blocked_by ?? []).flatMap(id => {
       const to = byTask.get(id);
-      return to ? [graph.dependencies.find(edge => edge.from === node.id && edge.to === to)
+      return to ? [group?.byTarget.get(to)
         ?? { from: node.id, to, reason: "按当前执行顺序等待前置任务完成" }] : [];
     });
   });
 }
 
-/** 不把仍等依赖的任务算作执行名额前方的排队人数。 */
+/** 只给当前可以占用执行名额的任务编号。 */
+export function runnableQueuePositions<T extends ScheduledTask>(host: DependencyHost<T>, queue: string[]): Map<string, number> {
+  const positions = new Map<string, number>();
+  if (!queue.length) return positions;
+  const conflictFor = createTicketConflictLookup(host, queue);
+  let index = 0;
+  for (const id of queue) {
+    const task = host.tasks.get(id);
+    if (task?.summary.status !== "queued"
+        || (task.summary.blocked_by ?? []).some(key => !host.completed(host.tasks.get(key))) || conflictFor(task)) continue;
+    if (!positions.has(id)) positions.set(id, index);
+    index++;
+  }
+  return positions;
+}
+
 export function runnableQueueIndex<T extends ScheduledTask>(host: DependencyHost<T>, queue: string[], id: string): number {
-  return queue.filter(key => {
-    const task = host.tasks.get(key);
-    return task?.summary.status === "queued" && !concurrentTicketConflict(host, task, queue)
-      && (task.summary.blocked_by ?? []).every(key => host.completed(host.tasks.get(key)));
-  }).indexOf(id);
+  return runnableQueuePositions(host, queue).get(id) ?? -1;
 }

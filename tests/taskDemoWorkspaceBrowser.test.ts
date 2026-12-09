@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { build, stop } from "../web/node_modules/esbuild/lib/main.js";
+import { workspaceStyles } from "./fixtures/workspaceStyles.ts";
 import { browserResultDump } from "./fixtures/browserResultDump.ts";
 import { findJava, PLANTUML_JAR, renderPlantUml } from "../src/plantumlRender.ts";
 
 const chrome = process.env.MFC_TEST_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
-test("演示副本真实工作台：主子任务、阶段材料、批注闭环、交付分析与知识效能隔离", {
+test("演示副本真实工作台：主子任务、阶段材料、批注闭环与交付分析只读隔离", {
   skip: !existsSync(chrome) && "需要真实 Chrome；设置 MFC_TEST_CHROME 后运行",
 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "mfc-task-demo-workspace-"));
@@ -30,12 +31,8 @@ test("演示副本真实工作台：主子任务、阶段材料、批注闭环�
         builder.onLoad({ filter: /.*/, namespace: "raw-fixture" }, args => ({ contents: readFileSync(args.path, "utf8"), loader: "text" }));
       } }],
     });
-    const assets = resolve("web/dist/assets");
-    const css = existsSync(assets) ? readdirSync(assets).filter(file => file.endsWith(".css"))
-      .map(file => readFileSync(join(assets, file), "utf8")).join("\n") : "";
-    const layerOrder = readFileSync(resolve("web/src/tailwind.css"), "utf8").match(/^@layer [^;\n]+;/m)?.[0];
-    assert.ok(layerOrder, "production stylesheet has no declared layer order");
-    const html = '<!doctype html><html data-theme="light"><meta charset="utf-8"><style>' + layerOrder + css
+    const css = await workspaceStyles(dir);
+    const html = '<!doctype html><html data-theme="light"><meta charset="utf-8"><style>' + css
       + readFileSync(resolve("web/src/TaskDemo.css"), "utf8")
       + '</style><style>#result{display:none}</style><div class="tw-root" id="app"></div><pre id="result"></pre><script>'
       + built.outputFiles[0].text.replaceAll("</script", "<\\/script") + "</script></html>";

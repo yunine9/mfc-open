@@ -223,7 +223,7 @@ def build_parser():
     cap_codecheck = capabilities.add_parser("codecheck")
     cap_codecheck.add_argument(
         "--install", action="store_true",
-        help="缺失时从公司内网仓库尽力安装")
+        help="缺失时从公司私有网络仓库尽力安装")
     symbol_refs = sub.add_parser(
         "symbol-refs",
         help="全仓符号引用清单(含 XML/YAML/SQL 等编译器看不见的文件),改动收口用")

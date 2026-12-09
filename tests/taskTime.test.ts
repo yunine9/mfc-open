@@ -16,6 +16,9 @@ test("等待时间:旧版无时区 UTC 不再在东八区凭空多出 8 小时",
       created_at: "2026-08-19T04:00:00.000Z",
     };
     assert.equal(waitedMs(task), 10 * 60_000);
+    assert.equal(waitedMs({ ...task, waiting: { ...task.waiting,
+      step: "cloud_requirement_analysis_confirm" }, requirement_revision: { state: "running" } }), -1,
+    "Agent 正在修改需求时不计入等待决定时间");
   } finally {
     Date.now = originalNow;
   }

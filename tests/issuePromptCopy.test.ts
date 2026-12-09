@@ -36,7 +36,7 @@ test("{{var}} 替换:数字自动转串,文本原样保序", () => {
   const text = promptCopy("receipts", "push.branch_mismatch", {
     expected: "master_dev_D1_20261015090000", branch: "main",
   });
-  assert.match(text, /应为 master_dev_D1_20261015090000,实际 main/);
+  assert.match(text, /应为 master_dev_D1_20261015090000，实际为 main/);
   assert.match(text, /基线_工号_单号_时间戳/, "静态部分不能丢(ADR-0063 命名口径)");
   const nudge = promptCopy("notices", "nudge.body", {
     attempt: 1, budget: 2,

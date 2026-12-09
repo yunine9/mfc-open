@@ -12,7 +12,6 @@ import {
   existsSync,
   mkdtempSync,
   mkdirSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -131,7 +130,7 @@ test("主 Coding 容器读写挂载任务 reviews，Agent 可用 Bash 落逐条�
   await service.shutdown();
 });
 
-test("机器反馈只把当前批次回执文件挂进容器，不暴露宿主反馈索引", async () => {
+test("机器反馈由宿主工具落盘，容器不挂载回执或反馈索引", async () => {
   const containers = new FakeTaskContainerHarness();
   const service: any = newService(containers.factory);
   const created = service.create("机器反馈回执文件挂载");
@@ -153,11 +152,9 @@ test("机器反馈只把当前批次回执文件挂进容器，不暴露宿主�
 
   const result = service.feedbackResultPath(task, batchId);
   const container = await service.startCodingContainer(task);
-  assert.equal(existsSync(result), true, "容器启动前必须预创建精确回执文件");
-  assert.equal(statSync(join(created.workspace, "feedback")).mode & 0o777, 0o711,
-    "feedback 只开放路径穿越，不能给 Agent 目录写权限");
-  assert.ok(containers.records[0]?.volumes.includes(`${result}:${result}:rw`),
-    "只把当前批次 result 文件以 RW 方式挂给 Agent");
+  assert.equal(existsSync(result), false, "容器启动不创建空回执");
+  assert.equal(containers.records[0]?.volumes.includes(`${result}:${result}:rw`), false,
+    "原子替换时不存在仍指向旧 inode 的挂载");
   const feedback = join(created.workspace, "feedback");
   assert.equal(containers.records[0]?.volumes.some((volume) =>
     volume === `${feedback}:${feedback}:rw`), false,

@@ -24,8 +24,8 @@
  * 归属口径(逐提交三分类):
  * - 首轮:落在平台推送区间内、且该推送不晚于返工边界的提交;
  * - 返工:落在平台推送区间内、晚于返工边界的提交;
- * - 平台外:不在任何平台推送区间内的提交(含末笔推送之后的尾部、
- *   被外部头观测记录在案的提交)。
+ * - 平台外:不在平台推送区间，或被记为远端外部提交。远端实际更新的
+ *   推送可以纠正同一提交的轮询推断；从远端并入的外部提交仍算平台外。
  * 返工边界=首个反馈事件(ledgerFacts.feedbackEvents:检视批次送出/
  * 红灯按失败处理/验证发现问题)所回应的那笔推送(会话级全局边界,
  * 多仓共用)。区间归属把平台一次推送携带的多个提交都算平台。
@@ -42,11 +42,15 @@ import { durableWriteFileSync } from "../durableWrite.ts";
 import { createSafeGitView, type SafeGitView } from "../safeGit.ts";
 import { prepareSandbox, type GitCredential, type GitSandbox } from "./issueGit.ts";
 import {
-  externalHeadObservations,
+  externalCommitObservations,
   feedbackEvents,
+  ledgerBaselineTips,
+  ledgerPushEvents,
   ledgerPushes,
   sentReviewOperations,
+  type ExternalCommitObservation,
   type FeedbackEventKind,
+  type LedgerPush,
 } from "./ledgerFacts.ts";
 import { isSourcePath, type IssueMetricsUnavailable } from "./metricsSnapshot.ts";
 import { reviewStore } from "./reviews.ts";
@@ -60,17 +64,16 @@ import {
 export const ISSUE_CODE_ORIGIN_FILE = "code-origin.json";
 
 /** 伴生结构的版本号:归属口径(工作量/触发集/白名单/区间规则)换版时 +1。
+ *  v5(#622):排除已确认的目标分支历史,修正平台推送的归属判定。
  *  v4(2026-09-22):被 force push 覆盖的平台提交按原分类补计工作量,
  *  提交明细带 overwritten 标记(#377,ADR-0051);v3(2026-09-22):
  *  源码白名单扩配置类后缀(json/yaml/yml/xml/properties),工作量分母
  *  随之变化;v2(2026-09-20):占比改工作量口径(每提交增删行均计),
  *  提交明细带 adds/dels;v1 为留存行 blame 口径,读侧拒收。 */
-export const ISSUE_CODE_ORIGIN_SCHEMA_VERSION = 4;
+export const ISSUE_CODE_ORIGIN_SCHEMA_VERSION = 5;
 
-/** 读侧兼容的最低版本:v2 起与当前同为工作量度量,v2/v3 相对 v4 只是
- *  精度缺口(被覆盖提交与配置类后缀漏计),方向恒为保守(旧版数字
- *  不高于新版),混读不是编造,读侧照收(ADR-0051)——v1 的留存行
- *  blame 是另一个度量,不在其列。 */
+/** v2 起均以源码增删行计算工作量。保留各会话归档时的统计结果。
+ *  v1 度量的是留存行。 */
 export const ISSUE_CODE_ORIGIN_READABLE_SINCE = 2;
 
 /** 起算日期(支持期起点,ISO 日期):此前终态的会话永不试算、不进
@@ -79,9 +82,8 @@ export const ISSUE_CODE_ORIGIN_READABLE_SINCE = 2;
  *  **不可换算的两个度量**(v1 留存行 blame → v2 工作量),起算日必须
  *  同步挪到新版口径的上线日、旧版快照退役——否则旧版快照读侧当缺失、
  *  清扫器当在场,该单永久「待算」;旧版快照一律不迁移、不改写(冻结
- *  纪律:一次算清,不猜不补)。同一度量的精度扩充(v3 白名单扩后缀、
- *  v4 覆盖提交补计)方向恒为保守,读侧保留旧版可读、起算日不动——
- *  当前 09-21 = v2 上线后的首个完整日,v3 曾挪 09-23、随判据退回。 */
+ *  纪律:一次算清,不猜不补)。以同一度量修正工作量时,读侧保留旧版
+ *  可读,沿用起算日 09-21(v2 上线后的首个完整日)。 */
 export const ISSUE_CODE_ORIGIN_SINCE = "2026-09-21";
 
 /** 达标线缺省(参数,部署可经 settings.runtime 的
@@ -183,6 +185,7 @@ export interface IssueOnceGeneratedSessionRepo {
 export interface IssueOnceGeneratedSession {
   id: string;
   title: string;
+  token_usage?: import("./tokenUsage.ts").IssueTokenUsage;
   /** 特性(业务模块名标签;空白归「未分类」,与需求侧特性口径同构)。 */
   module: string;
   concluded_at: string;
@@ -213,6 +216,8 @@ export interface IssueOnceGeneratedSession {
   cancel_reason?: IssueCancelReason;
   /** 终止补充说明(#542):仅 canceled 行且原因=other 时可能在场。 */
   cancel_reason_text?: string;
+  /** 未一次解决问题单的初步分析报告状态摘要（稀疏在场）。 */
+  improvement?: import("./issueImprovementTypes.ts").IssueImprovementSummary;
 }
 
 /** 一根比率轴:分子、分母与占比(分母=各自口径的会话数;一次定位
@@ -287,9 +292,7 @@ export interface IssueCodeOriginAggregate {
   pass: boolean | null;
 }
 
-/** 读侧版本判定:v2 起与当前同为工作量度量,旧版精度缺口方向恒为
- *  保守,混读不是编造(ADR-0051);v1(留存行 blame)与畸形/未来
- *  版本拒收。 */
+/** 读取 v2 至当前的源码增删行工作量归档(ADR-0051)。 */
 function readableCodeOrigin(
   snapshot: IssueCodeOriginSnapshot | undefined,
 ): snapshot is IssueCodeOriginSnapshot {
@@ -546,19 +549,16 @@ async function commitWork(
 interface RepoGroup {
   repo: string;
   branch: string;
-  shas: string[];
-  /** 与 shas 平行的推送时刻(转移账时刻,边界按时刻应用用)。 */
-  ats: string[];
+  pushes: LedgerPush[];
 }
 
-function groupPushes(pushes: Array<{ repo: string; branch: string; sha: string; at: string }>): RepoGroup[] {
+function groupPushes(pushes: LedgerPush[]): RepoGroup[] {
   const groups = new Map<string, RepoGroup>();
   for (const push of pushes) {
     const key = `${push.repo}\u0000${push.branch}`;
     const group = groups.get(key)
-      ?? { repo: push.repo, branch: push.branch, shas: [], ats: [] };
-    group.shas.push(push.sha);
-    group.ats.push(push.at);
+      ?? { repo: push.repo, branch: push.branch, pushes: [] };
+    group.pushes.push(push);
     groups.set(key, group);
   }
   return [...groups.values()];
@@ -584,15 +584,27 @@ export function reworkBoundary(
   return null;
 }
 
+async function listNonMergeCommits(
+  session: AsyncWorktreeGitSession,
+  tip: string,
+  excluded: Iterable<string>,
+): Promise<{ shas: string[] } | { error: string }> {
+  const listed = await session.run(["rev-list", "--reverse", "--no-merges", tip, "--not", ...excluded]);
+  return listed.code === 0
+    ? { shas: listed.stdout.trim().toLowerCase().split("\n").filter(Boolean) }
+    : { error: firstErrorLine(listed.stderr || listed.stdout) };
+}
+
 async function attributeOneRepo(
   session: AsyncWorktreeGitSession,
   group: RepoGroup,
   boundary: ReturnType<typeof reworkBoundary>,
-  externalShas: ReadonlySet<string>,
+  externalCommits: readonly ExternalCommitObservation[],
   budget: () => void,
   fetchUrl?: string,
   mergedSha?: string,
   targetBranch: string = "master",
+  confirmedBaselineTips: readonly string[] = [],
 ): Promise<IssueCodeOriginRepoOk> {
   // 1) head 四级优先级(ADR-0044):账面合入头(非 squash 时即源分支
   //    头;对象可由 fetch 带回)> fetch 到的 MR 分支头 > 本地末笔平台
@@ -619,7 +631,8 @@ async function attributeOneRepo(
     headBasis = "mr_branch";
   }
   if (!head) {
-    const local = await resolveCommit(session, group.shas[group.shas.length - 1]!);
+    const last = group.pushes.at(-1)!;
+    const local = await resolveCommit(session, last.remote_push?.sha ?? last.sha);
     if (local) {
       head = local;
       headBasis = "local_push";
@@ -629,8 +642,8 @@ async function attributeOneRepo(
     throw new Error(fetchError ?? "取不到可统计的分支头(合入头/远端分支/本地推送都不可得)");
   }
 
-  // 2) base:与目标分支(本地远端跟踪引用,会话生命周期短,漂移可
-  //    忽略)的分叉点;没有 MR 的仓退缺省远端分支。
+  // 2) 排除目标分支与最终交付头的共同历史,以及会话已同步的目标
+  //    分支历史。目标分支回退后,已同步的历史仍然属于基线。
   budget();
   const baseRefSha = await resolveCommit(session, `refs/remotes/origin/${targetBranch}`)
     ?? await resolveCommit(session, "refs/remotes/origin/HEAD");
@@ -642,61 +655,89 @@ async function attributeOneRepo(
   if (!/^[0-9a-f]{40}$/.test(baseCut)) {
     throw new Error(`算不出统计区间(与目标分支 ${targetBranch} 没有共同祖先)`);
   }
+  const baselineTips = new Set([baseCut]);
+  for (const ref of new Set(confirmedBaselineTips)) {
+    if (!/^(?:[0-9a-f]{12}|[0-9a-f]{40})$/i.test(ref)) continue;
+    const normalized = ref.toLowerCase();
+    if (baseCut.startsWith(normalized) || baselineTips.has(normalized)) continue;
+    budget();
+    const sha = await resolveCommit(session, normalized);
+    if (sha?.startsWith(normalized)) baselineTips.add(sha);
+  }
 
-  // 3) 平台推送区间:每笔推送的区间=(上一笔..本笔],首笔从 base
-  //    起算。区间内的提交都算平台交付(一次推送可携带多个提交);
-  //    被外部头观测记录在案的提交例外,按平台外计。区间外的提交
-  //    (末笔之后等)按平台外计。
-  //    边界按时刻应用(ADR-0045):推送时刻晚于首个反馈事件时刻的
-  //    推送整笔计返工——多仓会话所有仓一致,不再按提交号匹配。
-  if (group.shas.length > PUSH_BUDGET) {
-    throw new Error(`推送笔数超过统计预算(${group.shas.length})`);
+  // 3) 先识别推送前已经在远端的历史，再给由平台发布的提交分类。
+  //    旧推送没有远端旧头时，沿用上一笔可读取的推送作为区间起点。
+  const distinctTips = new Set(group.pushes.map((push) => push.sha)).size;
+  if (distinctTips > PUSH_BUDGET) {
+    throw new Error(`推送笔数超过统计预算(${distinctTips})`);
   }
-  //  逐笔解析、保留原始下标:某笔对象缺失(被覆盖后现场重克隆等)只
-  //  跳过该笔,分类时刻仍按各自推送时刻取——压缩数组取下标会错位,把
-  //  后面的推送按前面的时刻分类(#377)。
-  const resolved: Array<string | undefined> = [];
-  for (const sha of group.shas) {
-    resolved.push(await resolveCommit(session, sha));
+  const classify = new Map<string, "first" | "rework" | "external">();
+  const publishedTips = new Set<string>();
+  let prevTip: string | undefined;
+  for (const push of group.pushes) {
+    budget();
+    const receipt = push.remote_push;
+    const ref = receipt?.sha ?? push.sha;
+    const tip = prevTip?.startsWith(ref) ? prevTip : await resolveCommit(session, ref);
+    if (!tip) continue;
+    const previousTip = prevTip;
+    prevTip = tip;
+    const previousSha = receipt?.updated ? receipt.previous_sha : undefined;
+    let previousRemote: string | undefined;
+    if (typeof previousSha === "string" && /^[0-9a-f]{40}$/.test(previousSha)) {
+      previousRemote = previousSha === previousTip ? previousTip : await resolveCommit(session, previousSha);
+    }
+    // 上次平台动作与本次实际推送之间到达的提交已经在远端。
+    if (previousRemote && previousRemote !== previousTip) {
+      const existing = await listNonMergeCommits(session, previousRemote, [
+        ...baselineTips, ...(previousTip ? [previousTip] : []),
+      ]);
+      if ("shas" in existing) {
+        for (const sha of existing.shas) {
+          if (!classify.has(sha)) classify.set(sha, "external");
+        }
+      }
+    }
+    const anchor = previousSha === null ? undefined : previousRemote ?? previousTip;
+    if (tip === anchor) continue;
+    const listed = await listNonMergeCommits(session, tip, [
+      ...baselineTips, ...(anchor ? [anchor] : []),
+    ]);
+    if ("error" in listed) continue; // 单笔区间读取失败跳过,不废整仓
+    const phase = receipt?.updated === false ? "external"
+      : boundary && push.at > boundary.at ? "rework" : "first";
+    for (const sha of listed.shas) {
+      if (!classify.has(sha)) classify.set(sha, phase);
+    }
+    if (receipt?.updated && listed.shas.includes(tip)) {
+      publishedTips.add(tip);
+    }
   }
-  if (!resolved.some(Boolean)) {
+  if (!prevTip) {
     throw new Error("推送账里的提交对象在工作区都取不到");
   }
-  const classify = new Map<string, "first" | "rework">();
-  let prevTip: string | undefined;
-  for (let index = 0; index < resolved.length; index += 1) {
-    const tip = resolved[index];
-    if (!tip) continue;
-    budget();
-    const range = `${prevTip ?? baseCut}..${tip}`;
-    const listed = await session.run([
-      "rev-list", "--reverse", "--no-merges", range]);
-    prevTip = tip;
-    if (listed.code !== 0) continue; // 单笔区间读取失败跳过,不废整仓
-    const phase: "first" | "rework" =
-      boundary && group.ats[index]! > boundary.at ? "rework" : "first";
-    for (const sha of listed.stdout.trim().split("\n").filter(Boolean)) {
-      classify.set(sha.toLowerCase(), phase);
-    }
-    classify.set(tip, phase);
-  }
 
+  const observations = externalCommits.filter((record) =>
+    (!record.repo || record.repo === group.repo)
+    && (!record.branch || record.branch === group.branch));
+  const absorbed = observations.filter((record) => record.kind === "absorbed");
+  const observedHeads = observations.filter((record) => record.kind === "branch_head");
   const originOf = (sha: string): "first" | "rework" | "external" => {
-    if (externalShas.has(sha.slice(0, 12))) return "external";
+    if (absorbed.some((record) => sha.startsWith(record.sha))) return "external";
+    if (!publishedTips.has(sha) && observedHeads.some((record) => sha.startsWith(record.sha))) {
+      return "external";
+    }
     return classify.get(sha) ?? "external";
   };
 
   // 4) 工作量归属(ADR-0045):枚举统计区间内全部非合并提交,逐提交
   //    累计 源码新增行+删除行(增删均计正向工作量),按提交桶求和;
   //    不在任何平台推送区间内的提交(末笔尾部等)按平台外计。
-  const listed = await session.run([
-    "rev-list", "--reverse", "--no-merges", `${baseCut}..${head}`]);
-  if (listed.code !== 0) {
-    throw new Error(`读取统计区间提交失败:${
-      firstErrorLine(listed.stderr || listed.stdout)}`);
+  const listed = await listNonMergeCommits(session, head, baselineTips);
+  if ("error" in listed) {
+    throw new Error(`读取统计区间提交失败:${listed.error}`);
   }
-  const allShas = listed.stdout.trim().split("\n").filter(Boolean);
-  if (!allShas.length) throw new Error("统计区间内没有任何非合并提交");
+  const allShas = listed.shas;
   const lines = { first: 0, rework: 0, external: 0 };
   const commits = new Map<string, IssueCodeOriginCommit>();
   let workTotal = 0;
@@ -720,15 +761,15 @@ async function attributeOneRepo(
     });
   }
 
-  // 5) 被覆盖提交补计(#377,ADR-0051):分类账里有、但不在最终历史
-  //    (base..head)里的提交 = 被 force push 覆盖掉的平台提交。首轮
+  // 5) 被覆盖提交补计(#377,ADR-0051):两次枚举都已排除基线历史。
+  //    曾推送而最终交付头已不包含的提交,按原分类补计工作量。首轮
   //    代码被覆盖不等于没写过,工作量按原分类补进分子分母;归类走
   //    originOf(外部头观测在案的仍判平台外,与留存提交同尺)。提交
   //    对象已被回收(现场重克隆/回收)时读取失败跳过,不阻塞整仓;
   //    补计行数同受行数预算约束。
-  const survived = new Set(allShas.map((sha) => sha.toLowerCase()));
+  const survived = new Set(allShas);
   for (const [sha, phase] of classify) {
-    if (survived.has(sha)) continue;
+    if (phase === "external" || survived.has(sha)) continue;
     budget();
     const origin = originOf(sha);
     let work: { adds: number; dels: number };
@@ -752,6 +793,7 @@ async function attributeOneRepo(
       origin, adds: work.adds, dels: work.dels, overwritten: true,
     });
   }
+  if (!allShas.length && !commits.size) throw new Error("统计区间内没有任何非合并提交");
   return {
     repo: group.repo,
     branch: group.branch,
@@ -796,15 +838,17 @@ export async function buildCodeOriginSnapshot(
       throw new Error("首次生成归属超过十分钟预算,该仓暂不计入");
     }
   };
-  const pushes = ledgerPushes(state.transitions ?? []);
+  const pushes = ledgerPushEvents(state.transitions ?? []);
   const events = feedbackEvents({
     transitions: state.transitions ?? [],
     reviewOperations: sentReviewOperations(reviewStore(root).history()),
   });
-  const boundary = reworkBoundary(pushes, events);
-  const externalShas = new Set(
-    externalHeadObservations(state.transitions ?? []).map((record) => record.sha.toLowerCase()),
+  const boundary = reworkBoundary(
+    ledgerPushes(state.transitions ?? []).filter((push) => push.remote_push?.updated !== false),
+    events,
   );
+  const externalCommits = externalCommitObservations(state.transitions ?? []);
+  const baselineTips = [...(state.baseline_syncs ?? []), ...ledgerBaselineTips(state.transitions ?? [])];
   const dataDir = join(root, "..", "..");
   const byRepo: IssueCodeOriginRepo[] = [];
   for (const group of groupPushes(pushes)) {
@@ -826,12 +870,17 @@ export async function buildCodeOriginSnapshot(
     }
     const mr = (state.mrs ?? []).find(
       (record) => record.repo === group.repo && record.branch === group.branch);
+    const targetBranch = mr?.target ?? (state.baseline?.trim() || "master");
+    const confirmedBaselineTips = baselineTips
+      .filter((record) => record.repo === group.repo && record.baseline === targetBranch)
+      .map((record) => record.to);
     try {
       byRepo.push(await attributeOneRepo(
-        session, group, boundary, externalShas, budget,
+        session, group, boundary, externalCommits, budget,
         group.repo,
         mr?.merged_sha,
-        mr?.target ?? "master",
+        targetBranch,
+        confirmedBaselineTips,
       ));
     } catch (error) {
       byRepo.push({

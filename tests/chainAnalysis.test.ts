@@ -12,7 +12,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { ScriptedModelServer, type Scene } from "../src/scriptedModel.ts";
 import { TaskService } from "../src/taskService.ts";
 import { requirementAnnotationInstructions } from "../src/requirementReviewAgent.ts";
+import { mfcTemp } from "./mfcTmp.ts";
 import { FakeLubanServer, Notifier } from "../src/notifier.ts";
 import { REQUIREMENT_GRAPH_ARTIFACT } from "../src/annotations.ts";
 import {
@@ -50,6 +51,111 @@ async function until<T>(
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
+
+for (const canceled of [false, true]) test(`多仓分析同时启动两个克隆，${canceled ? "取消" : "失败"}后等待在途克隆再释放共享凭据`, async (t) => {
+  const dataDir = mfcTemp("mfc-chain-clone-failure-");
+  const repositories = ["api", "web", "audit"].map(name => makeRepo(dataDir, name));
+  const model = new ScriptedModelServer([{ text: "不应在候选仓未就绪时启动。" }]);
+  await model.start();
+  const service = new TaskService({ dataDir, provider: "maeflow", model: "scripted-v1", modelsJson: model.modelsJson(),
+    maxConcurrent: 1, host: { kernelRoot: join(dataDir, "no-kernel") },
+    gitCredential: () => ({ username: "fixture", password: "fixture-credential" }),
+  });
+  const started: string[] = [];
+  let credentialDir: string | undefined;
+  let markStarted!: () => void;
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const firstStarted = new Promise<void>(resolve => { markStarted = resolve; });
+  const first = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const second = new Promise<void>(resolve => { releaseSecond = resolve; });
+  const cleanup = t.mock.method(service as any, "cleanupHostGitCredential");
+  t.mock.method(service as any, "cloneRepo", async (root: string, sandbox: { dir: string },
+    _identity: unknown, repository: string, baseline: string, name: string, readonly: boolean) => {
+    started.push(repository);
+    credentialDir ??= sandbox.dir;
+    assert.equal(sandbox.dir, credentialDir);
+    assert.equal(baseline, "master");
+    assert.equal(readonly, true);
+    if (repository === repositories[0]) {
+      markStarted();
+      await first;
+      if (!canceled) throw new Error("fixture: API 仓访问失败");
+      return join(root, name);
+    }
+    await second;
+    assert.ok(existsSync(credentialDir), "仍在执行的克隆应保有共享凭据");
+    return join(root, name);
+  });
+  try {
+    const task = service.create("分析三个候选仓", {
+      account: "dev", repos: repositories, ticket: "REQ-CLONE-FAILURE", baseline: "master",
+    });
+    await firstStarted;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(started, repositories.slice(0, 2), "两个槽位均已启动且第三仓尚未开始");
+    if (canceled) await service.cancel(task.id, "dev");
+    releaseFirst();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(started, repositories.slice(0, 2), "停止后不再开始第三仓");
+    assert.equal(cleanup.mock.callCount(), 0);
+    assert.ok(credentialDir && existsSync(credentialDir));
+    assert.equal(model.requests.length, 0);
+    assert.equal(existsSync(join(task.workspace, "repositories")), false);
+    releaseSecond();
+    const hasStaging = () => readdirSync(join(task.workspace, "pi-agent"))
+      .some(name => name.startsWith(".repositories-cloning-"));
+    const settled = await until(() => {
+      const summary = service.get(task.id);
+      return cleanup.mock.callCount() === 1 && !hasStaging()
+        && summary?.status === (canceled ? "canceled" : "failed")
+        ? summary : undefined;
+    }, "在途克隆结束并释放共享凭据");
+    if (!canceled) assert.match(settled.detail ?? "", /API 仓访问失败/);
+    assert.equal(cleanup.mock.callCount(), 1);
+    assert.equal(existsSync(credentialDir), false);
+    assert.equal(existsSync(join(task.workspace, "repositories")), false);
+    assert.equal(model.requests.length, 0);
+  } finally {
+    releaseFirst();
+    releaseSecond();
+    await service.shutdown();
+    await model.stop();
+  }
+});
+
+test("恢复时发现旧版只留下部分候选仓，保留现场且不启动分析模型", async () => {
+  const dataDir = mfcTemp("mfc-chain-clone-partial-");
+  const repositories = ["api", "web"].map(name => makeRepo(dataDir, name));
+  const model = new ScriptedModelServer([{ text: "不应启动。" }]);
+  await model.start();
+  const service = new TaskService({ dataDir, provider: "maeflow", model: "scripted-v1", modelsJson: model.modelsJson(),
+    maxConcurrent: 0, host: { kernelRoot: join(dataDir, "no-kernel") },
+  });
+  try {
+    const task = service.create("恢复两个候选仓的分析", {
+      account: "dev", repos: repositories, ticket: "REQ-CLONE-PARTIAL", baseline: "master",
+    });
+    const root = join(task.workspace, "repositories");
+    const existing = join(root, "1-api");
+    mkdirSync(root);
+    execFileSync("git", ["clone", "--quiet", "--no-local", repositories[0], existing]);
+    writeFileSync(join(existing, "local-note.txt"), "历史分析材料\n");
+    (service as any).options.maxConcurrent = 1;
+    await (service as any).pump();
+    const failed = await until(() => {
+      const summary = service.get(task.id);
+      return summary?.status === "failed" ? summary : undefined;
+    }, "旧候选仓不完整被识别");
+    assert.match(failed.detail ?? "", /候选仓未准备完整/);
+    assert.equal(model.requests.length, 0);
+    assert.equal(readFileSync(join(existing, "local-note.txt"), "utf8"), "历史分析材料\n");
+    assert.equal(existsSync(join(root, "2-web")), false);
+  } finally {
+    await service.shutdown();
+    await model.stop();
+  }
+});
 
 test("跨仓分析会话:候选仓逐仓判断→只按改动模块建任务→依赖调度→收口", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "mfc-chain-e2e-"));
@@ -90,7 +196,10 @@ test("跨仓分析会话:候选仓逐仓判断→只按改动模块建任务→�
         `${artifacts.chain}CHAIN_EOF\n` +
         `cat > "${join(artifactDir, "requirement-graph.json")}" << 'EOF'\n` +
         `${graphJson}\nEOF` } } },
-    // 模型照抄清单序号提问(内网实锤):卡上必须已经换成仓库名。
+    { tool: { name: "AskUserQuestion", input: { questions: [{
+      question: "采用哪种接口约束？", options: ["确认使用方案 A", "使用方案 B"], recommended: "确认使用方案 A",
+    }] } } },
+    // 模型照抄清单序号提问(私有网络实锤):卡上必须已经换成仓库名。
     { tool: { name: "AskUserQuestion", input: { questions: [
         { question: "repo-1 与 repo-2 的接口契约方案是否确认?",
           options: ["确认,按7单元+依赖顺序生成任务", "需要修改"],
@@ -130,10 +239,22 @@ test("跨仓分析会话:候选仓逐仓判断→只按改动模块建任务→�
     assert.match(prompt, /repository_assessments/,
       "机读图必须逐仓记录改与不改的结论");
     assert.equal(parent.requirement_graph?.stage, "analysis");
-    const card = await until(() => {
+    const clarification = await until(() => {
       const now = service.get(parent.id)!;
       if (now.status === "failed") throw new Error(now.detail);
       return now.status === "waiting_for_human" ? now : undefined;
+    }, "接口澄清卡");
+    assert.equal(clarification.requirement_graph?.projection_state, "ready");
+    assert.equal(clarification.requirement_graph?.review_snapshot, undefined);
+    await assert.rejects(service.confirmRequirementGraph(parent.id), /当前还有其他问题待处理/);
+    await service.decide(parent.id, {
+      actor: "alice", state_version: clarification.waiting!.state_version, decision: "确认使用方案 A",
+    });
+    assert.equal(service.list().length, 1);
+    const card = await until(() => {
+      const now = service.get(parent.id)!;
+      if (now.status === "failed") throw new Error(now.detail);
+      return now.status === "waiting_for_human" && now.waiting?.waiting_id !== clarification.waiting?.waiting_id ? now : undefined;
     }, "确认卡");
     // 卡到手时投影应已能从产物读出依赖(面板据此画图)。
     assert.equal(card.requirement_graph?.projection_state, "ready");
@@ -157,7 +278,7 @@ test("跨仓分析会话:候选仓逐仓判断→只按改动模块建任务→�
     assert.equal(persistedCard.summary.requirement_graph.review_snapshot.waiting_id,
       card.waiting?.waiting_id,
       "送审快照必须先于通知持久化，重启后不能丢");
-    // 卡上不能出现 repo-1/repo-2(内网实锤"完全看不懂是哪个仓"):prompt
+    // 卡上不能出现 repo-1/repo-2(私有网络实锤"完全看不懂是哪个仓"):prompt
     // 改按名称呼,举卡文本再机械替换一道兜底。
     const asked = String(
       (card.waiting?.question as any)?.questions?.[0]?.question ?? "");
@@ -247,7 +368,7 @@ test("跨仓分析会话:候选仓逐仓判断→只按改动模块建任务→�
     assert.equal(apiChild.ticket, ticket);
     assert.equal(apiChild.luban_account, "cloudbot");
     // 方案正文不进需求原文(整份方案塞 prompt 会被模型当实施计划直接
-    // 开写,跳过流程头部——内网实锤):落成工作区文件,需求里只指路,
+    // 开写,跳过流程头部——私有网络实锤):落成工作区文件,需求里只指路,
     // launch 再把它带进克隆并经下单事实指给「需求文档」。
     assert.equal(apiChild.requirement, parent.requirement,
       "子任务的需求原文必须保持用户原文，不能再拼接任务书");
@@ -320,7 +441,7 @@ test("机读图写错字段时一次报出缺项和合法枚举，修正后恢�
   assert.equal(fixed.projection_error, undefined);
 });
 
-test("真实模块依赖图缺失时拒绝确认，不能拿候选仓占位图生成任务", async () => {
+test("真实模块依赖图缺失时只允许澄清，不能拿候选仓占位图生成任务", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "mfc-chain-missing-graph-"));
   const firstRepo = makeRepo(dataDir, "svc-first");
   const secondRepo = makeRepo(dataDir, "svc-second");
@@ -336,6 +457,10 @@ test("真实模块依赖图缺失时拒绝确认，不能拿候选仓占位图�
       options: ["确认并生成任务", "需要修改"],
       recommended: "确认并生成任务",
     }] } } },
+    { tool: { name: "AskUserQuestion", input: { purpose: "clarification", questions: [{
+      question: "仍需保留哪个入口？", options: ["确认保留入口 A", "保留入口 B"],
+      recommended: "确认保留入口 A",
+    }] } } },
   ]);
   await model.start();
   const service = new TaskService({
@@ -350,7 +475,9 @@ test("真实模块依赖图缺失时拒绝确认，不能拿候选仓占位图�
     const card = await until(() => {
       const now = service.get(parent.id)!;
       return now.status === "waiting_for_human" ? now : undefined;
-    }, "缺图确认卡");
+    }, "缺图时的澄清卡");
+    assert.equal(card.waiting?.question.purpose, "clarification", "缺图时不能创建方案确认卡");
+    assert.match(JSON.stringify(model.requests[2].messages), /方案确认卡未发送.*模块拆分与依赖图尚未生成完整/);
     assert.equal(card.requirement_graph?.projection_state, "pending");
     assert.equal(card.requirement_graph?.repositories.length, 2,
       "占位节点仍可用于展示候选仓，但不是交付单元");
@@ -362,7 +489,7 @@ test("真实模块依赖图缺失时拒绝确认，不能拿候选仓占位图�
       item.parent_task_id === parent.id).length, 0,
     "缺图时一个子任务都不能生成");
     assert.equal(service.get(parent.id)?.status, "waiting_for_human",
-      "拒绝确认不能消费原决定卡");
+      "拒绝确认不能消费澄清卡");
   } finally {
     await service.cancel(service.list()[0].id, "tester").catch(() => undefined);
     await model.stop();

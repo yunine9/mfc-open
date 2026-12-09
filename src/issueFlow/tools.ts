@@ -2,7 +2,7 @@
  * 问题会话的宿主工具集(递给 Agent 的平台原子能力)。
  *
  * 设计立场:平台凭据(git/MCP token)止步于宿主,Agent 只拿到工具
- * 语义与结果文本;网管环境口令是例外——ADR-0003 裁定它是现场公开的
+ * 语义与结果文本;服务环境口令是例外——ADR-0003 裁定它是现场公开的
  * 出厂默认值,随登记元信息明文进上下文(get_issue_meta),vault 落盘
  * 的卫生不变。"提 MR 前必须有单号"在这里是机械门禁——
  * push_branch / create_mr 查不到绑定单号直接拒绝,提示词管不住的
@@ -51,6 +51,7 @@ import {
   type IssueGateKind,
   type IssueGateScope,
   type IssueSessionState,
+  type StageTransition,
 } from "./state.ts";
 import {
   stageAllowsTool,
@@ -90,8 +91,9 @@ import {
   remoteBranchState,
   syncBaselineBeforePush,
   type GitCredential,
+  type PushReceipt,
 } from "./issueGit.ts";
-import { lastReceiptOf, ledgerReceiptsOf } from "./ledgerFacts.ts";
+import { baselineSyncNote, lastReceiptOf, ledgerReceiptsOf } from "./ledgerFacts.ts";
 import {
   absorbBlockedFinding,
   createBranchTransferMutex,
@@ -129,8 +131,7 @@ export interface IssueToolContext {
   persist(): void;
   /** 推送前固定执行上传的 Skill；没有此回调的离线工具环境保持原行为。 */
   beforePush?(repo: { dir: string; url: string }): Promise<string>;
-  /** 基线同步冲突现场交回容器前修复仓属主(ADR-0071):宿主 merge 以
-   * 宿主身份写文件,容器用户改不动;非隔离部署缺席即免修。 */
+  /** 宿主 Git 写入后将目录交还容器用户；只拉取时为 .git，合并时为仓库。 */
   repairOwnership?(dir: string): void;
   assertActive?(): void;
   ops?: IssueOpsTools;
@@ -155,8 +156,7 @@ export interface IssueToolContext {
    * 从资产库定格并落台账;不分介入档,缺席/失败静默。返回是否定格到
    * 了资产。 */
   freezeBusinessKnowledge?: () => boolean;
-  /** 业务知识地图(ADR-0012/0021):analyze 简报只注入定格的
-   * 团队资产台账；无资产时为空串。 */
+  /** 问题分析简报只提示业务知识目录路径；无知识时为空串。 */
   businessKnowledgeBrief?: () => string;
   /** 环境预热(2026-09-04):complete_stage 推进进 analyze 时调用。
    * service 侧现读现判开关与幂等,缺席=不预热。 */
@@ -221,7 +221,7 @@ function fail(text: string): never {
   throw new Error(text);
 }
 
-/** 缺网管环境时的平台闸(拉日志/换库现场补配,2026-08-28):举卡后
+/** 缺服务环境时的平台闸(拉日志/换库现场补配,2026-08-28):举卡后
  * 成功收口、回执叫模型立即结束本回合——不再让 AI 空口向用户要密码
  * (秘密纪律:密码只走 /environment 表单进 vault,不进对话)。任何
  * 介入档位都举(2026-10-31,ADR-0019 增补:环境是只有人拿得到的事实,
@@ -245,13 +245,13 @@ function raiseEnvNeededGate(
   if (ctx.state.gate?.kind === "env_needed") {
     // 已有一张配置卡在等:幂等回报,不覆盖闸——覆盖会换 gate id,
     // 页面卡与手机通知都按 waiting_id 对账,换了就成第二张卡。
-    return "已有一张网管环境配置卡在等用户填写,不要重复发起——"
+    return "已有一张服务环境配置卡在等用户填写,不要重复发起——"
       + "请结束本回合,等平台通知(用户补配或拒绝)后再继续。";
   }
   raiseGate(
     ctx.state,
     "env_needed",
-    "获取日志/换库需要网管服务器地址与密码",
+    "获取日志/换库需要服务服务器地址与密码",
     undefined,
     undefined,
     scope,
@@ -261,7 +261,7 @@ function raiseEnvNeededGate(
   // 成功收口(不是 fail):发起配置请求是一次完成的工具执行,把它记成
   // 失败会让现场回执画 ✕、用户以为出错。模型侧语义靠文案自明:
   // 举卡即收口,等用户补配或拒绝后平台开新回合继续。
-  return `已向用户发起网管环境配置请求(${ENV_SCOPE_LABELS[scope]}),`
+  return `已向用户发起服务环境配置请求(${ENV_SCOPE_LABELS[scope]}),`
     + "请立即结束本回合,等待用户补配或拒绝——用户补配后平台会通知你"
     + "重试刚才的操作,拒绝后平台会开新回合告知你基于现有证据继续,"
     + "在此之前不要自行继续。";
@@ -395,20 +395,20 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
     }));
   };
 
-  // ---- 网管环境配置请求(平台机制,全程可调):日志抓取引擎已下放为
+  // ---- 服务环境配置请求(平台机制,全程可调):日志抓取引擎已下放为
   // 平台技能 fetch-logs(整包自带 bin 引擎,按 SKILL.md 执行),这个工具
-  // 只剩一件事——缺网管环境时向用户举配置卡。闸本身(#93 拒绝流/
+  // 只剩一件事——缺服务环境时向用户举配置卡。闸本身(#93 拒绝流/
   // vault 表单/配置通知)不随工具退役,换载体继续服务。 ----
 
   tools.push(defineTool({
     name: "request_env",
     label: "Request Environment",
     description:
-      "需要网管环境(抓日志等)而会话尚未配置时,调它向用户发起配置请求:"
-      + "平台举出配置卡(服务器地址+网管后台密码),任何介入档位都会举"
+      "需要服务环境(抓日志等)而会话尚未配置时,调它向用户发起配置请求:"
+      + "平台举出配置卡(服务器地址+服务后台密码),任何介入档位都会举"
       + "——环境是只有人拿得到的事实。举卡后请立即结束本回合,等待用户"
       + "补配或拒绝:补配后平台会通知你重试刚才的操作,拒绝后平台会开"
-      + "新回合让你基于现有证据继续。登记元信息里已有网管环境"
+      + "新回合让你基于现有证据继续。登记元信息里已有服务环境"
       + "(get_issue_meta 可查)就无需调用,按技能 fetch-logs 直接抓取。",
     parameters: Type.Object({}),
     async execute() {
@@ -418,7 +418,7 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
         fail(promptCopy("receipts", "gate.turn_card_pending"));
       }
       if (ctx.environmentPassword?.()) {
-        return ok("网管环境已配置(get_issue_meta 可查全量),无需请求——"
+        return ok("服务环境已配置(get_issue_meta 可查全量),无需请求——"
           + "按技能 fetch-logs 抓取日志即可。");
       }
       return ok(raiseEnvNeededGate(ctx, "logs"));
@@ -429,13 +429,13 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
     name: "select_environment",
     label: "Select Environment",
     description:
-      "用户在对话中明确给出网管环境 IP 时才调它:按环境管理台账的主 IP "
+      "用户在对话中明确给出服务环境 IP 时才调它:按环境管理台账的主 IP "
       + "精确匹配,唯一命中即挂载(服务端解密快照,密码不经你手;按技能 "
       + "fetch-logs 直接抓取)。会话已配环境时可覆盖——登记时选错了,"
       + "用户给出正确 IP 即换。用户没给 IP 时不要自行巡游台账替用户挑"
       + "环境;台账里没有的 IP 会如实打回,转告用户到「环境管理」补录。",
     parameters: Type.Object({
-      ip: Type.String({ description: "用户给出的网管环境主 IP(台账唯一键)" }),
+      ip: Type.String({ description: "用户给出的服务环境主 IP(台账唯一键)" }),
     }, { additionalProperties: false }),
     async execute(_toolCallId: string, params: any) {
       // 举卡即收口(票 #573):全程可调工具不走阶段门禁,但本回合已举
@@ -444,7 +444,7 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
         fail(promptCopy("receipts", "gate.turn_card_pending"));
       }
       const ip = String(params?.ip ?? "").trim();
-      if (!ip) fail("ip 不能为空:用户在对话里给出的网管环境主 IP");
+      if (!ip) fail("ip 不能为空:用户在对话里给出的服务环境主 IP");
       if (!ctx.selectEnvironmentByIp) {
         fail("宿主未接线对话选环境回调,无法挂载——如实告知用户本路暂不可用");
       }
@@ -459,8 +459,7 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
     label: "Pull Repository",
     description:
       "把一个代码仓加入会话并克隆到 repo/<仓名>/(宿主带凭据执行,你只见"
-      + "结果事实)。幂等:已克隆的仓直接回报。有单场景顺带创建修复分支 "
-      + "<基线>_<工号>_<单号>_<时间戳>(平台生成并全程固定,以回执为准);"
+      + "结果事实)。已克隆的仓直接回报。有单会话会创建修复分支，分支名以回执为准。"
       + "基线分支在远端不存在时拉仓整次失败,如实"
       + "向用户报告,不要在别的分支上继续。"
       + "发现缺仓就调它:登记清单里的仓、用户给的地址都经它落地。"
@@ -516,8 +515,8 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
       "把一个仓从本会话移除(仅限用户指派时调用):移除=确认该仓与本"
       + "问题无关,若已有与该仓相关的分析思路或结论,应先重新审视、必要"
       + "时修订后再移除。平台机械门禁:①业务模块的绑定仓不可移除;"
-      + "②本会话的修复分支(<基线>_<工号>_<单号>_<时间戳>)还在远端时"
-      + "不可移除,要请用户先在代码平台删除远端分支;③远端状态查不到(网络/凭据)"
+      + "②远端存在同名修复分支时不可移除，请用户核对分支归属并处理。"
+      + "③远端状态查不到(网络/凭据)"
       + "时保守拒绝,稍后重试。通过后宿主物理删除工作区仓目录,并把该仓"
       + "从会话关联仓清单摘除(首位仓被删时兼容首位字段自动接替新首位),"
       + "删除事实入转移账。repo 必填,必须是会话登记过的仓。参考仓(拉取"
@@ -669,7 +668,7 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
     label: "Build And Deploy",
     description:
       "(暂未启用:当前流程不含换库部署,调用会被拒绝)"
-      + "把工作区代码仓(含 deployment/pom.xml)构建并部署到网管服务器,"
+      + "把工作区代码仓(含 deployment/pom.xml)构建并部署到服务服务器,"
       + "自动备份当前版本。多仓会话用 repo 参数指定要部署的仓(缺省首个"
       + "登记仓)。仅页面/前后端改动不要加 include_lib;"
       + "仅当 pom.xml 依赖版本变更时才加。部署后平台会举验证卡,"
@@ -790,23 +789,73 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
         fail(promptCopy("receipts", "raisegate.card_pending"));
       }
       const kind = String(params?.kind ?? "") as IssueGateKind;
-      if (ctx.state.scenario === "mr_repair" && kind === "env_verify") fail("本次从已有 MR 开始，只验证流水线，不要求网管环境验证");
+      if (ctx.state.scenario === "mr_repair" && kind === "env_verify") fail("本次从已有 MR 开始，只验证流水线，不要求服务环境验证");
       // 白名单即模板键集:加卡种只改一处(模板表),校验自动跟上。
       if (!(kind in RAISE_GATE_QUESTIONS)) {
         fail(promptCopy("receipts", "raisegate.bad_kind",
           { kind: kind || "(缺席)" }));
       }
       if (kind === "env_verify") {
-        // 前置事实:mr_green 已收口。收口只能由验绿全绿放行产生
-        // (complete_stage 当场核验或监看器滞后收口,空清单同款),
-        // 所以「已收口」本身就蕴含「全绿」——不再查监看账的 status:
-        // 那份账由监看器异步刷新,当场收口的窗口期它还停在 running,
-        // 查它会把刚收口的合法举卡误拒掉。
         const index = ctx.state.scenario
           ? fixedStageIndex(ctx.state.scenario, "mr_green") : -1;
-        if (index < 0
+        if (index < 0 || ctx.state.stage !== "mr_green"
           || (ctx.state.stage_states?.[index] ?? "pending") !== "done") {
           fail(promptCopy("receipts", "raisegate.env_verify_premature"));
+        }
+        // 已完成的旧状态可能留下未通过的流水线。即时验绿刚完成时，
+        // 监看记录也可能还没刷新；只在记录未确认通过时重新查询。
+        const stageAt = ctx.state.stage_at;
+        const round = ctx.state.round;
+        const mrs = [...(ctx.state.mrs ?? [])];
+        const watches = mrs.map(mr => {
+          const watch = ctx.state.pipelines?.[mr.repo];
+          const push = ctx.state.pushes?.find(item => item.repo === mr.repo && item.branch === mr.branch);
+          const pushAt = Date.parse(push?.at ?? "");
+          const watchAt = Date.parse(watch?.started_at ?? "");
+          // 平台外提交可能比会话最后一次推送更新；只有推送记录更新后
+          // 才按新的会话推送复查，不能用旧推送覆盖平台外的分支头。
+          const newerPush = Boolean(watch && push && watch.sha !== push.sha
+            && (!watch.external_head || !Number.isFinite(pushAt) || !Number.isFinite(watchAt)
+              || pushAt >= watchAt));
+          return { mr, repo: mr.repo, watch, sha: watch?.sha, status: watch?.status,
+            push, pushSha: push?.sha, pushTime: push?.at, newerPush };
+        });
+        const uncertain = watches.filter(item => item.watch?.status !== "success" || item.newerPush);
+        if (uncertain.length) {
+          const unverified = () => fail(promptCopy("receipts", "raisegate.env_verify_unverified"));
+          if (!ctx.platformUrl) unverified();
+          for (const { mr, watch, push, newerPush } of uncertain) {
+            const sha = newerPush ? push?.sha : watch?.sha ?? push?.sha;
+            if (!sha) unverified();
+            let passed = false;
+            try {
+              const recheck = await ctx.mrRecheck?.(mr.repo, sha!);
+              if (!recheck?.sourceSha || recheck.sourceSha === sha) {
+                const result = await getPipelineStatus({
+                  platformUrl: ctx.platformUrl!, repo: mr.repo, sha: sha!,
+                  ...(mr.iid ? { mr: mr.iid } : {}),
+                  credential: ctx.gitCredential?.(),
+                });
+                const latest = result.runs.at(-1);
+                passed = latest?.status === "success"
+                  && (!latest.sha || latest.sha === sha) && latest.is_valid !== false;
+              }
+            } catch { /* 查询失败不能当作通过。 */ }
+            if (!passed) unverified();
+          }
+          ctx.assertActive?.();
+          if (ctx.state.gate || ctx.pendingAgentCard?.()
+              || ctx.state.stage !== "mr_green" || ctx.state.stage_states?.[index] !== "done"
+              || ctx.state.stage_at !== stageAt || ctx.state.round !== round
+              || (ctx.state.mrs ?? []).length !== mrs.length
+              || watches.some(({ mr, repo, watch, sha, status, push, pushSha, pushTime }) =>
+                !ctx.state.mrs?.includes(mr) || mr.repo !== repo
+                || ctx.state.pipelines?.[repo] !== watch || watch?.sha !== sha
+                || ctx.state.pushes?.find(item => item.repo === repo && item.branch === mr.branch) !== push
+                || push?.sha !== pushSha || push?.at !== pushTime
+                || (watch?.status !== status && watch?.status !== "success"))) {
+            unverified();
+          }
         }
         raiseGate(ctx.state, "env_verify",
           RAISE_GATE_QUESTIONS.env_verify, undefined, params.supplement);
@@ -895,9 +944,9 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
   }));
 
   // ---- 登记元信息(工读类:任意阶段可查;与 dts_get_ticket 分工) ----
-  // 人手工登记的输入全量(标题/现象/附件/模块/仓/产品版本/网管环境
+  // 人手工登记的输入全量(标题/现象/附件/模块/仓/产品版本/服务环境
   // 四件套/登记人与责任人)加现场指针(形态/单号/修复分支/知识仓/转正
-  // 来源),与提示词的元信息块同出 issueRegistrationMeta 一源;网管口令
+  // 来源),与提示词的元信息块同出 issueRegistrationMeta 一源;服务口令
   // 按 ADR-0003 明文返回。只读:不碰状态、不落盘、不推进阶段。
 
   tools.push(defineTool({
@@ -908,7 +957,7 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
       + "(有单/无单)、标题、现象描述、登记附件(日志等文件的相对路径,"
       + "优先查看)、业务模块、代码仓(地址与工作区路径)、产品版本与拉仓"
       + "基线分支、单号与修复分支(有单才有)、知识仓指针、登记人与责任人"
-      + "工号、网管环境(地址/形态/后台密码/独立 root 密码(仅显式设置"
+      + "工号、服务环境(地址/SSH 端口/形态/后台密码/独立 root 密码(仅显式设置"
       + "时),现场公开默认值,明文返回)。"
       + "任意阶段都可调用,长会话里随时重查,不必翻找历史上下文。大块内容"
       + "只给指针:知识仓给 repo/ 下的路径,附件给文件路径,内容自行读取。"
@@ -979,6 +1028,8 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
     // 推送收据投影(ADR-0064 去重,同仓同分支口径):非 force 路径取
     // 末笔作吸收锚点;force 路径整组传给收据门(ADR-0074)。
     const receipts = ledgerReceiptsOf(state.transitions ?? [], repo.url, branch);
+    const createOnly = state.cleancode === true && receipts.length === 0;
+    if (createOnly && force) fail("cleancode 分支首次推送只允许创建新分支，请使用普通推送");
     // 推送前外部提交吸收(ADR-0074):用户把手改拉到本地推回远端是协作
     // 的正常形态——远端修复分支头前进(本会话最后一笔推送收据的严格
     // 后代)即先 fetch+merge 进工作区再推;撞冲突还原现场交回本回合;
@@ -989,7 +1040,8 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
     // 自己的门(收据核对 + 租赁核对,同一次探针)在 pushFromIssueWorkspace
     // 内,拒绝时在下面的推送环节给出收据回执。
     let absorbedNote = "";
-    if (!force) {
+    let mrSourceSha: string | undefined;
+    if (!force && !createOnly) {
       const lastReceiptSha = receipts.at(-1)?.sha;
       const absorb = await absorbExternalCommits({
         dataDir: ctx.dataRoot,
@@ -999,10 +1051,12 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
         ticket,
         receiptSha: lastReceiptSha,
         credential: ctx.gitCredential?.(),
+        repairOwnership: ctx.repairOwnership,
       });
+      if (absorb.kind === "current" || absorb.kind === "synced") mrSourceSha = absorb.remoteSha;
       if (absorb.kind === "synced") {
-        // 吸收记账走三入口共用的助手(absorbLedger):范围小结 + 逐笔
-        // 留痕、计数清零、落盘、修属主,一条不漏(归属统计的来源)。
+        // 吸收记账走三入口共用的助手(absorbLedger):范围小结、逐笔
+        // 留痕、计数清零和落盘(归属统计的来源)。
         recordAbsorbedCommits(ctx, repo, branch, absorb, lastReceiptSha!);
         absorbedNote = `;已并入远端外部提交 ${absorb.commits.length} 条`;
       } else if (absorb.kind === "conflict") {
@@ -1029,18 +1083,22 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
       } else if (absorb.kind === "failed") {
         fail(promptCopy("receipts", "push.absorb_failed", { reason: absorb.reason }));
       } else if (absorb.kind === "unavailable") {
+        if (state.imported_mr) fail(`无法核对 MR 源分支的最新提交，已停止推送。${absorb.reason}`);
         recordTransition(state, {
           source: "platform",
-          note: `推送前外部提交吸收跳过(远端探针/取回失败): ${absorb.reason};`
+          note: `推送前外部提交检查未完成: ${absorb.reason};`
             + "按原分支继续推送",
         });
         ctx.persist();
       }
     }
+    if (state.imported_mr && !mrSourceSha) fail("找不到 MR 源分支的最新提交，已停止推送。请核对源分支是否仍存在。");
     // 推送前基线同步(ADR-0071):基线有新提交先并进修复分支再推,MR
     // 始终基于新鲜的基线;撞冲突当场交回 Agent 解决后重推。取不到基线
     // 按 fail-open 照推留痕,传输故障不卡交付。
     const baseline = state.baseline?.trim();
+    let baselineTip: StageTransition["baseline_tip"];
+    let mrTargetSha: string | undefined;
     let syncedNote = "";
     if (baseline) {
       const sync = await syncBaselineBeforePush({
@@ -1050,37 +1108,40 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
         baseline,
         ticket,
         credential: ctx.gitCredential?.(),
+        repairOwnership: ctx.repairOwnership,
       });
-      if (sync.kind === "unavailable") {
+      if (sync.kind === "current") {
+        baselineTip = { repo: repo.url, branch: baseline, sha: sync.sha };
+        mrTargetSha = sync.sha;
+      } else if (sync.kind === "unavailable") {
+        if (state.imported_mr) fail(`无法核对 MR 目标分支的最新提交，已停止推送。${sync.reason}`);
         recordTransition(state, {
           source: "platform",
           note: `推送前基线同步跳过(取基线失败): ${sync.reason};按原分支继续推送`,
         });
         ctx.persist();
       } else if (sync.kind === "synced") {
+        mrTargetSha = sync.record.to;
         // 按仓记账(一仓一分支):重推同仓覆盖旧账,不同仓各记各的。
         const syncs = state.baseline_syncs ??= [];
         const slot = syncs.findIndex((item) => item.repo === repo.url);
         if (slot >= 0) syncs[slot] = sync.record; else syncs.push(sync.record);
         recordTransition(state, {
           source: "platform",
-          note: `推送前基线同步:${repo.url} ${sync.record.baseline} `
-            + `${sync.record.from.slice(0, 12)} → ${sync.record.to.slice(0, 12)},`
-            + `并入 ${sync.record.commits} 条新提交`,
+          note: baselineSyncNote(sync.record),
         });
         ctx.persist();
-        // 宿主合并把基线变更以宿主身份写进工作区,交回容器前修属主,
-        // Agent 后续改得动(与冲突路径同一纪律);非隔离部署零开销。
-        ctx.repairOwnership?.(repo.dir);
         syncedNote = `;已并入基线 ${sync.record.baseline} 的 `
           + `${sync.record.commits} 条新提交`;
       } else if (sync.kind === "conflict") {
         const streak = (state.baseline_sync_conflicts ?? 0) + 1;
         state.baseline_sync_conflicts = streak;
+        recordTransition(state, {
+          source: "platform",
+          note: `同步 ${repo.url} 的目标分支 ${baseline} 时发生冲突，已拒绝推送`,
+          baseline_tip: { repo: repo.url, branch: baseline, sha: sync.sha },
+        });
         ctx.persist();
-        // 冲突现场交回容器前修属主:宿主 merge 以宿主身份写文件,不修
-        // 容器用户改不动(ADR-0071);非隔离部署/裸构造缺席即免修。
-        ctx.repairOwnership?.(repo.dir);
         const escalate = streak >= 3
           ? `\n\n基线持续变动:已连续 ${streak} 次推送撞上基线新提交的冲突,`
             + "建议先与用户人工确认合并时机,再继续解决推送。"
@@ -1101,8 +1162,38 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
       });
       ctx.persist();
     }
+    const mrRepair = state.imported_mr && mrSourceSha && mrTargetSha
+      ? { sourceSha: mrSourceSha, targetSha: mrTargetSha } : undefined;
+    if (state.imported_mr && !mrRepair) {
+      fail("会话缺少 MR 目标分支，已停止推送。请核对 MR 的目标分支。");
+    }
     const codecheck = await ctx.beforePush?.(repo);
     ctx.assertActive?.();
+    const recordPush = (receipt: PushReceipt) => {
+      const pushes = state.pushes ??= [];
+      const record = {
+        repo: repo.url, branch: receipt.branch,
+        sha: receipt.sha, at: new Date().toISOString(),
+      };
+      const slot = pushes.findIndex((item) => item.repo === repo.url);
+      if (slot >= 0) pushes[slot] = record; else pushes.push(record);
+      // 已确认推送成功，两类分支同步都已完成。
+      if (state.baseline_sync_conflicts) state.baseline_sync_conflicts = 0;
+      if (state.absorb_conflicts) state.absorb_conflicts = 0;
+      recordTransition(state, {
+        source: "platform",
+        note: `分支已推送 ${repo.url} ${receipt.branch} @ ${receipt.sha.slice(0, 12)}`
+          + (receipt.forced ? "(强制覆盖远端同名分支)" : ""),
+        ...(receipt.remoteUpdated !== undefined
+          ? { remote_push: {
+            sha: receipt.sha, updated: receipt.remoteUpdated,
+            ...(receipt.previousSha !== undefined ? { previous_sha: receipt.previousSha } : {}),
+          } }
+          : {}),
+        ...(baselineTip ? { baseline_tip: baselineTip } : {}),
+      });
+      ctx.persist();
+    };
     const pushOnce = async () => {
       try {
         return await pushFromIssueWorkspace({
@@ -1112,6 +1203,9 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
           branch,
           credential: ctx.gitCredential?.(),
           log: ctx.log,
+          onVerified: recordPush,
+          mrRepair,
+          ...(createOnly ? { createOnly: true } : {}),
           ...(force ? { force: true } : {}),
           ...(force
             ? { forceReceiptShas: receipts.map((entry) => entry.sha) }
@@ -1142,25 +1236,6 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
       }
     };
     const receipt = await pushOnce();
-    // 按仓记账(一仓一分支):重推同仓覆盖旧账,不同仓各记各的。
-    const pushes = state.pushes ??= [];
-    const record = {
-      repo: repo.url, branch: receipt.branch,
-      sha: receipt.sha, at: new Date().toISOString(),
-    };
-    const slot = pushes.findIndex((item) => item.repo === repo.url);
-    if (slot >= 0) pushes[slot] = record; else pushes.push(record);
-    // 推送成功即清零连续同步冲突计数(ADR-0071:「连续」指推送接连被拒)。
-    if (state.baseline_sync_conflicts) state.baseline_sync_conflicts = 0;
-    // 外部提交合并的连续冲突计数同理(#589):走到推送即吸收没有拦路
-    // (拦路在前面就拒推了),与基线同步计数互相独立。
-    if (state.absorb_conflicts) state.absorb_conflicts = 0;
-    recordTransition(state, {
-      source: "platform",
-      note: `分支已推送 ${repo.url} ${receipt.branch} @ ${receipt.sha.slice(0, 12)}`
-        + (receipt.forced ? "(强制覆盖远端同名分支)" : ""),
-    });
-    ctx.persist();
     // 推送事实上报:已有 MR 的仓由宿主按新 SHA 重挂流水线监看。
     ctx.onBranchPushed?.(repo.url);
     return ok(`已推送 ${receipt.branch} @ ${receipt.sha.slice(0, 12)}`
@@ -1173,17 +1248,16 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
     label: "Push Branch (Host)",
     description:
       "把当前修复分支经宿主推送到远端(容器里 git push 被禁用,推送一律"
-      + "走本工具)。平台机械校验:会话已绑定单号、分支名为会话修复分支"
-      + "(<基线>_<工号>_<单号>_<时间戳>,平台生成并全程固定,以拉仓回执"
-      + "为准);多仓交付逐仓串行推送,推送后返回 SHA。"
+      + "走本工具)。会话必须绑定单号，推送分支使用拉仓回执中的修复分支名。"
+      + "多仓交付逐仓串行推送，推送后返回 SHA。"
+      + "cleancode 分支首次推送只能新建，发现远端同名分支时请用户核对。"
       + "推送前宿主自动做两件并账:远端修复分支有用户手改推回的新提交"
       + "(本会话推送收据的后代)先合并进工作区再推;基线有新提交先合并"
       + "进修复分支再推。撞冲突时本次推送被拒、回执列冲突文件——按回执"
       + "解决冲突并 commit 后重推即可,不要绕开。远端历史与本会话推送"
       + "收据对不上(被改写/回滚/来历不明的新提交)时推送被拒并要求"
       + "人工核对:停止重试、绝不带 force,把情况转告用户。"
-      + "force=true 强制覆盖远端同名分支:新命名下正常流程不会撞名,"
-      + "只防平台侧罕见异动。覆盖前过收据门:远端当前提交必须是本会话"
+      + "force=true 用于强制更新本会话已经推送的分支。覆盖前校验远端当前提交是本会话"
       + "推送过的(远端有用户手改推回的外部提交、或远端状态查不到,都"
       + "会被机械拒绝),人工核对远端分支确认可以覆盖后,带 override_external"
       + "=true 重推才放行。",
@@ -1258,6 +1332,7 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
       ticket,
       receiptSha: lastReceiptSha,
       credential: ctx.gitCredential?.(),
+      repairOwnership: ctx.repairOwnership,
     });
     if (absorb.kind === "current") {
       // 远端头已被本地包含 = 冲突(若有)已了结,计数从 1 重数(#589)。
@@ -1349,6 +1424,10 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
       + "分支已 push_branch。MR 标题平台代笔=问题单标题(CodeHub 要求"
       + "精确相等),不用也不能自拟。",
     parameters: Type.Object({
+      description: Type.String({
+        minLength: 1,
+        description: "根据问题现场、分析报告(如有)和该仓实际修改简洁撰写;未确认的结论如实说明",
+      }),
       target_branch: Type.Optional(Type.String({
         description: "目标分支;缺省会话基线分支(登记产品版本映射)",
       })),
@@ -1384,6 +1463,9 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
         fail("会话没有基线分支(登记未带产品版本),无法确定 MR 目标:"
           + "请显式传 target_branch");
       }
+      if (typeof params.description !== "string" || !params.description.trim()) {
+        fail("MR 描述必须非空，请根据问题现场和实际修改填写 description");
+      }
       const previous = state.mrs?.find((item) => item.repo === repo.url
         && item.branch === pushRecord.branch && item.target === target);
       const title = await issueMrTitle(ctx, state.ticket);
@@ -1393,6 +1475,7 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
         sourceBranch: pushRecord.branch,
         targetBranch: target,
         title,
+        description: params.description,
         dtsNo: state.ticket,
         credential: ctx.gitCredential?.(),
         participants: resolveModuleMrParticipants(ctx.dataRoot, state.module_id, repo.url),
@@ -1403,6 +1486,10 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
           && (!receipt.participants || receipt.participants.status === "skipped")
         ? previous.participants : receipt.participants;
       const participantsNote = mrParticipantsMessage(participants);
+      const descriptionNote = receipt.description?.status === "skipped"
+        ? "复用已有 MR，未修改原描述。"
+        : receipt.description?.status === "unknown"
+          ? "MR 描述未确认，请在 CodeHub 检查，并确认适配器版本和配置。" : "";
       const record = {
         repo: repo.url, branch: pushRecord.branch, target,
         title,
@@ -1416,13 +1503,15 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
       recordTransition(state, {
         source: "platform",
         note: `MR 已创建: ${receipt.url}`
-          + (participantsNote ? `\n${participantsNote}` : ""),
+          + (participantsNote ? `\n${participantsNote}` : "")
+          + (descriptionNote ? `\n${descriptionNote}` : ""),
       });
       ctx.persist();
       ctx.onMrCreated?.(repo.url);
       return ok(`MR 已创建: ${receipt.url}\n(source ${pushRecord.branch} → ${target},`
         + `仓 ${repo.url},关联单号 ${state.ticket})。\n`
         + (participantsNote ? `${participantsNote}\n` : "")
+        + (descriptionNote ? `${descriptionNote}\n` : "")
         + `${promptCopy("receipts",
           "mr.receipt.fixed")}`);
     },
@@ -1850,7 +1939,7 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
           ? "流水线修复完成" : MR_GREEN_ENV_VERIFY_NOTE;
         ctx.persist();
         ctx.notifyMrGreen?.();
-        if (state.scenario === "mr_repair") return ok("已有 MR 的当前提交流水线已通过。本次工具修复完成；不要推进 DTS、审批、合入或归档，不要求网管环境验证。");
+        if (state.scenario === "mr_repair") return ok("已有 MR 的当前提交流水线已通过。本次工具修复完成；不要推进 DTS、审批、合入或归档，不要求服务环境验证。");
         return ok(promptCopy("receipts", "mrgate.all_green", {
           repos: runs.map((item) => item.repo).join(", "),
         }));
@@ -1920,7 +2009,7 @@ export function createIssueTools(ctx: IssueToolContext): unknown[] {
         fixedAdvance(ctx.state, to, note);
         // analyze 入口(ADR-0012/0014):先定格业务知识资产(不分介入
         // 档,缺席静默;重走时台账已在,重复定格被台账判据挡住),再
-        // 渲染定格资产地图(空台账则静默缺席),最后
+        // 提示业务知识目录路径(空台账则静默缺席),最后
         // 扫描仓内业务 skill 留痕(ADR-0014:圈选闸已封存,只记账
         // 不举卡,AI 按编排技能的索引纪律自主发现)。
         const enteredAnalyze = to === "analyze";

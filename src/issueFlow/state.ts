@@ -26,6 +26,7 @@ import type { FeedbackRecord } from "../feedbackStore.ts";
 import type { MrParticipantsResult } from "../mrParticipants.ts";
 import { IssueControlError } from "./errors.ts";
 import type { IssueWarmupReceipt } from "./warmup.ts";
+import { issueTokenUsageSnapshot, type IssueTokenUsage, type IssueTokenUsageState } from "./tokenUsage.ts";
 import { validateRepoUrl } from "./issueGit.ts";
 import {
   fixedStageIndex,
@@ -58,6 +59,7 @@ export type IssueStatus =
   | "running"        // Agent 回合进行中
   | "waiting_user"   // Agent 举了 AskUserQuestion(或平台闸门),等用户作答
   | "idle"           // 回合结束,等用户下一句话
+  | "waiting_dts_continuation" // 登记已确认是问题，保留现场等待 DTS 接续
   | "archived"       // 已收口归档(结论见 conclusion)
   | "canceled"
   | "failed";
@@ -89,18 +91,22 @@ export interface StageTransition {
   source: "agent" | "platform";
   stage?: FixedStage;
   note: string;
+  /** Git 核实的推送结果。updated 表示分支有更新，previous_sha 为 null 表示新建。 */
+  remote_push?: { sha: string; updated: boolean; previous_sha?: string | null };
+  /** 推送前从远端确认的目标分支头。 */
+  baseline_tip?: { repo: string; branch: string; sha: string };
 }
 
 export type IssueConclusionKind =
   | "non_issue"   // 非问题(误报/需求误解/无法复现)
   | "delivered"   // 修复完成即交付(合入与否看 mrs 账,不进结论,ADR-0037)
-  | "issue";      // 确认是问题(现行为:直接闭环归档出提单模板,ADR-0048;存量含挂起转正收口,血缘见 converted_to)
+  | "issue";      // 确认是问题，生成提单模板
 
 export interface IssueEnvironmentConfig {
   /** 环境引用(vault 里的 id);凭据永不进状态文件。 */
   credential_ref: string;
   name: string;
-  /** 网管服务器地址列表(playbook 二进制支持多台串行)。 */
+  /** 服务服务器地址列表(playbook 二进制支持多台串行)。 */
   hosts: string[];
   port: number;
   /** 独立 root 密码组的 vault 引用(ADR-0020/#150:台账条目显式设置
@@ -173,7 +179,7 @@ export type IssueGateKind =
   | "conclude"         // 无单结论:是问题→闭环出提单模板 / 非问题→闭环
   | "env_verify"       // 环境验证:发现问题→回退问题分析;通过无需作答
                        // ——MR 全部合入即视为通过并自动归档(ADR-0034)
-  | "env_needed"       // 网管环境:拉日志/换库缺地址与密码时现场补配(2026-08-28)
+  | "env_needed"       // 服务环境:拉日志/换库缺地址与密码时现场补配(2026-08-28)
   | "skill_select"     // skill 圈选(ADR-0011):analyze 入口的多选闸,
                        // 对齐档由归属人圈定业务仓 skill 必读集合;
                        // 作答走 selection 专用口(与 env_needed 表单同款)。
@@ -195,8 +201,8 @@ export const ENV_SCOPE_LABELS: Record<IssueGateScope, string> = {
   deploy: "换库部署",
 };
 
-/** 网管环境形态(2026-09-06 拍板):决定日志抓取走哪套引擎——
- * virtualized=虚拟化(网管节点 ipmc_adm 发现后台节点),k8s=容器化
+/** 服务环境形态(2026-09-06 拍板):决定日志抓取走哪套引擎——
+ * virtualized=虚拟化(服务节点 ipmc_adm 发现后台节点),k8s=容器化
  * (OM 节点 kubectl 发现 Pod)。登记页面与 env_needed 配置卡都是
  * 人工下拉选定,AI 只读不猜、不试错。 */
 export type IssueEnvType = "virtualized" | "k8s";
@@ -247,12 +253,12 @@ export interface IssueBusinessKnowledgeEntry {
   when_to_use: string;
   form: string;
   version: number;
-  /** 会话工作区相对路径(渲染业务知识地图直接用)。 */
+  /** 知识正文相对会话工作区的路径。 */
   relative_path: string;
 }
 
 /** 业务知识台账(ADR-0012):字段在场=进入 analyze 时已按当时的绑定
- * 模块定格过;重启/续聊按它渲染地图,版本不随发布库中途更新漂移
+ * 模块定格过;重启/续聊只提示目录路径,版本不随发布库中途更新漂移
  * (与需求侧"按任务固定版本"同一纪律)。entries 空=绑定的模块没有
  * 已发布资产(或会话没绑模块——整个字段缺席)。 */
 export interface IssueBusinessKnowledge {
@@ -401,6 +407,10 @@ export const ISSUE_NEGATIVE_CANCEL_REASONS: readonly IssueCancelReason[] = [
   "inaccurate", "slow", "disobedient", "unclear_plan", "other",
 ];
 
+export function isNegativeIssueCancellation(reason?: IssueCancelReason): boolean {
+  return reason !== undefined && ISSUE_NEGATIVE_CANCEL_REASONS.includes(reason);
+}
+
 /** 终止联动排除的原因(ADR-0072):断言这张单不再需要处理的完结类——
  *  有单会话以这些原因终止时,取消收口联动写自动接单单级排除(写入在
  *  service 取消分支)。与负面码表同款显式列举,将来新增原因各自表态。 */
@@ -429,6 +439,10 @@ export interface IssueSessionState {
   reporter?: string;
   created_at: string;
   updated_at: string;
+  /** 会话进入执行的时间。人工异常重跑时更新，普通续聊和服务重启沿用。 */
+  execution_started_at?: string;
+  /** 提供方实报及历史估算分开保存。 */
+  token_usage_state?: IssueTokenUsageState;
   title: string;
   description: string;
   /** 附加信息(原发起备注,2026-10-15 #502 更名):DTS 列表发起时
@@ -445,7 +459,11 @@ export interface IssueSessionState {
    * 同一套五阶段与闸、统计照走),工作台据此挂「自动接单」徽标。
    * 缺席=人工发起。 */
   auto_claim?: true;
+  /** 人工发起 DTS 时选用 _cleancode 修复分支。 */
+  cleancode?: true;
   source: IssueSource;
+  /** DTS 发起时移交代码检出的原登记。 */
+  registration_source_id?: string;
   /** 可空:先研究后补单是问题流的一等场景。绑定前推送/MR 被机械拒绝。 */
   ticket?: string;
   /** 首个登记仓(兼容别名):推送/MR/部署缺省目标的权威地址,克隆在
@@ -494,8 +512,8 @@ export interface IssueSessionState {
    * 登记自带仓区分开;摘除仓不销痕(指派史是审计事实)。 */
   assigned_repos?: string[];
   baseline?: string;
-  /** 会话修复分支的定名(ADR-0063):首次建分支时按
-   * `<基线>_<工号>_<单号>_<yyyymmddhhmmss>` 生成(宿主本地时间)并
+  /** 会话修复分支的定名(ADR-0063):首次建分支时按基线、工号、单号
+   * 和时间戳(人工勾选 cleancode 时用 cleancode)生成并
    * 即刻落盘,此后是会话级常量——所有仓、推送、MR 全程同名,绝不
    * 重算。老会话升级:推送账/MR 账挂着旧格式分支名的沿用账里的名字。
    * 不上 wire(工作台无消费面,分支名经推送/MR 账与回执可见)。 */
@@ -545,6 +563,8 @@ export interface IssueSessionState {
    * 引用静默缺省。 */
   inherited_accounts?: { issue: string };
   status: IssueStatus;
+  /** 仅新登记设置。上线前已发起的登记仍按原流程归档。 */
+  keep_workspace_for_dts?: true;
   stage: FixedStage;
   stage_note: string;
   stage_at: string;
@@ -616,8 +636,10 @@ export interface IssueSessionState {
   mr_repair_closing?: true;
 }
 
-export interface IssueSummary extends IssueSessionState {
+export interface IssueSummary extends Omit<IssueSessionState, "keep_workspace_for_dts" | "transitions" | "token_usage_state" | "execution_started_at"> {
   has_environment: boolean;
+  token_usage?: IssueTokenUsage;
+  transitions?: Array<Pick<StageTransition, "at" | "source" | "stage" | "note">>;
   /** 该单已被排除出自动接单(ADR-0070 单级排除;与 DTS 列表行的同名
    *  字段同一口径,稀疏在场,缺席=允许):终止确认框据此抑制「将改为
    *  排除」的事前提示(ADR-0072)——已排除的单无需再提示。 */
@@ -625,6 +647,16 @@ export interface IssueSummary extends IssueSessionState {
   /** 进入代码交付后的持续检视投影；原始流水线/MR 账仍各自权威。 */
   feedback?: FeedbackRecord[];
 }
+
+export type IssueListRow = Pick<IssueSummary,
+  "id" | "account" | "reporter" | "title" | "source" | "ticket" | "updated_at"
+  | "status" | "scenario" | "stage" | "stage_states" | "round" | "stage_note"
+  | "intervention_tier" | "error" | "module" | "auto_claim_excluded" | "cleancode"> & {
+    gate?: Pick<IssueGate, "kind">;
+    conclusion?: Pick<IssueConclusion, "kind">;
+    mrs?: Array<Pick<IssueMrRecord, "repo" | "branch" | "title" | "url" | "iid">>;
+    pushes?: Array<Pick<IssuePushRecord, "branch" | "sha">>;
+  };
 
 // ---- 多仓工作区映射(克隆/工具/提示词共用,目录命名只写这一处) ----
 
@@ -681,13 +713,19 @@ export function repoNameOf(url: string): string {
   return tail.replace(/\.git$/i, "") || "repo";
 }
 
+/** 已检出的只读仓名称不能再分配给代码仓。 */
+export function issueReadOnlyCheckoutNames(state: IssueSessionState): string[] {
+  const names = (state.public_repos ?? []).map(row => row.name);
+  if (state.knowledge_repo?.status === "ready") names.push(state.knowledge_repo.name);
+  return names;
+}
+
 /** 会话登记仓 → 工作区克隆路径:全部平铺 repo/<仓名>/(2026-08-28
  * 拍板:仓平等——废除主仓 repo/ + 参考仓 ref/ 的等级布局,单仓多仓
  * 同构)。仓名取地址末段去 .git,重名追加序号;克隆一律由 Agent 调
  * pull_repo 工具发起,平台不自动克隆。知识仓(#286)不在本口径:
  * 它的 URL 不进 repo_urls,装载走 service.ensureKnowledgeRepo。
- * 参考仓台账(ADR-0054)的名字参与占用:登记仓名与参考仓名撞名时,
- * 后拉的一方落序号名,谁也不覆盖谁。 */
+ * 已检出的参考仓和知识仓都保留原名，后来加入的代码仓同名时追加序号。 */
 export function issueRepoWorkspaces(
   state: IssueSessionState,
   workspaceRoot: string,
@@ -695,8 +733,7 @@ export function issueRepoWorkspaces(
   const repoUrls = state.repo_urls?.length
     ? state.repo_urls
     : state.repo_url ? [state.repo_url] : [];
-  const taken = new Set<string>(
-    (state.public_repos ?? []).map((row) => row.name));
+  const taken = new Set(issueReadOnlyCheckoutNames(state));
   return repoUrls.map((url) => {
     const name = repoNameOf(url);
     let candidate = name;
@@ -729,14 +766,13 @@ export function fixedFixBranch(state: IssueSessionState): string | undefined {
  * 1. state.fix_branch 在场直接用(已定名的会话);
  * 2. 老会话升级兼容:推送账/MR 账挂着旧格式(`master_<工号>_<单号>`)
  *    分支名的在途会话沿用账里的名字——换名会让在途推送与 MR 对不上;
- * 3. 新会话按 `<基线>_<工号>_<单号>_<yyyymmddhhmmss>` 生成(宿主本地
- *    时间,首次建分支时刻)。基线缺席直接报错,不回退 master——基线
+ * 3. 新会话按基线、工号、单号和首次建分支时刻生成，勾选 cleancode
+ *    的 DTS 会话用 cleancode 作后缀。基线缺席直接报错，不回退 master。基线
  *    在有单会话必在(手工登记缺版本 409、DTS 无映射不发车、自动接单
  *    带匹配版本),缺席只可能来自绕过路由直调服务。
  *
- * 纯读契约:本函数不写状态、不落盘。持久化只由拉仓路显式负责
- * (pullRepoFor 在首次解出后写 state.fix_branch 并 saveState——生成
- * 即持久化,时间戳就此定死,中断不重算)。推送门禁纯读比对;remove_repo
+ * 纯读契约:本函数不写状态、不落盘。首次拉仓或接续登记时保存
+ * state.fix_branch，后续重试沿用。推送门禁纯读比对;remove_repo
  * 门禁纯读,解不出已定名(fixedFixBranch 返回 undefined)就跳过远端
  * 同名探测——从未拉仓的会话不可能推过本会话分支,探测无意义。 */
 export function resolveFixBranch(state: IssueSessionState): string {
@@ -745,13 +781,14 @@ export function resolveFixBranch(state: IssueSessionState): string {
   const baseline = state.baseline?.trim();
   if (!baseline) {
     throw new Error("会话没有基线分支,无法命名修复分支:"
-      + "修复分支以拉仓基线为前缀(基线_工号_单号_时间戳),"
+      + "修复分支以拉仓基线为前缀,"
       + "请先补登记产品版本或为会话配置基线,再重新拉仓");
   }
   if (!state.ticket) {
     throw new Error("会话没有绑定单号,不需要也不会创建修复分支");
   }
-  return `${baseline}_${state.account}_${state.ticket}_${fixBranchStamp(new Date())}`;
+  const suffix = state.cleancode ? "cleancode" : fixBranchStamp(new Date());
+  return `${baseline}_${state.account}_${state.ticket}_${suffix}`;
 }
 
 export function summarize(state: IssueSessionState): IssueSummary {
@@ -780,9 +817,19 @@ export function summarize(state: IssueSessionState): IssueSummary {
     baseline_syncs: _baselineSyncs,
     baseline_sync_conflicts: _baselineSyncConflicts,
     absorb_conflicts: _absorbConflicts,
+    keep_workspace_for_dts: _keepWorkspaceForDts,
+    execution_started_at: _executionStartedAt,
+    token_usage_state: tokenUsage,
+    transitions,
     ...rest } = state;
+  const usage = issueTokenUsageSnapshot(tokenUsage);
   return {
     ...rest,
+    ...(usage ? { token_usage: usage } : {}),
+    // 推送核验和基线证据供归档统计使用，接口只返回会话进度。
+    ...(transitions ? { transitions: transitions.map(({ at, source, stage, note }) => ({
+      at, source, ...(stage !== undefined ? { stage } : {}), note,
+    })) } : {}),
     // takeover(人工接管标记)与上面的机制账不同:它要上 wire——头部
     // 徽标与输入区 takeover 模式都靠它分派,缺席=不在接管中。
     ...(state.takeover ? { takeover: state.takeover } : {}),
@@ -876,6 +923,16 @@ export function isTerminal(status: IssueStatus): boolean {
   return status === "archived" || status === "canceled" || status === "failed";
 }
 
+export function isIssueDeliveryCompleted(status: IssueStatus | "completed", kind?: IssueConclusionKind): boolean {
+  // 统计也识别直接用 completed 表示完成的会话记录。
+  return (status === "archived" && kind === "delivered")
+    || (status === "completed" && (kind === undefined || kind === "delivered"));
+}
+
+export function isIssueWorkStopped(status: IssueStatus): boolean {
+  return status === "waiting_dts_continuation" || isTerminal(status);
+}
+
 /** 催办谓词:回合正常收口时,流程还没走到"可以停"的程度吗?
  * 算"可以停"的情况:
  * - 会话没有场景阶段(转正前的存量现场,停机合法性无从机械判定,不催);
@@ -933,7 +990,7 @@ const GATE_NAMES: Record<IssueGateKind, string> = {
   analysis_confirm: "分析报告确认",
   conclude: "结论确认",
   env_verify: "环境验证",
-  env_needed: "网管环境配置",
+  env_needed: "服务环境配置",
   skill_select: "skill 圈选",
   pipeline_unfixable: "流水线不可修告警",
   pipeline_evidence: "流水线报错回灌",

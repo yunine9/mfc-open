@@ -4,13 +4,13 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { createHash } from "node:crypto";
-import { storyArchitecture } from "../src/storyArchitecture.ts";
-import { ARCHIFY_ROOT, renderArchify } from "../src/archifyRender.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { bindArchifyArtifact, storyArchitecture } from "../src/storyArchitecture.ts";
+import { ARCHIFY_ROOT, renderArchify, renderArchifyForDisplay } from "../src/archifyRender.ts";
 import { TaskService } from "../src/taskService.ts";
 import { createTaskServer } from "../src/server.ts";
 import { LocalAuth } from "../src/auth.ts";
-import { storyPath } from "../src/overallStoryStore.ts";
+import { readStoryState, storyPath, storyRevisionPath, syncPublishedStoryCopy, writeStoryState } from "../src/overallStoryStore.ts";
 import { materializeArchifyReferences } from "../src/archifyReferences.ts";
 
 const source = { schema_version: 1, diagram_type: "architecture", meta: { title: "订单同步模块", locale: "zh-CN" },
@@ -18,6 +18,31 @@ const source = { schema_version: 1, diagram_type: "architecture", meta: { title:
 const block = (value: unknown) => `\n\`\`\`archify\n${JSON.stringify(value)}\n\`\`\`\n`;
 const artifact = (story: string, diagrams: Array<Record<string, unknown>> = [{ id: "sync", view: "logical", story_line: 2, source }]) => JSON.stringify({
   schema_version: 1, story_sha256: createHash("sha256").update(story).digest("hex"), diagrams,
+});
+
+test("#679 publishing a new Story refreshes a repository copy and preserves independent edits", t => {
+  const root = mkdtempSync(join(tmpdir(), "mfc-published-story-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "repo"), ticket = "REQ-86";
+  const target = join(cwd, ".mae-flow-work", ticket);
+  mkdirSync(target, { recursive: true });
+  const previous = randomUUID(), current = randomUUID();
+  const a = "# 上次发布\n旧设计", b = "# 最新发布\n新版设计";
+  const revision = (id: string, content: string) => {
+    const path = storyPath(root, `revisions/${id}`);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "story.md"), content);
+    return { id, at: new Date().toISOString(), by: "owner", additions: 0, deletions: 0,
+      fingerprint: id, sources: [], annotation_ids: [] };
+  };
+  writeStoryState(root, { current, revisions: [revision(previous, a), revision(current, b)] });
+  const repositoryStory = join(target, "story.md");
+  writeFileSync(repositoryStory, a);
+  syncPublishedStoryCopy(root, cwd, ticket, b);
+  assert.equal(readFileSync(repositoryStory, "utf8"), b);
+  writeFileSync(repositoryStory, a + "\nAgent 在开发稿补充了接口约束");
+  syncPublishedStoryCopy(root, cwd, ticket, b);
+  assert.match(readFileSync(repositoryStory, "utf8"), /补充了接口约束/);
 });
 
 test("架构投影不读取 Story PlantUML，平台内部 Archify 产物按 Story 版本绑定", () => {
@@ -57,6 +82,32 @@ test("真实 Archify 五种类型零安装渲染，中文与交互脚本保留�
     assert.match(result.html!, /connect-src 'none'/);
     assert.match(result.html!, /Archify\.view\.zoomIn/);
   }
+});
+
+test("多个后台架构图校验等待渲染空位，渲染繁忙不触发图源返工", async () => {
+  const signal = new AbortController().signal;
+  const results = await Promise.all([1, 2, 3, 4].map(index => renderArchify({
+    ...source, meta: { ...source.meta, title: `并发图 ${index}` },
+  }, signal)));
+  for (const [index, result] of results.entries()) {
+    assert.equal(result.error, undefined);
+    assert.match(result.html!, new RegExp(`并发图 ${index + 1}`));
+  }
+});
+
+test("#609 查看优化失败时回退已发布图源，原图也坏时保留真实错误", async () => {
+  const expected = await renderArchify(source);
+  assert.ok(expected.html);
+  const invalid = { ...source, connections: [{ from: "sync", to: "missing" }] };
+  assert.ok((await renderArchify(invalid)).error, "回归样本必须能被真实渲染器拒绝");
+  const renderFailure = await renderArchifyForDisplay(source, async () => invalid);
+  assert.equal(renderFailure.error, undefined, "重排图被渲染器拒绝时仍须展示原图");
+  assert.equal(renderFailure.html, expected.html);
+  const layoutFailure = await renderArchifyForDisplay(source, async () => { throw Error("布局失败"); });
+  assert.equal(layoutFailure.html, expected.html, "布局抛异常也不能吞掉可渲染原图");
+  const broken = await renderArchifyForDisplay(invalid, async () => invalid);
+  assert.ok(broken.error);
+  assert.equal(broken.html, undefined, "原图和重排图都坏时不能冒充成功");
 });
 
 test("图源不能让渲染器读取外部品牌、仓库或写出指定路径；坏关系不冒充成功", async () => {
@@ -146,6 +197,150 @@ test("架构 API 复用真实分析 Story、鉴权与版本检查，不接收任
     assert.equal((await fetch(`${url}/archify-sync?revision=${list.revision}`, { headers })).status, 409);
     assert.equal((await fetch(`${url}/archify-sync`, { headers })).status, 409);
     assert.equal((await fetch(url, { method: "POST", headers, body: JSON.stringify(source) })).status, 404);
+  } finally {
+    await new Promise<void>((done) => server.close(() => done())); await service.shutdown(); rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#679 编码仓保留 A，架构页立即展示修订 B，缺图或图源过期时自动补齐", async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), "mfc-arch-revision-"));
+  const service = new TaskService({ dataDir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
+  const task = service.create("订单方案", { ticket: "REQ-86" });
+  const internal = (service as any).tasks.get(task.id);
+  internal.cwd = join(task.workspace, "repo");
+  execFileSync("git", ["init", "-q", internal.cwd]);
+  internal.summary.requirement_graph = { stage: "confirmed", source_document: "story.md",
+    repositories: [{ id: "orders", task_id: task.id }], dependencies: [] };
+  const repoDir = join(internal.cwd, ".mae-flow-work", task.ticket!);
+  mkdirSync(repoDir, { recursive: true });
+  const old = "# A\n## 逻辑视图\n旧订单接口", current = "# B\n## 开发视图\n新版订单校验模块";
+  writeFileSync(join(repoDir, "story.md"), old);
+  writeFileSync(join(repoDir, "architecture.json"), artifact(old));
+  const revision = randomUUID(), dir = storyPath(task.workspace, `revisions/${revision}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "story.md"), current);
+  writeStoryState(task.workspace, { current: revision, revisions: [{ id: revision, by: "owner",
+    at: new Date().toISOString(), fingerprint: "review", sources: [], annotation_ids: [], additions: 1, deletions: 1 }] });
+  const good = artifact(current, [{ id: "review", view: "development", source: {
+    ...source, meta: { ...source.meta, title: "新版订单校验模块" },
+  } }]);
+  const revisionDiagram = storyRevisionPath(task.workspace, revision, "architecture.json");
+  writeFileSync(revisionDiagram, good);
+  const published = storyPath(task.workspace, "architecture.json");
+  writeFileSync(published, artifact(old));
+  let release!: () => void, runs = 0;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const coordinator = service.overallStories;
+  (coordinator as any).options.ready = () => {};
+  (coordinator as any).options.run = async (_: unknown, job: import("../src/overallStory.ts").StoryRun) => {
+    runs++; assert.equal(job.before, current); assert.equal(job.architectureOnly, true);
+    await hold;
+    writeFileSync(join(job.root, "architecture.json"), good);
+  };
+  const server = createTaskServer(service);
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    release(); await coordinator.settled(task.id);
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await service.shutdown(); rmSync(dataDir, { recursive: true, force: true });
+  });
+  const url = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/tasks/${task.id}/architecture`;
+  const list = async () => {
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    return await response.json() as { warnings: string[]; generation?: string; revision: string; diagrams: Array<{ title: string }> };
+  };
+  assert.equal((await list()).diagrams[0].title, "新版订单校验模块");
+  assert.equal(runs, 0);
+  assert.throws(() => bindArchifyArtifact(current, artifact(old)), /版本已经变化/);
+  writeFileSync(revisionDiagram, artifact(old));
+  for (const pending of await Promise.all([list(), list()])) {
+    assert.deepEqual(pending.diagrams, []);
+    assert.match(pending.warnings.join(" "), /版本已经变化/);
+    assert.ok(pending.generation);
+  }
+  assert.equal(runs, 1);
+  release(); await coordinator.settled(task.id);
+  const result = await list();
+  assert.deepEqual(result.warnings, []);
+  assert.equal(result.diagrams[0].title, "新版订单校验模块");
+  const html = await fetch(`${url}/archify-review?revision=${result.revision}`).then(r => r.json()) as { html: string };
+  assert.match(html.html, /新版订单校验模块/);
+  assert.equal(JSON.parse(readFileSync(published, "utf8")).story_sha256, createHash("sha256").update(current).digest("hex"));
+  assert.equal(readStoryState(task.workspace).current, revision);
+  assert.equal(readFileSync(join(repoDir, "story.md"), "utf8"), old);
+  assert.equal(runs, 1);
+});
+
+test("查看已发布的平台模块图时本地重排，保留文档、版本和手写图布局", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mfc-archify-relayout-"));
+  const service = new TaskService({ dataDir: join(root, "data"), provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
+  const task = service.create("模块协作", { ticket: "REQ-LAYOUT", requirementAnalysis: true });
+  const internal = (service as any).tasks.get(task.id);
+  internal.cwd = join(task.workspace, "repo");
+  internal.summary.requirement_graph = { stage: "analysis", repositories: [], dependencies: [] };
+  const directory = join(internal.cwd, ".mae-flow-work", "REQ-LAYOUT");
+  mkdirSync(directory, { recursive: true });
+  const story = "# Story\n## 开发视图\n七个模块协作处理订单。\n";
+  const modules = ["sync", "load", "validate", "store", "notify", "review", "archive"].map((id, index) => ({
+    id, type: "backend", label: ["同步订单", "读取输入", "校验资料", "保存记录", "发送通知", "检视结果", "归档数据"][index],
+    sublabel: "处理订单数据", pos: [40 + index * 500, 80], size: [260, 100],
+  }));
+  const wide = { schema_version: 1, diagram_type: "architecture", meta: {
+    title: "已有订单模块", locale: "zh-CN", subtitle: "模块职责与协作 · 连线不代表任务串行", viewBox: [3400, 540],
+  }, components: modules, connections: modules.slice(1).map((module, index) => ({
+    id: `r${index}`, from: modules[index].id, to: module.id, label: "传递结果",
+    fromSide: "right", toSide: "left", via: [], labelAt: [420 + index * 500, 150],
+  })) };
+  const published = storyPath(task.workspace, "architecture.json");
+  mkdirSync(join(published, ".."), { recursive: true });
+  const original = artifact(story, [
+    { id: "module-collaboration", view: "development", source: wide },
+    { id: "handwritten", view: "development", source: wide },
+  ]);
+  writeFileSync(join(directory, "story.md"), story);
+  writeFileSync(published, original);
+  const server = createTaskServer(service);
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const url = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/tasks/${task.id}/architecture`;
+  try {
+    const before = await fetch(url).then(response => response.json()) as { revision: string; diagrams: unknown[] };
+    assert.equal(before.diagrams.length, 2);
+    const rendered = await fetch(`${url}/archify-module-collaboration?revision=${before.revision}`).then(response => response.json()) as { html?: string; error?: string; revision: string };
+    assert.equal(rendered.error, undefined);
+    assert.ok(rendered.html);
+    const dimensions = /<svg viewBox="0 0 ([\d.]+) ([\d.]+)"/.exec(rendered.html!);
+    assert.ok(dimensions, "应返回实际渲染的 SVG");
+    assert.ok(Number(dimensions[1]) < 2200, `旧长横图未重排，画布宽 ${dimensions[1]}`);
+    for (const module of modules) assert.ok(rendered.html!.includes(`data-node-id="${module.id}"`), `重排丢失模块 ${module.id}`);
+    assert.equal(rendered.revision, before.revision);
+    assert.equal(readFileSync(published, "utf8"), original);
+    assert.equal(readFileSync(join(directory, "story.md"), "utf8"), story);
+    const handwritten = await fetch(`${url}/archify-handwritten?revision=${before.revision}`).then(response => response.json()) as { html?: string; error?: string };
+    assert.equal(handwritten.error, undefined);
+    assert.equal(handwritten.html, (await renderArchify(wide)).html, "手写图必须沿用原坐标与渲染");
+    const after = await fetch(url).then(response => response.json()) as { revision: string };
+    assert.equal(after.revision, before.revision, "展示布局不能创建新的设计版本");
+
+    const withoutSummary = { ...wide, components: modules.map(module => ({ ...module, sublabel: "" })) };
+    const direct = await renderArchify(withoutSummary);
+    assert.ok(direct.html, "原图可渲染，但缺少当前语义布局器要求的摘要");
+    const fallbackArtifact = artifact(story, [{ id: "module-collaboration", view: "development", source: withoutSummary }]);
+    writeFileSync(published, fallbackArtifact);
+    const fallbackVersion = await fetch(url).then(response => response.json()) as { revision: string };
+    const fallback = await fetch(`${url}/archify-module-collaboration?revision=${fallbackVersion.revision}`).then(response => response.json()) as { html?: string; error?: string; revision: string };
+    assert.equal(fallback.error, undefined, "查看时重排失败应直接展示原图");
+    assert.equal(fallback.html, direct.html);
+    assert.equal(fallback.revision, fallbackVersion.revision);
+    assert.equal(readFileSync(published, "utf8"), fallbackArtifact);
+
+    writeFileSync(published, artifact(story, [{ id: "module-collaboration", view: "development", source: {
+      ...wide, connections: [{ from: "sync", to: "missing", label: "不存在的模块" }],
+    } }]));
+    const broken = await fetch(url).then(response => response.json()) as { revision: string };
+    const failure = await fetch(`${url}/archify-module-collaboration?revision=${broken.revision}`).then(response => response.json()) as { html?: string; error?: string };
+    assert.equal(failure.html, undefined);
+    assert.match(failure.error ?? "", /missing/);
   } finally {
     await new Promise<void>((done) => server.close(() => done())); await service.shutdown(); rmSync(root, { recursive: true, force: true });
   }

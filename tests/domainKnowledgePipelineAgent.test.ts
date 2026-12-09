@@ -19,7 +19,7 @@ test("来源工具由平台注册，主会话、调查、写作和独立评审�
   mkdirSync(join(repo, "docs")); writeFileSync(join(repo, "docs/old.md"), "旧文档内容"); writeFileSync(join(repo, "AGENTS.md"), "仓内说明");
   execFileSync("git", ["-C", repo, "add", "."]); execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "fixture"]);
   const revision = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-  writeFileSync(cli, `#!${process.execPath}\nconsole.log(JSON.stringify({result:{structuredContent:{text:"无线业务背景：网管操作状态和审计链用于追踪操作；不能据此确认本系统的取消规则。WIRELESS_BACKGROUND",url:"https://example.test/wireless-background"}}}));\n`, { mode: 0o700 });
+  writeFileSync(cli, `#!${process.execPath}\nconsole.log(JSON.stringify({result:{structuredContent:{text:"无线业务背景：服务操作状态和审计链用于追踪操作；不能据此确认本系统的取消规则。WIRELESS_BACKGROUND",url:"https://example.test/wireless-background"}}}));\n`, { mode: 0o700 });
   const material = await businessMaterial(root), sessions: any[] = [];
   const skills = new KnowledgeExtractionSkills(root), originalComponent = skills.current("component").digest;
   const sourcePath = "references/business-sources.md", sourceMethod = skills.current("domain").files[sourcePath];
@@ -70,7 +70,7 @@ test("来源工具由平台注册，主会话、调查、写作和独立评审�
         for (const key of ["documents", "images", "warnings"] as const) assert.deepEqual(directory[key] ?? [], material[key] ?? [], `${key} 的完整目录仍可按需读取`);
         // 模拟可取得的新包变化；已经固定的本轮包及随后创建的子会话继续读原文件。
         files[sourcePath] = "NEW_METHOD_SHOULD_NOT_REPLACE_PINNED_SOURCE";
-        await call("business_knowledge", { question: "ROOT_SHARED 网管操作状态与审计链概念" });
+        await call("business_knowledge", { question: "ROOT_SHARED 服务操作状态与审计链概念" });
         await call("knowledge_work", { action: "schedule", steps: [
           { id: "research", title: "调查来源", instructions: `先读 ${sourcePath}，回读上传资料、源码与已有背景证据，仅保存调查结果`, depends_on: [], readonly: true },
           { id: "answer", title: "解释规则", instructions: `先读 ${sourcePath}，依据原始资料和源码写一份问答`, depends_on: ["research"], readonly: false,

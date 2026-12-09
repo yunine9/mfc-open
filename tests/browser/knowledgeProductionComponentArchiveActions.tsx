@@ -33,6 +33,10 @@ const buttons = () => [...document.querySelectorAll<HTMLButtonElement>("button")
 const named = (name: string) => buttons().filter(button => button.textContent?.trim() === name);
 let root = createRoot(document.getElementById("app")!);
 const phase = (value: string) => { document.getElementById("phase")!.textContent = value; };
+async function until(condition: () => boolean, message: string) {
+  for (let attempt = 0; attempt < 20; attempt++) { if (condition()) return; await pause(); }
+  throw new Error(`等待超过1.8秒预算：${message}`);
+}
 async function run() {
   phase("component archive button");
   root.render(<ComponentKnowledgeArchive record={fixture.componentReady.record} />); await pause();
@@ -48,23 +52,25 @@ async function run() {
   check(componentFiles.length === 1 && componentFiles[0].path.endsWith(".md"), "一个组件只归档一篇正文，不带结构文件");
   check(!buttons().some(button => /读取远端|保存合并稿|清理预览|刷新 MR/.test(button.textContent ?? "")), "弹窗不提供旧远端与跟踪机制");
   document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await pause();
-  preview = fixture.domainReady.preview; requests.length = 0;
+  preview = { ...fixture.domainReady.preview, issue_no: "" }; requests.length = 0;
   phase("domain formal preview");
-  root.render(<DomainKnowledgePublicationStatus key="domain" job={fixture.domainReady.job} onConfigure={() => {}} compact />); await pause();
-  check(named("归档").length === 1, "领域任务也只有一个归档按钮"); named("归档")[0].click(); await pause();
+  root.render(<DomainKnowledgePublicationStatus key="domain" job={fixture.domainReady.job} compact />); await pause();
+  check(named("创建 MR").length === 1, "候选文稿只有一个创建 MR 入口"); named("创建 MR")[0].click(); await pause();
   const issue = document.querySelector<HTMLInputElement>('[aria-label="归档关联单号"]');
-  check(issue?.value === fixture.domainReady.preview.issue_no, "关联单号须由任务预填");
+  check(issue && !issue.value, "缺少单号时必须补填");
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(issue, fixture.domainReady.preview.issue_no);
+  issue!.dispatchEvent(new Event("input", { bubbles: true })); await pause();
   const create = fixture.domainReady.preview.actions.find(action => action.id === "create-archive")!;
-  check(create, "后端提供创建动作"); const createButton = named(create.label)[0]; check(createButton && !createButton.disabled, "预览完整时创建动作可执行");
+  check(create, "后端提供创建动作"); const createButton = named(create.label).find(button => button.closest('[role="dialog"]')); check(createButton && !createButton.disabled, "预览完整时创建动作可执行");
   for (const target of fixture.domainReady.preview.targets) {
     check(document.body.textContent?.includes(target.repository) && document.body.textContent?.includes(target.branch), "列出各仓现有Git设置");
-    for (const file of target.files) check(document.body.textContent?.includes(file.path), `必须归档未勾选但已正式发布的 ${file.path}`);
+    for (const file of target.files) check(document.body.textContent?.includes(file.path), `预览包含选中的候选文稿 ${file.path}`);
   }
   createButton.click(); createButton.click(); await pause();
   phase("partial archive and retry");
   const creates = requests.filter(request => request.method === "POST"); check(creates.length === 1, "重复点击不得创建重复批次或MR");
-  check(JSON.stringify(creates[0].body.expected_revisions) === JSON.stringify(fixture.domainReady.preview.expected_revisions), "提交预览绑定的精确正式版本");
-  check(creates[0].body.target_ids === undefined, "创建覆盖全部正式文件目标，不引入首次目标选择");
+  check(JSON.stringify(creates[0].body.expected_revisions) === JSON.stringify(fixture.domainReady.preview.expected_revisions), "提交预览绑定的精确候选版本");
+  check(creates[0].body.target_ids === undefined, "创建覆盖所有选中文稿的目标，不引入首次目标选择");
   const failedTarget = fixture.partial.preview.targets.find(target => target.actions.some(action => action.id === "retry-archive"))!;
   check(failedTarget && document.body.textContent?.includes(failedTarget.error ?? failedTarget.message), "单仓失败显示后台原文原因");
   const retry = failedTarget.actions.find(action => action.id === "retry-archive")!; const retryButton = named(retry.label)[0]; check(retryButton, "失败仓给出可执行的重试动作");
@@ -101,20 +107,21 @@ async function endpointSwitch() {
     throw new Error(`不应请求 ${method} ${path}`);
   };
   root.render(<DomainKnowledgePublicationStatus job={fixture.domainReady.job} compact />); await pause();
-  named("归档")[0].click(); await pause();
+  named("创建 MR")[0].click(); await pause();
   const create = fixture.domainReady.preview.actions.find(action => action.id === "create-archive")!;
-  named(create.label)[0].click(); await pause();
-  check(named(create.label)[0].disabled, "旧任务创建操作正在等待服务器");
+  check(requests.some(request => request.method === "POST" && request.path.includes(fixture.domainReady.job.id)), "已有单号直接创建 MR");
+  check(named(create.label).every(action => action.disabled), "旧任务创建操作正在等待服务器");
   root.render(<DomainKnowledgePublicationStatus job={fixture.domainNext.job} compact />); await pause();
   phase("endpoint B preview and busy reset");
   const nextCreate = fixture.domainNext.preview.actions.find(action => action.id === "create-archive")!;
   check(document.querySelector('[role="dialog"]')?.textContent?.includes(fixture.domainNext.preview.title), "换任务必须读取新任务正式预览");
-  check(!named(nextCreate.label)[0].disabled, "换任务后不能继承旧任务busy而卡死");
-  named(nextCreate.label)[0].click(); named(nextCreate.label)[0].click(); await pause();
+  const nextButton = named(nextCreate.label).find(button => button.closest('[role="dialog"]'))!;
+  check(!nextButton.disabled, "换任务后不能继承旧任务busy而卡死");
+  nextButton.click(); nextButton.click(); await pause();
   check(requests.filter(request => request.method === "POST" && request.path.includes(fixture.domainNext.job.id)).length === 1, "新任务独立提交一次创建");
   finishOld(); await pause();
   phase("late A cannot release B");
-  check(named(nextCreate.label)[0].disabled, "旧请求迟到结束不能释放新任务busy");
+  check(nextButton.disabled, "旧请求迟到结束不能释放新任务busy");
   check(document.querySelector('[role="dialog"]')?.textContent?.includes(fixture.domainNext.preview.title), "旧请求迟到不得覆写新任务预览");
   finishNext(); await pause();
   phase("endpoint B completed");
@@ -135,7 +142,7 @@ async function unpublishedArchive() {
     else if (path === "/business-modules") response = { modules: [] };
     else if (path === `/component-research/${taskA}/reader`) response = fixture.componentReady.record;
     else if (path === `/component-research/${taskB}/reader`) response = nextRecord;
-    else if (path.startsWith("/knowledge-review/component/")) response = { notes: [] };
+    else if (path.startsWith("/knowledge-review/component/")) response = { notes: [], submissions: {} };
     else if (path.endsWith("/archive/targets/preview")) response = targetPreview(body, path.includes(taskA) ? fixture.componentReady.preview : fixture.componentNextReady.preview);
     else if (path === `/component-research/${taskA}/archive/preview`) response = fixture.componentReady.preview;
     else if (path === `/component-research/${taskB}/archive/preview`) {
@@ -148,10 +155,6 @@ async function unpublishedArchive() {
     return new Response(JSON.stringify(response));
   };
   const renderTask = (id: string) => root.render(<ComponentResearch open focused focusId={id} surface="knowledge" onClose={() => {}} onAdopt={() => {}} />);
-  async function until(condition: () => boolean, message: string) {
-    for (let attempt = 0; attempt < 20; attempt++) { if (condition()) return; await pause(); }
-    throw new Error(`等待超过1.8秒预算：${message}`);
-  }
   history.replaceState({}, "", "?unpublishedArchive=1&kbStage=publish"); renderTask(taskA);
   await until(() => !!document.querySelector('[role="dialog"] [aria-label="归档关联单号"]'), "A归档路由自动打开");
   document.querySelector<HTMLButtonElement>('[role="dialog"] [data-slot="dialog-close"]')!.click(); await pause();
@@ -211,12 +214,12 @@ async function componentPaths() {
 async function domainIssueInput() {
   for (const [issue, description] of [["REQ-NEW-ARCHIVE", "本次重新归档的新描述"], [fixture.completed.job.issue_no!, "同一单号的新描述"], ["REQ-CLEAR-DESCRIPTION", ""]]) {
     phase(`domain recreate ${issue}`);
-    let current = structuredClone(fixture.completed.job), created = 0;
-    const oldPreview = fixture.completed.preview;
+    let current = structuredClone(fixture.domainReady.job), created = 0;
+    const oldPreview = fixture.domainReady.preview;
     window.fetch = async (input, init) => {
       const path = String(input), method = init?.method ?? "GET", body = init?.body ? JSON.parse(String(init.body)) : undefined;
       if (path === `/domain-extraction/${current.id}/reader`) return new Response(JSON.stringify(current));
-      if (path.startsWith("/knowledge-review/")) return new Response(JSON.stringify({ notes: [] }));
+      if (path.startsWith("/knowledge-review/")) return new Response(JSON.stringify({ notes: [], submissions: {} }));
       if (path.endsWith("/archive/preview")) return new Response(JSON.stringify(oldPreview));
       if (path.endsWith("/archive-targets/preview")) return new Response(JSON.stringify({ targets: body.targets, archive_revision: 1,
         documents: current.documents.map(document => ({ ...document, path: `${body.targets.find((target: any) => target.id === document.target_id).docs_path}/${document.id}.md` })) }));
@@ -227,7 +230,7 @@ async function domainIssueInput() {
       if (path.endsWith("/archive/create")) {
         check(body.issue_no === issue, "最终创建MR使用本次填写的单号");
         check((body.issue_description ?? "") === description, "最终创建MR使用本次描述，留空不恢复旧描述");
-        check(body.replace_existing === true, "保留重新创建并撤销旧MR的决定");
+        check(!body.replace_existing, "提交候选时不得撤销已有 MR");
         created++;
         return new Response(JSON.stringify({ ...oldPreview, issue_no: issue, issue_description: description }));
       }
@@ -235,21 +238,17 @@ async function domainIssueInput() {
     };
     history.replaceState({}, "", "?domainIssueInput=1");
     root.render(<DomainKnowledgeExtraction focusId={current.id} surface="knowledge" focused />);
-    for (let i = 0; i < 30 && !named("归档").length; i++) await pause();
-    check(named("归档")[0], "领域任务已有归档可打开"); named("归档")[0].click();
-    for (let i = 0; i < 30 && !document.querySelector('[aria-label="归档关联单号"]'); i++) await pause();
+    await until(() => named("创建 MR").length === 1, "领域任务开放创建 MR");
+    named("创建 MR")[0].click(); await pause();
+    await until(() => !!document.querySelector('[aria-label="本次归档单号"]'), "先确认路径和单号");
     const fill = async (label: string, value: string) => {
       const field = document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!; check(field, `missing ${label}`);
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value); field.dispatchEvent(new Event("input", { bubbles: true })); await pause();
     };
-    await fill("归档关联单号", issue); await fill("归档单号描述", description);
-    const replace = oldPreview.actions.find(action => action.id === "replace-archive")!;
-    check(named(replace.label)[0], "已有MR可重新创建"); named(replace.label)[0].click();
-    for (let i = 0; i < 30 && !document.querySelector('[aria-label="本次归档单号"]'); i++) await pause();
-    check(document.querySelector<HTMLInputElement>('[aria-label="本次归档单号"]')?.value === issue, "切换路径确认窗口保留新单号");
-    check(document.querySelector<HTMLInputElement>('[aria-label="本次归档单号描述"]')?.value === description, "路径确认窗口显示新描述");
-    for (let i = 0; i < 30 && named("确认并重新创建 MR")[0]?.disabled !== false; i++) await pause();
-    check(named("确认并重新创建 MR")[0]?.disabled === false, "路径预览完成可确认"); named("确认并重新创建 MR")[0].click();
+    check(document.querySelector<HTMLInputElement>('[aria-label="本次归档单号"]')?.value === current.issue_no, "路径确认预填任务单号");
+    await fill("本次归档单号", issue); await fill("本次归档单号描述", description);
+    await until(() => named("确认并创建 MR")[0]?.disabled === false, "路径预览完成可确认");
+    named("确认并创建 MR")[0].click();
     for (let i = 0; i < 30 && !created; i++) await pause();
     check(created === 1, "路径确认后只创建一次，旧预览没有覆盖本次输入");
     root.unmount(); root = createRoot(document.getElementById("app")!); await pause();

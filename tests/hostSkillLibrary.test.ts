@@ -235,7 +235,7 @@ test("HTTP 头名常量允许整包上传，仍扫描后续凭据并保持错误
     path: "SKILL.md", content_base64: encode(skillMd("请求头用法", headers)),
   }], "admin", ENGINEERING_METADATA);
   assert.ok(readHostSkillDocument(dataDir, "header-guide").content.includes(headers));
-  const values = ["sk_live_abcd1234efgh", "x-access-token123", "X-ACCESS-TOKEN", "abcdefgh"];
+  const values = [["sk_", "live_abcd1234efgh"].join(""), "x-access-token123", "X-ACCESS-TOKEN", "abcdefgh"];
   for (const value of values) {
     // 同一规则在放行头名称后不能停止；重复扫描不共享正则游标。
     for (let run = 0; run < 2; run++) {
@@ -248,7 +248,7 @@ test("HTTP 头名常量允许整包上传，仍扫描后续凭据并保持错误
   assert.throws(() => scanForSecrets("guide.md", Buffer.from(
     `${headers}\nBearer abcdefghijklmnopqrst`)), /Bearer 凭据/);
   assert.throws(() => scanForSecrets("guide.md", Buffer.from(
-    `${headers}\n-----BEGIN PRIVATE KEY-----`)), /私钥块/);
+    `${headers}\n${['-----BEGIN', 'PRIVATE', 'KEY-----'].join(' ')}`)), /私钥块/);
 });
 
 test("头名例外只匹配完整常量声明，不能放行形似头名的密码或值前缀", () => {
@@ -291,7 +291,7 @@ test("同名敏感属性引用可作为代码显示，字面量、拼接和不�
   for (const content of rejected) {
     assert.throws(() => scanForSecrets("code.md", Buffer.from(content)), SkillLibraryError, content);
   }
-  for (const content of ['password: "fixture-only-password",', "Bearer abcdefghijklmnopqrst", "-----BEGIN PRIVATE KEY-----"]) {
+  for (const content of ['password: "fixture-only-password",', "Bearer abcdefghijklmnopqrst", ['-----BEGIN', 'PRIVATE', 'KEY-----'].join(' ')]) {
     assert.throws(() => scanForSecrets("code.md", Buffer.from(`${references.join("\n")}\n${content}`)), SkillLibraryError, content);
   }
 });
@@ -334,7 +334,7 @@ test("fail-closed:密钥、密钥容器文件名、坏 frontmatter、路径越�
     {
       why: /密钥赋值|令牌/,
       files: [{ path: "SKILL.md", content_base64: encode(
-        skillMd("带密钥", "api_key: sk_live_abcd1234efgh")) }],
+        skillMd("带密钥", ["api_key: sk_", "live_abcd1234efgh"].join(""))) }],
     },
     {
       why: /密钥容器/,
@@ -563,7 +563,7 @@ test("包内路径放开中文(实锤:references/0010_如何使用Kernel.md 被�
   const dataDir = mfcTemp("mfc-skill-lib-cjk-");
   const record = await uploadHostSkill(dataDir, "java-autout", [
     { path: "SKILL.md", content_base64: encode(skillMd("单测写法")) },
-    // 内网真实被拒的路径原样收录,防回归。
+    // 私有网络真实被拒的路径原样收录,防回归。
     { path: "references/0010_如何使用Kernel.md", content_base64: encode("内核用法\n") },
   ], "admin-a", ENGINEERING_METADATA);
   assert.equal(record.files, 2);

@@ -15,21 +15,35 @@ let omitSource = false, created: any, previewCount = 0, currentPreview: any;
 let closeCount = 0, researchCreates = 0, releaseUpload: (() => void) | undefined;
 let knowledgeModules: string[] = [];
 const draftKey = "mae-flow:launch:draft:alice";
+const scenario = new URLSearchParams(location.search).get("scenario");
+const arScenario = scenario?.startsWith("ar-");
+const supplementScenario = scenario === "supplement" || scenario === "supplement-screenshot";
+const boundRepo = "https://codehub.example.test/product/platform.git";
+const supplementalRepo = "https://codehub.example.test/team/shared-api.git";
+const fixtureRepos = scenario === "ar-single" ? ["https://example.test/api.git"]
+  : scenario === "ar-multi" ? ["https://example.test/api.git", "https://example.test/web.git"] : [];
+const repoEnabled = fixtureRepos.length > 0 || supplementScenario;
 localStorage.setItem(draftKey, JSON.stringify({ version: 1, title: "多份需求资料", requirement: "必须保留的补充说明",
-  businessModuleId: "module", selectedBusinessModuleIds: ["other"], moduleSelectionTouched: true,
-  repos: [], updatedAt: new Date().toISOString() }));
+  businessModuleId: supplementScenario ? "" : "module", selectedBusinessModuleIds: ["other"], moduleSelectionTouched: true,
+  repairRounds: "0", workflowSelection: { id: "legacy-workflow" }, taskInstructions: "旧草稿提醒",
+  // 旧草稿里的无效单号也不能恢复成输入、阻塞发起或继续写回。
+  ticket: "REQ LEGACY", repositoryTickets: ["REQ BAD", "REQ OLD"],
+  repos: fixtureRepos, repositoryTechnologies: fixtureRepos.map(repository => ({ repository, technologies: ["typescript"], confirmed: true })), updatedAt: new Date().toISOString() }));
 window.fetch = async (input, init) => {
   const path = String(input), body = init?.body ? JSON.parse(String(init.body)) : undefined;
   let result: unknown;
-  if (path === "/business-modules") result = { modules: [{ id: "module", name: "测试模块", status: "active", repositories: [], knowledge: [] }], operations: [], warnings: [] };
+  if (path === "/business-modules") result = { modules: [{ id: "module", name: "测试模块", status: "active", repositories: [], knowledge: [], knowledge_location: { repository: "https://example.test/knowledge.git", branch: "master", docs_path: "docs/domain" } }], operations: [], warnings: [] };
   else if (path === "/component-repositories") result = { components: [] };
   else if (path === "/knowledge-documents") result = { documents: [] };
   else if (path === "/skills") result = { skills: [], operations: [], warnings: [] };
   else if (path === "/domain-extraction") { researchCreates++; result = { id: "research" }; }
-  else if (path === "/technology-stacks") result = { stacks: [] };
+  else if (path === "/technology-stacks") result = { stacks: [{ id: "typescript", name: "TypeScript", enabled: true }] };
   else if (["/auth/collaboration-assignees", "/auth/people", "/auth/users"].includes(path)) result = [];
   else if (path === "/workflow-assets") result = { items: [], warnings: [] };
-  else if (path === "/launch-options") result = { repo: { enabled: false, required: false }, ticket: { enabled: false, required: false }, baseline: { enabled: false, default: "" }, blockers: [], workflows: [], execution_playbooks: [], team_skills: [], business_modules: ["module", "other"].map(id => ({ id, name: id === "module" ? "测试模块" : "另一个模块", repositories: [], entries: [], knowledge: [], version: 1 })) };
+  else if (path === "/launch-options") result = { repo: { enabled: repoEnabled, required: repoEnabled }, ticket: { enabled: true, required: true }, baseline: { enabled: false, default: "" }, blockers: [], workflows: [], execution_playbooks: [], team_skills: [], business_modules: ["module", "other"].map(id => ({ id, name: id === "module" ? "测试模块" : "另一个模块", repositories: supplementScenario && id === "module" ? [boundRepo] : [], entries: [], knowledge: [], version: 1 })) };
+  else if (path === "/repositories/probe") result = { repositories: body.repositories.map((repository: string) => ({ repository, reachable: true, message: "地址有效" })) };
+  else if (path === "/repository-profiles/resolve") result = { repositories: body.repositories.map((repository: string) => ({ repository, ...(supplementScenario ? { profile: { technologies: ["typescript"] } } : {}) })) };
+  else if (path === "/repository-resource-policy") result = { enabled: false };
   else if (path === "/launch-knowledge-preview") {
     knowledgeModules = body.selected_business_module_ids;
     result = { complete: true, degraded: false, scope: { repositories: [], technologies: [], business_module_ids: knowledgeModules, workflow_business_module_ids: [], workflow_team_skill_ids: [] }, business_knowledge: knowledgeModules.map(id => ({ module_id: id, module_name: id === "module" ? "测试模块" : "另一个模块", module_revision: 1, id: `kg-${(id === "module" ? "a" : "b").repeat(64)}`, title: `${id} 正式文档`, summary: "docs/业务规则.md", when_to_use: "修改业务规则时", form: "document", repositories: [], version: 1, digest: "c".repeat(64), bytes: 100, matched_business_module_ids: [id], matched_repositories: [], matched_technologies: [] })), team_skills: [], selection_digest: knowledgeModules.join(","), warnings: [], errors: [] };
@@ -47,7 +61,7 @@ window.fetch = async (input, init) => {
     result = currentPreview = { requirement: [body.requirement, ...sources.map((source: any) => `# ${source.name}\n完整正文 ${source.id}`)].join("\n\n"),
       document_name: "需求资料汇编.md", sources: omitSource ? sources.slice(1) : sources, assets: [], warnings: [] };
   } else if (path === "/tasks" && init?.method === "POST") {
-    created = body; result = { id: "created", requirement: currentPreview.requirement, status: "waiting_for_human" };
+    created = body; result = { id: "created", requirement: currentPreview?.requirement ?? body.requirement, status: "waiting_for_human" };
   } else if (path.includes("/artifacts")) result = [];
   else if (path.endsWith("/annotations")) result = { items: [], checks: [], closures: [] };
   else if (path.endsWith("/conversation")) result = { items: [], problems: [] };
@@ -77,16 +91,69 @@ async function upload(names: string[]) {
   await until(() => !button("上传中…"), "上传没有结束");
 }
 async function fill(value: string) {
-  const input = document.getElementById("launch-requirement") as HTMLTextAreaElement;
+  document.querySelector<HTMLButtonElement>('[aria-label="全屏编辑需求内容"]')!.click();
+  await until(() => !!document.querySelector('[aria-label="编辑需求内容"] textarea'), "需求编辑层未打开");
+  const input = document.querySelector('[aria-label="编辑需求内容"] textarea') as HTMLTextAreaElement;
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, value);
   input.dispatchEvent(new Event("input", { bubbles: true })); await pause();
+  const done = [...document.querySelectorAll<HTMLButtonElement>('[aria-label="编辑需求内容"] button')]
+    .find(item => item.textContent?.trim() === "完成");
+  done?.click();
+  await until(() => !document.querySelector('[aria-label="编辑需求内容"]'), "需求编辑层未关闭");
 }
 async function run() {
+  if (supplementScenario) {
+    render();
+    await until(() => document.getElementById("launch-business-module"), "没有模块选择");
+    check(!button("补充代码仓") && submit().disabled, "选择模块前不应要求填仓");
+    const select = document.getElementById("launch-business-module") as HTMLSelectElement;
+    select.value = "module"; select.dispatchEvent(new Event("change", { bubbles: true }));
+    await until(() => [...document.querySelectorAll('[aria-label="代码仓技术栈列表"] [title]')].some(item => item.getAttribute('title') === boundRepo)
+      && !submit().disabled, "绑定仓未带出或阻塞正常下单");
+    check(!document.querySelector("input[aria-label*='补充代码仓地址']"), "绑定仓被渲染成可编辑输入");
+    button("补充代码仓")!.click();
+    const input = await (async () => {
+      await until(() => document.querySelector("input[aria-label*='补充代码仓地址']"), "没有补充仓输入");
+      return document.querySelector<HTMLInputElement>("input[aria-label*='补充代码仓地址']")!;
+    })();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, supplementalRepo);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await until(() => !submit().disabled && document.body.textContent?.includes("shared-api"), "补充仓未校验");
+    check(!document.body.textContent?.includes("工作流与执行提醒"), "旧工作流面板仍可见");
+    if (scenario === "supplement-screenshot") return { screenshot: true, width: innerWidth };
+    window.dispatchEvent(new Event("pagehide"));
+    const stored = JSON.parse(localStorage.getItem(draftKey)!);
+    check(JSON.stringify(stored.supplementalRepos) === JSON.stringify([supplementalRepo]), "草稿只应存手动补充的仓");
+    submit().click();
+    await until(() => created, "未发出创建请求");
+    check(JSON.stringify(created.repos) === JSON.stringify([boundRepo, supplementalRepo]), "提交没有合并绑定仓和补充仓");
+    check(!["repair_rounds", "task_instructions", "workflow_selection"].some(key => key in created), "已移除的覆盖设置仍被提交");
+    check(!errors.length, errors.join(";"));
+    return { moduleFirst: true, boundReadOnly: true, supplementSubmitted: true, defaults: true, width: innerWidth };
+  }
   render(); await until(() => document.querySelector('[aria-label="上传需求资料"]') && !submit().disabled, "发起页未就绪");
+  check(!document.querySelector('input[aria-label*="AR"], input[placeholder*="AR"], input[placeholder*="REQ"]'), "发起页仍渲染 AR 输入");
+  check(!document.body.textContent?.includes("AR 对应的 REQ 单号") && !document.querySelector("footer")?.textContent?.includes("AR"), "发起页仍要求填写 AR");
+  if (arScenario) {
+    check(document.querySelectorAll('[aria-label="代码仓技术栈列表"] > li').length === fixtureRepos.length, "仓库场景未正确渲染");
+    window.dispatchEvent(new Event("pagehide"));
+    const stored = JSON.parse(localStorage.getItem(draftKey)!);
+    check(!("ticket" in stored) && !("repositoryTickets" in stored), "旧草稿单号被再次写回");
+    check(document.querySelector("form")!.checkValidity(), "未填 AR 时表单仍有必填校验");
+    submit().click();
+    await until(() => created, "未填 AR 时创建请求未发出");
+    check(!("ticket" in created) && !("repositoryTickets" in created) && !("repository_tickets" in created), "提交体仍包含 AR 单号");
+    check(JSON.stringify(created.repos ?? []) === JSON.stringify(fixtureRepos), "去掉 AR 后仓库提交发生变化");
+    check(!errors.length, errors.join(";"));
+    return { arAbsent: true, legacyDraftIgnored: true, submittedWithoutAr: true, repositories: fixtureRepos.length, width: innerWidth };
+  }
+  check(document.querySelector("footer")?.textContent?.includes("已填写完整，可以发起任务"), "必填与知识预览就绪后应显示可发起状态");
+  check(!document.querySelector('input[disabled][placeholder="当前部署不支持逐单选择代码仓"]'), "代码交付关闭时不应显示失效输入框");
+  check(!document.body.textContent?.includes("必填项始终可见"), "页面不应重复强调必填信息");
   check(!document.body.textContent?.includes("模块知识范围"), "下单不能再要求重复选择模块知识范围");
   check(JSON.stringify(knowledgeModules) === '["module"]', "旧草稿的独立知识选择覆盖了所属模块");
   check(document.body.textContent?.includes("module 正式文档"), "预览未显示服务端返回的正式文档");
-  const moduleSelect = [...document.querySelectorAll<HTMLSelectElement>("select")].find(item => item.closest("label")?.textContent?.includes("所属业务模块"))!;
+  const moduleSelect = document.getElementById("launch-business-module") as HTMLSelectElement;
   moduleSelect.value = "other";
   moduleSelect.dispatchEvent(new Event("change", { bubbles: true }));
   await pause();
@@ -106,6 +173,7 @@ async function run() {
   window.dispatchEvent(new Event("pagehide"));
   const stored = JSON.parse(localStorage.getItem(draftKey)!);
   check(stored.requirementMaterials.length === 2 && stored.requirement === "后补说明", "草稿没有保留资料和补充正文");
+  check(!("ticket" in stored) && !("repositoryTickets" in stored), "草稿仍保存 AR 字段");
   check(stored.businessModuleId === "other" && !("selectedBusinessModuleIds" in stored), "草稿应只保存所属业务模块");
   const countBeforeRestore = previewCount;
   root.unmount(); root = createRoot(document.getElementById("app")!); render();
@@ -115,6 +183,7 @@ async function run() {
   await upload(["接口.docx"]); await until(() => !submit().disabled, "追加资料未准备就绪");
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await until(() => created, "创建请求未发出");
+  check(!("ticket" in created) && !("repositoryTickets" in created) && !("repository_tickets" in created), "提交体仍包含 AR 字段");
   check(created.requirement === "后补说明", "创建重复发送合成正文");
   check(created.business_module_id === "other" && JSON.stringify(created.selected_business_module_ids) === '["other"]'
     && created.knowledge_preview_digest === "other", "提交的归属模块、知识范围与预览不一致");
@@ -123,7 +192,8 @@ async function run() {
     await until(() => !button("清空草稿")?.disabled, "创建提交未结束");
     button("清空草稿")!.click();
     await until(() => knowledgeModules.length === 0, "清空草稿未同步清空模块知识范围");
-    check([...document.querySelectorAll<HTMLSelectElement>("select")].find(item => item.closest("label")?.textContent?.includes("所属业务模块"))?.value === "", "清空草稿仍保留所属模块");
+    check((document.getElementById("launch-business-module") as HTMLSelectElement).value === "", "清空草稿仍保留所属模块");
+    await until(() => document.querySelector("footer")?.textContent?.includes("还差 3 项：任务名称、需求内容、所属业务模块"), "清空草稿后应逐项提示缺失信息");
     check(!errors.length, errors.join(";"));
     return { moduleFollowsSelection: true, restoredDraft: true, submittedScope: true, clearedScope: true, width: innerWidth };
   }

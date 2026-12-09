@@ -588,13 +588,13 @@ test("queued 恢复复用 Git 现场，cwd 根目录占位不会导致重新 clo
   for (const rootPlaceholder of [false, true]) {
     const dataDir = mkdtempSync(join(tmpdir(), "mfc-resume-existing-"));
     const workspace = join(dataDir, "task-16");
-    const cwd = join(workspace, "FMEMateService");
+    const cwd = join(workspace, "ExampleService");
     mkdirSync(cwd, { recursive: true });
     execFileSync("git", ["init", "--quiet", cwd]);
     writeFileSync(join(cwd, "pending.txt"), "未提交的修改");
     writeFileSync(join(workspace, "task.json"), JSON.stringify({
       summary: { id: "task-16", requirement: "恢复", workspace, status: "failed",
-        repo_url: "https://example.test/FMEMateService.git", created_at: new Date().toISOString() },
+        repo_url: "https://example.test/ExampleService.git", created_at: new Date().toISOString() },
       cwd: rootPlaceholder ? workspace : cwd,
     }));
     const service = new TaskService({ dataDir, provider: "maeflow", model: "scripted-v1", modelsJson: {}, maxConcurrent: 0 });

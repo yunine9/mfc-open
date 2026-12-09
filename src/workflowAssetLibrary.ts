@@ -1,3 +1,4 @@
+import { addDataIntegrityNotice, reportDataIntegrity } from "./dataIntegrity.ts";
 import { resolveBusinessModuleIds } from "./businessModuleIdentity.ts";
 /**
  * 文件存储型工作流资产库(HANDOFF-workflow-assets-cc 第一批)。
@@ -179,7 +180,7 @@ export interface WorkflowAssetDetail {
 
 export interface WorkflowAssetListResult {
   items: WorkflowAssetSummary[];
-  /** 损坏/可疑目录逐条点名——静默跳过等于假装没坏。 */
+  /** 列表遗漏不可读记录时给出通用提示。 */
   warnings: string[];
 }
 
@@ -579,19 +580,23 @@ export class WorkflowAssetLibrary {
     return record;
   }
 
-  // -- 列表:读侧宽容,坏账跳过并点名 --
+  // -- 列表：跳过无法读取的记录，诊断由服务端保留 --
   list(): WorkflowAssetListResult {
     const items: WorkflowAssetSummary[] = [];
     const warnings: string[] = [];
+    const unreadable = (path: string, error: unknown) => {
+      reportDataIntegrity(this.dataDir, path, error, { area: "workflow-assets", operation: "读取方案列表" });
+      addDataIntegrityNotice(warnings);
+    };
     for (const entry of readdirSync(this.root, { withFileTypes: true })) {
       if (!entry.isDirectory()) {
         if (entry.isSymbolicLink()) {
-          warnings.push(`跳过符号链接:${entry.name}`);
+          unreadable(join(this.root, entry.name), "资产目录是符号链接");
         }
         continue;
       }
       if (!ASSET_ID.test(entry.name) || RESERVED_IDS.has(entry.name)) {
-        warnings.push(`跳过不合法目录名:${entry.name}`);
+        unreadable(join(this.root, entry.name), "资产目录名称无效");
         continue;
       }
       const path = join(this.root, entry.name, "asset.json");
@@ -600,12 +605,12 @@ export class WorkflowAssetLibrary {
           readFileSync(path, "utf-8"));
         if (record.schema !== WORKFLOW_ASSET_SCHEMA
             || record.id !== entry.name) {
-          warnings.push(`资产元数据 schema/ID 不符,已跳过:${entry.name}`);
+          unreadable(path, "资产元数据格式或编号与目录不一致");
           continue;
         }
         items.push(this.summarize(record));
-      } catch {
-        warnings.push(`资产元数据缺失或损坏,已跳过:${entry.name}`);
+      } catch (error) {
+        unreadable(path, error);
       }
     }
     items.sort((left, right) => left.id.localeCompare(right.id));

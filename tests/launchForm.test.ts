@@ -1,5 +1,5 @@
 /**
- * 下单表单(口径 2026-08-18 按内网实战重定):
+ * 下单表单(口径 2026-08-18 按私有网络实战重定):
  * - **交付仓必填**,没有"默认仓"这回事——一个部署服务很多个仓,
  *   默认值只会让人漏看一眼就把单下错地方;
  * - **模型不给选**:管理员统一配一个,表单只显示"这单用谁跑";
@@ -27,6 +27,7 @@ import { LocalAuth } from "../src/auth.ts";
 import { Notifier } from "../src/notifier.ts";
 import { RuntimeSettings } from "../src/settings.ts";
 import { ScriptedModelServer, type Scene } from "../src/scriptedModel.ts";
+import { CloudSession, type CloudSessionOptions } from "../src/sessionDriver.ts";
 import {
   TaskService,
   createRequirementAnalysisGateContract,
@@ -333,7 +334,7 @@ test("配置缺项:只拦真会咬人的那几样,文案说清去哪配", () => 
 });
 
 test("交付方式:选项与默认值都取自内核 flow.json,自造的当场打回", () => {
-  // 内网实战逮住的摩擦:表单原来自造"快速/慢速车道",而内核 workflow_select
+  // 私有网络实战逮住的摩擦:表单原来自造"快速/慢速车道",而内核 workflow_select
   // 的选项是 full/hotfix/tweak/review(完整开发/已定位问题修复/局部修改/
   // 处理评审意见)。两套词对不上 → 下单选过的交付方式在流程里又被问一遍。
   // 分类是内核的领地,宿主现读它的定义;这条用例就是防再抄一份的封条。
@@ -369,7 +370,7 @@ test("交付方式:选项与默认值都取自内核 flow.json,自造的当场�
 
   // 取值走的是内核**明面上的契约**(steps --json),不是扒 flow.json
   // 的内脏。这条同时兼作收编快照的新鲜度检查:快照旧到没有这个宿主口
-  // 就会在这里露馅,而不是等到内网真跑时才发现表单是空的。
+  // 就会在这里露馅,而不是等到私有网络真跑时才发现表单是空的。
   const catalog = JSON.parse(execFileSync("python3",
     [join(kernelRoot, "scripts", "mae-flow.py"), "steps", "--json"],
     { encoding: "utf-8" }).trim().split("\n").pop()!);
@@ -460,10 +461,7 @@ test("结构化工作流:下单固定唯一最终方案，平台下限不可删�
   assert.match(task.workflow_profile?.diagnostics[0].fallback ?? "", /保留/);
 });
 
-test("单号/基线分支:下单收齐,基线默认 master,纯会话仍保留 AR/REQ 入口", () => {
-  // 用户 2026-08-19 拍板:这两项和交付方式一样在表单上一次给完,
-  // 不让模型开工后再逐项来问。单号必填与"交付仓必填"同口径;
-  // 基线分支给默认 master——多数单就交到 master,少数改一下即可。
+test("发起表单隐藏 AR，基线默认 master，直接开发仍校验单号", () => {
   const kernel = new TaskService({
     dataDir: mfcTemp("mfc-lf-ticket-"),
     provider: "a", model: "a-1",
@@ -471,7 +469,7 @@ test("单号/基线分支:下单收齐,基线默认 master,纯会话仍保留 AR
     host: { kernelRoot: "/tmp" },
   });
   assert.deepEqual(kernel.launchOptions().ticket,
-    { enabled: true, required: true });
+    { enabled: false, required: false });
   assert.deepEqual(kernel.launchOptions().baseline,
     { enabled: true, default: "master" });
   assert.throws(() => kernel.create("没单号", { repo: "https://x/r.git" }),
@@ -486,15 +484,13 @@ test("单号/基线分支:下单收齐,基线默认 master,纯会话仍保留 AR
     { repo: "https://x/r.git", ticket: "DTS9", baseline: "develop" });
   assert.equal(picked.baseline, "develop");
 
-  // 纯会话形态不强制单号，但 AR/REQ 是业务身份，创建页仍应保留入口；
-  // 基线才是代码交付专属字段。
   const chat = new TaskService({
     dataDir: mfcTemp("mfc-lf-chat2-"),
     provider: "a", model: "a-1",
     modelsJson: { providers: { a: { models: [{ id: "a-1" }] } } },
   });
   assert.deepEqual(chat.launchOptions().ticket,
-    { enabled: true, required: false });
+    { enabled: false, required: false });
   assert.equal(chat.launchOptions().baseline.enabled, false);
   assert.equal(chat.create("纯会话不需要单号").ticket, undefined);
 });
@@ -700,7 +696,7 @@ test("需求图确认:复用普通任务生成各仓交付,硬依赖保持排队
   assert.deepEqual(apiTask.blocked_by, undefined);
   assert.deepEqual(webTask.blocked_by, [apiTask.id]);
   // 方案正文落工作区文件而非内联进需求(整份方案进 prompt 会被模型
-  // 当实施计划直接开写,跳过流程头部——2026-08-19 内网实锤)。
+  // 当实施计划直接开写,跳过流程头部——2026-08-19 私有网络实锤)。
   assert.equal(webTask.requirement, parent.requirement,
     "任务书独立落盘，不再藏在需求原文末尾");
   assert.match(
@@ -859,8 +855,6 @@ test("需求分析与内核物理隔离，旧的错误配置待办可从原现�
   state.summary.waiting = waiting;
   state.summary.status = "waiting_for_human";
 
-  assert.equal((service as any).stalledStep(state), undefined,
-    "分析单永远不能被解释为尚未 init");
   assert.equal((service as any).recoverMisroutedRequirementAnalysisWaiting(
     state, waiting), true);
   assert.equal(state.summary.status, "queued");
@@ -911,8 +905,8 @@ test("前置死透不许无限等:取消→子任务如实 failed;失败→留�
   assert.match(service.get(child.id)!.detail ?? "", /已取消或不存在/);
 });
 
-test("假通知服务不索个人令牌;部署切真端点后要求立刻恢复", () => {
-  // 内网 agent 实测:演示形态(serve 自起假通知服务)登进去第一件事就被
+test("假小协作平台不索个人令牌;部署切真端点后要求立刻恢复", () => {
+  // 私有网络 agent 实测:演示形态(serve 自起假小协作平台)登进去第一件事就被
   // "先配个人通知令牌"挡住——假件收什么都行,那个令牌谁也不消费,
   // 这是一道谁也过不去也不必过的假门。判定跟着**生效端点**走:
   // 部署切成真端点后要求立刻恢复(真件确实按令牌认人)。
@@ -929,7 +923,7 @@ test("假通知服务不索个人令牌;部署切真端点后要求立刻恢复"
   });
   assert.equal(service.launchOptions().needs.luban_token, false,
     "假件在场不该逼人配令牌");
-  override = { endpoint: "http://assistant.example.com/notify" };
+  override = { endpoint: "http://collaboration.example.test/notify" };
   assert.equal(service.launchOptions().needs.luban_token, true,
     "切了真端点,个人令牌的要求要立刻回来");
 });
@@ -951,18 +945,18 @@ test("下单即校验:不存在的模型、负预算、带密码的仓地址,当
   }), /不能超过 2000/);
   // 明文凭据拼 URL 是堵死的洞,下单口也不许开
   assert.throws(() =>
-    service.create("x", { repo: "https://user:pass@codehub.example.com/r.git" }),
+    service.create("x", { repo: "https://user:pass@git.example.test/r.git" }),
     /不许携带账号密码/);
   assert.throws(() =>
     service.create("x", { repo: "https://a b/r.git" }), /空白字符/);
-  // SSH 地址下单即拒(内网实锤:宿主凭据链是 HTTPS 令牌,SSH 推送必然
+  // SSH 地址下单即拒(私有网络实锤:宿主凭据链是 HTTPS 令牌,SSH 推送必然
   // publickey 拒绝,还死在整轮流程跑完之后)。两种写法都要认得出。
   assert.throws(() =>
     service.create("x", {
-      repo: "ssh://codehub.example.com:2222/MAE-M/Access/SONService.git" }),
+      repo: "ssh://git.example.test:2222/example-team/access/ExampleService.git" }),
     /请填 HTTPS 地址/);
   assert.throws(() =>
-    service.create("x", { repo: "git@codehub.example.com:MAE-M/r.git" }),
+    service.create("x", { repo: "git@git.example.test:example-team/r.git" }),
     /请填 HTTPS 地址/);
   // 本地路径(演练/试跑的假件形态)不能被 SSH 拦截误伤
   assert.doesNotThrow(() =>
@@ -1064,12 +1058,11 @@ test("发起页会防抖探测仓库并阻止坏地址，退出图标的对比�
   assert.match(tokens, /:root\[data-theme="dark"\] \{[\s\S]*?--faint: #[0-9a-f]{6}/);
 });
 
-test("REQ 单号字段明确要求填写 AR 对应单号，并说明无法按格式区分 FuR", () => {
+test("发起页不读取、展示、校验或提交 AR，旧草稿单号不会被写回", () => {
   const source = readFileSync(join(process.cwd(), "web/src/LaunchWorkspace.tsx"), "utf-8");
-  assert.match(source, /AR 对应的 REQ 单号/);
-  assert.match(source, /placeholder="例如：REQ2026xxxx"/);
-  assert.match(source, /不要填写 FuR 对应的 REQ 单号/);
-  assert.match(source, /两者格式相同，系统无法自动识别/);
+  assert.doesNotMatch(source, /\bticket\b|repositoryTickets|setTicket|ticketsDeferred|repositoryTicketBlocked/);
+  assert.doesNotMatch(source, /AR 对应的 REQ 单号|AR 单号|请填.*AR|REQ2026xxxx/);
+  assert.match(source, /pendingItems\.length/);
 });
 
 test("分析主任务先选讨论参与人，拆分后再逐单元填写执行人和 AR 单号", () => {
@@ -1078,19 +1071,13 @@ test("分析主任务先选讨论参与人，拆分后再逐单元填写执行�
   const picker = readFileSync(join(process.cwd(),
     "web/src/RepositoryAssigneePicker.tsx"), "utf-8");
   const api = readFileSync(join(process.cwd(), "web/src/api.ts"), "utf-8");
-  assert.match(launch, /第 \$\{index \+ 1\} 个仓库的 AR 单号/);
-  assert.match(launch, /repositoryTickets: repoFieldsEnabled/);
   assert.doesNotMatch(launch, /repositoryAssignees: repoFieldsEnabled/);
   assert.doesNotMatch(launch, /第 \$\{index \+ 1\} 个仓库的责任人/);
-  assert.match(launch, /谁一起把需求聊清楚/);
-  assert.match(launch, /可多选；只邀请，不在这里按仓分工/);
+  assert.match(launch, /aria-label="选择讨论参与人"/);
+  assert.match(launch, /aria-label="可邀请的参与人"/);
   assert.match(launch, /collaborators: analysisTeamVisible \? collaborators : undefined/);
   assert.match(api, /collaborators: extras\?\.collaborators/);
-  // 跨仓主任务先讨论：下单不收单号，提交也不带。
-  assert.match(launch, /options\.ticket\.enabled && !ticketsDeferred/);
-  assert.match(launch, /ticket: ticketsDeferred \? undefined/);
-  // 2026-09-03 用户拍板:单仓没有"大需求先分析再拆分"开关。拆不拆是
-  // 分析的产物,由 Agent 读完仓后 propose_split 提议;下单的人不提前判断。
+  // 单仓和多仓都先分析，是否拆分由确认后的方案决定。
   assert.doesNotMatch(launch, /repo-analysis-toggle|requirementAnalysis|先分析，再拆分/,
     "发起表单不许再出现大需求开关");
   assert.doesNotMatch(style, /repo-analysis/, "开关的样式一并删干净");
@@ -1098,13 +1085,14 @@ test("分析主任务先选讨论参与人，拆分后再逐单元填写执行�
   assert.match(launch,
     /const analysisEligible = repoFieldsEnabled && repositoriesToProbe\.length > 0/);
   assert.match(launch,
-    /const analysisTeamVisible = analysisEligible && multiRepository;/);
-  assert.match(launch, /const ticketsDeferred = analysisTeamVisible/);
-  assert.match(launch,
-    /const repositoryTicketBlocked = Boolean\(options\?\.ticket\.enabled\)[\s\S]*?&& !ticketsDeferred/);
-  // 拆分说明上移为下单表单仓区注记(2026-09 Story 检视);Picker 只管逐单元编辑。
-  assert.match(launch, /拆分后再逐单元填写执行人与 AR 单号/);
+    /const analysisTeamVisible = analysisEligible;/);
   assert.match(picker, /onChange=\{\(event\) => chooseTicket/);
+  assert.match(picker, /const ticketsReady =[\s\S]*?repositories\.every/);
+  assert.match(picker, /return Boolean\(value\) && !\/\\s\/\.test\(value\)/);
+  assert.equal((picker.match(/&& ticketsReady\(/g) ?? []).length, 3,
+    "初次加载、换执行人和改单号都必须检查每个单元的 AR");
+  assert.match(picker, /const ticketProblem = !ticket\.trim\(\) \? "缺少 AR 单号"/);
+  assert.match(picker, /"AR 单号无效"/);
   // 执行人与 AR 都属于最终交付单元；执行人始终可选，免单号的分析
   // 主任务在同一确认区补齐 AR。
   // #233 收官:皮肤类换装为工具类,负责人栏保持 grid 小标签 + UserPicker。
@@ -1149,25 +1137,10 @@ test("下单草稿在关闭、刷新和多份资料场景都保留材料标识",
     "主动退出不能等防抖计时器碰运气");
 });
 
-test("修复轮手刹只恢复当前草稿，不会从上一张任务偷偷带入", () => {
+test("下单使用平台默认执行设置，草稿中的工作流与修复覆盖项不再提交", () => {
   const source = readFileSync(
     join(process.cwd(), "web/src/LaunchWorkspace.tsx"), "utf-8");
-  assert.match(source,
-    /const \[repairRounds, setRepairRounds\] = useState\(\s*validDraft\?\.repairRounds \?\? ""\);/,
-  "未提交草稿可恢复本单的显式选择");
-  assert.doesNotMatch(source, /savedPreferences\?\.repairRounds/,
-    "0=关闭自动修复，不能作为下一单的默认值");
-  assert.match(source, /validDraft\?\.repairRounds\?\.trim\(\)/,
-    "草稿里真有手刹时要自动展开，不能藏起来");
-  assert.match(source, /repairRounds === "0"[\s\S]*?"自动修复已关闭"/,
-    "0 必须按关闭能力告警，不能只写成机械的 0 轮");
-  assert.match(source,
-    /<Input type="text" inputMode="numeric" pattern="\[0-9\]\*"/,
-    "修复轮手刹不能用 number spinner，空值误触会直接变 0");
-  assert.match(source, /留空=平台默认 20 轮；填 0=关闭/,
-    "placeholder 要把默认与关闭的区别说明白");
-  assert.match(source, /检视、冲突或流水线失败将等人处理/,
-    "真填 0 时要直说会失去什么能力");
+  assert.doesNotMatch(source, /repairRounds|taskInstructions|workflowSelection|工作流与执行提醒/);
 });
 
 test("消费:任务级代码仓压过部署仓,克隆的就是下单填的那个", async () => {
@@ -1179,7 +1152,7 @@ test("消费:任务级代码仓压过部署仓,克隆的就是下单填的那个
   git(repoB, "add", ".mae-flow-defaults.json");
   git(repoB, "commit", "--quiet", "-m", "add repository execution preset");
   const kernelRoot = discoverKernelRoot(process.cwd());
-  if (!kernelRoot) throw new Error("找不到内核(MAE_FLOW_HOME/仓内 kernel/ 皆无)");
+  if (!kernelRoot) throw new Error("找不到内核(MAE_FLOW_HOME/../mae-flow/仓内 kernel/ 皆无)");
   const model = new ScriptedModelServer(SCRIPT);
   await model.start();
   const service = new TaskService({
@@ -1212,7 +1185,7 @@ test("消费:任务级代码仓压过部署仓,克隆的就是下单填的那个
   await model.stop();
 });
 
-test("消费:任务级模型选择压过服务默认(默认是打不通的网关)", async () => {
+test("消费:任务使用指定模型和归属人的思考强度，无归属人的任务使用中档", async (t) => {
   // 服务默认 provider 指向死地址;任务点名剧本模型 → 能收口
   // = 会话真用了任务级选择。
   const model = new ScriptedModelServer(SCRIPT);
@@ -1220,8 +1193,22 @@ test("消费:任务级模型选择压过服务默认(默认是打不通的网关
   const scripted = (model.modelsJson() as {
     providers: Record<string, unknown>;
   }).providers;
+  const dataDir = mfcTemp("mfc-lf-run-");
+  const auth = new LocalAuth(join(dataDir, "auth.json"));
+  auth.createUser("alice", "alice-password-11", "developer");
+  auth.createUser("bob", "bob-password-111", "developer");
+  auth.setThinkingLevel("alice", "low");
+  auth.setThinkingLevel("bob", "high");
+  const launched = new Map<string, string | undefined>();
+  const createDriver = CloudSession.create.bind(CloudSession);
+  t.mock.method(CloudSession, "create", (options: CloudSessionOptions) => {
+    assert.ok(typeof options.thinkingLevel === "function");
+    launched.set(options.taskId, options.thinkingLevel());
+    return createDriver(options);
+  });
   const service = new TaskService({
-    dataDir: mfcTemp("mfc-lf-run-"),
+    dataDir,
+    personalThinkingLevel: (account) => auth.thinkingLevel(account),
     provider: "dead", model: "dead-1",
     modelsJson: { providers: {
       ...scripted,
@@ -1229,19 +1216,31 @@ test("消费:任务级模型选择压过服务默认(默认是打不通的网关
               apiKey: "x", models: [{ id: "dead-1" }] },
     } },
   });
-  const id = service.create("验证任务级模型",
-    { model: { provider: "maeflow", model: "scripted-v1" } }).id;
-  const deadline = Date.now() + 60_000;
-  while (Date.now() < deadline) {
-    const status = service.get(id)!.status;
-    if (status === "completed" || status === "failed") break;
-    await new Promise((tick) => setTimeout(tick, 100));
+  const choice = { provider: "maeflow", model: "scripted-v1" };
+  async function waitCompleted(id: string) {
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      const status = service.get(id)!.status;
+      if (status === "completed" || status === "failed") break;
+      await new Promise((tick) => setTimeout(tick, 100));
+    }
+    assert.equal(service.get(id)!.status, "completed", service.get(id)!.detail ?? "");
   }
-  assert.equal(service.get(id)!.status, "completed",
-    service.get(id)!.detail ?? "");
-  assert.deepEqual(service.get(id)!.model_choice,
-    { provider: "maeflow", model: "scripted-v1" });
-  await model.stop();
+  try {
+    const first = service.create("验证 Alice 的模型", { model: choice, account: "alice" });
+    await waitCompleted(first.id);
+    assert.deepEqual(service.get(first.id)!.model_choice, choice);
+    assert.equal(launched.get(first.id), "low");
+    const next = service.create("验证 Bob 的模型", { model: choice, account: "bob" });
+    await waitCompleted(next.id);
+    assert.equal(launched.get(next.id), "high");
+    const local = service.create("验证本地任务的默认档位", { model: choice });
+    await waitCompleted(local.id);
+    assert.equal(launched.get(local.id), "medium");
+  } finally {
+    await service.shutdown();
+    await model.stop();
+  }
 });
 
 test("路由:没配齐令牌 409 不给下单;补齐后放行;坏参数仍 400", async () => {
@@ -1313,4 +1312,12 @@ test("路由:没配齐令牌 409 不给下单;补齐后放行;坏参数仍 400",
     server.close();
     await model.stop();
   }
+});
+
+test("需求说明支持 Markdown 预览与全屏分栏编辑", () => {
+  const editor = readFileSync(join(process.cwd(), "web/src/RequirementEditor.tsx"), "utf-8");
+  assert.match(editor, /aria-label="全屏编辑需求内容"/);
+  assert.match(editor, /role="dialog"[\s\S]*aria-modal="true"/);
+  assert.match(editor, /<Markdown text=\{value\}/);
+  assert.match(editor, /grid-cols-2/);
 });

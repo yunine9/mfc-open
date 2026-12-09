@@ -3,9 +3,24 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PrePushCommands, unfinishedPrePushTools } from "../src/prepushAgent.ts";
+import { PrePushCommands, prePushMission, unfinishedPrePushTools } from "../src/prepushAgent.ts";
 import { TaskService } from "../src/taskService.ts";
+import { TASK_LOCAL_TEST_GUIDANCE } from "../src/taskTestGuidance.ts";
 import type { SemanticEvent } from "../src/semanticEvents.ts";
+
+test("Build-Fix 先复用预热记录的构建入口，验证仍实际执行当前版本的编译与 UT", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "prepush-notes-"));
+  try {
+    const prompt = prePushMission({ taskId: "task-15", workspace: cwd,
+      sha: "a".repeat(40), round: 1, requirement: "UT", branch: "feature", baseline: "main" });
+    assert.match(prompt, /先读已有的 \.mae-flow-work\/build-notes\.md/);
+    assert.match(prompt, /在当前 HEAD 实际执行编译和 UT/);
+    assert.ok(prompt.includes(TASK_LOCAL_TEST_GUIDANCE));
+    assert.match(prompt, /旧测试与已确认的新行为冲突时，更新测试并重跑/);
+    assert.match(prompt, /需求意图不明确时，以 code_failure 报告冲突/);
+    assert.match(prompt, /C\+\+\/native 确实找不到定向入口时可运行全量单测/);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
 
 test("turn 结束后等待正在执行的命令，失败也能结束等待", async () => {
   const commands = new PrePushCommands();

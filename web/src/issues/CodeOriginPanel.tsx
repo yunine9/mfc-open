@@ -41,9 +41,9 @@ const ORIGIN_CLASS: Record<"first" | "rework" | "external", string> = {
 /** 快照版本镜像(src/issueFlow/codeOrigin.ts 的
  *  ISSUE_CODE_ORIGIN_SCHEMA_VERSION 与读侧兼容下限):版本错位(部署窗口
  *  旧后端、旧包读新快照,#360)时整块按缺失退场,不渲染未知形状;
- *  v2..v4 同为工作量度量可混读(ADR-0051),低于 v2 或高于当前退场。 */
+ *  从 v2 起支持读取已归档的工作量(ADR-0051)。 */
 const SNAPSHOT_SCHEMA_VERSION_MIN = 2;
-const SNAPSHOT_SCHEMA_VERSION = 4;
+const SNAPSHOT_SCHEMA_VERSION = 5;
 
 /** 非数字(字段缺席/形状漂移)显示「—」,不让渲染崩掉整页(#360)。 */
 const num = (value: number | undefined) =>

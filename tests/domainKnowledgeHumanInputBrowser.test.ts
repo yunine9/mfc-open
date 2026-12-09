@@ -16,7 +16,7 @@ test("#451 桌面页面在没有知识草稿时审阅完整过程文稿，审阅
   const service = new DomainKnowledgeExtraction(root, async input => {
     const work = new DomainSkillWork(join(input.root, "skill-runs", input.turn.id, "work.json"), "opaque", input.turn.pipeline_continue);
     work.saveDocument({ id: "plan", title: "自定义方法文稿", content });
-    if (input.turn.pipeline_continue) input.save({ id: "rules", title: "初步知识草稿", target_id: "domain", path: "domains/rules.md", layer: "domain", content: "# 初步知识草稿\n\n中间知识草稿也可审阅。", sources: "用户范围" });
+    if (input.turn.pipeline_continue) input.save({ id: "rules", title: "初步知识草稿", target_id: "domain", path: `${input.job.knowledge_target.docs_path}/rules.md`, layer: "domain", content: "# 初步知识草稿\n\n中间知识草稿也可审阅。", sources: "用户范围" });
     return work.finish({ status: "paused", summary: input.turn.pipeline_continue ? "已按意见调整，请检查草稿后继续。" : "请检查完整文稿，确认或提出意见。", document_ids: input.turn.pipeline_continue ? ["rules"] : [], work_document_ids: ["plan"] });
   });
   try {

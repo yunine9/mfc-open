@@ -8,7 +8,7 @@ import { knowledgeLibraryProductionFixtures } from "./fixtures/knowledgeLibraryP
 import { browserResultDump } from "./fixtures/browserResultDump.ts";
 
 const chrome = process.env.MFC_TEST_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-test("生产线验收8：知识库桌面使用后端投影，模块深链接、任务进度、变化文稿批量发布、研究归属和 Skill 整包导入", { skip: !existsSync(chrome) && "需要 Chrome" }, async () => {
+test("生产线验收8：知识库桌面使用后端投影，模块深链接、任务进度、候选文稿创建 MR、研究归属和 Skill 整包导入", { skip: !existsSync(chrome) && "需要 Chrome" }, async () => {
   const root = mkdtempSync(join(tmpdir(), "knowledge-library-browser-"));
   try {
     const fixture = await knowledgeLibraryProductionFixtures();

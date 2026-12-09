@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# export-changes.sh — 把相对 main 的所有变更打成一个 zip，外网可直接 apply
+# export-changes.sh — 把相对 main 的所有变更打成一个 zip，通用环境可直接 apply
 #
 # 用法:
 #   ./scripts/export-changes.sh              # 默认对比 main
@@ -11,7 +11,7 @@
 #   ├── full-files/        所有变更文件的完整副本（patch 失败时的兜底）
 #   ├── new-files.txt      未跟踪新文件清单
 #   ├── deleted-files.txt  被删除的文件清单
-#   └── apply.sh           外网一键应用脚本
+#   └── apply.sh           通用环境一键应用脚本
 #
 # apply.sh 逻辑:
 #   1. 优先 git apply changes.patch（干净合并，保留 git 语义）
@@ -289,6 +289,6 @@ echo "  changes.patch      $(wc -l < "$STAGING/changes.patch" 2>/dev/null || ech
 echo "  full-files/        $FULL_COUNT 个完整文件副本"
 echo "  new-files.txt      $NEW 个未跟踪新文件"
 echo "  deleted-files.txt  $DEL 个删除"
-echo "  apply.sh           外网一键应用"
+echo "  apply.sh           通用环境一键应用"
 echo ""
-echo "外网用法: 解压到目标仓库根目录 → ./apply.sh"
+echo "通用环境用法: 解压到目标仓库根目录 → ./apply.sh"

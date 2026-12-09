@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics, DATA_INTEGRITY_NOTICE } from "../src/dataIntegrity.ts";
 /**
  * 工作流资产库契约(HANDOFF-workflow-assets-cc 第一批):
  * 乐观锁冲突可识别、已发布版本永不可覆盖、归档不删历史、副本深拷贝
@@ -15,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   WorkflowAssetError,
   WorkflowAssetLibrary,
@@ -63,7 +64,7 @@ test("创建/列表/详情:定义过契约归一,digest 用共享算法", () => 
   const { library: assets } = library();
   const created = assets.create({
     id: "wf-alpha", name: "评审流", scope: "team",
-    owner: "developer", maintainers: ["bob"],
+    owner: "demo-owner", maintainers: ["bob"],
     definition: definition(["java"]),
   });
   assert.equal(created.status, "draft");
@@ -86,9 +87,9 @@ test("创建/列表/详情:定义过契约归一,digest 用共享算法", () => 
 test("草稿乐观锁:旧 revision 提交给出可识别冲突,不悄悄覆盖", () => {
   const { library: assets } = library();
   assets.create({ id: "wf-lock", name: "锁", scope: "personal",
-    owner: "developer", definition: definition() });
+    owner: "demo-owner", definition: definition() });
   assets.saveDraft("wf-lock", {
-    definition: definition(["go"]), expected_revision: 1, actor: "developer",
+    definition: definition(["go"]), expected_revision: 1, actor: "demo-owner",
   });
   // 第二个编辑者拿着旧 revision 提交:必须拿到 code + 当前 revision。
   assert.throws(
@@ -107,23 +108,23 @@ test("草稿乐观锁:旧 revision 提交给出可识别冲突,不悄悄覆盖",
 test("生命周期:提交/撤回/驳回/通过;发布落 v1 且改稿开新周期", () => {
   const { library: assets, root } = library();
   assets.create({ id: "wf-life", name: "生命周期", scope: "team",
-    owner: "developer", definition: definition(["java"]) });
+    owner: "demo-owner", definition: definition(["java"]) });
 
-  assets.submitForReview("wf-life", { actor: "developer" });
+  assets.submitForReview("wf-life", { actor: "demo-owner" });
   assert.equal(assets.get("wf-life").asset.status, "pending_review");
   // 待审核中不能改草稿:先撤回。
   assert.throws(() => assets.saveDraft("wf-life", {
-    definition: definition(), expected_revision: 1, actor: "developer",
+    definition: definition(), expected_revision: 1, actor: "demo-owner",
   }), (error: unknown) => error instanceof WorkflowAssetError
     && error.code === "invalid_state");
 
-  assets.withdraw("wf-life", { actor: "developer" });
+  assets.withdraw("wf-life", { actor: "demo-owner" });
   assert.equal(assets.get("wf-life").asset.status, "draft");
-  assets.submitForReview("wf-life", { actor: "developer" });
+  assets.submitForReview("wf-life", { actor: "demo-owner" });
   assets.reject("wf-life", { actor: "carol", reason: "范围太大" });
   assert.equal(assets.get("wf-life").asset.status, "draft");
 
-  assets.submitForReview("wf-life", { actor: "developer" });
+  assets.submitForReview("wf-life", { actor: "demo-owner" });
   const published = assets.approve("wf-life", { actor: "carol" });
   assert.equal(published.status, "published");
   assert.equal(published.latest_version, 1);
@@ -135,10 +136,10 @@ test("生命周期:提交/撤回/驳回/通过;发布落 v1 且改稿开新周�
   // 修改已发布资产 = 新草稿周期;v1 原样保留,再发布得 v2。
   assets.saveDraft("wf-life", {
     definition: definition(["java", "python"]),
-    expected_revision: 1, actor: "developer",
+    expected_revision: 1, actor: "demo-owner",
   });
   assert.equal(assets.get("wf-life").asset.status, "draft");
-  assets.submitForReview("wf-life", { actor: "developer" });
+  assets.submitForReview("wf-life", { actor: "demo-owner" });
   assets.approve("wf-life", { actor: "carol" });
   const detail = assets.get("wf-life");
   assert.equal(detail.asset.latest_version, 2);
@@ -156,8 +157,8 @@ test("生命周期:提交/撤回/驳回/通过;发布落 v1 且改稿开新周�
 test("已发布 vN 永不可覆盖:同内容撞车=中断续跑自愈,异内容=拒绝", () => {
   const { library: assets, root } = library();
   assets.create({ id: "wf-immutable", name: "不可覆盖", scope: "team",
-    owner: "developer", definition: definition(["java"]) });
-  assets.submitForReview("wf-immutable", { actor: "developer" });
+    owner: "demo-owner", definition: definition(["java"]) });
+  assets.submitForReview("wf-immutable", { actor: "demo-owner" });
   assets.approve("wf-immutable", { actor: "carol" });
   const before = readFileSync(
     join(root, "wf-immutable", "versions", "v1.json"), "utf-8");
@@ -179,7 +180,7 @@ test("已发布 vN 永不可覆盖:同内容撞车=中断续跑自愈,异内容=
   // 草稿内容不同再诱导重写 v1:真冲突,version_exists 拒绝且 v1 原样。
   assets.saveDraft("wf-immutable", {
     definition: definition(["java", "rust"]),
-    expected_revision: 1, actor: "developer",
+    expected_revision: 1, actor: "demo-owner",
   });
   const tampered = readAsset(root, "wf-immutable");
   tampered.latest_version = 0;
@@ -197,8 +198,8 @@ test("已发布 vN 永不可覆盖:同内容撞车=中断续跑自愈,异内容=
 test("复制:副本深拷贝带 copied_from,改副本不动源;归档只挡新任务", () => {
   const { library: assets } = library();
   assets.create({ id: "wf-origin", name: "源", scope: "team",
-    owner: "developer", definition: definition(["java"]) });
-  assets.submitForReview("wf-origin", { actor: "developer" });
+    owner: "demo-owner", definition: definition(["java"]) });
+  assets.submitForReview("wf-origin", { actor: "demo-owner" });
   assets.approve("wf-origin", { actor: "carol" });
 
   const copy = assets.copy({
@@ -226,7 +227,7 @@ test("复制:副本深拷贝带 copied_from,改副本不动源;归档只挡新�
     && error.code === "invalid_input");
 
   // 归档:新任务不能默认选择,但指定版本的历史读取照常。
-  assets.archive("wf-origin", { actor: "developer" });
+  assets.archive("wf-origin", { actor: "demo-owner" });
   const archived = assets.get("wf-origin");
   assert.equal(archived.asset.status, "archived");
   assert.equal(archived.asset.selectable_for_tasks, false);
@@ -240,7 +241,7 @@ test("复制:副本深拷贝带 copied_from,改副本不动源;归档只挡新�
 test("损坏记录:读侧跳过并点名 warning,写侧 fail-closed 拒绝", () => {
   const { library: assets, root } = library();
   assets.create({ id: "wf-good", name: "好", scope: "team",
-    owner: "developer", definition: definition() });
+    owner: "demo-owner", definition: definition() });
   // 真损坏:一个目录的元数据是半截 JSON。
   mkdirSync(join(root, "wf-broken"), { recursive: true });
   writeFileSync(join(root, "wf-broken", "asset.json"), "{\"schema\":");
@@ -249,8 +250,10 @@ test("损坏记录:读侧跳过并点名 warning,写侧 fail-closed 拒绝", () 
 
   const listed = assets.list();
   assert.deepEqual(listed.items.map((item) => item.id), ["wf-good"]);
-  assert.equal(listed.warnings.length, 2,
-    "坏账与软链都要点名,静默跳过等于假装没坏");
+  assert.deepEqual(listed.warnings, [DATA_INTEGRITY_NOTICE]);
+  assert.deepEqual(dataIntegrityDiagnostics(dirname(root)).map(record => record.path).sort(), [
+    "workflow-assets/wf-broken/asset.json", "workflow-assets/wf-sneaky",
+  ]);
 
   assert.throws(() => assets.saveDraft("wf-broken", {
     definition: definition(), expected_revision: 1, actor: "bob",
@@ -305,13 +308,13 @@ test("权限基线:个人限 owner/maintainer,团队可见;发布口径分 scope
 test("operations.jsonl:每次变更一行留痕,含操作、资产与操作人", () => {
   const { library: assets, root } = library();
   assets.create({ id: "wf-log", name: "留痕", scope: "team",
-    owner: "developer", definition: definition() });
+    owner: "demo-owner", definition: definition() });
   assets.saveDraft("wf-log", {
     definition: definition(["go"]), expected_revision: 1, actor: "bob",
   });
   assets.submitForReview("wf-log", { actor: "bob" });
   assets.approve("wf-log", { actor: "carol" });
-  assets.archive("wf-log", { actor: "developer" });
+  assets.archive("wf-log", { actor: "demo-owner" });
 
   const lines = readFileSync(join(root, "operations.jsonl"), "utf-8")
     .trim().split("\n").map((line) => JSON.parse(line));

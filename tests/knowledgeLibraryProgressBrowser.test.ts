@@ -7,7 +7,7 @@ import { build, stop } from "../web/node_modules/esbuild/lib/main.js";
 import { browserResultDump } from "./fixtures/browserResultDump.ts";
 
 const chrome = process.env.MFC_TEST_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-test("#517 桌面模块数量、最新任务跳转、治理排序和归档主子关系", { skip: !existsSync(chrome) && "需要 Chrome" }, async () => {
+test("#517 桌面正式模块目录逐项跳转和归档主子关系", { skip: !existsSync(chrome) && "需要 Chrome" }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "knowledge-library-progress-"));
   try {
     const bundle = await build({ entryPoints: [resolve("tests/browser/knowledgeLibraryProgress.tsx")], bundle: true, write: false, format: "iife", jsx: "automatic", loader: { ".css": "empty" }, jsxImportSource: resolve("web/node_modules/react"), define: { "process.env.NODE_ENV": '"production"' } });

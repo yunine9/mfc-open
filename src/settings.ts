@@ -1,3 +1,4 @@
+import type { ToolMount } from "./buildCacheMounts.ts";
 import { normalizeResourceBlocks } from "./repositoryResourcePolicy.ts";
 /**
  * 运行时服务设置(管理页的后端)——部署配置之上的一层"运行时覆盖"。
@@ -31,7 +32,10 @@ import {
   normalizeTeamExecutionInstructions,
 } from "./executionProfile.ts";
 
+export const KNOWLEDGE_INDEX_ENABLED_DEFAULT = 1;
+
 export interface RuntimeKnobs {
+  knowledge_index_enabled?: number;
   max_concurrent?: number;
   /** 问题流回合并发额度:同时推进的问题会话回合上限(等待用户/闲置/
    *  挂起的会话不占额度)。泵每次开泵现读,改完即生效,无需重启。 */
@@ -51,7 +55,7 @@ export interface RuntimeKnobs {
   issue_build_products_cooldown_hours?: number;
   repair_rounds?: number;
   /** 环境验证卡守闸阈值(分钟,#248):mr_green 收口后超过该值仍无
-   * 验证卡,守闸器向通知服务报警(纯报警不举卡)。缺省 120;0=关闭。 */
+   * 验证卡,守闸器向小协作平台报警(纯报警不举卡)。缺省 120;0=关闭。 */
   env_verify_watchdog_minutes?: number;
   /** 问题流自动接单扫描间隔(秒,ADR-0061):定时扫描已开启自动接单
    *  (个人设置开关)的责任人名下符合条件的新 DTS 单。缺省 1800
@@ -89,14 +93,27 @@ export function jsonProviders(
     ?.providers ?? {};
 }
 
-/** 模型网关四字段表单(地址/密钥/模型/接口格式)的请求形状:平台
- *  网关(管理页)与个人网关(ADR-0068,个人设置)同一套表单。值收
- *  unknown,由合并/校验端逐字段 String 化并当场拒绝坏值。 */
+/** 平台网关和个人网关共用的表单请求。 */
 export interface ModelsFormPatch {
   url?: unknown;
   api_key?: unknown;
   model?: unknown;
   api?: unknown;
+  context_window?: unknown;
+  max_output_tokens?: unknown;
+}
+
+/** 只返回当前模型明确配置的值；缺省时由 Pi 使用自己的默认值。 */
+export function modelTokenLimits(models: unknown, modelId: string | undefined): {
+  context_window?: number; max_output_tokens?: number;
+} {
+  const model = Array.isArray(models) ? models.find((item) => item?.id === modelId) : undefined;
+  const valid = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+  return {
+    ...(valid(model?.contextWindow) ? { context_window: model.contextWindow } : {}),
+    ...(valid(model?.maxTokens) ? { max_output_tokens: model.maxTokens } : {}),
+  };
 }
 
 export interface ExecutionPolicySettings {
@@ -108,6 +125,7 @@ export interface ExecutionPolicySettings {
 }
 
 interface Stored {
+  container?: { toolMounts?: ToolMount[] };
   runtime?: RuntimeKnobs;
   models?: ModelsSettings;
   execution_policy?: ExecutionPolicySettings;
@@ -149,11 +167,10 @@ function upsertModel(
   return items;
 }
 
-/** 表单四字段(url/api_key/model/api)→pi models.json 形状的合并。
+/** 模型表单合并为 pi models.json 形状。
  *  平台网关(管理页)与个人网关(ADR-0068,个人设置)共用同一套口径:
  *  api_key 留空=沿用已存密钥(界面永远不回填明文),其余字段缺席=
- *  沿用已存值,接口格式默认 OpenAI Chat;三要素不齐/URL 非法/格式
- *  不认识当场拒绝。current 是已存的同形配置,没有就传 {}。 */
+ *  沿用已存值；窗口和输出长度显式留空时恢复 Pi 默认值。 */
 export function mergeModelsForm(
   current: ModelsSettings,
   patch: ModelsFormPatch,
@@ -196,8 +213,24 @@ export function mergeModelsForm(
   }
   const previousModel = (existing.models ?? []).find(
     (item: { id?: string }) => item?.id === model) ?? {};
-  const configuredModels = upsertModel(existing.models, model,
-    { ...previousModel, id: model });
+  const nextModel = { ...previousModel, id: model };
+  for (const [field, key, label] of [
+    [patch.context_window, "contextWindow", "上下文窗口"],
+    [patch.max_output_tokens, "maxTokens", "最大输出长度"],
+  ] as const) {
+    if (field === undefined) continue;
+    if (field === null || (typeof field === "string" && field.trim() === "")) {
+      delete nextModel[key];
+      continue;
+    }
+    const number = typeof field === "number" ? field
+      : typeof field === "string" && /^\d+$/.test(field.trim()) ? Number(field.trim()) : NaN;
+    if (!Number.isSafeInteger(number) || number <= 0) {
+      throw new SettingsError(`${label}必须是大于 0 的整数`);
+    }
+    nextModel[key] = number;
+  }
+  const configuredModels = upsertModel(existing.models, model, nextModel);
   const json = { providers: { ...existingProviders, [provider]: {
     ...existing,
     baseUrl: url,
@@ -240,6 +273,11 @@ export class RuntimeSettings {
     return this.load().runtime ?? {};
   }
 
+  containerToolMounts(): readonly ToolMount[] | undefined {
+    const mounts = this.load()?.container?.toolMounts;
+    return Array.isArray(mounts) ? mounts : undefined;
+  }
+
   models(): ModelsSettings {
     return this.load().models ?? {};
   }
@@ -271,6 +309,9 @@ export class RuntimeSettings {
   updateRuntime(patch: Record<string, unknown>): void {
     const next: RuntimeKnobs = {
       ...this.runtime(),
+      knowledge_index_enabled: "knowledge_index_enabled" in patch
+        ? switchKnob(patch.knowledge_index_enabled, "知识索引开关")
+        : this.runtime().knowledge_index_enabled,
       max_concurrent: knob(patch.max_concurrent, "并发数", 1)
         ?? (("max_concurrent" in patch) ? undefined : this.runtime().max_concurrent),
       issue_max_turns: knob(patch.issue_max_turns, "问题单并发", 1)
@@ -324,19 +365,19 @@ export class RuntimeSettings {
     this.save({ ...this.load(), runtime: next });
   }
 
-  /** 模型网关。管理页使用地址/API Key/模型名/接口格式四个简单字段；
+  /** 模型网关。管理页使用地址、密钥、模型、协议及模型容量；
    *  旧的 JSON 参数只为兼容已有调用与落盘数据，provider/model 必须真实存在。
    *  接口格式(用户拍板 2026-08-26):表单默认 OpenAI Chat,可选 Anthropic;
    *  json 通路仍支持 pi 的全部格式,这里只校验表单送进来的那两种。
-   *  四字段表单的合并与校验与个人网关(auth 侧)共用 mergeModelsForm。 */
+   *  表单的合并与校验与个人网关(auth 侧)共用 mergeModelsForm。 */
   updateModels(patch: ModelsFormPatch & {
     json?: unknown;
     provider?: unknown;
   }): void {
     const current = this.models();
-    // 管理页只暴露地址、密钥、模型名、接口格式;内部仍转换成 pi 需要的
-    // models.json 形状。api_key 留空表示保留现有密钥。
-    if (patch.url !== undefined || patch.api_key !== undefined) {
+    // api_key 留空表示保留现有密钥。
+    if (patch.url !== undefined || patch.api_key !== undefined
+        || patch.context_window !== undefined || patch.max_output_tokens !== undefined) {
       const merged = mergeModelsForm(current, patch, "maeflow");
       this.save({ ...this.load(), models: {
         ...current, json: merged.json, provider: merged.provider,
@@ -447,6 +488,7 @@ export class RuntimeSettings {
     execution_policy: ExecutionPolicySettings;
     models: { configured: boolean; provider?: string; model?: string;
               url?: string; api?: string; key_hint?: string;
+              context_window?: number; max_output_tokens?: number;
               providers: Array<{ name: string; models: string[]; key_hint?: string }>;
               vision: { configured: boolean; provider?: string; model?: string;
                 url?: string; api?: string; key_hint?: string } };
@@ -473,6 +515,7 @@ export class RuntimeSettings {
         url: selectedSpec?.baseUrl
           ? String(selectedSpec.baseUrl) : undefined,
         api: selectedSpec?.api ? String(selectedSpec.api) : undefined,
+        ...modelTokenLimits(selectedSpec?.models, models.model),
         key_hint: selectedSpec?.apiKey
           ? mask(String(selectedSpec.apiKey)) : undefined,
         providers,

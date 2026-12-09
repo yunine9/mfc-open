@@ -36,12 +36,16 @@ const F = (
 
 /** 每个 `return focus(` 至少一行;有条件措辞的分支把每种措辞都列出来。 */
 const ROWS: Row[] = [
+  { branch: "需求文档修改中",
+    input: { status: "waiting_for_human", waiting: { step: "cloud_requirement_analysis_confirm" },
+      requirement_revision: { state: "running" } },
+    expect: F("machine", "Agent 正在修改需求文档", "处理完成后再确认需求", "agent", 50) },
   { branch: "继续修改·准备中",
     input: { status: "completed", continuation: { state: "preparing" } },
     expect: F("machine", "正在准备继续修改", "正在更新基准并保留原目录与缓存", "agent", 50) },
   { branch: "继续修改·准备失败待重试",
     input: { status: "completed", continuation: { state: "failed", error: "基准拉取失败" } },
-    expect: F("human_action", "继续修改准备未完成", "打开原任务，重试继续修改", "responsible", 96, true) },
+    expect: F("human_action", "继续修改准备未完成", "在任务详情中重试继续修改", "responsible", 96, true) },
   { branch: "继续修改·准备完成后正常排队",
     input: { status: "queued", continuation: { state: "active" } },
     expect: F("machine", "任务正在执行队列中等待", "获得执行资源后自动开始", "platform", 30) },
@@ -52,6 +56,9 @@ const ROWS: Row[] = [
   { branch: "coordinating·都在推进",
     input: { status: "coordinating", requirement_graph: { repositories: [{ task_status: "running" }] } },
     expect: F("machine", "子任务正在推进", "等待各子任务完成或取消", "agent", 50) },
+  { branch: "waiting_for_human·MR 标题",
+    input: { status: "waiting_for_human", waiting: { step: "cloud_mr_description", question: { purpose: "clarification" } } },
+    expect: F("human_action", "待填写 MR 标题", "填写关联 AR 单的描述后继续创建 MR", "responsible", 100, true) },
   { branch: "waiting_for_human·澄清卡",
     input: { status: "waiting_for_human", waiting: { question: { purpose: "clarification", questions: [{}] } } },
     expect: F("human_action", "Agent 处理检视意见时缺少信息,需要你补充",
@@ -187,7 +194,7 @@ const ROWS: Row[] = [
 test("焦点契约:表覆盖源码里的每一个分支(新增分支必须补表)", () => {
   const source = readFileSync(new URL("../src/taskFocus.ts", import.meta.url), "utf-8");
   const sites = (source.match(/return focus\(/g) ?? []).length;
-  assert.equal(sites, 25,
+  assert.equal(sites, 27,
     `src/taskFocus.ts 现在有 ${sites} 个 return focus( 分支;改了分支数请同步更新本表与这里的常量`);
   assert.ok(ROWS.length >= sites, "契约表的行数不能少于分支数");
 });

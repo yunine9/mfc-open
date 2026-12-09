@@ -38,7 +38,7 @@ test("受邀参与讨论的人能答卡:HTTP、decide 硬闸、前端三层口�
   const service = read("src/taskService.ts");
   assert.match(service, /assertOwnerDecides\(task, input\.actor, "确认拆分方案"\)/,
     "拆单只认责任人");
-  assert.match(service, /assertOwnerDecides\(task, input\.actor, "决定拆不拆"\)/);
+  assert.match(service, /assertOwnerDecides\(task, input\.actor, supplement \? "决定是否补充代码仓" : "决定拆不拆"\)/);
   assert.match(service, /assertOwnerDecides\(task, input\.actor, "确认进入需求分析"\)/);
   assert.match(service, /humanizeQuestionText: analysisOnly/,
     "序号替换只挂分析会话");
@@ -55,5 +55,5 @@ test("受邀参与讨论的人能答卡:HTTP、decide 硬闸、前端三层口�
   const workspace = read("web/src/TaskWorkspace.tsx");
   assert.match(workspace, /const decides = isOwnerOnlyWaiting\(task\)[\s\S]{0,180}viewerUsername === \(task\.luban_account \?\? "本地用户"\)/, "拍板卡只认当前任务责任人，管理员不能代签");
   // 2026-09-05 起决定卡渲在右栏会话流里:能答的人拿到 WaitingCard,不能答的拿到只读说明。
-  assert.match(workspace, /currentCard=\{waiting \? \(decides \? \(/);
+  assert.match(workspace, /\) : decides \? \(\s*<WaitingCard\b/);
 });

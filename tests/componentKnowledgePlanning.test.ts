@@ -12,7 +12,7 @@ import { GateService } from "../src/gateService.ts";
 import { HumanGate } from "../src/humanGate.ts";
 import { KnowledgeSearch } from "../src/knowledgeSearch.ts";
 import { createKnowledgeTool } from "../src/knowledgeTools.ts";
-import { COMPONENT_ANALYST, childKnowledgeTools, componentAnalysisPrompt } from "../src/componentKnowledgePlanning.ts";
+import { COMPONENT_ANALYST, childReadTools, componentAnalysisPrompt } from "../src/componentKnowledgePlanning.ts";
 import { consumptionFixture } from "./componentConsumptionFixture.ts";
 import { TaskService } from "../src/taskService.ts";
 import { ComponentKnowledgeConsumption } from "../src/componentKnowledgeConsumption.ts";
@@ -33,6 +33,42 @@ test("启动目录的解析警告也有容量上限，并明确当前知识可�
   assert.equal(directory.warnings.length, 50, "原始诊断仍供按需查阅");
 });
 
+test("有组件目录的需求会话：沿用已确认调用的局部改动直接完成", async () => {
+  const f = consumptionFixture();
+  f.publish();
+  const search = new KnowledgeSearch(f.data);
+  let directories = 0;
+  const model = new ScriptedModelServer([
+    { tool: { name: "read", input: { path: "existing.cpp" } } },
+    { tool: { name: "edit", input: { path: "existing.cpp", edits: [{ oldText: "void unrelated() {}", newText: "void unrelated() { /* Preserve existing behavior. */ }" }] } } },
+    { text: "已按现有实现补充注释。" },
+  ], "scripted-v1", { linear: true });
+  let session: CloudSession | undefined;
+  try {
+    await model.start();
+    const agentDir = join(f.dir, "agent"); mkdirSync(agentDir);
+    writeFileSync(join(agentDir, "models.json"), JSON.stringify(model.modelsJson()));
+    const events = new EventLog(join(f.dir, "events.jsonl"));
+    session = await CloudSession.create({ taskId: "local-edit", workspace: f.cwd, agentDir, provider: "maeflow", model: "scripted-v1",
+      eventLog: events, transcript: new TranscriptStore(join(f.dir, "transcript.jsonl"), "main"),
+      gate: new GateService({ workspace: f.cwd, cwd: f.cwd }), humanGate: new HumanGate(join(f.dir, "waiting.json")),
+      requirementWorkflow: true, extraTools: [createKnowledgeTool({ service: () => search, context: () => f.context })],
+      componentAnalysisContext: () => { directories++; return search.componentContext(f.context); } });
+    assert.equal((await session.start("只给 existing.cpp 的 unrelated 函数补注释，沿用现有调用和依赖。")).status, "turn_finished");
+    const request = model.requests[0];
+    const taskTool = (request.tools as Array<{ name?: string; function?: { name?: string } }>)
+      .find(tool => (tool.name ?? tool.function?.name) === "Task");
+    assert.ok(taskTool);
+    assert.match(system(request), /沿用已核实的调用.*局部改动直接完成/);
+    assert.match(system(request), /引入或替换组件.*调整依赖.*复用取舍/);
+    assert.doesNotMatch(system(request) + JSON.stringify(taskTool), /等待分析报告再编码|开始编码前.{0,40}派发 component-plan-agent/);
+    assert.equal(model.requests.length, 3);
+    assert.equal(directories, 0);
+    assert.equal(events.replay().filter(event => event.kind === "agent_spawned").length, 0);
+    assert.match(readFileSync(join(f.cwd, "existing.cpp"), "utf8"), /Preserve existing behavior/);
+  } finally { session?.dispose(); await model.stop(); f.cleanup(); }
+});
+
 for (const indexed of [true, false]) test(`编码前组件分析：启动目录、${indexed ? "memsearch" : "本地检索"}、完整用法及报告交回主会话`, async () => {
   const f = consumptionFixture(), doc = f.publish();
   let searches = 0, directories = 0;
@@ -43,7 +79,8 @@ for (const indexed of [true, false]) test(`编码前组件分析：启动目录�
   const uses: any[] = [];
   const knowledge = createKnowledgeTool({ service: () => search, context: () => f.context, onUse: e => uses.push(e) });
   const control = defineTool({ name: "push_branch", label: "push", description: "宿主推送", parameters: Type.Object({}), execute: async () => { throw new Error("不应调用"); } });
-  assert.deepEqual(childKnowledgeTools([knowledge, control, null, {}]), [knowledge]);
+  const diagram = { name: "task_diagram_check" };
+  assert.deepEqual(childReadTools([knowledge, control, null, diagram, { name: "task_feedback_reply" }]), [knowledge, diagram]);
   const plan = join(f.cwd, "implementation.md");
   const original = "# 实施计划\n## 原有任务\n批量导出报告；已有包装负责初始化。\n";
   writeFileSync(plan, original);
@@ -69,13 +106,13 @@ for (const indexed of [true, false]) test(`编码前组件分析：启动目录�
     const events = new EventLog(join(f.dir, "events.jsonl"));
     session = await CloudSession.create({ taskId: "component-test", workspace: f.cwd, agentDir, provider: "maeflow", model: "scripted-v1", eventLog: events,
       transcript: new TranscriptStore(join(f.dir, "transcript.jsonl"), "main"), gate: new GateService({ workspace: f.cwd, cwd: f.cwd }),
-      humanGate: new HumanGate(join(f.dir, "waiting.json")), extraTools: [knowledge, control],
+      humanGate: new HumanGate(join(f.dir, "waiting.json")), requirementWorkflow: true, extraTools: [knowledge, control],
       componentKnowledge: new ComponentKnowledgeConsumption({ dataDir: f.data, cwd: f.cwd, context: () => f.context, languages: () => ["cpp"], baseline: () => "main" }),
       componentAnalysisContext: () => { directories++; return search.componentContext(f.context); } });
-    const outcome = await session.start("进入 build，先读清实施任务并完成编码前组件分析。");
+    const outcome = await session.start("后台任务有新增组件取舍，核对受影响的实施任务。");
     assert.equal(outcome.status, "turn_finished");
-    assert.match(system(model.requests[0]), /开始编码前.*component-plan-agent/);
-    assert.match(system(model.requests[0]), /全部实施工作项/);
+    assert.match(system(model.requests[0]), /复用取舍.*component-plan-agent/);
+    assert.match(system(model.requests[0]), /受影响的工作项/);
     assert.match(system(model.requests[0]), /整合进现有 implementation/);
     assert.ok(!messages(model.requests[1]).includes(doc.id), "广泛阅读现有代码不触发组件资料注入");
     assert.equal(directories, 1, "目录只在专门的组件分析会话启动时提供");
@@ -86,7 +123,8 @@ for (const indexed of [true, false]) test(`编码前组件分析：启动目录�
     assert.match(messages(child), /执行后台任务/);
     assert.ok(!messages(child).includes("链接已发布的 pool target"), "启动只给目录，不灌入全文");
     const names = child.tools.map((t: any) => t.function?.name ?? t.name);
-    assert.ok(names.includes("knowledge")); assert.ok(!names.includes("push_branch"));
+    assert.ok(names.includes("knowledge")); assert.ok(names.includes("read"));
+    for (const name of ["write", "edit", "bash", "Task", "AskUserQuestion", "push_branch"]) assert.ok(!names.includes(name), name);
     assert.doesNotMatch(system(child), /等待分析报告再编码/);
     assert.match(messages(model.requests[4]), /链接已发布的 pool target/);
     assert.match(messages(model.requests[4]), /任务结束前不能释放捕获的对象/);
@@ -119,7 +157,7 @@ for (const kind of ["reviewer-agent", COMPONENT_ANALYST]) test(`${kind}：普通
     session = await CloudSession.create({ taskId: "component-scope", workspace: f.cwd, agentDir, provider: "maeflow", model: "scripted-v1",
       eventLog: new EventLog(join(f.dir, "events.jsonl")), transcript: new TranscriptStore(join(f.dir, "transcript.jsonl"), "main"),
       gate: new GateService({ workspace: f.cwd, cwd: f.cwd }), humanGate: new HumanGate(join(f.dir, "waiting.json")),
-      extraTools: [createKnowledgeTool({ service: () => search, context: () => f.context })],
+      requirementWorkflow: true, extraTools: [createKnowledgeTool({ service: () => search, context: () => f.context })],
       componentAnalysisContext: () => { directories++; throw new Error("目录临时不可用"); } });
     assert.equal((await session.start("开始分析")).status, "turn_finished");
     assert.equal(directories, isAnalyst ? 1 : 0);

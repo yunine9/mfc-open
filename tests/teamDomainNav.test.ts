@@ -34,7 +34,7 @@ test("导航按域拆两条:团队需求(view=team)+团队问题(view=teamIssues
   assert.match(app,
     /view="teamIssues" current=\{view\} onSelect=\{selectView\} label="团队DTS" badge=\{issueWaitingCount\}/);
   assert.match(app,
-    /issueWaitingCount = teamIssues\.filter\(\(issue\) =>\n    issue\.status === "waiting_user" \|\| issue\.status === "idle"\)\.length/);
+    /issueWaitingCount = issueCounts\?\.team_waiting \?\? 0/, "徽章使用整个团队的待答复总数，翻页后也保持准确");
   // 「团队任务」作为页面名退役(源码不再出现;历史提交里留着)。
   assert.doesNotMatch(app, /团队任务/);
   // 头部两域各有标题与一句话说明(2026-09-20:团队问题→团队DTS,

@@ -33,6 +33,13 @@ import {
   sweepIssueAttachmentStaging,
 } from "../src/issueFlowWorkspaceReclaim.ts";
 import { mfcTemp } from "./mfcTmp.ts";
+import { ANALYSIS_DOC_NAME } from "../src/issueFlow/documents.ts";
+import { ISSUE_CODE_ORIGIN_FILE } from "../src/issueFlow/codeOrigin.ts";
+import { ISSUE_METRICS_FILE } from "../src/issueFlow/metricsSnapshot.ts";
+import { REVIEWS_FILE } from "../src/issueFlow/reviews.ts";
+import { composeTicketTemplate, TICKET_TEMPLATE_FILE } from "../src/issueFlow/ticketTemplate.ts";
+import { ISSUE_AUDIT_DIR, sessionAudit } from "../src/issueFlow/audit.ts";
+import { MR_REPLY_OUTBOX_FILE } from "../src/issueFlow/mrDiscussions.ts";
 
 /** 造一个"什么都有"的问题会话现场:保留名单 + 名单外重货各一份。 */
 function sessionRoot(dataDir: string, id: string): string {
@@ -49,6 +56,12 @@ function sessionRoot(dataDir: string, id: string): string {
   writeFileSync(join(root, "knowledge-events.jsonl"), '{"kind":"knowledge"}\n');
   writeFileSync(join(root, "waiting.json"), "{}");
   writeFileSync(join(root, "issue-analysis.md"), "# 分析报告:连接池耗尽");
+  writeFileSync(join(root, TICKET_TEMPLATE_FILE), composeTicketTemplate({
+    title: "订单模块 500", report: "# 分析报告\n\n## 问题根因\n连接池耗尽\n\n## 修改方案\n释放连接",
+  }));
+  writeFileSync(join(root, ISSUE_METRICS_FILE), '{"schema_version":1,"frozen_at":"2026-11-13T00:00:00Z"}');
+  writeFileSync(join(root, MR_REPLY_OUTBOX_FILE), '[{"id":"mrr-615","status":"delivered"}]');
+  sessionAudit(root, id, "dispatch", { kind: "dispatch.mr_reply", msg: "检视回复已发送", request_id: "mrr-615" });
   mkdirSync(join(root, "feedback"), { recursive: true });
   writeFileSync(join(root, "feedback", "index.jsonl"),
     '{"source":"pipeline","status":"closed"}\n');
@@ -58,14 +71,18 @@ function sessionRoot(dataDir: string, id: string): string {
   writeFileSync(join(root, "issue-images", "截图.png"), "人交的材料");
   mkdirSync(join(root, "ticket-images", "DTS-2026"), { recursive: true });
   writeFileSync(join(root, "ticket-images", "DTS-2026", "p.png"), "单据附件");
-  mkdirSync(join(root, "local-logs", "网管A"), { recursive: true });
-  writeFileSync(join(root, "local-logs", "网管A", "alarm.log"), "x".repeat(2048));
+  mkdirSync(join(root, "local-logs", "服务A"), { recursive: true });
+  writeFileSync(join(root, "local-logs", "服务A", "alarm.log"), "x".repeat(2048));
+  mkdirSync(join(root, "local-logs-k8s"));
+  writeFileSync(join(root, "local-logs-k8s", "pod.log"), "容器日志");
   mkdirSync(join(root, "pipeline", "mr-42"), { recursive: true });
   writeFileSync(join(root, "pipeline", "mr-42", "build.log"), "BUILD FAILURE");
   mkdirSync(join(root, "codecheck"), { recursive: true });
   writeFileSync(join(root, "codecheck", "transcript.jsonl"), '{"role":"assistant"}\n');
   mkdirSync(join(root, "warmup"), { recursive: true });
   writeFileSync(join(root, "warmup", "transcript.jsonl"), '{"role":"assistant"}\n');
+  mkdirSync(join(root, "issue-improvement"), { recursive: true });
+  writeFileSync(join(root, "issue-improvement", "state.json"), '{"status":"completed","available":true}\n');
   writeFileSync(join(root, "reviews.jsonl"), '{"text":"这里要写清阈值"}\n');
   mkdirSync(join(root, "reviews"), { recursive: true });
   writeFileSync(join(root, "reviews", "issue-analysis.v2.md"), "报告修订版");
@@ -100,6 +117,30 @@ function newDataDir(): string {
 
 /* ---------------- 名单外当场清 ---------------- */
 
+test("归档后仍有读取方的固定产物必须列入保留名单", () => {
+  // 从各消费模块取文件名，不从清理名单反推预期，才能发现新增产物漏登记。
+  for (const name of [ANALYSIS_DOC_NAME, TICKET_TEMPLATE_FILE, ISSUE_METRICS_FILE,
+    REVIEWS_FILE, ISSUE_CODE_ORIGIN_FILE, MR_REPLY_OUTBOX_FILE]) {
+    assert.ok(ISSUE_WORKSPACE_KEEP_FILES.includes(name), `归档后仍需读取 ${name}，不能回收`);
+  }
+  assert.ok(ISSUE_WORKSPACE_KEEP_DIRS.includes(ISSUE_AUDIT_DIR), "归档后排障仍需读取审计记录");
+});
+
+test("提单模板、终态统计与审计记录在即时回收和重复清扫后逐字节保留", () => {
+  const dataDir = newDataDir();
+  const root = sessionRoot(dataDir, "issue-615");
+  const original = new Map([TICKET_TEMPLATE_FILE, ISSUE_METRICS_FILE, MR_REPLY_OUTBOX_FILE, `${ISSUE_AUDIT_DIR}/dispatch.jsonl`].map(name =>
+    [name, readFileSync(join(root, name))]));
+  const retained = new Set([...original.keys()].map(name => name.split("/")[0]));
+  for (let sweep = 0; sweep < 2; sweep++) {
+    const result = reclaimIssueWorkspace(root, { dataDir });
+    assert.deepEqual(result.removed.filter(entry => retained.has(entry.name)), [], "归档产物不能进入回收记录");
+    for (const [name, bytes] of original) {
+      assert.deepEqual(readFileSync(join(root, name)), bytes);
+    }
+  }
+});
+
 test("当场清:名单外全删(含 Agent 自建变体与散文件),repo 跳过,保留名单一个字节不少", () => {
   const dataDir = newDataDir();
   const root = sessionRoot(dataDir, "issue-1");
@@ -129,8 +170,9 @@ test("当场清:名单外全删(含 Agent 自建变体与散文件),repo 跳过,
   assert.match(readFileSync(join(root, "issue.json"), "utf-8"), /订单模块 500/);
   assert.match(readFileSync(join(root, "events.jsonl"), "utf-8"), /定位到根因/);
   assert.equal(
-    readFileSync(join(root, "local-logs", "网管A", "alarm.log"), "utf8"),
+    readFileSync(join(root, "local-logs", "服务A", "alarm.log"), "utf8"),
     "x".repeat(2048));
+  assert.equal(readFileSync(join(root, "local-logs-k8s", "pod.log"), "utf8"), "容器日志");
   assert.ok(result.freed > 0, "释放字节数应被统计");
 });
 

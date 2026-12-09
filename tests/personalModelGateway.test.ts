@@ -4,7 +4,7 @@
  *   未配/残缺 fail-open 走平台并出一行日志;任务级 model_choice 让位;
  * - 视觉绑定不换装:平台 vision 的 provider 条目并入个人现场 json,
  *   个人通道会话照样能解析出视觉模型;
- * - 密钥纪律与个人令牌(Git/通知服务)同款:明文只进 0600 的 auth.json,
+ * - 密钥纪律与个人令牌(Git/小协作平台)同款:明文只进 0600 的 auth.json,
  *   视图永远掩码;留空=沿用已存,四字段全空/clear=删除回落平台;
  * - 端点:PUT /auth/me/models 谁登录配谁(非 admin 可用),
  *   POST /auth/me/models/check 只测本人配置(草稿>已存),无部署层兜底;
@@ -14,10 +14,14 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
+import { createServer } from "node:http";
+import { parse } from "yaml";
+import { resolveICodeModelBinding } from "../src/icodeModelBinding.ts";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { LocalAuth } from "../src/auth.ts";
 import { RuntimeSettings, type ModelsSettings } from "../src/settings.ts";
 import { TaskService } from "../src/taskService.ts";
@@ -186,7 +190,7 @@ test("存储:四字段保存/留空沿用密钥/清空回落,重启仍在 0600 �
   assert.ok(!JSON.stringify(auth.sessionView("zhang")).includes(PERSONAL_KEY),
     "本人会话视图不得出现密钥明文");
   // 重启(重新加载文件)后配置还在——auth.json 是真相;密钥明文只住
-  // 0600 的账号文件,这是与 Git/通知服务令牌同一纪律。
+  // 0600 的账号文件,这是与 Git/小协作平台令牌同一纪律。
   const revived = new LocalAuth(file);
   assert.equal(revived.personalModels("zhang")?.model, "personal-max");
   assert.ok(readFileSync(file, "utf-8").includes(PERSONAL_KEY),
@@ -317,6 +321,7 @@ test("端点:PUT /auth/me/models 谁登录配谁,响应只带掩码;check 只测
       body: JSON.stringify({
         url: gateway.baseUrl, api_key: "sk-personal-9988",
         model: "personal-max", api: "anthropic-messages",
+        context_window: 1_000_000, max_output_tokens: 32_768,
       }),
     });
     assert.equal(put.status, 200, "个人网关全员可用,不需要 admin");
@@ -324,12 +329,50 @@ test("端点:PUT /auth/me/models 谁登录配谁,响应只带掩码;check 只测
     assert.ok(!putBody.includes("sk-personal-9988"),
       "PUT 响应带出了密钥明文");
     assert.match(putBody, /••••9988/);
+    assert.equal(JSON.parse(putBody).context_window, 1_000_000);
+    assert.equal(JSON.parse(putBody).max_output_tokens, 32_768);
     assert.equal(auth.personalModels("dev")?.model, "personal-max");
 
     const me = await fetch(`${base}/auth/me`, { headers: { cookie } })
       .then((response) => response.text());
     assert.ok(!me.includes("sk-personal-9988"), "/auth/me 带出了密钥明文");
     assert.match(me, /••••9988/);
+    assert.equal(JSON.parse(me).personal_models.context_window, 1_000_000);
+    assert.equal(JSON.parse(me).personal_models.max_output_tokens, 32_768);
+
+    // 个人配置经过网关解析后，由 Pi 使用同一组值发起真实协议请求。
+    const resolved = resolveModelConfig({ deployment: DEPLOYMENT, personal: auth.personalModels("dev") });
+    const piDir = join(dataDir, "pi-test");
+    mkdirSync(piDir);
+    writeFileSync(join(piDir, "models.json"), JSON.stringify(resolved.json));
+    writeFileSync(join(piDir, "auth.json"), "{}");
+    const runtime = await ModelRuntime.create({ modelsPath: join(piDir, "models.json"),
+      authPath: join(piDir, "auth.json"), modelsStorePath: join(piDir, "models-cache.json"),
+      allowModelNetwork: false, refreshOnCreate: false });
+    const model = runtime.getModel(resolved.provider!, resolved.model!)!;
+    assert.equal(model.contextWindow, 1_000_000);
+    assert.equal(model.maxTokens, 32_768);
+    const reply = await runtime.completeSimple(model, { messages: [
+      { role: "user", content: "测试", timestamp: Date.now() },
+    ] });
+    assert.equal(reply.stopReason, "stop");
+    assert.equal(gateway.requests.at(-1)?.max_tokens, 32_768);
+
+    const badLimit = await fetch(`${base}/auth/me/models`, {
+      method: "PUT", headers: { cookie }, body: JSON.stringify({ context_window: -1 }),
+    });
+    assert.equal(badLimit.status, 400);
+    assert.equal(auth.personalModelsView("dev").context_window, 1_000_000);
+    const clearOutputLimit = await fetch(`${base}/auth/me/models`, {
+      method: "PUT", headers: { cookie }, body: JSON.stringify({ max_output_tokens: null }),
+    });
+    assert.equal(clearOutputLimit.status, 200);
+    const cleared = await clearOutputLimit.json() as {
+      configured: boolean; context_window?: number; max_output_tokens?: number;
+    };
+    assert.equal(cleared.configured, true, "清除输出长度不能删除整个个人网关");
+    assert.equal(cleared.context_window, 1_000_000);
+    assert.equal(cleared.max_output_tokens, undefined);
 
     // 连通测试:没草稿就测已存(密钥留空=沿用),真发一次请求。
     const before = gateway.requests.length;
@@ -477,4 +520,62 @@ test("知识问答:个人网关用户的问答解析到个人通道的 provider/
     await platform.stop();
     await personal.stop();
   }
+});
+
+test("个人网关认证值按原文送达，只有部署配置可以引用宿主环境", async t => {
+  const root = mkdtempSync(join(tmpdir(), "mfc-literal-model-auth-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const key = "MFC_MODEL_TEST_SENTINEL";
+  const saved = process.env[key];
+  process.env[key] = "仅用于测试的环境值";
+  t.after(() => { if (saved === undefined) delete process.env[key]; else process.env[key] = saved; });
+  const reference = "\${MFC_MODEL_TEST_SENTINEL}";
+  const headers = { "X-Literal": reference, "X-Chrys-Literal": "{{MFC_MODEL_TEST_SENTINEL}}" };
+  let captured: Record<string, unknown> = {};
+  const gateway = createServer((request, response) => {
+    captured = request.headers;
+    request.resume();
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    const chunk = { id: "fixture", object: "chat.completion.chunk", created: 0, model: "personal-max",
+      choices: [{ index: 0, delta: { content: "OK" }, finish_reason: "stop" }] };
+    response.end("data: " + JSON.stringify(chunk) + "\n\ndata: [DONE]\n\n");
+  });
+  await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve));
+  t.after(() => { gateway.closeAllConnections(); gateway.close(); });
+  const url = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`;
+  const personal = personalConfig({ url, apiKey: key });
+  const provider = (personal.json as any).providers["maeflow-personal"];
+  provider.api = "openai-completions";
+  provider.headers = headers;
+  const modelsPath = join(root, "models.json");
+  const resolved = resolveModelConfig({ deployment: DEPLOYMENT, personal });
+  writeFileSync(modelsPath, JSON.stringify(resolved.json));
+  const runtime = await ModelRuntime.create({ modelsPath, authPath: join(root, "auth.json"),
+    modelsStorePath: join(root, "models-cache.json"), allowModelNetwork: false, refreshOnCreate: false });
+  const model = runtime.getModel(resolved.provider!, resolved.model!)!;
+  const reply = await runtime.completeSimple(model, { messages: [{ role: "user", content: "测试", timestamp: Date.now() }] });
+  assert.equal(reply.stopReason, "stop");
+  assert.equal(captured.authorization, "Bearer " + key);
+  assert.equal(captured["x-literal"], reference);
+  assert.equal(captured["x-chrys-literal"], headers["X-Chrys-Literal"]);
+
+  const bind = (provider: string, model: string) => resolveICodeModelBinding({ agentDir: root, provider, model });
+  const profile = (result: ReturnType<typeof bind>) => {
+    assert.ok(result.compatible);
+    return parse(result.profileYaml);
+  };
+  assert.equal(profile(bind(resolved.provider!, resolved.model!)).api_key, key);
+  provider.apiKey = "{{MFC_MODEL_TEST_SENTINEL}}";
+  writeFileSync(modelsPath, JSON.stringify(resolveModelConfig({ deployment: DEPLOYMENT, personal }).json));
+  const literal = profile(bind(resolved.provider!, resolved.model!));
+  assert.equal(literal.api_key, "{{{{MFC_MODEL_TEST_SENTINEL}}}}");
+  assert.deepEqual(JSON.parse(literal.http_headers), {
+    "X-Literal": reference, "X-Chrys-Literal": "{{{{MFC_MODEL_TEST_SENTINEL}}}}",
+  });
+  writeFileSync(modelsPath, JSON.stringify({ providers: {
+    deployment: { ...provider, apiKey: reference, headers: { "X-Env": key } },
+  } }));
+  const deployed = profile(bind("deployment", resolved.model!));
+  assert.equal(deployed.api_key, process.env[key]);
+  assert.equal(JSON.parse(deployed.http_headers)["X-Env"], process.env[key]);
 });

@@ -71,7 +71,7 @@ export function resolveModelConfig(input: {
     if (laneUsable(input.personal)) {
       return {
         lane: "personal",
-        json: withPlatformVision(input.personal.json, vision, platformJson),
+        json: withInternalGatewayDefaults(withPlatformVision(personalCredentialLiterals(input.personal.json), vision, platformJson)),
         provider: laneProvider(input.personal),
         model: input.personal.model,
       };
@@ -81,10 +81,26 @@ export function resolveModelConfig(input: {
   }
   return {
     lane: "platform",
-    json: platformJson ?? {},
+    json: withInternalGatewayDefaults(platformJson ?? {}),
     provider: platform?.provider ?? input.deployment.provider,
     model: platform?.model ?? input.deployment.model,
   };
+}
+
+/** Pi 支持环境变量和命令语法。账号设置中的认证值按原文使用。 */
+function personalCredentialLiterals(input: Record<string, unknown> | undefined): Record<string, unknown> {
+  const json = structuredClone(input ?? {});
+  const providers = jsonProviders(json);
+  const literal = (value: string) => value.replaceAll("$", () => "$$").replace(/^!/, () => "$!");
+  for (const provider of Object.values(providers)) {
+    for (const config of [provider, ...(provider.models ?? []), ...Object.values(provider.modelOverrides ?? {})]) {
+      if (typeof config.apiKey === "string") config.apiKey = literal(config.apiKey);
+      for (const [name, value] of Object.entries(config.headers ?? {})) {
+        if (typeof value === "string") config.headers[name] = literal(value);
+      }
+    }
+  }
+  return { ...json, personalCredentialProviders: Object.keys(providers) };
 }
 
 function laneProvider(lane: ModelsSettings): string | undefined {
@@ -143,8 +159,8 @@ function withPlatformVision(
     providers[vision.provider] = structuredClone(source);
     return cloned;
   }
-  existing.models = upsertVisionModel(existing.models, visionModel
-    ?? { id: vision.model });
+  const { headers, apiKey, baseUrl, ...visionMetadata } = visionModel ?? { id: vision.model };
+  existing.models = upsertVisionModel(existing.models, visionMetadata);
   return cloned;
 }
 
@@ -158,4 +174,16 @@ function upsertVisionModel(
   if (index < 0) return [...items, structuredClone(entry)];
   items[index] = { ...items[index], ...structuredClone(entry) };
   return items;
+}
+
+/** 私有网络网关尚不支持 developer；显式配置优先，其他 provider 沿用 SDK 默认值。 */
+function withInternalGatewayDefaults(json: Record<string, unknown>): Record<string, unknown> {
+  const provider = jsonProviders(json)["glm-internal"];
+  if (!provider || !Array.isArray(provider.models)) return json;
+  const models = provider.models.map((model: Record<string, any>) => {
+    if ((model.api ?? provider.api) !== "openai-completions"
+      || (model.compat?.supportsDeveloperRole ?? provider.compat?.supportsDeveloperRole) !== undefined) return model;
+    return { ...model, compat: { ...model.compat, supportsDeveloperRole: false } };
+  });
+  return { ...json, providers: { ...jsonProviders(json), "glm-internal": { ...provider, models } } };
 }

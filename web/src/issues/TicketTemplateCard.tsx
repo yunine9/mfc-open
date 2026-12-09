@@ -9,27 +9,42 @@ import { useEffect, useState } from "react";
 import { ClipboardCheck, ClipboardCopy, FileText } from "lucide-react";
 import { getIssueTicketTemplate } from "../api";
 
-export function TicketTemplateCard({ issueId }: { issueId: string }) {
+export function TicketTemplateCard({ issueId, expected = false }: {
+  issueId: string;
+  /** 结论是问题时模板必须存在；缺席要显式提示，不能静默消失。 */
+  expected?: boolean;
+}) {
   const [template, setTemplate] = useState<string | null>(null);
+  const [missing, setMissing] = useState(false);
   const [failed, setFailed] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [reload, setReload] = useState(0);
 
   useEffect(() => {
     let alive = true;
+    setTemplate(null);
+    setMissing(false);
+    setFailed(false);
     getIssueTicketTemplate(issueId).then((text) => {
-      if (alive) setTemplate(text);
+      if (!alive) return;
+      if (text === null) setMissing(true);
+      else setTemplate(text);
     }).catch(() => {
       if (alive) setFailed(true);
     });
     return () => { alive = false; };
-  }, [issueId]);
+  }, [issueId, reload]);
 
-  if (!template && !failed) return null;
-  if (failed) return <section
+  if (!expected && (missing || failed)) return null;
+  if (failed || missing) return <section
     aria-label="提单模板"
-    className="rounded-lg border border-line bg-surface px-4 py-3 text-[13px] text-muted-foreground">
-    提单模板加载失败,可稍后重试。
+    className="flex flex-wrap items-center gap-3 rounded-lg border border-attention/30 bg-attention/5 px-4 py-3 text-[13px] text-muted-foreground">
+    <span>{failed ? "提单模板加载失败" : "本会话归档时未产出提单模板"}</span>
+    <button type="button"
+      className="cursor-pointer rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-text transition-colors hover:bg-primary/10 hover:text-primary"
+      onClick={() => setReload((value) => value + 1)}>重试</button>
   </section>;
+  if (!template) return null;
 
   const copy = async () => {
     if (!template) return;

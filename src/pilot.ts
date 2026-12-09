@@ -8,15 +8,15 @@
  *
  * 用法:
  *   npm run pilot -- --models .local/models.json --provider glm \
- *     --model glm-5.1 --repo ../demo-repo \
+ *     --model glm-5.1 --repo ../mae-flow-fieldtest-java \
  *     [--requirement "交付 REQ...:..."] [--max-cards 12] [--timeout-min 20]
- * 流水线故障/排除项/取证缺口剧本见 README「跑起来」。
+ * 流水线故障与取证缺口剧本见 README「跑起来」。
  *
  * 跨仓演练(2026-09-06):再挂一个候选仓,任务走"分析→确认拆分→按仓建子任务"
  * 一整条链,代答循环盯全部任务(父+子),子任务到待合入时在假平台上真合入,
  * 下游子任务才会解阻塞启动——这是"上下游通知"唯一真跑得起来的形态:
- *   npm run pilot -- --label cross-<日期> --repo ../demo-repo \
- *     --repo-aux ../demo-repo --aux-name notify-portal \
+ *   npm run pilot -- --label cross-<日期> --repo ../mae-flow-fieldtest-java \
+ *     --repo-aux ../mae-flow-fieldtest-java --aux-name notify-portal \
  *     --isolate-image mfc-java-pilot:latest --timeout-min 90 --max-cards 30
  *
  * 边跑边看(2026-09-06 用户:"没有可以直接看的真实现场吗?"):试跑器是进程内
@@ -34,11 +34,10 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { TaskService } from "./taskService.ts";
 import { discoverKernelRoot } from "./kernelDiscovery.ts";
@@ -70,33 +69,6 @@ function pipelineStatuses(value: string | undefined): Array<
     throw new Error(`--pipeline-statuses 含非法状态: ${invalid.join(",")}`);
   }
   return statuses as Array<"success" | "failed" | "running">;
-}
-
-/** 真模型演练可以在首次交付清单里放一个本地过程件，再观察流水线修复
- * 是否把它带回。它只写隔离出来的任务 clone，不碰源仓；路径必须是仓内
- * 相对路径，避免“为了测安全边界先把演练器写成安全漏洞”。 */
-function seedExcludedFile(repoDir: string, path: string): string {
-  const repoRoot = realpathSync(repoDir);
-  const target = resolve(repoRoot, path);
-  const local = relative(repoRoot, target);
-  if (!path.trim() || isAbsolute(path) || !local || local.startsWith("..")
-      || isAbsolute(local)) {
-    throw new Error(`--seed-excluded 必须是任务仓内相对路径: ${path}`);
-  }
-  if (existsSync(target)) {
-    throw new Error(`--seed-excluded 不会覆盖任务 clone 中的已有文件: ${local}`);
-  }
-  let existingParent = dirname(target);
-  while (!existsSync(existingParent)) existingParent = dirname(existingParent);
-  const realParent = realpathSync(existingParent);
-  const parentFromRepo = relative(repoRoot, realParent);
-  if (parentFromRepo.startsWith("..") || isAbsolute(parentFromRepo)) {
-    throw new Error(`--seed-excluded 的父目录越出任务 clone: ${path}`);
-  }
-  mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target,
-    "pilot local artifact: explicitly excluded from remote delivery\n");
-  return local;
 }
 
 /** 第二个候选仓的裸仓:与 FakeGitPlatform.initBare 同一套做法,放在同一目录下
@@ -154,13 +126,13 @@ async function main(): Promise<number> {
   const modelsPath = resolve(flag("--models", ".local/models.json")!);
   const provider = flag("--provider", "glm")!;
   const model = flag("--model", "glm-5.1")!;
-  const repoPath = resolve(flag("--repo", "../demo-repo")!);
+  const repoPath = resolve(flag("--repo", "../mae-flow-fieldtest-java")!);
   const auxRepoPath = flag("--repo-aux") ? resolve(flag("--repo-aux")!) : undefined;
   const auxName = flag("--aux-name", "notify-portal")!;
   const crossRepo = Boolean(auxRepoPath);
   const kernelRoot = discoverKernelRoot(REPO_ROOT);
   if (!kernelRoot) {
-    console.error("[pilot] 找不到内核(MAE_FLOW_HOME/仓内 kernel/ 皆无),不硬跑");
+    console.error("[pilot] 找不到内核(MAE_FLOW_HOME/../mae-flow/kernel 皆无),不硬跑");
     process.exit(1);
   }
   const maxCards = Number(flag("--max-cards", "12"));
@@ -224,7 +196,7 @@ async function main(): Promise<number> {
     console.error(`[pilot] 现场不存在,无从续跑: ${dataDir}`);
     return 1;
   }
-  // 内网件全用假件:裸仓当 Git 服务端,MR/流水线走环回 API,通知服务收消息。
+  // 私有网络件全用假件:裸仓当 Git 服务端,MR/流水线走环回 API,小协作平台收消息。
   const platform = new FakeGitPlatform();
   platform.initBare(repoPath, dataDir);
   const auxBare = auxRepoPath ? initAuxBare(auxRepoPath, dataDir, auxName) : undefined;
@@ -294,8 +266,6 @@ async function main(): Promise<number> {
       : undefined,
     notifier: new Notifier({ endpoint: luban.endpoint }),
     linkBase: "http://127.0.0.1:8787",
-    ...(enabled("--push-confirm")
-      ? { pushConfirmation: () => true } : {}),
     log: (message) => console.log(`  [task] ${message}`),
   });
 
@@ -336,7 +306,7 @@ async function main(): Promise<number> {
   } else {
     console.log(`[pilot] 需求: ${requirement}`);
     task = service.create(requirement, {
-      account: "developer",
+      account: "demo-owner",
       ...(auxBare ? { repos: [platform.barePath, auxBare] } : {}),
       ...(flag("--lane") ? { lane: flag("--lane") } : {}),
       ...(flag("--task-instructions")
@@ -370,7 +340,6 @@ async function main(): Promise<number> {
   }
   const deadline = Date.now() + timeoutMs;
   let cards = 0;
-  let seededExcluded = false;
   const rootId = task.id;
   const lastWaiting = new Map<string, string>();
   const lastStatus = new Map<string, string>();
@@ -455,14 +424,6 @@ async function main(): Promise<number> {
         budgetExhausted = true;
         break;
       }
-      const excludedPath = flag("--seed-excluded");
-      if (!seededExcluded && excludedPath && now.id === rootId
-          && now.waiting.step === "cloud_push_confirm") {
-        const local = seedExcludedFile(join(now.workspace, "origin"), excludedPath);
-        seededExcluded = true;
-        console.log(`  [pilot] 已在任务 clone 放入本地过程件 ${local};`
-          + "本次确认不选它，后续专测拒绝项是否回流");
-      }
       const answers = decideAnswers(questions);
       for (const [question, answer] of Object.entries(answers)) {
         console.log(`  ✔ 代答: ${question} → ${answer}`);
@@ -506,10 +467,10 @@ async function main(): Promise<number> {
   }
   console.log(`[pilot] 平台侧 MR: ${JSON.stringify(platform.mergeRequests)}`);
   console.log(`[pilot] 平台侧流水线: ${JSON.stringify(platform.pipelines)}`);
-  console.log(`[pilot] 通知服务收到 ${luban.messages.length} 条通知`);
+  console.log(`[pilot] 小协作平台收到 ${luban.messages.length} 条通知`);
   if (enabled("--show-luban")) {
     for (const [index, message] of luban.messages.entries()) {
-      console.log(`[pilot] 通知服务 #${index + 1}: ${String(message.text ?? "")}`);
+      console.log(`[pilot] 小协作平台 #${index + 1}: ${String(message.text ?? "")}`);
     }
   }
   await platform.stop();

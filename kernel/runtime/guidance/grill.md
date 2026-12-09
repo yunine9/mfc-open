@@ -7,7 +7,7 @@ Choose exactly one mode for the current action; never combine them.
 Use Interactive Grill to expand unanswered requirement branches until the requested WHAT is observable and testable.
 
 - Investigate facts in the request, code, and environment. Ask the user only for decisions.
-- Follow every requirement branch created by an answer. Ask one question at a time, with evidence, impact, and a recommended answer.
+- Follow branches that leave an unresolved decision. Group independently answerable questions when the host supports a multi-question card. With a single-question host, ask one question at a time. Ask dependent or high-impact decisions separately. Include evidence, impact, and a recommended answer.
 - Describe acceptance in observable behavior: inputs, preconditions, triggers, outputs, failure behavior, and outcomes a user or caller can detect.
 - Keep HOW out of this work; HOW belongs to Story. Implementation types, functions, files, algorithms, and module choices are not requirement decisions.
 - Turn vague language into explicit conditions. Record compatibility expectations and non-goals.

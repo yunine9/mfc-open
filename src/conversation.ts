@@ -16,7 +16,7 @@
 import type { Annotation, AnnotationOperation, AnnotationResolution } from "./annotations.ts";
 import type { FeedbackRecord } from "./feedbackStore.ts";
 import type { WaitingRecord } from "./humanGate.ts";
-import type { PushFileList } from "./deliveryFileList.ts";
+import { agentReviewAnnotations } from "./feedbackPolicy.ts";
 
 export interface ConversationSteps {
   calls: number;
@@ -39,7 +39,6 @@ export interface AnnotationRef {
 }
 
 export type ConversationItem =
-  | { kind: "push_file_list"; id: string; ts: string; manifest: PushFileList }
   | {
       kind: "session"; id: string; ts: string;
       /** started = 会话开始/恢复;ended = 会话结束(带原因)。 */
@@ -76,14 +75,14 @@ export type ConversationItem =
     }
   | {
       kind: "annotations_sent"; id: string; ts: string; by?: string;
-      via: string; items: AnnotationRef[];
+      via: string; items: Array<AnnotationRef & { returned?: number; context?: string }>;
     }
   | {
       kind: "receipts"; id: string; ts: string;
       items: Array<AnnotationRef & {
         outcome: string; summary: string; revision: number;
         /** 回执版本 = 意见当前版本。旧版本回执只是历史,不背书新文字。 */
-        current: boolean; fixed_sha?: string;
+        current: boolean; returned?: number; evidence?: string[]; responded_at?: string; fixed_sha?: string;
       }>;
     }
   | {
@@ -97,7 +96,7 @@ export type ConversationItem =
   | { kind: "verified"; id: string; ts: string; annotation: AnnotationRef; by?: string; resolution?: AnnotationResolution }
   | {
       kind: "reopened"; id: string; ts: string; annotation: AnnotationRef;
-      note?: string; returned: number; by?: string;
+      note?: string; request?: string; returned: number; by?: string;
     }
   | { kind: "withdrawal_requested"; id: string; ts: string; annotation: AnnotationRef; by: string }
   | { kind: "revised"; id: string; ts: string; annotation: AnnotationRef }
@@ -124,10 +123,16 @@ export type ConversationItem =
 
 export interface ConversationView {
   items: ConversationItem[];
+  review_activity?: ReviewActivity;
   /** 事件账里的总条数,对账用(流里的条目远少于它是设计如此)。 */
   events_seen: number;
   /** 哪本账没读成(fail-open):页面如实提示,不假装"什么都没发生"。 */
   problems: string[];
+}
+
+export interface ReviewActivity {
+  edit?: string;
+  validation?: { command: string; running: boolean };
 }
 
 export interface ConversationSources {
@@ -196,6 +201,44 @@ function commandHeadline(command: string): string {
     .replace(/\b(?:python3?|py)\s+(?:'[^']*'|"[^"]*"|\S+)mae-flow\.py(['"]?)/g, "mae-flow")
     .replace(/\s*;\s*echo\s+\S*EXIT\S*=\$\?\s*$/i, "");
   return clip(stripped || command, 60).text;
+}
+
+/** 只提炼明确的验证命令，省去原始脚本和任意参数。 */
+function validationCommand(input: Record<string, unknown>): string | undefined {
+  const command = commandHeadline(String(input.command ?? ""));
+  return command.match(/^(?:(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test|lint|typecheck|build)[\w:-]*|node\s+--test(?:\s+[\w./-]+\.[cm]?js)?|(?:npx\s+)?tsx\s+--test|pytest|python3?\s+-m\s+(?:pytest|unittest)|go\s+test|cargo\s+(?:test|check|build)|ctest|cmake\s+--build)(?=\s|$)/)?.[0]
+    ?? (command.match(/^(mvn|\.\/mvnw|gradle|\.\/gradlew)\s+[^;&|]*?\b(test|verify|check|compile|build)(?=\s|$)/)?.slice(1).join(" "));
+}
+
+function recentReviewActivity(sources: ConversationSources): ReviewActivity | undefined {
+  const since = agentReviewAnnotations(sources.annotations)
+    .reduce((latest, item) => Math.max(latest, instant(normalizeTs(item.sent_at))), 0);
+  if (!since) return undefined;
+  let edit: string | undefined;
+  let lastCheck: string | undefined;
+  const runningChecks = new Map<string, string>();
+  for (const event of sources.events) {
+    if ((event.sessionId ?? MAIN_SESSION) !== MAIN_SESSION || instant(normalizeTs(event.ts)) < since) continue;
+    if (["session_started", "session_ended", "turn_finished"].includes(event.kind)) {
+      runningChecks.clear();
+      continue;
+    }
+    if (event.kind !== "tool_requested" && event.kind !== "tool_finished") continue;
+    const { name, input = {}, call_id, is_error } = event.payload ?? {};
+    if (name === "Bash") {
+      if (event.kind === "tool_finished") runningChecks.delete(call_id);
+      const command = validationCommand(input);
+      if (!command) continue;
+      if (event.kind === "tool_finished") lastCheck = command;
+      else if (call_id) runningChecks.set(call_id, command);
+    } else if (event.kind === "tool_finished" && !is_error && (name === "Edit" || name === "Write")) {
+      const path = String(input.file_path ?? input.path ?? "").trim();
+      if (path) edit = shortPath(path);
+    }
+  }
+  const running = sources.running ? [...runningChecks.values()].at(-1) : undefined;
+  const command = running ?? lastCheck;
+  return edit || command ? { edit, ...(command ? { validation: { command, running: Boolean(running) } } : {}) } : undefined;
 }
 
 function annotationRef(item: Annotation): AnnotationRef {
@@ -275,11 +318,6 @@ function fromEvents(
     const kind = String(event.kind ?? "");
     const payload = (event.payload ?? {}) as Record<string, any>;
     const session = String(event.sessionId ?? MAIN_SESSION);
-    if (kind === "push_file_list") {
-      flush(ts);
-      items.push({ kind, id: `push-files-${event.eventId ?? index}`, ts, manifest: payload as PushFileList });
-      continue;
-    }
     if (session !== MAIN_SESSION) continue;      // 子会话/开发助手另有出口
 
     if (kind === "session_started") {
@@ -301,7 +339,8 @@ function fromEvents(
     }
     if (kind === "user_message") {
       flush(ts);
-      if (payload.via === "interrupt") {
+      // 交办的意见由批注记录展示，含责任人和逐条回执入口。
+      if (payload.via === "interrupt" && payload.source !== "review_batch") {
         const fact = deliveredAt.get(ts);
         const display = typeof payload.display === "string"
           ? payload.display : String(payload.text ?? "");
@@ -420,6 +459,9 @@ function fromAnnotations(
   const byId = new Map(annotations.map((item) => [item.id, item]));
   const revision = new Map<string, number>();
   const returned = new Map<string, number>();
+  const sentRounds = new Map<string, number>();
+  const context = new Map<string, string>();
+  const notes = new Map<string, string>();
   const wasSent = new Set<string>();
   const ownerPending = new Set<string>();
   const ownerClosed = new Set<string>();
@@ -429,18 +471,30 @@ function fromAnnotations(
   type Sent = Extract<ConversationItem, { kind: "annotations_sent" }>;
 
   history.forEach((operation, index) => {
+    if (operation.op !== "respond") lastReceipt = undefined;
     if (operation.op === "add") {
+      notes.set(operation.record.id, operation.record.note);
       revision.set(operation.record.id, operation.record.rework ?? 0);
       returned.set(operation.record.id, operation.record.returned ?? 0);
       if (operation.record.needs_owner_closure) ownerPending.add(operation.record.id);
       if (operation.record.resolution) ownerClosed.add(operation.record.id);
       return;
     }
+    if (operation.op === "agent_context" || operation.op === "route_agent") {
+      const text = operation.op === "agent_context" ? operation.text : operation.context;
+      if (text !== undefined) context.set(operation.id, text);
+      return;
+    }
     if (operation.op === "sent") {
       const ts = normalizeTs(operation.at);
       const refs = (operation.ids ?? []).filter((id) => !ownerClosed.has(id))
         .map((id) => byId.get(id)).filter((item): item is Annotation => !!item)
-        .map(annotationRef);
+        .map(item => {
+          const round = returned.get(item.id) ?? 0;
+          sentRounds.set(`${item.id}:${revision.get(item.id) ?? 0}`, round);
+          return { ...annotationRef(item), note: notes.get(item.id) ?? item.note,
+            returned: round, context: context.get(item.id) || undefined };
+        });
       if (!refs.length) return;
       for (const ref of refs) wasSent.add(ref.id);
       const item: Sent = {
@@ -460,7 +514,10 @@ function fromAnnotations(
       const row = {
         ...annotationRef(target),
         outcome: String(operation.response?.outcome ?? ""),
-        summary: clip(operation.response?.summary, 600).text,
+        summary: operation.response?.summary ?? "",
+        evidence: operation.response?.evidence,
+        responded_at: ts,
+        returned: sentRounds.get(`${operation.id}:${operation.response?.revision ?? 0}`),
         revision: operation.response?.revision ?? 0,
         current,
         ...(operation.response?.fixed_sha ? { fixed_sha: operation.response.fixed_sha } : {}),
@@ -484,16 +541,22 @@ function fromAnnotations(
       });
       return;
     }
-    if (operation.op === "clarified") {
+    if (operation.op === "clarified" || (operation.op === "reopen" && operation.clarification_answer)) {
       const target = byId.get(operation.id);
       if (!target) return;
+      const answer = operation.op === "clarified" ? operation.answer : operation.clarification_answer;
+      if (operation.op === "reopen") {
+        context.delete(operation.id);
+        if (operation.owner_controlled) ownerPending.add(operation.id);
+        revision.set(operation.id, (revision.get(operation.id) ?? 0) + 1);
+      }
       // 追问原文在回放后的 clarifications 里(按答复时刻对上)。
       const asked = (target.clarifications ?? []).find((entry) =>
-        entry.answered_at === operation.at && entry.answer === operation.answer);
+        entry.answered_at === operation.at && entry.answer === answer);
       items.push({
         kind: "clarified", id: `clarified-${index}`, ts: normalizeTs(operation.at),
         annotation: annotationRef(target), ...(operation.by ? { by: operation.by } : {}),
-        question: clip(asked?.question, 600).text, answer: clip(operation.answer, TEXT_LIMIT).text,
+        question: clip(asked?.question, 600).text, answer: clip(answer, TEXT_LIMIT).text,
       });
       return;
     }
@@ -535,6 +598,8 @@ function fromAnnotations(
       return;
     }
     if (operation.op === "reopen") {
+      context.delete(operation.id);
+      if (operation.note) notes.set(operation.id, operation.note);
       ownerClosed.delete(operation.id);
       if (operation.owner_controlled) ownerPending.add(operation.id);
       const target = byId.get(operation.id);
@@ -545,12 +610,14 @@ function fromAnnotations(
         kind: "reopened", id: `reopened-${index}`, ts: normalizeTs(operation.at),
         ...(operation.by ? { by: operation.by } : {}),
         annotation: annotationRef(target),
-        ...(operation.note ? { note: clip(operation.note, NOTE_LIMIT).text } : {}),
+        ...(operation.note ? { note: operation.note } : {}),
+        request: operation.rework_request,
         returned: returned.get(operation.id) ?? 1,
       });
       return;
     }
     if (operation.op === "edit") {
+      notes.set(operation.id, operation.note);
       const target = byId.get(operation.id);
       // 改的是已送出的意见才算"改字重提"(版本 +1);草稿改字不进流。
       if (!wasSent.has(operation.id) && !ownerPending.has(operation.id)
@@ -607,7 +674,8 @@ export function buildConversation(sources: ConversationSources): ConversationVie
     ...(sources.assistant ?? []).map((message) => ({
       kind: "assistant" as const, id: `assistant-${message.id}`,
       ts: normalizeTs(message.at), role: message.role,
-      text: clip(message.text, TEXT_LIMIT).text,
+      // 开发助手的回复已按消息上限保存，再截取会丢失文字图末行和 Markdown 围栏。
+      text: message.role === "assistant" ? message.text : clip(message.text, TEXT_LIMIT).text,
     })),
     ...(sources.crossRepositoryUpdates ?? []).map((update) => ({
       kind: "sync" as const, id: `sync-${update.id}`, ts: normalizeTs(update.created_at),
@@ -622,11 +690,13 @@ export function buildConversation(sources: ConversationSources): ConversationVie
   // 同一毫秒的并列按来源顺序:卡在它前面那段话之后,决定在卡之后。批注
   // 账的各类条目同一档——它们之间的先后就是台账顺序(sort 是稳定的)。
   const rank: Record<ConversationItem["kind"], number> = {
-    session: 0, turn: 1, steer: 2, external: 3, card: 4, decision: 5, push_file_list: 5,
+    session: 0, turn: 1, steer: 2, external: 3, card: 4, decision: 5,
     annotations_sent: 6, receipts: 6, owner_reply: 6, clarified: 6,
     withdrawal_requested: 6, verified: 6, reopened: 6, revised: 6, delivery_reset: 6, assistant: 8, sync: 3,
   };
   items.sort((left, right) =>
     (instant(left.ts) - instant(right.ts)) || (rank[left.kind] - rank[right.kind]));
-  return { items, events_seen: sources.events.length, problems };
+  const reviewActivity = recentReviewActivity(sources);
+  return { items, events_seen: sources.events.length, problems,
+    ...(reviewActivity ? { review_activity: reviewActivity } : {}) };
 }

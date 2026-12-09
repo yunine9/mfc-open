@@ -17,7 +17,7 @@ const button = (label: string) => [...document.querySelectorAll("button")].find(
 async function run() {
   root.render(<TaskContinueDelivery task={task} canOperate onChanged={() => changes++} />);
   await pause();
-  button("继续修改").click(); await pause();
+  button("追加修改要求").click(); await pause();
   if (requests.length || !button("发送并开始修改").disabled) throw new Error("打开入口就启动执行或允许空要求");
   const input = document.querySelector("textarea")!;
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "修复空行并更新说明");

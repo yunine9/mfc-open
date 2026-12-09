@@ -1,3 +1,5 @@
+import { bootstrapTsRequirementFlow, closeTsDelivery, readTsFlowState, recordTsPipelineEvidence } from "../src/requirementFlowEngine.ts";
+
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "node:child_process";
@@ -5,8 +7,9 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TaskService } from "../src/taskService.ts";
+import { AnnotationStore } from "../src/annotations.ts";
 import { KernelHost } from "../src/kernelHost.ts";
-import { closeKernelDelivery, ensureKernelHostCapability } from "../src/kernelDelivery.ts";
+import { closeKernelDelivery, controlKernelFeedback, ensureKernelHostCapability } from "../src/kernelDelivery.ts";
 import { continuationHistoryZip, continuationInstructions } from "../src/taskContinuation.ts";
 import { buildDeliveryAnalysis, collectDeliveryCode } from "../src/deliveryAnalytics.ts";
 import { aggregateDelivery, aggregateDeliveryModules, aggregateDeliveryTokens } from "../src/deliveryAnalyticsSummary.ts";
@@ -16,7 +19,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, {
   cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
 }).trim();
 
-async function fixture(t: { after(fn: () => unknown): void }) {
+async function fixture(t: { after(fn: () => unknown): void }, withOwnerDecision = false) {
   const root = mkdtempSync(join(tmpdir(), "mfc-continue-"));
   const source = join(root, "source"); mkdirSync(source);
   git(source, "init", "-q", "-b", "master");
@@ -54,6 +57,14 @@ async function fixture(t: { after(fn: () => unknown): void }) {
   const initialized = JSON.parse(readFileSync(join(cwd, ".mae-flow.json"), "utf8"));
   initialized.step_heads = { branch_create: git(cwd, "rev-parse", "master") };
   writeFileSync(join(cwd, ".mae-flow.json"), JSON.stringify(initialized));
+  if (withOwnerDecision) {
+    initialized.current = "build";
+    writeFileSync(join(cwd, ".mae-flow.json"), JSON.stringify(initialized));
+    controlKernelFeedback({ host: options.host, cwd, workspace: created.workspace, taskId: created.id,
+      operationId: "first-target", target: "先完成批量处理", actor: "alice", requestId: "first", reason: "责任人确认" });
+    controlKernelFeedback({ host: options.host, cwd, workspace: created.workspace, taskId: created.id,
+      operationId: "updated-target", target: "先走批量入口", actor: "alice", requestId: "update", reason: "调整顺序" });
+  }
   closeKernelDelivery({ host: options.host, cwd, workspace: created.workspace, taskId: created.id,
     sha, eventId: "first-merge" });
   task.cwd = cwd;
@@ -70,6 +81,32 @@ async function fixture(t: { after(fn: () => unknown): void }) {
   t.after(async () => { await service.shutdown(); rmSync(root, { recursive: true, force: true }); });
   return { service, task, created, root, source, cwd, branch, latest, options, host };
 }
+
+test("已合入意见的返工复用继续修改并带上当前和上一轮要求", async t => {
+  const f = await fixture(t);
+  const store = (f.service as any).annotations(f.task) as AnnotationStore;
+  const item = store.add({ author: "reviewer", artifact: "__workspace_diff__", file: "main.cpp",
+    line: 1, anchor: "int base = 1", note: "修正输入为空的情况", kind: "code" });
+  store.assignToAgent(item.id, "alice", "保留非空输入的行为");
+  store.markSent([item.id], "interrupt", "alice");
+  store.respond(item.id, { outcome: "fixed", summary: "已补空输入判断", evidence: ["main.cpp:1"] });
+  await f.service.reopenAnnotation(f.created.id, item.id, "alice", 0, undefined, "空输入应当返回空列表");
+  const next = f.service.get(f.created.id)!;
+  assert.equal(next.status, "queued");
+  assert.equal(next.delivery_history?.length, 1);
+  assert.match(continuationInstructions(next), /修正输入为空的情况[\s\S]*保留非空输入的行为[\s\S]*已补空输入判断[\s\S]*空输入应当返回空列表/);
+  const reopened = store.list().find(row => row.id === item.id)!;
+  assert.equal(reopened.rework, 1);
+  assert.equal(reopened.status, "sent");
+  assert.match(continuationInstructions(next), new RegExp(item.id + "=1"));
+  store.respond(item.id, { revision: 1, outcome: "fixed", summary: "空输入返回空列表", evidence: ["main.cpp:3"] });
+  const history = f.service.conversation(f.created.id).items;
+  assert.ok(history.some(row => row.kind === "reopened" && row.request === "空输入应当返回空列表"));
+  assert.ok(history.some(row => row.kind === "receipts" && row.items.some(reply => reply.returned === 1 && reply.summary === "空输入返回空列表")));
+  const archived = new AnnotationStore(join(f.created.workspace, "delivery-history",
+    next.delivery_history![0].archive, "annotations.jsonl")).list();
+  assert.equal(archived.find(row => row.id === item.id)?.response?.outcome, "fixed");
+});
 
 test("合入后原任务继续：更新基准、丢弃残留修改、保留缓存材料，内核正规换轮且请求幂等", async t => {
   const f = await fixture(t);
@@ -273,4 +310,125 @@ test("未建平台 MR 时用本轮宿主推送记录恢复平台工作分支，�
   const next = await f.service.continueDelivery(f.created.id, "继续调整", "recovered-platform-branch", "alice");
   assert.equal(next.status, "queued"); assert.equal(next.continuation?.branch, f.branch);
   assert.equal(git(f.cwd, "branch", "--show-current"), f.branch);
+});
+
+test("上轮已签署的目标不阻塞新交付，同轮重试保留决定并可合入", async t => {
+  const f = await fixture(t, true);
+  const next = await f.service.continueDelivery(f.created.id, "继续修改", "next-delivery", "alice");
+  const current = (f.service as any).tasks.get(next.id);
+  const path = join(f.cwd, ".mae-flow.json");
+  const state = JSON.parse(readFileSync(path, "utf8"));
+  state.current = "build";
+  writeFileSync(path, JSON.stringify(state));
+  const host = { host: f.options.host, workspace: next.workspace, cwd: f.cwd, taskId: next.id };
+  const decide = () => controlKernelFeedback({ ...host, operationId: "second-target", target: "处理空输入",
+    actor: "alice", requestId: "second", reason: "责任人确认" });
+  const archivedPath = join(next.workspace, "delivery-history", "next-delivery", ".mae-flow.json");
+  const original = readFileSync(archivedPath, "utf8");
+  const damaged = JSON.parse(original);
+  damaged.delivery_loop.target = {};
+  writeFileSync(archivedPath, JSON.stringify(damaged));
+  assert.throws(decide, /责任人目标或暂缓决定与最新宿主收据不一致/);
+  writeFileSync(archivedPath, original);
+  decide();
+  const signed = readFileSync(path, "utf8");
+  current.summary.status = "failed";
+  f.service.retry(next.id, "alice");
+  assert.equal(readFileSync(path, "utf8"), signed);
+  writeFileSync(path, JSON.stringify(state));
+  const close = () => closeKernelDelivery({ ...host, sha: f.latest, eventId: "second-merge" });
+  assert.throws(close, /责任人目标或暂缓决定与最新宿主收据不一致/);
+  current.summary.delivery = { sha: f.latest, git_push: { sha: f.latest, ref: `refs/heads/${f.branch}`, remote: "origin" } };
+  current.summary.status = "verifying";
+  const internals = f.service as any;
+  await internals.pipelineVerdict(current, f.latest, "success", "", undefined, current.controlEpoch);
+  assert.equal(current.summary.delivery.stall_class, "safety", JSON.stringify(current.summary.delivery));
+  assert.match(current.summary.delivery.stalled, /feedback-open.*UTC.*1 条决定/);
+  assert.equal(current.evidenceRetryActive, undefined);
+  const restored = JSON.parse(signed);
+  restored.current = "external_verify";
+  writeFileSync(path, JSON.stringify(restored));
+  const evidence = await internals.recordPipelineEvidence(current, f.latest, "success");
+  assert.equal(evidence?.verdict, "PASS", JSON.stringify(evidence));
+  close();
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).current, "end");
+});
+
+async function completedTsFixture(t: Parameters<typeof fixture>[0]) {
+  const f = await fixture(t);
+  f.task.summary.flow_engine = "ts";
+  rmSync(join(f.cwd, ".mae-flow.json"));
+  const { state } = await bootstrapTsRequirementFlow({ cwd: f.cwd, taskId: f.created.id, ticket: "REQ-1",
+    badge: "alice", baseline: "master", requirementDoc: "需求.md", utGenerationMethod: "按仓库惯例", executionContract: {} });
+  const sha = git(f.cwd, "rev-parse", "HEAD");
+  const proof = { cwd: f.cwd, workspace: f.created.workspace, taskId: f.created.id };
+  recordTsPipelineEvidence({ ...proof, sha, status: "failed" });
+  closeTsDelivery({ ...proof, sha, eventId: "confirmed-first-mr", mrId: 1 });
+  assert.equal(readTsFlowState(f.cwd)?.current, "end");
+  return { ...f, proof, state };
+}
+
+test("TS 任务继续修改时沿用宿主选定的引擎并清除上一轮平台核验", async t => {
+  const f = await completedTsFixture(t);
+  const { state, proof } = f;
+  const python = t.mock.method(KernelHost.prototype, "initializeNextDelivery", async () => { throw new Error("TS 任务调用了 Python"); });
+  const next = await f.service.continueDelivery(f.created.id, "补充空输入处理", "next-ts-delivery", "alice");
+  assert.equal(python.mock.callCount(), 0);
+  assert.equal(next.flow_engine, "ts");
+  assert.equal(next.status, "queued");
+  assert.match(continuationInstructions(next), /补充空输入处理/);
+  assert.equal(git(f.cwd, "rev-parse", "HEAD"), f.latest);
+  const current = readTsFlowState(f.cwd)!;
+  assert.equal(current.current, "grill");
+  assert.ok(current.revision > state.revision);
+  assert.deepEqual(current.quality, {});
+  assert.deepEqual(current.delivery_loop.close_events, []);
+  for (const name of ["ts-close.json", "ts-pipeline.json"]) {
+    assert.equal(existsSync(join(proof.workspace, "host-proofs", name)), false);
+  }
+});
+
+test("TS 续改进入澄清后中断，恢复同一请求不再次重置代码分支或重复建历史", async t => {
+  const f = await completedTsFixture(t);
+  const store = (f.service as any).annotations(f.task) as AnnotationStore;
+  const item = store.add({ author: "alice", artifact: "__workspace_diff__", file: "main.cpp", kind: "code",
+    line: 1, anchor: "int base = 1", note: "复查批量接口" });
+  const history = AnnotationStore.prototype.history;
+  const interruption = t.mock.method(AnnotationStore.prototype, "history", function (this: AnnotationStore) {
+    if (this.path.includes("delivery-history")) throw new Error("模拟 TS 初始化后服务中断");
+    return history.call(this);
+  });
+  const id = "interrupted-ts-delivery", text = "复查批量接口的空输入";
+  await assert.rejects(f.service.continueDelivery(f.created.id, text, id, "alice", { id: item.id, request: text }), /服务中断/);
+  interruption.mock.restore();
+  const prepared = readTsFlowState(f.cwd)!;
+  assert.equal(prepared.current, "grill");
+  writeFileSync(join(f.cwd, "main.cpp"), "保留已准备好的工作区\n");
+  await f.service.shutdown();
+  const recovered = new TaskService(f.options);
+  t.after(() => recovered.shutdown());
+  recovered.recover();
+  const next = await recovered.continueDelivery(f.created.id, text, id, "alice");
+  assert.equal(next.status, "queued");
+  assert.equal(next.delivery_history?.length, 1);
+  assert.equal(readTsFlowState(f.cwd)?.revision, prepared.revision);
+  assert.equal(readFileSync(join(f.cwd, "main.cpp"), "utf8"), "保留已准备好的工作区\n");
+  assert.equal((await recovered.continueDelivery(f.created.id, text, id, "alice")).delivery_history?.length, 1);
+});
+
+test("回收代码目录后的 TS 续改从宿主交付记录重建澄清阶段", async t => {
+  const f = await completedTsFixture(t);
+  rmSync(f.cwd, { recursive: true, force: true });
+  f.task.summary.workspace_reclaimed_at = new Date().toISOString();
+  const next = await f.service.continueDelivery(f.created.id, "补充第二轮验证", "reclaimed-ts-delivery", "alice");
+  assert.equal(next.status, "queued");
+  assert.equal(next.flow_engine, "ts");
+  assert.equal(next.delivery_history?.length, 1);
+  const cwd = (f.service as any).tasks.get(f.created.id).cwd as string;
+  assert.equal(git(cwd, "branch", "--show-current"), f.branch);
+  const state = readTsFlowState(cwd)!;
+  assert.equal(state.current, "grill");
+  assert.equal(state.config.分支名, f.branch);
+  assert.equal(readFileSync(join(cwd, ".mae-flow-work", "REQ-1", ".ticket-id"), "utf8"), "REQ-1\n");
+  assert.match(readFileSync(join(cwd, ".mae-flow-work", "panel-pulse.js"), "utf8"), /澄清需求/);
 });

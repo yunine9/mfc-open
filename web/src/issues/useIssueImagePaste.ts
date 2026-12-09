@@ -6,7 +6,7 @@
  * 提升到会话工作区,AI 侧 inspect_image 按该路径识图。
  *
  * 剪贴板两类来源待遇不同(#276):截图软件放真实位图,paste 事件里有
- * image/* 文件,直走上传;网页/WeLink 复制的只有 text/html 里的
+ * image/* 文件,直走上传;网页/platform 复制的只有 text/html 里的
  * <img src>,按 src 协议分三路转存——data: 的字节就在 src 里,本地转
  * Blob 走同一条上传;http(s):// 外链前端拿不到字节(跨域带不上对方
  * 站的 Cookie),交后端 proxy-image 下载落 staging;file:/// 后端也
@@ -100,7 +100,7 @@ export function useIssueImagePaste(onError?: (message: string) => void) {
       }
     }
 
-    // 网页/WeLink 复制的 text/html:剪贴板没有位图文件,按 <img src>
+    // 网页/platform 复制的 text/html:剪贴板没有位图文件,按 <img src>
     // 协议三路转存(#276)。成功引用合并一次插入,少与用户继续键入交错。
     const html = event.clipboardData?.getData?.("text/html") ?? "";
     if (!html) return;

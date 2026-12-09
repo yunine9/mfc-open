@@ -1,4 +1,4 @@
-/** 内网 HTTP 常没有 Clipboard API；保留浏览器原生选中复制的回退。 */
+/** 私有网络 HTTP 常没有 Clipboard API；保留浏览器原生选中复制的回退。 */
 export async function copyText(text: string): Promise<void> {
   const browser = globalThis as unknown as {
     navigator: { clipboard?: { writeText(text: string): Promise<void> } };

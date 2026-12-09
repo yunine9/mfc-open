@@ -87,13 +87,13 @@ test("检视意见发现与落账:mr_green 期内新意见进反馈账,增量不
     { tool: { name: "complete_stage", input: { note: "修复完成,UT 15/15" } } },
     { tool: { name: "bash", input: { command: commit(`[${TICKET}][fix] 修复登录超时`) } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "MR 已申报", mrs: [origin] } } },
     { text: "MR 已申报,等待流水线与检视。" },
     // ── 检视意见注入(票 02)后的修复回合:修 → 推 → 重建 MR → 重新申报。 ──
     { tool: { name: "bash", input: { command: commit(`[${TICKET}][fix] 检视意见修复:超时回收`) } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "检视意见已修复,重新申报", mrs: [origin] } } },
     { text: "检视意见已修复,重新申报完成。" },
     // 备用回合(增量意见 D2/D3 各触发一次注入,一回合一句收嘴)。

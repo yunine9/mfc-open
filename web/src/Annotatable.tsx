@@ -10,6 +10,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
+import type { PipelineEvidenceSource } from "./api";
 import { Alert } from "./components/Alert";
 import { Textarea } from "./components/ui/textarea";
 import { addAnnotation, uploadAnnotationAsset, type AnnotationImage } from "./api";
@@ -19,6 +20,7 @@ import {
 } from "./annotateTargets";
 
 interface Draft {
+  pipelineSource?: PipelineEvidenceSource;
   file: string;
   line: number;
   anchor: string;
@@ -37,6 +39,7 @@ type SelectedBlock = SelectionQuote & { focusRow: HTMLElement };
 export function Annotatable({
   taskId,
   artifact,
+  pipelineSource,
   fallbackFile,
   kind,
   items,
@@ -52,6 +55,7 @@ export function Annotatable({
 }: {
   taskId: string;
   artifact: string;
+  pipelineSource?: Draft["pipelineSource"];
   /** 文档没有 data-file,用产物名当路径。 */
   fallbackFile: string;
   kind: "doc" | "code";
@@ -219,6 +223,7 @@ export function Annotatable({
     setSelected(undefined);
     setNote("");
     setDraft({
+      pipelineSource,
       file: row.closest<HTMLElement>("[data-file]")?.dataset.file
         ?? fallbackFile,
       line,
@@ -345,6 +350,7 @@ export function Annotatable({
         ? await addDraft({ line: draft.line, anchor: draft.anchor, note: text,
             quote: draft.quote, line_end: draft.lineEnd, context_before: draft.context_before, context_after: draft.context_after })
         : await addAnnotation(taskId, {
+          pipeline_source: draft.pipelineSource,
           artifact,
           file: draft.file,
           line: draft.line,
@@ -382,7 +388,10 @@ export function Annotatable({
       onMouseDown={onRowPress}
       onMouseLeave={() => setHovered(undefined)}
       onKeyDown={(event) => {
-        if (event.key === "Escape") setSelected(undefined);
+        if (event.key === "Escape" && selected) {
+          event.stopPropagation();
+          setSelected(undefined);
+        }
       }}
     >
       {receipt && <p className="annotation-delivery-receipt" role="status">{receipt}</p>}
@@ -455,6 +464,9 @@ export function Annotatable({
         <div
           className="annot-editor"
           ref={editorBox}
+          onKeyDown={event => {
+            if (event.key === "Escape") { event.stopPropagation(); setDraft(undefined); }
+          }}
           style={editorPosition(draft.host, host.current)}
           onClick={(event) => event.stopPropagation()}
         >
@@ -483,7 +495,6 @@ export function Annotatable({
               void attachFiles(files);
             }}
             onKeyDown={(event) => {
-              if (event.key === "Escape") setDraft(undefined);
               if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
                 event.preventDefault();
                 void save();

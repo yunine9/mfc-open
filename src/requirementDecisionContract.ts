@@ -21,15 +21,24 @@ export function isMainTaskDelivery(task: {
 export function requirementDecisionContract(question: Record<string, unknown>, analysis: boolean): Record<string, unknown> {
   const items = question.questions as Array<{ question: string; options?: string[]; recommended?: string }> | undefined;
   if (!analysis || question.purpose === "clarification" || !Array.isArray(items) || items.length !== 1 || !Array.isArray(items[0]?.options)) return question;
+  const item = items[0];
   const canonical = (option: string) => {
     if (confirmsRequirementGraph(option)) return REQUIREMENT_GRAPH_APPROVE;
-    // 这里只识别举卡意图，不用于裁决用户答复。否定、暂缓和澄清不升级为确认。
-    if (!/^确认/.test(option) || /不|暂|取消|拒绝/.test(option)) return option;
-    return REQUIREMENT_GRAPH_APPROVE;
+    // 已送出的旧方案卡可能使用自定义确认文案。普通澄清题不做此转换。
+    if (/^确认[,，]\s*按[^不]*生成任务$/.test(option)
+        || (option === "确认采用设计" && /确认方案/.test(item.question))) return REQUIREMENT_GRAPH_APPROVE;
+    return option;
   };
-  const item = items[0];
   return { ...question, questions: [{ ...item,
     options: [...new Set(item.options!.map(canonical))],
     ...(item.recommended ? { recommended: canonical(item.recommended) } : {}),
   }] };
+}
+
+export function isRequirementGraphConfirmation(question: Record<string, unknown> | undefined): boolean {
+  if (!question || question.purpose === "clarification") return false;
+  const { questions } = requirementDecisionContract(question, true);
+  if (!Array.isArray(questions) || questions.length !== 1) return false;
+  const options = questions[0]?.options;
+  return Array.isArray(options) && options.some(option => confirmsRequirementGraph(String(option)));
 }

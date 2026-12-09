@@ -149,7 +149,7 @@ def ring_when_ready(state_path, root=None):
 
 # 整页重生成的节流窗口。实测(fieldtest,7 份文档 + 全量 diff)约 72ms:
 # 快照 29ms + 变更 39ms + 渲染 3ms,比预估的"几百毫秒"便宜得多,
-# 所以密集刷新负担得起。但内网 Java 大仓的 git diff 会慢得多,
+# 所以密集刷新负担得起。但私有网络 Java 大仓的 git diff 会慢得多,
 # 因此窗口按上一次实测耗时自适应:花得越久,下次等得越久。
 _MIN_PAGE_INTERVAL = 8.0
 _MAX_PAGE_INTERVAL = 90.0

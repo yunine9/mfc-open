@@ -8,7 +8,7 @@
  * 账面结构,不碰 Git、不落盘。
  */
 
-import { VERIFY_FAIL_NOTE_PREFIX } from "./state.ts";
+import { VERIFY_FAIL_NOTE_PREFIX, type IssueBaselineSyncRecord, type StageTransition } from "./state.ts";
 
 /** 推送账:push_branch 每笔一条「分支已推送 <仓> <分支> @ <提交号>」。 */
 export const PUSH_NOTE = /^分支已推送 (\S+) (\S+) @ ([0-9a-f]{7,40})/;
@@ -25,7 +25,7 @@ const HEAD_DISCARDED_NOTE = "旧提交";
 /** 外部头观测(c12c1cf0 加的检查目标跟随条目):文案是「分支头已被
  * 平台外提交 <短码> 取代,检查目标跟随切换(<仓>)」。 */
 export const EXTERNAL_HEAD_COMMIT =
-  /^分支头已被平台外提交 ([0-9a-f]{7,40}) 取代/;
+  /^分支头已被平台外提交 ([0-9a-f]{7,40}) 取代(?:,检查目标跟随切换\((.+)\)$)?/;
 
 /** 外部提交合并的逐笔吸收账(ADR-0074)解析正则:匹配「外部提交合并:
  * <仓> <分支> 并入平台外提交 <短码>」。写账方一律走 absorbedCommitNote
@@ -33,7 +33,7 @@ export const EXTERNAL_HEAD_COMMIT =
  * 范围小结(「并入远端外部提交 N 条(… → …)」)不带逐笔短码,对不上
  * 这条正则。 */
 export const ABSORBED_EXTERNAL_COMMIT =
-  /^外部提交合并:\S+ \S+ 并入平台外提交 ([0-9a-f]{7,40})$/;
+  /^外部提交合并:(\S+) (\S+) 并入平台外提交 ([0-9a-f]{7,40})$/;
 
 // ---- 外部提交合并的账面文案单一来源(ADR-0074,与上面的解析正则
 // ---- 同源;写账方 tools.ts / turnStartAbsorb.ts 只从这两个构造函数
@@ -59,41 +59,83 @@ export function absorbedCommitNote(
 /** 回退轮次(fixedRollback 的「第 N 轮:原因」)。 */
 export const ROLLBACK_NOTE = /^第 \d+ 轮:(.*)$/s;
 
-/** 转移账推送投影(仓、分支、提交号、时刻),账面顺序即推送顺序。
- *  同 (仓,分支,提交号) 的重推只留首笔(#506):重启续跑等触发的同
- *  提交回放不携带任何新提交,不是新推送——推送计数、逐笔差异、
- *  返工归属三个消费方按唯一提交口径,不再被回放翻转归类。 */
 export interface LedgerPush {
   repo: string;
   branch: string;
   /** 提交号(账面记前 12 位,照录)。 */
   sha: string;
   at: string;
+  remote_push?: StageTransition["remote_push"];
 }
 
-export function ledgerPushes(
-  transitions: ReadonlyArray<{ note: string; at: string }>,
+type PushTransition = Pick<StageTransition, "note" | "at" | "remote_push">;
+
+/** 归属统计需要按账面顺序查看每次远端更新和无变化的推送。 */
+export function ledgerPushEvents(
+  transitions: readonly PushTransition[],
 ): LedgerPush[] {
   const pushes: LedgerPush[] = [];
-  const seen = new Set<string>();
   for (const transition of transitions) {
     const match = PUSH_NOTE.exec(transition.note);
     if (!match) continue;
     const push: LedgerPush = {
       repo: match[1]!, branch: match[2]!, sha: match[3]!, at: transition.at,
     };
-    const key = `${push.repo}\u0000${push.branch}\u0000${push.sha}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const receipt = transition.remote_push;
+    if (typeof receipt?.sha === "string" && /^[0-9a-f]{40}$/.test(receipt.sha)
+        && receipt.sha.startsWith(push.sha) && typeof receipt.updated === "boolean") {
+      push.remote_push = receipt;
+    }
     pushes.push(push);
   }
   return pushes;
 }
 
+/** 推送次数、逐笔差异和收据核对沿用同仓、同分支、同提交的去重投影。 */
+export function ledgerPushes(transitions: readonly PushTransition[]): LedgerPush[] {
+  const pushes = new Map<string, LedgerPush>();
+  for (const push of ledgerPushEvents(transitions)) {
+    const key = `${push.repo}\u0000${push.branch}\u0000${push.sha}`;
+    const previous = pushes.get(key);
+    if (!previous) {
+      pushes.set(key, push);
+    } else if (push.remote_push?.updated && previous.remote_push?.updated === false) {
+      pushes.delete(key);
+      pushes.set(key, push);
+    } else if (push.remote_push?.updated && !previous.remote_push) {
+      previous.remote_push = push.remote_push;
+    }
+  }
+  return [...pushes.values()];
+}
+
+const BASELINE_SYNC_NOTE = /^推送前基线同步:(\S+) (\S+) [0-9a-f]{12} → ([0-9a-f]{12}),并入 \d+ 条新提交$/;
+
+export function baselineSyncNote(record: IssueBaselineSyncRecord): string {
+  return `推送前基线同步:${record.repo} ${record.baseline} `
+    + `${record.from.slice(0, 12)} → ${record.to.slice(0, 12)},并入 ${record.commits} 条新提交`;
+}
+
+/** 取转移记录中确认过的目标分支头。 */
+export function ledgerBaselineTips(
+  transitions: ReadonlyArray<Pick<StageTransition, "source" | "note" | "baseline_tip">>,
+): Array<Pick<IssueBaselineSyncRecord, "repo" | "baseline" | "to">> {
+  return transitions.flatMap((transition) => {
+    if (transition.source !== "platform") return [];
+    const tip = transition.baseline_tip;
+    if (typeof tip?.repo === "string" && typeof tip.branch === "string"
+        && typeof tip.sha === "string" && /^[0-9a-f]{40}$/.test(tip.sha)) {
+      return [{ repo: tip.repo, baseline: tip.branch, to: tip.sha }];
+    }
+    const match = BASELINE_SYNC_NOTE.exec(transition.note);
+    return match ? [{ repo: match[1]!, baseline: match[2]!, to: match[3]! }] : [];
+  });
+}
+
 /** 本会话在指定仓、分支的推送收据组(账面顺序):push_branch 的 force
  * 收据门(ADR-0074)整组核对用。 */
 export function ledgerReceiptsOf(
-  transitions: ReadonlyArray<{ note: string; at: string }>,
+  transitions: readonly PushTransition[],
   repo: string, branch: string,
 ): LedgerPush[] {
   return ledgerPushes(transitions)
@@ -104,7 +146,7 @@ export function ledgerReceiptsOf(
  * 推送链路、sync_branch 与回合开始探针三入口共用同一份投影,判定不
  * 漂移。 */
 export function lastReceiptOf(
-  transitions: ReadonlyArray<{ note: string; at: string }>,
+  transitions: readonly PushTransition[],
   repo: string, branch: string,
 ): LedgerPush | undefined {
   return ledgerReceiptsOf(transitions, repo, branch).at(-1);
@@ -137,16 +179,39 @@ export function countVerifyFailures(
 /** 外部头观测明细:分支头被平台外推送取代的每一次发现(检查目标
  * 跟随)+ 外部提交合并逐笔吸收的用户提交(ADR-0074)——归属统计
  * 据此把两类提交都记平台外,不落进平台推送区间被误算成平台工作量。 */
+export interface ExternalCommitObservation {
+  sha: string;
+  at: string;
+  repo?: string;
+  branch?: string;
+  kind: "branch_head" | "absorbed";
+}
+
+export function externalCommitObservations(
+  transitions: ReadonlyArray<{ note: string; at: string }>,
+): ExternalCommitObservation[] {
+  const records: ExternalCommitObservation[] = [];
+  for (const transition of transitions) {
+    const head = EXTERNAL_HEAD_COMMIT.exec(transition.note);
+    if (head) {
+      records.push({ sha: head[1]!, repo: head[2], at: transition.at, kind: "branch_head" });
+      continue;
+    }
+    const absorbed = ABSORBED_EXTERNAL_COMMIT.exec(transition.note);
+    if (absorbed) {
+      records.push({
+        sha: absorbed[3]!, repo: absorbed[1], branch: absorbed[2],
+        at: transition.at, kind: "absorbed",
+      });
+    }
+  }
+  return records;
+}
+
 export function externalHeadObservations(
   transitions: ReadonlyArray<{ note: string; at: string }>,
 ): Array<{ sha: string; at: string }> {
-  const records: Array<{ sha: string; at: string }> = [];
-  for (const transition of transitions) {
-    const match = EXTERNAL_HEAD_COMMIT.exec(transition.note)
-      ?? ABSORBED_EXTERNAL_COMMIT.exec(transition.note);
-    if (match) records.push({ sha: match[1]!, at: transition.at });
-  }
-  return records;
+  return externalCommitObservations(transitions).map(({ sha, at }) => ({ sha, at }));
 }
 
 // ---- 检视账与反馈事件(ADR-0044 口径) ----

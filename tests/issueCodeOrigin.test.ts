@@ -23,7 +23,7 @@
  * 10. 强推覆盖首轮:被覆盖提交按原分类补计工作量,明细带
  *     overwritten(#377,ADR-0051);
  * 11. 中间推送对象缺失:分类按各自推送时刻取,不错位(#377);
- * 12. 读侧版本混读:v2..v4 同度量可读,v1/未来版本拒收(ADR-0051)。
+ * 12. 读侧版本混读:v2..v5 同度量可读,v1/未来版本拒收(ADR-0051)。
  * 13. 同提交回放推送:重启重推同 SHA 不翻转首轮归类(#506)。
  *
  * 范式:issueMetricsAttribution 的假远端(bareOrigin)+ 种子现场直写
@@ -35,7 +35,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { IssueSessionState } from "../src/issueFlow/state.ts";
+import type { IssueSessionState, StageTransition } from "../src/issueFlow/state.ts";
 import {
   aggregateCodeOrigin,
   AsyncWorktreeGitSession,
@@ -115,14 +115,9 @@ function pushPlatform(dir: string): string {
   return git(dir, "rev-parse", "HEAD");
 }
 
-interface SeedEvent {
-  at: string;
-  note: string;
-}
-
 interface SeedOptions {
   /** 转移账事件(推送账/反馈/外部头观测),按时间序。 */
-  events: SeedEvent[];
+  events: Array<Omit<StageTransition, "source">>;
   /** MR 账(合入头/目标分支;缺席=不建 MR 账)。 */
   mr?: { merged_sha?: string; target?: string };
   status?: IssueSessionState["status"];
@@ -153,9 +148,7 @@ function seedState(root: string, origin: string, options: SeedOptions)
       }
       : {}),
     conclusion: { kind: "delivered", summary: "修复完成", at: now },
-    transitions: options.events.map((event) => ({
-      at: event.at, source: "platform" as const, note: event.note,
-    })),
+    transitions: options.events.map((event) => ({ ...event, source: "platform" })),
   };
   mkdirSync(root, { recursive: true });
   writeFileSync(join(root, "issue.json"), JSON.stringify(state, null, 1));
@@ -224,21 +217,20 @@ test("聚合:降级仓跳过;分母 0 → null;达标线按占比判", () => {
   assert.equal(empty.pass, null);
 });
 
-test("读侧版本混读:v2..v4 同度量可读;v1 与未来版本拒收(ADR-0051)", () => {
+test("读侧兼容 v2 至 v5 的工作量归档(ADR-0051)", () => {
   const build = (version: number) => ({
     schema_version: version, generated_at: "now", session_id: "x",
     by_repo: [{ repo: "a", branch: "b",
       lines: { first: 60, rework: 20, external: 20 } }],
   } as unknown as IssueCodeOriginSnapshot);
-  for (const version of [2, 3, 4]) {
+  for (const version of [2, 3, 4, 5]) {
     const aggregate = aggregateCodeOrigin(build(version), 60);
     assert.equal(aggregate.total, 100, `v${version} 应可读`);
   }
-  for (const version of [1, 5]) {
+  for (const version of [1, 6]) {
     const aggregate = aggregateCodeOrigin(build(version), 60);
     assert.equal(aggregate.total, 0, `v${version} 应拒收`);
   }
-  // 磁盘路径同尺:readCodeOriginSnapshot 对 v2/v3/v4 收,v1/未来拒。
   const tmp = mfcTemp("mfc-codeorigin-");
   const root = join(tmp, "issues", "issue-1");
   mkdirSync(root, { recursive: true });
@@ -251,9 +243,11 @@ test("读侧版本混读:v2..v4 同度量可读;v1 与未来版本拒收(ADR-005
   assert.ok(readCodeOriginSnapshot(root, "issue-1"), "v2 文件应可读");
   freeze(4);
   assert.ok(readCodeOriginSnapshot(root, "issue-1"), "v4 文件应可读");
+  freeze(5);
+  assert.ok(readCodeOriginSnapshot(root, "issue-1"), "v5 文件应可读");
   freeze(1);
   assert.equal(readCodeOriginSnapshot(root, "issue-1"), undefined, "v1 拒收");
-  freeze(5);
+  freeze(6);
   assert.equal(readCodeOriginSnapshot(root, "issue-1"), undefined, "未来版本拒收");
 });
 
@@ -312,6 +306,239 @@ test("两推送夹一次验证失败:边界前工作行首轮、边界后行返�
   assert.equal(aggregate.pass, false);
 });
 
+test("流水线修复的实际推送可以纠正较早的外部头观测", async () => {
+  const tmp = mfcTemp("mfc-codeorigin-");
+  const root = join(tmp, "issues", "issue-1");
+  const origin = bareOrigin(tmp);
+  const dir = seedWorkspace(root, origin);
+  const first = pushPlatformAfter(dir, { "src/a.ts": lines(10) }, "首轮");
+  const repair = pushPlatformAfter(dir, { "src/b.ts": lines(5) }, "流水线修复");
+  const state = seedState(root, origin, {
+    events: [
+      { at: "2026-09-20T02:00:00.000Z", note: pushNote(origin, first) },
+      { at: "2026-09-20T02:05:00.000Z", note: `流水线失败(${origin})@ ${first.slice(0, 12)}` },
+      { at: "2026-09-20T02:10:00.000Z",
+        note: `分支头已被平台外提交 ${repair.slice(0, 12)} 取代,检查目标跟随切换(${origin})` },
+      { at: "2026-09-20T02:11:00.000Z", note: pushNote(origin, repair),
+        remote_push: { sha: repair, updated: true } },
+    ],
+    mr: { merged_sha: repair },
+  });
+  const snapshot = await buildCodeOriginSnapshot(root, state);
+  const repo = repoOk(snapshot);
+  assert.deepEqual(repo.lines, { first: 10, rework: 5, external: 0 });
+  assert.deepEqual(repo.commits.map(({ sha, origin }) => ({ sha, origin })), [
+    { sha: first, origin: "first" },
+    { sha: repair, origin: "rework" },
+  ]);
+  assert.equal(aggregateCodeOrigin(snapshot, 90).share, 66.7);
+});
+
+test("远端已存在的提交不会因无变化推送算作平台工作量", async () => {
+  const tmp = mfcTemp("mfc-codeorigin-");
+  const root = join(tmp, "issues", "issue-1");
+  const origin = bareOrigin(tmp);
+  const dir = seedWorkspace(root, origin);
+  const first = pushPlatformAfter(dir, { "src/a.ts": lines(10) }, "首轮");
+  const outsider = join(root, "outsider");
+  rawGit(["clone", "-q", "--branch", BRANCH, origin, outsider]);
+  const external = pushPlatformAfter(outsider, { "src/user.ts": lines(5) }, "用户推送");
+  git(dir, "fetch", "-q", "origin");
+  git(dir, "merge", "-q", "--ff-only", `origin/${BRANCH}`);
+  assert.equal(pushPlatform(dir), external);
+  const state = seedState(root, origin, {
+    events: [
+      { at: "2026-09-20T02:00:00.000Z", note: pushNote(origin, first) },
+      { at: "2026-09-20T02:10:00.000Z", note: pushNote(origin, external),
+        remote_push: { sha: external, updated: false } },
+    ],
+    mr: { merged_sha: external },
+  });
+  const repo = repoOk(await buildCodeOriginSnapshot(root, state));
+  assert.deepEqual(repo.lines, { first: 10, rework: 0, external: 5 });
+  assert.equal(repo.commits.find((commit) => commit.sha === external)?.origin, "external");
+});
+
+test("无变化推送确认的用户提交在平台强推回退后仍计平台外", async () => {
+  const tmp = mfcTemp("mfc-codeorigin-");
+  const root = join(tmp, "issues", "issue-1");
+  const origin = bareOrigin(tmp);
+  const dir = seedWorkspace(root, origin);
+  const first = pushPlatformAfter(dir, { "src/a.ts": lines(10) }, "首轮");
+  const outsider = join(tmp, "outsider");
+  rawGit(["clone", "-q", "--branch", BRANCH, origin, outsider]);
+  const external = pushPlatformAfter(outsider, { "src/user.ts": lines(3) }, "用户推送");
+  git(dir, "fetch", "-q", "origin");
+  git(dir, "merge", "-q", "--ff-only", `origin/${BRANCH}`);
+  assert.equal(pushPlatform(dir), external);
+  const repair = pushPlatformAfter(dir, { "src/b.ts": lines(5) }, "流水线修复");
+  git(dir, "push", "-q", "--force", "origin", `${external}:refs/heads/${BRANCH}`);
+  const state = seedState(root, origin, {
+    events: [
+      { at: "2026-09-20T02:00:00.000Z", note: pushNote(origin, first),
+        remote_push: { sha: first, updated: true } },
+      { at: "2026-09-20T02:05:00.000Z", note: `流水线失败(${origin})@ ${first.slice(0, 12)}` },
+      { at: "2026-09-20T02:10:00.000Z",
+        note: `分支头已被平台外提交 ${external.slice(0, 12)} 取代,检查目标跟随切换(${origin})` },
+      { at: "2026-09-20T02:11:00.000Z", note: pushNote(origin, external),
+        remote_push: { sha: external, updated: false } },
+      { at: "2026-09-20T02:12:00.000Z", note: pushNote(origin, repair),
+        remote_push: { sha: repair, updated: true } },
+      { at: "2026-09-20T02:13:00.000Z", note: pushNote(origin, external),
+        remote_push: { sha: external, updated: true } },
+    ],
+    mr: { merged_sha: external },
+  });
+
+  const repo = repoOk(await buildCodeOriginSnapshot(root, state));
+  assert.deepEqual(repo.lines, { first: 10, rework: 5, external: 3 });
+  assert.deepEqual(repo.commits.map(({ sha, origin, overwritten }) => ({ sha, origin, overwritten })), [
+    { sha: first, origin: "first", overwritten: undefined },
+    { sha: repair, origin: "rework", overwritten: true },
+    { sha: external, origin: "external", overwritten: undefined },
+  ]);
+});
+
+test("归档排除同步带入的目标分支历史 (#624)", async () => {
+  const tmp = mfcTemp("mfc-codeorigin-");
+  const root = join(tmp, "issues", "issue-1");
+  const origin = bareOrigin(tmp);
+  const dir = seedWorkspace(root, origin);
+  const first = pushPlatformAfter(dir, { "src/a.ts": lines(10) }, "首轮实现");
+
+  const target = join(tmp, "target");
+  rawGit(["clone", "-q", origin, target]);
+  commitFiles(target, "基线更新一", { "src/base-a.ts": lines(7) });
+  commitFiles(target, "基线更新二", { "src/base-b.ts": lines(13) });
+  git(target, "push", "-q", "origin", "master");
+  git(dir, "fetch", "-q", "origin");
+  git(dir, "merge", "-q", "--no-edit", "origin/master");
+  const second = pushPlatformAfter(dir, { "src/rework.ts": lines(5) }, "返工修复");
+
+  const state = seedState(root, origin, {
+    events: [
+      { at: "2026-10-31T02:00:00.000Z", note: pushNote(origin, first) },
+      { at: "2026-10-31T02:30:00.000Z", note: `流水线失败(web)@ ${first.slice(0, 12)}` },
+      { at: "2026-10-31T03:00:00.000Z", note: pushNote(origin, second) },
+    ],
+    mr: { merged_sha: second },
+  });
+  state.conclusion!.at = "2026-10-31T04:00:00.000Z";
+
+  assert.equal(enqueueCodeOrigin(root, state, {}), true);
+  await awaitCodeOriginLane();
+  const snapshot = readCodeOriginSnapshot(root, state.id);
+  assert.ok(snapshot);
+  const repo = repoOk(snapshot);
+  assert.deepEqual(repo.lines, { first: 10, rework: 5, external: 0 });
+  assert.deepEqual(repo.commits.map(({ sha, origin, overwritten }) => ({ sha, origin, overwritten })), [
+    { sha: first, origin: "first", overwritten: undefined },
+    { sha: second, origin: "rework", overwritten: undefined },
+  ]);
+  assert.equal(aggregateCodeOrigin(snapshot).share, 66.7);
+});
+
+test("基线回退后归档仍排除已同步的基线历史并补算被强推覆盖的首轮 (#624)", async () => {
+  const tmp = mfcTemp("mfc-codeorigin-");
+  const root = join(tmp, "issues", "issue-1");
+  const origin = bareOrigin(tmp);
+  const target = join(tmp, "target");
+  rawGit(["clone", "-q", origin, target]);
+  git(target, "checkout", "-q", "-b", "release");
+  commitFiles(target, "release 起点", { "src/release.ts": lines(9) });
+  git(target, "push", "-q", "origin", "release");
+  const releaseBase = git(target, "rev-parse", "HEAD");
+
+  const dir = seedWorkspace(root, origin);
+  git(dir, "reset", "-q", "--hard", "origin/release");
+  const first = pushPlatformAfter(dir, { "src/a.ts": lines(10) }, "首轮实现");
+  commitFiles(target, "第一次基线更新", { "src/old-base.ts": lines(20) });
+  const oldBase = git(target, "rev-parse", "HEAD");
+  git(target, "push", "-q", "origin", "release");
+  git(dir, "fetch", "-q", "origin");
+  git(dir, "reset", "-q", "--hard", releaseBase);
+  commitFiles(dir, "返工修复", { "src/rework.ts": lines(5) });
+  const rework = git(dir, "rev-parse", "HEAD");
+  git(dir, "merge", "-q", "--no-edit", "origin/release");
+  const firstSyncPush = git(dir, "rev-parse", "HEAD");
+  git(dir, "push", "-q", "--force", "origin", BRANCH);
+
+  git(target, "reset", "-q", "--hard", releaseBase);
+  commitFiles(target, "基线回退后的更新", { "src/new-base.ts": lines(12) });
+  const newBase = git(target, "rev-parse", "HEAD");
+  git(target, "push", "-q", "--force", "origin", "release");
+  git(dir, "fetch", "-q", "origin");
+  git(dir, "reset", "-q", "--hard", rework);
+  git(dir, "merge", "-q", "--no-edit", "origin/release");
+  const secondSyncPush = git(dir, "rev-parse", "HEAD");
+  git(dir, "push", "-q", "--force", "origin", BRANCH);
+  git(target, "push", "-q", "--force", "origin", `${releaseBase}:refs/heads/release`);
+  git(dir, "fetch", "-q", "origin");
+
+  const state = seedState(root, origin, {
+    events: [
+      { at: "2026-10-31T02:00:00.000Z", note: pushNote(origin, first) },
+      { at: "2026-10-31T02:30:00.000Z", note: `流水线失败(web)@ ${first.slice(0, 12)}` },
+      { at: "2026-10-31T02:50:00.000Z", note: `推送前基线同步:${origin} release `
+        + `${releaseBase.slice(0, 12)} → ${oldBase.slice(0, 12)},并入 1 条新提交` },
+      { at: "2026-10-31T03:00:00.000Z", note: pushNote(origin, firstSyncPush) },
+      { at: "2026-10-31T03:20:00.000Z", note: `推送前基线同步:${origin} another-target `
+        + `${releaseBase.slice(0, 12)} → ${first.slice(0, 12)},并入 1 条新提交` },
+      { at: "2026-10-31T03:30:00.000Z", note: pushNote(origin, secondSyncPush) },
+    ],
+  });
+  state.baseline = "release";
+  state.baseline_syncs = [
+    { repo: join(tmp, "another.git"), baseline: "release", from: releaseBase, to: rework,
+      commits: 1, at: "2026-10-31T03:10:00.000Z" },
+    { repo: origin, baseline: "release", from: releaseBase, to: newBase,
+      commits: 1, at: "2026-10-31T03:25:00.000Z" },
+  ];
+  state.conclusion!.at = "2026-10-31T04:00:00.000Z";
+
+  assert.equal(enqueueCodeOrigin(root, state, {}), true);
+  await awaitCodeOriginLane();
+  const snapshot = readCodeOriginSnapshot(root, state.id);
+  assert.ok(snapshot);
+  const repo = repoOk(snapshot);
+  assert.equal(repo.base, releaseBase);
+  assert.deepEqual(repo.lines, { first: 10, rework: 5, external: 0 });
+  assert.deepEqual(repo.commits.map(({ sha, origin, overwritten }) => ({ sha, origin, overwritten })), [
+    { sha: first, origin: "first", overwritten: true },
+    { sha: rework, origin: "rework", overwritten: undefined },
+  ]);
+  assert.equal(aggregateCodeOrigin(snapshot).share, 66.7);
+});
+
+test("修复分支强推回基线后，归档仍补算可读取的首轮工作量 (#624)", async () => {
+  const tmp = mfcTemp("mfc-codeorigin-");
+  const root = join(tmp, "issues", "issue-1");
+  const origin = bareOrigin(tmp);
+  const dir = seedWorkspace(root, origin);
+  const first = pushPlatformAfter(dir, { "src/a.ts": lines(10) }, "首轮实现");
+  git(dir, "reset", "-q", "--hard", "origin/master");
+  const resetTip = git(dir, "rev-parse", "HEAD");
+  git(dir, "push", "-q", "--force", "origin", BRANCH);
+  const state = seedState(root, origin, {
+    events: [
+      { at: "2026-10-31T02:00:00.000Z", note: pushNote(origin, first) },
+      { at: "2026-10-31T02:30:00.000Z", note: `流水线失败(web)@ ${first.slice(0, 12)}` },
+      { at: "2026-10-31T03:00:00.000Z", note: pushNote(origin, resetTip) },
+    ],
+  });
+  state.conclusion!.at = "2026-10-31T04:00:00.000Z";
+
+  assert.equal(enqueueCodeOrigin(root, state, {}), true);
+  await awaitCodeOriginLane();
+  const snapshot = readCodeOriginSnapshot(root, state.id);
+  assert.ok(snapshot);
+  const repo = repoOk(snapshot);
+  assert.deepEqual(repo.lines, { first: 10, rework: 0, external: 0 });
+  assert.deepEqual(repo.commits.map(({ sha, origin, overwritten }) => ({ sha, origin, overwritten })), [
+    { sha: first, origin: "first", overwritten: true },
+  ]);
+});
+
 test("force push 覆盖首轮:被覆盖提交按原分类补计,明细带 overwritten(#377)", async () => {
   const tmp = mfcTemp("mfc-codeorigin-");
   const root = join(tmp, "issues", "issue-1");
@@ -365,7 +592,8 @@ test("同提交回放推送不计返工:重启重推同 SHA 不翻转首轮归�
     events: [
       { at: "2026-09-20T02:00:00.000Z", note: pushNote(origin, first) },
       { at: "2026-09-20T02:30:00.000Z", note: pipelineFail },
-      { at: "2026-09-20T03:00:00.000Z", note: pushNote(origin, first) },
+      { at: "2026-09-20T03:00:00.000Z", note: pushNote(origin, first),
+        remote_push: { sha: first, updated: false } },
     ],
   });
   const snapshot = await buildCodeOriginSnapshot(root, state);
@@ -469,7 +697,7 @@ test("外部头观测:平台外提交夹在两笔平台推送之间,观测账在
     events: [
       { at: "2026-09-20T02:00:00.000Z", note: pushNote(origin, first) },
       { at: "2026-09-20T02:10:00.000Z",
-        note: `分支头已被平台外提交 ${externalTip.slice(0, 12)} 取代,检查目标跟随切换(origin)` },
+        note: `分支头已被平台外提交 ${externalTip.slice(0, 12)} 取代,检查目标跟随切换(${origin})` },
       { at: "2026-09-20T02:20:00.000Z", note: pushNote(origin, second) },
     ],
     mr: { merged_sha: second },

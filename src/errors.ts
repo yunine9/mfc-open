@@ -5,3 +5,6 @@
  */
 export class NotFoundError extends Error {}
 export class TaskControlError extends Error {}
+
+/** Git 已保留会被合并覆盖的本地文件，任务已等待处理。 */
+export class MergeWorktreeBlockedError extends TaskControlError {}

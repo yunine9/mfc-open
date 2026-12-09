@@ -44,7 +44,10 @@ export interface MrComparisonDetail {
 }
 export interface DeliveryAnalysisRow {
   id: string;
+  /** 当前任务责任人；历史交付也按当前责任关系展示。 */
+  account?: string;
   delivery_id?: string;
+  task_state?: "completed" | "in_progress";
   started_at?: string;
   completed_at?: string;
   title: string;
@@ -77,5 +80,25 @@ export interface DeliveryAnalysisReport {
   task_tokens?: DeliveryTaskTokens[];
   generated_at: string;
   rows: DeliveryAnalysisRow[];
+}
+export interface PlRequirementCounts {
+  tasks: number;
+  ongoing: number;
+  code_lines?: number;
+}
+export interface PlRequirementReport {
+  summary: PlRequirementCounts;
+  groups: Array<PlRequirementCounts & { id: string; name: string }>;
+  members: Array<PlRequirementCounts & { account: string; name: string; task_list: PlRequirementTask[] }>;
+  modules: Array<PlRequirementCounts & { id: string; name: string; task_list: PlRequirementTask[] }>;
+  tasks?: PlRequirementTask[];
+  delivery?: Pick<DeliveryAnalysisReport, "rows" | "task_tokens">;
+}
+export interface PlRequirementTask {
+  id: string;
+  title: string;
+  account?: string;
+  module?: string;
+  state: "completed" | "in_progress";
 }
 export const emptyOrigins = (): OriginCounts => ({ first: 0, pipeline: 0, review: 0, other: 0 });

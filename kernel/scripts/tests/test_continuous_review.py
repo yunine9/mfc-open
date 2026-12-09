@@ -299,6 +299,26 @@ class DeliveryCommandTests(TempProject):
                     self.assertEqual("external_verify", value["current"])
                     self.assertEqual(previous, active)
 
+    def test_owner_input_requires_normal_code_review_before_host_handoff(self):
+        value = self.live_state()
+        payload = batch(base=self.head)
+        payload["items"][0].update(source="scope", source_id="owner-input:message-id")
+        delivery.cmd_delivery({}, value, SimpleNamespace(delivery_action="feedback-open",
+            file=self.write_json("owner-input.json", payload)))
+        receipt = {"schema": delivery.RESULT_SCHEMA, "batch_id": "fb-1", "changed": True,
+                   "results": [{"id": payload["items"][0]["id"], "status": "fixed", "summary": "已调整实现"}]}
+        args = SimpleNamespace(delivery_action="feedback-result", file=self.write_json("result.json", receipt))
+        with mock.patch.object(delivery, "host_managed_continuous_review", return_value=True), \
+                mock.patch.object(delivery, "verify_feedback_facts"):
+            delivery.cmd_delivery({}, value, args)
+            self.assertEqual("build", value["current"])
+            value["current"] = "delivery_review"
+            delivery.cmd_delivery({}, value, args)
+            self.assertEqual("delivery_review", value["current"])
+            value["current"] = "push"
+            delivery.cmd_delivery({}, value, args)
+            self.assertEqual("external_verify", value["current"])
+
     def test_host_handoff_preserves_human_questions_and_other_active_batches(self):
         value = state("feedback_triage")
         value["delivery_loop"] = {"active_batch_id": "current"}
@@ -502,10 +522,10 @@ class DeliveryCommandTests(TempProject):
 
 
 class DeliveryHostProofTests(TempProject):
-    def trusted_layout(self, exponent="AQAB"):
+    def trusted_layout(self, exponent="AQAB", repository_path=("repo",)):
         root = tempfile.TemporaryDirectory()
         workspace = os.path.join(root.name, "task-7")
-        repository = os.path.join(workspace, "repo")
+        repository = os.path.join(workspace, *repository_path)
         os.makedirs(repository)
         old = os.getcwd()
         os.chdir(repository)
@@ -538,6 +558,55 @@ class DeliveryHostProofTests(TempProject):
             }, stream)
         os.chmod(binding, 0o600)
         return root, old, trust, authority
+
+    def test_host_root_supports_current_repository_layouts(self):
+        for layout in (("repo",), ("repositories",),
+                       ("repositories", "1-api"), ("repositories", "2-web")):
+            with self.subTest(layout=layout):
+                root, old, trust, _authority = self.trusted_layout(repository_path=layout)
+                try:
+                    self.assertEqual(trust, host_capability._capability_root())
+                    self.assertTrue(host_capability.host_managed_continuous_review())
+                finally:
+                    os.chdir(old)
+                    root.cleanup()
+
+    def test_multi_repository_never_uses_agent_workspace_as_trust_root(self):
+        root, old, trust, _authority = self.trusted_layout(
+            repository_path=("repositories", "1-api"))
+        try:
+            workspace = os.path.dirname(os.path.dirname(os.getcwd()))
+            os.rename(trust, os.path.join(workspace, ".host-capabilities"))
+            with self.assertRaises(SystemExit):
+                host_capability._capability_root()
+            self.assertFalse(host_capability.host_managed_continuous_review())
+        finally:
+            os.chdir(old)
+            root.cleanup()
+
+    def test_multi_repository_rejects_unsafe_root_and_binding(self):
+        for damage in ("mode", "owner", "symlink", "binding"):
+            with self.subTest(damage=damage):
+                root, old, trust, _authority = self.trusted_layout(
+                    repository_path=("repositories", "1-api"))
+                try:
+                    if damage == "mode":
+                        os.chmod(trust, 0o755)
+                    elif damage == "symlink":
+                        os.rename(trust, trust + "-real")
+                        os.symlink(trust + "-real", trust)
+                    elif damage == "binding":
+                        name = "binding-" + hashlib.sha256(os.path.realpath(
+                            os.getcwd()).encode("utf-8")).hexdigest() + ".json"
+                        with open(os.path.join(trust, name), "w", encoding="utf-8") as stream:
+                            json.dump({"schema": "mae-flow-host-binding/1", "cwd": old}, stream)
+                    owner = mock.patch.object(os, "getuid", return_value=os.getuid() + 1) \
+                        if damage == "owner" else contextlib.nullcontext()
+                    with owner, self.assertRaises(SystemExit):
+                        host_capability.host_managed_continuous_review()
+                finally:
+                    os.chdir(old)
+                    root.cleanup()
 
     def test_forged_proof_is_rejected_even_when_shell_obfuscation_evades_hint(self):
         value = state()

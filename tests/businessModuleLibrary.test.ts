@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics, DATA_INTEGRITY_NOTICE } from "../src/dataIntegrity.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -144,7 +145,8 @@ test("模块 MR 默认人员按模块保存，省略保留、显式空名单清�
   const catalog = listBusinessModules(dataDir);
   assert.deepEqual(catalog.modules, [], "非法持久化人员配置不能被静默当作未配置");
   assert.equal(catalog.warnings.length, 1);
-  assert.match(catalog.warnings[0], /payments:.*MR/);
+  assert.deepEqual(catalog.warnings, [DATA_INTEGRITY_NOTICE]);
+  assert.ok(dataIntegrityDiagnostics(dataDir).some(record => record.module_id === "payments" && /MR/.test(record.reason)));
 });
 
 test("模块参考组件仓只校验显式修改，省略时保留引用和归档状态，不阻塞普通字段或 MR 人员保存", () => {
@@ -196,7 +198,7 @@ test("模块参考组件仓只校验显式修改，省略时保留引用和归�
   assert.deepEqual(renamed.repositories, ["https://code.example/pay-next.git"]);
   assert.deepEqual(renamed.reference_component_repos, ["comp-ui"]);
   assert.equal(renamed.status, "archived");
-  const participants = { reviewers: ["l00000000"], approval_approvers: ["s00659404"] };
+  const participants = { reviewers: ["l00899311"], approval_approvers: ["s00659404"] };
   updateBusinessModule(dataDir, created.id, { mr_participants: participants }, "owner-a");
   const saved = readBusinessModule(dataDir, created.id);
   assert.deepEqual(saved.mr_participants, participants);
@@ -326,7 +328,7 @@ test("HTTP 权限：所有登录成员维护模块映射与知识；匿名不可
     });
     assert.equal(participantClear.status, 200);
     assert.equal((await participantClear.json() as { mr_participants?: unknown }).mr_participants, undefined);
-    // 内网 HTTP 页面无需浏览器 crypto.randomUUID，省略 ID 由服务端生成。
+    // 私有网络 HTTP 页面无需浏览器 crypto.randomUUID，省略 ID 由服务端生成。
     const generatedIds: string[] = [];
     for (let i = 0; i < 2; i++) {
       const generated = await fetch(`${base}/business-modules`, {

@@ -178,35 +178,3 @@ export function onlyUnfixableToolFailures(
       && tools.every((tool) => unfixable.has(tool));
   });
 }
-
-/** 流水线 run 的选取守卫——防过期结果的宿主级机械核验。
- *
- * 内网对比报告(2026-08-28)实锤的头号根因:MR 头上没有效流水线时
- * 平台挂旧分支的灯(is_valid:false),或返回的 run 根本属于别的提交;
- * 我们照单全收,修复环就一直"是好是坏的"。规矩(本仓宪法):流水线
- * 结果绑 SHA,旧绿灯不背书新代码。
- *
- * run.sha / run.is_valid 是适配层新增的可选回显:给了就机械核验,
- * 不给(老配置)保持旧行为——升级不破老部署,但 selftest 会建议配上。
- * 返回终态 run 与被拒 run 的诚实描述(进日志/detail,人能看见为什么
- * 还在等)。 */
-export function selectTerminalRun<T extends {
-  status?: string; sha?: string; is_valid?: boolean;
-}>(runs: T[] | undefined, sha: string): { run?: T; rejected: string[] } {
-  const rejected: string[] = [];
-  let chosen: T | undefined;
-  for (const run of runs ?? []) {
-    if (run.is_valid === false) {
-      rejected.push("is_valid=false(MR 头上无有效流水线,挂的是过期结果)");
-      continue;
-    }
-    const runSha = String(run.sha ?? "").trim();
-    if (runSha && sha && runSha !== sha) {
-      rejected.push(`run 绑定 ${runSha.slice(0, 12)} ≠ 当次提交 `
-        + `${sha.slice(0, 12)}(过期结果,拒绝背书)`);
-      continue;
-    }
-    if (run.status === "success" || run.status === "failed") chosen = run;
-  }
-  return { run: chosen, rejected };
-}

@@ -16,6 +16,17 @@ export interface DeliveryMr {
 export interface RepairMr extends DeliveryMr { sha: string }
 const validSha = (sha: unknown): sha is string => typeof sha === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha);
 
+/** CodeHub 按项目内编号查询 MR，旧任务有时只存了链接，或把全局编号存入 mr_id。 */
+export function deliveryMrIid(delivery?: { mr_url?: string; mr_id?: string | number }): string | undefined {
+  if (delivery?.mr_url) {
+    try {
+      const iid = new URL(delivery.mr_url).pathname.match(/\/merge_requests\/(\d+)\/?$/)?.[1];
+      if (iid) return iid;
+    } catch { /* 非标准链接沿用平台返回的编号。 */ }
+  }
+  return delivery?.mr_id === undefined ? undefined : String(delivery.mr_id);
+}
+
 export function normalizeRepairMrUrl(raw: unknown): string {
   if (typeof raw !== "string" || raw.length > 2048) throw new Error("请填写有效的 MR 链接");
   let url: URL;

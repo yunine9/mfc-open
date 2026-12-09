@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequirementAnalysisGateContract } from "../src/requirementAnalysisGate.ts";
@@ -41,7 +41,8 @@ test("材料绝对路径不受 Bash cd 影响；MR 回复准备保留文件与 i
   mkdirSync(cwd, { recursive: true });
   mkdirSync(join(workspace, "reviews"));
   const receipts = join(workspace, "reviews", "local-receipts.json");
-  assert.ok(taskAgentMaterialInstructions(workspace).includes(JSON.stringify(receipts)));
+  assert.match(taskAgentMaterialInstructions(workspace), /task_feedback_reply/);
+  assert.doesNotMatch(taskAgentMaterialInstructions(workspace), /local-receipts\.json/);
   execFileSync("sh", ["-c", 'cd .. && printf "%s" "$2" > "$1"', "receipt-writer",
     receipts, '{"receipts":[]}'], { cwd });
   assert.equal(readFileSync(receipts, "utf-8"), '{"receipts":[]}');
@@ -53,7 +54,7 @@ test("材料绝对路径不受 Bash cd 影响；MR 回复准备保留文件与 i
   assert.equal(readFileSync(replies, "utf-8"), "[discussion-1]\n已处理");
 });
 
-test("持续检视反馈批次的派单路径与服务端消费路径一致，不随 cwd 变化", async () => {
+test("持续检视反馈提示指向工具，派单时不创建空回执", async () => {
   const service: any = new TaskService({
     dataDir: mkdtempSync(join(tmpdir(), "mfc-feedback-path-")),
     provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
@@ -69,9 +70,10 @@ test("持续检视反馈批次的派单路径与服务端消费路径一致，�
         items: [{ id: "build-1", source: "build_fix", summary: "修复编译" }] }],
     } }));
     const path = service.feedbackResultPath(task, batchId);
-    assert.ok(service.activeFeedbackReceiptInstructions(task).includes(JSON.stringify(path)));
-    assert.doesNotMatch(service.activeFeedbackReceiptInstructions(task), /\.\.\/feedback/);
-    assert.equal(readFileSync(path, "utf-8"), "");
+    const instructions = service.activeFeedbackReceiptInstructions(task);
+    assert.match(instructions, /task_feedback_result[\s\S]*build-1/);
+    assert.doesNotMatch(instructions, /result-.*\.json/);
+    assert.equal(existsSync(path), false);
   } finally {
     await service.shutdown();
   }

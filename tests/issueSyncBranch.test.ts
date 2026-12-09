@@ -21,7 +21,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { IssueSessionState } from "../src/issueFlow/state.ts";
 import { createIssueTools, type IssueToolContext } from "../src/issueFlow/tools.ts";
@@ -78,6 +78,7 @@ function commitIn(
 interface ToolHooks {
   credential?: { username: string; password: string; email?: string };
   beforePush?: (repo: { dir: string; url: string }) => Promise<string>;
+  repairOwnership?: (dir: string) => void;
 }
 
 /** 直调工具上下文:push_branch 与 sync_branch 从同一工厂出(在途互斥
@@ -92,6 +93,7 @@ function makeTools(state: IssueSessionState, workspace: string,
     persist: () => undefined,
     gitCredential: hooks.credential ? () => hooks.credential : undefined,
     beforePush: hooks.beforePush,
+    repairOwnership: hooks.repairOwnership,
     pullRepo: async (url) => ({
       dir: `repo/${url.split("/").at(-1)?.replace(/\.git$/, "")}`,
       cloned: true, head: "a".repeat(40),
@@ -171,6 +173,41 @@ function syncCall(harness: ReturnType<typeof makeTools>, params: any = {}) {
   return callText(harness.tool("sync_branch").execute("t", params));
 }
 
+test("同步拉回对象后因工作区有改动而停止，也要交还 Git 目录的属主", async () => {
+  const root = mfcTemp("mfc-issue-sync-fetch-owner-");
+  const { origin, clone } = seedIssueRepo(root);
+  const state = issueState(origin);
+  await platformFirstPush(root, origin, clone, state);
+  userPush(root, origin, "user.txt", "用户的新提交\n");
+  writeFileSync(join(clone, "fix.txt"), "尚未提交的修改\n");
+  const repaired: string[] = [];
+  const harness = makeTools(state, root, { repairOwnership: dir => repaired.push(dir) });
+  const outcome = await syncCall(harness, { branch: BRANCH });
+  assert.equal(outcome.error, true);
+  assert.match(outcome.text, /未提交改动/);
+  assert.deepEqual(repaired, [join(clone, ".git")]);
+});
+
+test("推送记录对象缺失且普通 fetch 未补回时，提示检查本地对象库", async () => {
+  const root = mfcTemp("mfc-issue-sync-missing-object-");
+  const { origin, clone } = seedIssueRepo(root);
+  const state = issueState(origin);
+  const receipt = await platformFirstPush(root, origin, clone, state);
+  const remoteTip = userPush(root, origin, "user.txt", "用户的新提交\n");
+  git(["-C", clone, "fetch", "-q", origin,
+    `+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}`]);
+  commitIn(clone, "local.txt", "平台的后续修改\n", `[${TICKET}][fix] 本地修改`);
+  const head = git(["-C", clone, "rev-parse", "HEAD"]);
+  git(["--git-dir", origin, "cat-file", "-e", `${receipt}^{commit}`]);
+  unlinkSync(join(clone, ".git", "objects", receipt.slice(0, 2), receipt.slice(2)));
+  const outcome = await syncCall(makeTools(state, root), { branch: BRANCH });
+  assert.equal(outcome.error, true);
+  assert.match(outcome.text, /无法读取.*提交对象.*对象库/);
+  assert.doesNotMatch(outcome.text, /令牌|网络/);
+  assert.equal(git(["-C", clone, "rev-parse", "HEAD"]), head);
+  assert.equal(remoteBranchSha(origin), remoteTip);
+});
+
 // ---- 回执一:已是最新 ----
 
 test("远端没动:回执无需同步,零合并零吸收账,工作区与远端都不动", async () => {
@@ -246,13 +283,15 @@ test("同步撞冲突:现场还原、回执列冲突文件;解决提交后再同
   const userTip = userPush(root, origin, "fix.txt", "用户也改了 fix.txt\n");
   commitIn(clone, "fix.txt", "平台也改了 fix.txt\n",
     `[${TICKET}][fix] 平台侧改动`);
-  const harness = makeTools(state, root);
+  const repaired: string[] = [];
+  const harness = makeTools(state, root, { repairOwnership: dir => repaired.push(dir) });
   const first = await syncCall(harness, { branch: BRANCH });
   assert.equal(first.error, true, "冲突同步应失败收口");
   assert.match(first.text, /冲突/);
   assert.match(first.text, /fix\.txt/, "回执应列冲突文件");
   assert.match(first.text, /不许回滚/, "回执应带外部提交纪律");
   assert.match(first.text, /还原/, "回执应声明现场已还原");
+  assert.deepEqual(repaired, [clone], "合并尝试和还原后应交还整个工作区属主");
   // 现场还原:无半截合并状态,工作区文件不含冲突标记。
   assert.ok(!existsSync(join(clone, ".git", "MERGE_HEAD")),
     "冲突现场应还原(不留 MERGE_HEAD)");

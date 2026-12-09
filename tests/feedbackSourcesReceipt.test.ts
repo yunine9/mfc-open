@@ -11,20 +11,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ScriptedModelServer } from "../src/scriptedModel.ts";
 import { TaskService } from "../src/taskService.ts";
+import { FakeLubanServer, Notifier } from "../src/notifier.ts";
 import { FeedbackStore } from "../src/feedbackStore.ts";
 import { AnnotationStore } from "../src/annotations.ts";
 import { KERNEL_UNAVAILABLE, openKernelFeedback } from "../src/kernelDelivery.ts";
+import { discussionRevision, observeMrDiscussions } from "../src/mrDiscussions.ts";
 import { importExternalReviews } from "../src/externalReviewInbox.ts";
 import { sealPipelineLifecycle } from "./kernelHostFixture.ts";
 import { withLiveReviewReceipts } from "../src/liveReviewReceipts.ts";
 import { createServer } from "node:http";
-import { REVIEW_MISSION_END } from "../src/reviewHandoff.ts";
-import { TaskHostLedger, queueTaskHostOperation, finishTaskHostOperation } from "../src/taskHostTools.ts";
+import { TaskHostLedger, createTaskHostTools, queueTaskHostOperation, finishTaskHostOperation, recoverHostPushProjection } from "../src/taskHostTools.ts";
+import { CloudSession } from "../src/sessionDriver.ts";
+import { EventLog } from "../src/semanticEvents.ts";
+import { TranscriptStore } from "../src/transcriptStore.ts";
+import { GateService } from "../src/gateService.ts";
 
 const KERNEL_ROOT = join(process.cwd(), "kernel");
 const GIT_ENV = {
@@ -33,17 +38,33 @@ const GIT_ENV = {
   GIT_COMMITTER_NAME: "sources", GIT_COMMITTER_EMAIL: "s@example.com",
 };
 
-test("完整 MR 修复经真实推送和内核登记后由宿主发送，不再唤醒 Agent；重启不重复推送/回复", async () => {
-  const s = await watchingService("review-handoff"), api = s.service as any;
+for (const scenario of ["内核批次", "历史讨论清单", "已排队的有效回复"]) test(`旧 MR 回复在原会话核对后发送（${scenario}）`, async () => {
+  const kernelBatch = scenario === "内核批次", alreadyStaged = scenario === "已排队的有效回复";
+  const s = await watchingService(`review-handoff-${scenario}`), api = s.service as any;
   const git = (...args: string[]) => execFileSync("git", ["-C", s.cwd, ...args], { encoding: "utf8", env: GIT_ENV }).trim();
-  let replies = 0, resumes = 0, watches = 0, pipelineStatus = "running";
+  let replies = 0, resumes = 0;
+  const repliesPath = join(s.workspace, "review_replies.md");
+  const model = new ScriptedModelServer([
+    { text: "已完成代码修改。" },
+    { tool: { name: "write", input: { path: repliesPath, content: "[d1]\n已补齐实现并核对调用方。\n" } } },
+    { text: "已补充 MR 回复。" },
+  ], "scripted-v1", { linear: true, beforeScene: ({ index }) => {
+    if (index !== 1) return;
+    assert.equal(replies, 0);
+    const persisted = JSON.parse(readFileSync(join(s.workspace, "task.json"), "utf8"));
+    assert.match(persisted.mission, /review_replies\.md[\s\S]*\[d1\]/,
+      "补正指令先保存，服务重启可继续交回同一任务");
+  } });
   const server = createServer((req, res) => {
-    if (req.url?.includes("/reply")) { replies++; req.resume(); res.end("{}"); }
+    if (req.url?.endsWith("/reply-versioned")) { replies++; req.resume(); res.end(JSON.stringify({ replied: true, resolved: false })); }
+    else if (req.url?.startsWith("/mr/discussions?")) res.end(JSON.stringify({ discussions: [{ id: "d1", revision: 1 }] }));
+    else if (req.url === "/mr" && req.method === "POST") { req.resume(); res.end(JSON.stringify({ id: 1, url: "https://code/mr/1" })); }
     else if (req.url?.startsWith("/pipeline/status")) res.end(JSON.stringify({ runs: [{
-      sha: s.internal.summary.delivery.git_push.sha, status: pipelineStatus, run_id: "new-run" }] }));
+      sha: s.internal.summary.delivery.git_push.sha, status: "success", run_id: "new-run" }] }));
     else { res.statusCode = 404; res.end(); }
   });
   await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  await model.start();
   try {
     const remote = join(s.workspace, "remote.git");
     git("init", "--bare", "-q", remote); git("checkout", "-qb", "feature");
@@ -52,47 +73,87 @@ test("完整 MR 修复经真实推送和内核登记后由宿主发送，不再�
     s.internal.summary.status = "running";
     s.internal.summary.delivery = { mr_url: "https://code/mr/1", mr_id: 1,
       loop: { kind: "review", review_source: "platform", review_ids: "d1:r1", state: "repairing" } };
-    s.internal.mission = `MR 上有 1 条检视意见待处理\n${REVIEW_MISSION_END}`;
-    s.open("handoff", [{ id: "mr:d1", source: "mr_discussion", source_id: "d1", source_revision: 1,
+    const oldMission = "MR 上有 1 条检视意见待处理\n[本轮 MR 检视修复目标结束]";
+    s.internal.mission = oldMission;
+    if (kernelBatch) s.open("handoff", [{ id: "mr:d1", source: "mr_discussion", source_id: "d1", source_revision: 1,
       kind: "code_review", summary: "补齐实现", verification: "reviewer" }]);
     writeFileSync(join(s.cwd, "main.ts"), "export const ready = false;\n");
     git("add", "main.ts"); git("commit", "-qm", "fix review");
     const flow = readState(s.cwd); flow.current = "external_verify";
     writeFileSync(join(s.cwd, ".mae-flow.json"), JSON.stringify(flow)); // 模拟 Agent 已完成本轮编码步骤。
-    writeFileSync(join(s.workspace, "review_replies.md"), "[d1]\n已补齐实现并核对调用方。\n");
+    const oldDraft = kernelBatch ? "[d1]\n原回复\n[d1]\n重复回复\n" : "";
+    writeFileSync(repliesPath, oldDraft);
     api.options.delivery = { platformUrl: `http://127.0.0.1:${(server.address() as any).port}`, pollIntervalMs: 100_000 };
-    api.ensureMergeWatch = () => { watches++; };
-    api.enqueueRepair = () => { resumes++; };
+    api.ensureMergeWatch = () => {};
+    api.existingMergeRequestAllowsDelivery = async () => true;
+    api.pollPipeline = async () => {};
+    api.queueMainSession = () => { resumes++; };
     const host = api.taskHostRuntime(s.internal);
     host.allowPush = async () => true;
-    host.confirmPush = async () => true;
     await queueTaskHostOperation(host, "review-push", { action: "push", reason: "完成检视修复" });
     await finishTaskHostOperation(host);
     const ledger = new TaskHostLedger(s.internal.summary), op = ledger.read().operations[0];
     assert.equal(op.state, "succeeded", op.result);
-    assert.equal(op.review_handoff, true);
-    assert.equal(resumes, 0);
-    assert.equal(replies, 1);
-    assert.ok(watches > 0);
-    assert.equal(s.internal.summary.status, "verifying");
-    assert.equal(s.internal.summary.delivery.pipeline, "running");
-    assert.equal(s.internal.summary.delivery.pipeline_background, false);
-    assert.equal(s.internal.mission, undefined);
+    assert.equal(resumes, 1);
+    assert.equal(replies, 0);
+    assert.equal(s.internal.summary.status, "running");
+    assert.equal(s.internal.summary.delivery.pipeline_background, true);
+    assert.equal(s.internal.mission, oldMission);
+    assert.match(s.internal.pendingMainSteers.pop(), /宿主操作 review-push succeeded/);
     assert.equal(git("--git-dir", remote, "rev-parse", "feature"), op.sha);
-    const batch = readState(s.cwd).delivery_loop.batches.find((b: any) => b.batch_id === "handoff");
-    assert.ok(batch.result_digest, "清空草稿前已登记真实内核结果");
-    assert.equal(batch.status, "awaiting_verification", "仍由检视人验收");
-    assert.equal(readFileSync(join(s.workspace, "review_replies.md"), "utf8"), "");
-    ledger.update({ ...op, state: "running" }); // 崩溃在交接已落盘、操作尚未标成功的窗口。
-    pipelineStatus = "success";
+    ledger.update({ ...op, state: "running" }); // 收据已落盘，工具结果可能尚未传给原会话。
+    s.internal.mission += "\n用户：也核对下文档";
+    assert.equal(recoverHostPushProjection(s.internal.summary), false);
+    assert.equal(ledger.pending()?.id, op.id);
     const recovering = api.taskHostRuntime(s.internal);
     recovering.push = async () => { throw new Error("不应重复传输"); };
     await finishTaskHostOperation(recovering);
     assert.equal(ledger.read().operations[0].state, "succeeded");
-    assert.equal(resumes, 0); assert.equal(replies, 1);
+    assert.equal(resumes, 2);
+    assert.equal(replies, 0);
+    assert.match(s.internal.mission, /也核对下文档/);
+    assert.match(s.internal.pendingMainSteers.pop(), /宿主操作 review-push succeeded/);
+    assert.equal(readFileSync(repliesPath, "utf8"), oldDraft);
+    if (alreadyStaged) {
+      writeFileSync(repliesPath, "[d1]\n已补齐实现并核对调用方。\n");
+      assert.deepEqual(await api.stageReviewReplies(s.internal, op.sha), { ok: true });
+      assert.equal(replies, 0);
+    }
+    const agentDir = join(s.workspace, "mr-reply-agent");
+    mkdirSync(agentDir);
+    writeFileSync(join(agentDir, "models.json"), JSON.stringify(model.modelsJson()));
+    const events = new EventLog(join(agentDir, "events.jsonl"));
+    const driver = await CloudSession.create({
+      taskId: s.internal.summary.id, workspace: s.cwd, agentDir, provider: "maeflow", model: "scripted-v1",
+      eventLog: events, transcript: new TranscriptStore(join(agentDir, "transcript.jsonl"), "main"),
+      gate: new GateService({ workspace: s.workspace, cwd: s.cwd }), humanGate: s.internal.humanGate,
+      extraTools: createTaskHostTools(api.taskHostRuntime(s.internal)),
+    });
+    s.internal.driver = driver;
+    await api.settle(s.internal, driver.start("核对当前修订并结束本轮。"));
+    if (alreadyStaged) {
+      assert.equal(model.requests.length, 1, "已排队的同版本回复由宿主发送，不叫 Agent 重写");
+    } else {
+      assert.match(JSON.stringify(model.requests[1]), kernelBatch ? /讨论 ID 重复：d1/ : /逐条回复不完整，缺 d1/);
+      assert.match(JSON.stringify(model.requests[1]), /review_replies\.md[\s\S]*\[d1\]/);
+    }
+    assert.equal(events.replay().filter(event => event.kind === "session_started").length, 1);
+    if (kernelBatch) {
+      const batch = readState(s.cwd).delivery_loop.batches.find((b: any) => b.batch_id === "handoff");
+      assert.ok(batch.result_digest, "补交后登记真实内核结果");
+    }
+    assert.equal(replies, 1, s.internal.summary.detail);
+    assert.equal(s.internal.mission, undefined);
+    assert.equal(readFileSync(join(s.workspace, "review_replies.md"), "utf8"), "");
     assert.equal(s.internal.summary.status, "await_merge", s.internal.summary.detail);
-    assert.equal(readState(s.cwd).current, "delivery_watch", "绿灯须经真实内核核销后才等待合入");
-  } finally { server.closeAllConnections(); server.close(); await s.stop(); }
+    assert.equal(readState(s.cwd).current, "delivery_watch");
+    ledger.update({ ...op, state: "running", review_handoff: true }); // 旧进程已完成交接，最后一步还没写回操作记录。
+    assert.equal(recoverHostPushProjection(s.internal.summary), false);
+    assert.equal(ledger.pending(), undefined);
+    assert.equal(await finishTaskHostOperation(api.taskHostRuntime(s.internal)), false);
+    assert.equal(resumes, 2);
+    assert.equal(replies, 1);
+  } finally { server.closeAllConnections(); server.close(); await model.stop(); await s.stop(); }
 });
 
 test("跨 CI 轮次已答讨论不重复入账；新正文按新意见交办，其他 MR 的回复不算", async () => {
@@ -238,6 +299,7 @@ test("task-4 形态：四条文件回执、三条已发送、一条草稿，运�
       items.map((a) => ({ annotation_id: a.id, revision: 0, outcome: "fixed",
         summary: "已补充空值处理与对应测试", evidence: ["main.ts:1"] })) }));
     const hooks = withLiveReviewReceipts(undefined, { current: () => true,
+      files: [join(workspace, "annotations.jsonl"), join(workspace, "reviews/local-receipts.json")],
       list: () => store.list(), consume: () => (service as any).consumeReviewProcessingReceipts(internal), log() {} });
     await hooks.preTool!({ eventId: 1, taskId: internal.summary.id, sessionId: "main", ts: "",
       kind: "tool_requested", payload: { name: "Bash", input: { command: "current" } } });
@@ -249,6 +311,61 @@ test("task-4 形态：四条文件回执、三条已发送、一条草稿，运�
     assert.equal(batch.results[0].status, "fixed");
     assert.ok(store.list().every((a) => a.status !== "verified"));
   } finally { await stop(); }
+});
+
+test("一条结果登记就提醒当前责任人，其他意见、推送和流水线可以继续", async () => {
+  const { service, internal, workspace, stop } = await watchingService("review-ready-notification");
+  const luban = new FakeLubanServer();
+  await luban.start();
+  try {
+    service.options.notifier = new Notifier({ endpoint: luban.endpoint });
+    internal.summary.status = "running";
+    const store = (service as any).annotations(internal) as AnnotationStore;
+    const first = store.add({ author: "reviewer", artifact: "main.ts", file: "main.ts", line: 1,
+      anchor: "ready", note: "核对空值分支", kind: "code" });
+    const second = importExternalReviews(store, { scope: "mr-1", owner: "worker", items: [
+      { id: "1", body: "重试前先校验状态", author: "codehub-reviewer", file: "main.ts", line: 1 },
+    ] })[0];
+    store.assignToAgent(second.id, "worker");
+    store.markSent([first.id, second.id], "review_repair", "worker");
+    const receiptFile = join(workspace, "reviews/local-receipts.json");
+    mkdirSync(join(workspace, "reviews"), { recursive: true });
+    const fixed = { annotation_id: first.id, revision: 0, outcome: "fixed",
+      summary: "增加空值分支和对应的测试", evidence: ["main.ts:1"] };
+    writeFileSync(receiptFile, JSON.stringify({ receipts: [fixed] }));
+    const hooks = withLiveReviewReceipts(undefined, { current: () => true,
+      files: [store.path, receiptFile], list: () => store.list(),
+      consume: () => (service as any).consumeReviewProcessingReceipts(internal), log() {} });
+    const tool = { eventId: 1, taskId: internal.summary.id, sessionId: "main", ts: "",
+      kind: "tool_finished" as const, payload: { name: "write" } };
+    await hooks.postTool!(tool);
+    await until(() => luban.messages.length === 1, "首条回执的复检提醒");
+    assert.equal(internal.summary.status, "running");
+    assert.equal(internal.summary.delivery?.git_push, undefined);
+    assert.equal(store.list().find(row => row.id === second.id)?.response, undefined);
+    assert.equal(luban.messages[0].account, "worker");
+    assert.match(String(luban.messages[0].link), new RegExp(`#thread=${first.id}$`));
+    const before = await service.listAnnotationsAsync(internal.summary.id, { username: "worker", can_override: false, can_route_others: true });
+    assert.equal(before.closures.find(row => row.id === first.id)?.can_resolve, true);
+    assert.equal(before.closures.find(row => row.id === second.id)?.can_resolve, false);
+
+    // 同版回执由文件或其他入口再次提交时，仍只有一条提醒。
+    store.respond(first.id, { ...fixed, outcome: "fixed" });
+    store.respond(second.id, { outcome: "needs_clarification", summary: "哪个状态允许重试？", evidence: [] });
+    assert.equal(service.options.notifier.list().length, 1);
+    store.answerClarification(second.id, "只有等待确认时允许");
+    store.respond(second.id, { outcome: "not_fixed", summary: "既有等待状态判断覆盖了这个场景", evidence: [] });
+    const progress = await hooks.toolResultNote!({ name: "Bash", input: { command: "current" } });
+    assert.match(String(progress), /其中 1 条有修改，尚有 0 条待答复/);
+    await until(() => luban.messages.length === 2, "MR 意见有了可核对结果");
+    assert.match(String(luban.messages[1].link), new RegExp(`#thread=${second.id}$`));
+    assert.match(String(luban.messages[1].text), /未修改说明/);
+    store.reopen(first.id, "worker", undefined, true);
+    store.markSent([first.id], "review_repair", "worker");
+    store.respond(first.id, { ...fixed, revision: 1, outcome: "fixed" });
+    await until(() => luban.messages.length === 3, "退回后的新一轮结果提醒");
+    assert.equal(luban.messages.filter(message => message.link === luban.messages[0].link).length, 2);
+  } finally { await stop(); await luban.stop(); }
 });
 
 test("工作台批注来源:Agent 逐条回应(不带证据)登记进真内核", async () => {
@@ -301,7 +418,7 @@ test("工作台批注来源:Agent 逐条回应(不带证据)登记进真内核",
   }
 });
 
-test("需要人工的混合反馈保留流水线和 MR 逐条原因，重放与丢失索引恢复不吞摘要", async () => {
+test("缺少 schema 的旧回执仍登记混合反馈，并保留真正需要人工的逐条原因", async () => {
   const { service, internal, workspace, cwd, open, stop } = await watchingService("human-summary");
   const api = service as any;
   try {
@@ -319,7 +436,7 @@ test("需要人工的混合反馈保留流水线和 MR 逐条原因，重放与�
       { id: "mr:human", status: "needs_human", summary: "检视人要求修改接口，调用契约需要作者决定。" },
       { id: "build:explained", status: "explained", summary: "这条已解释，无需人工处理。" },
     ];
-    writeFileSync(api.feedbackResultPath(internal, batchId), JSON.stringify({ schema: "mae-flow-feedback-results/1", batch_id: batchId, results }));
+    writeFileSync(api.feedbackResultPath(internal, batchId), JSON.stringify({ batch_id: batchId, results }));
     const failure = api.recordActiveFeedbackResult(internal);
     assert.match(failure, /流水线.*目标分支 UT 要求需要仓库管理员确认/);
     assert.match(failure, /MR.*检视人要求修改接口，调用契约需要作者决定/);
@@ -347,8 +464,8 @@ test("需要人工的混合反馈保留流水线和 MR 逐条原因，重放与�
   } finally { await stop(); }
 });
 
-test("Build-Fix 来源:回执文件不存在=这批还没人处理,恢复时重新派单而不是停摆", async () => {
-  // 内网 task-38 实锤:prepush 校验失败登记了 build_fix 批次,12:29 建批、
+test("Build-Fix 缺失、空文件和损坏回执都可接回 Agent，自动补正有上限", async () => {
+  // 私有网络 task-38 实锤:prepush 校验失败登记了 build_fix 批次,12:29 建批、
   // 12:48 部署重启,Agent 一次都没被拉起来处理过。恢复时读不到 result json
   // 就报"Agent 没有留下本批逐条反馈回执"并停摆等人——可 Agent 压根没机会写。
   const { service, internal, open, stop } = await watchingService("buildfix");
@@ -361,9 +478,13 @@ test("Build-Fix 来源:回执文件不存在=这批还没人处理,恢复时重�
     ]);
     const missing = (service as any).recordActiveFeedbackResult(internal);
     assert.match(missing, /本批逐条反馈回执尚未落盘/);
-    assert.match(missing, /尚未被修复会话处理过/);
+    assert.match(missing, /尚未登记逐条处理结果/);
     assert.doesNotMatch(missing, /Agent 没有留下/,
       "没给过机会就别说人家没留下");
+    const path = (service as any).feedbackResultPath(internal, "fb-bf");
+    writeFileSync(path, "");
+    assert.equal((service as any).recordActiveFeedbackResult(internal), missing,
+      "旧版本预建的零字节文件表示尚未登记");
 
     // 恢复路径:不停摆,重新派给修复会话,清单随使命带上。
     internal.summary.status = "verifying";
@@ -377,25 +498,31 @@ test("Build-Fix 来源:回执文件不存在=这批还没人处理,恢复时重�
       "这批还没人处理过,应该重新派单");
     assert.equal(internal.summary.delivery.stalled, undefined,
       "不能停摆等人");
-    assert.match(String(internal.mission ?? ""), /还没有被处理过/);
+    assert.match(String(internal.mission ?? ""), /尚未登记逐条处理结果/);
     assert.match(String(internal.mission ?? ""), /build_fix:c1:r0/,
       "使命里要带上本批反馈清单");
 
-    // 文件存在但坏了才是"回执不合格":措辞与出路都不同。
+    // 可修复的旧格式问题也回到 Agent，并留下具体原因与本批 ID。
     internal.summary.status = "verifying";
     internal.summary.delivery = {
       mr_state: "验证中",
       waiting_on: `${KERNEL_UNAVAILABLE}：登记回执时内核未就绪`,
     };
-    writeFileSync(
-      (service as any).feedbackResultPath(internal, "fb-bf"), "{ 不是 JSON");
+    writeFileSync(path, "{ 不是 JSON");
     const broken = (service as any).recordActiveFeedbackResult(internal);
     assert.match(broken, /无法读取/);
     assert.doesNotMatch(broken, /尚未落盘/);
     await (service as any).runDeliveryRecovery(internal, internal.controlEpoch);
+    assert.equal(internal.summary.status, "queued");
+    assert.equal(internal.summary.delivery.stalled, undefined);
+    assert.match(internal.mission, /不是完整的 JSON[\s\S]*task_feedback_result[\s\S]*build_fix:c1:r0/);
+
+    internal.summary.status = "verifying";
+    internal.summary.delivery.waiting_on = `${KERNEL_UNAVAILABLE}：登记回执时内核未就绪`;
+    await (service as any).runDeliveryRecovery(internal, internal.controlEpoch);
     assert.equal(internal.summary.status, "verifying",
-      "回执确实不合格时照旧停下叫人,不许无限重派");
-    assert.ok(internal.summary.delivery.stalled, "不合格要如实停摆");
+      "给过同批自修机会后保留现场，避免无限重派");
+    assert.match(internal.summary.delivery.stalled, /不是完整的 JSON/);
   } finally {
     await stop();
   }
@@ -446,6 +573,9 @@ test("MR 部分回复已发送后补交，不把旧讨论正文混进新回复",
       review_ids: "d-new:r0,d-old:r0", replied_ids: "d-old:r0" } };
     (service as any).prePushRevision = async () => ({ sha });
     writeFileSync(join(workspace, "review_replies.md"), "[d-new] 新讨论的回复\n[d-old] 已发送的旧回复");
+    assert.deepEqual(await (service as any).stageReviewReplies(internal, undefined, true), { ok: true });
+    assert.equal((service as any).deliveryOutbox(internal).list().length, 0, "预检不能提前入账或发送");
+    assert.match(readFileSync(join(workspace, "review_replies.md"), "utf8"), /新讨论的回复/);
     assert.deepEqual(await (service as any).stageReviewReplies(internal), { ok: true });
     const entries = (service as any).deliveryOutbox(internal).list();
     assert.equal(entries.length, 1);
@@ -454,37 +584,153 @@ test("MR 部分回复已发送后补交，不把旧讨论正文混进新回复",
   } finally { await stop(); }
 });
 
-test("流水线摘要误拼进 ID 必须拒收；模板保留原 ID，准确回执才登记", async () => {
+test("流水线回执逐项给出批次、容器格式、ID 错误，准确回执才登记", async () => {
   const { service, internal, cwd, open, stop } = await watchingService("pipeline-id");
   try {
     const id = `pipeline:${"94746097".padEnd(40, "a")}:CODECHECK+COMPILE:r0@${"94746097".padEnd(40, "a")}`;
-    const summary = "FAILED stage=CodeCheck2.0 job=CodeCheck2.0\n【质量门禁指标】请核对";
+    const summary = "FAILED stage=CodeCCP2.0 job=CodeCCP2.0\n【质量门禁指标】请核对";
     open("fb-pipeline-id", [{ id, source: "pipeline", source_id: "CODECHECK+COMPILE",
       source_revision: 0, kind: "quality_failure", summary, verification: "机器门禁" }]);
     const instructions = (service as any).activeFeedbackReceiptInstructions(internal) as string;
-    const start = instructions.indexOf('{\n  "schema"');
-    const end = instructions.indexOf("\n只填写每条", start);
-    const receipt = JSON.parse(instructions.slice(start, end));
-    assert.equal(receipt.batch_id, "fb-pipeline-id");
-    assert.equal(receipt.results[0].id, id);
-    assert.equal(receipt.results[0].status, "", "平台不得代填处理结论");
-    assert.doesNotMatch(instructions, new RegExp("本轮反馈完整 ID："));
+    assert.match(instructions, /task_feedback_result/);
+    assert.ok(instructions.includes(JSON.stringify(id)));
+    assert.doesNotMatch(instructions, /"schema"|"batch_id"/);
+    const receipt = { batch_id: "fb-pipeline-id", results: [] as Array<Record<string, string>> };
     const path = (service as any).feedbackResultPath(internal, "fb-pipeline-id");
+    writeFileSync(path, JSON.stringify({ batch_id: "another-batch", results: {} }));
+    assert.match((service as any).recordActiveFeedbackResult(internal), /batch_id 不匹配[\s\S]*results 缺失或不是数组/);
     const check = () => {
       writeFileSync(path, JSON.stringify(receipt));
       return (service as any).recordActiveFeedbackResult(internal);
     };
     receipt.results[0] = { id: id + "：" + summary.split("\n")[0], status: "explained",
       summary: "已核对流水线原始报告，需重新执行检查", evidence: "流水线报告" };
-    assert.match(check(), /逐条反馈回执含重复、夹带或字段不完整/);
+    assert.match(check(), /不属于当前批次[\s\S]*还需登记/);
     assert.equal(readState(cwd).delivery_loop.batches[0].result_digest, undefined);
     receipt.results[0].id = id;
     receipt.results.push({ ...receipt.results[0] });
-    assert.match(check(), /逐条反馈回执含重复、夹带或字段不完整/);
+    assert.match(check(), /反馈 ID .* 重复/);
     receipt.results.pop();
     assert.equal(check(), undefined);
     assert.ok(readState(cwd).delivery_loop.batches[0].result_digest);
   } finally { await stop(); }
+});
+
+test("#691 旧任务点重跑时先补登记已有回执，损坏时保留原批次交回 Agent", async () => {
+  const { service, internal, cwd, open, stop } = await watchingService("691-manual");
+  const api = service as any, batchId = "fb-691-old";
+  try {
+    open(batchId, [{ id: "build:691-old", source: "build_fix", source_id: "build-old",
+      source_revision: 0, kind: "quality_failure", summary: "核对构建记录", verification: "pipeline" }]);
+    const path = api.feedbackResultPath(internal, batchId);
+    const oldFailure = "逐条反馈回执的 schema、batch_id 或 results 不正确";
+    const stall = () => {
+      internal.summary.status = "verifying";
+      internal.summary.delivery = { stalled: oldFailure, waiting_on: oldFailure,
+        loop: { kind: "ci", round: 2, state: "halted", feedback_receipt_retry_for: batchId } };
+    };
+    stall();
+    writeFileSync(path, "{");
+    assert.equal(service.retry(internal.summary.id).status, "queued");
+    assert.match(internal.mission, /不是完整的 JSON[\s\S]*task_feedback_result/);
+    assert.equal(internal.summary.delivery.loop.round, 2);
+    assert.equal(internal.summary.delivery.stalled, undefined);
+
+    stall();
+    writeFileSync(path, JSON.stringify({ batch_id: batchId, results: [
+      { id: "build:691-old", status: "explained", summary: "已复核构建记录" },
+    ] }));
+    service.retry(internal.summary.id);
+    assert.ok(readState(cwd).delivery_loop.batches[0].result_digest);
+    assert.equal(internal.summary.delivery.stalled, undefined);
+  } finally { await stop(); }
+});
+
+test("#691 Pi 收到旧回执错误和工具失败原因，原会话补齐混合反馈并登记进内核", async () => {
+  const { service, internal, workspace, cwd, open, stop } = await watchingService("691-live");
+  const api = service as any;
+  const batchId = "fb-691";
+  const pipeline = { feedback_id: "pipeline:691", status: "explained", summary: "已核对原始日志" };
+  const build = { feedback_id: "build_fix:691", status: "explained", summary: "已核对构建记录" };
+  const mr = { feedback_id: "mr:691", status: "explained", summary: "已解释兼容性考虑" };
+  const path = api.feedbackResultPath(internal, batchId);
+  const model = new ScriptedModelServer([
+    { text: "已检查反馈。" },
+    { tool: { name: "write", input: { path, content: "{}" } } },
+    { tool: { name: "task_feedback_result", input: { ...pipeline, summary: "  " } } },
+    { tool: { name: "task_feedback_result", input: pipeline } },
+    { tool: { name: "task_feedback_result", input: build } },
+    { tool: { name: "task_feedback_result", input: mr } },
+    { text: "逐条结果已补齐。" },
+  ], "scripted-v1", { linear: true });
+  await model.start();
+  let driver: CloudSession | undefined;
+  try {
+    open(batchId, [
+      { id: pipeline.feedback_id, source: "pipeline", source_id: "compile", source_revision: 0,
+        kind: "quality_failure", summary: "流水线有告警", verification: "pipeline" },
+      { id: build.feedback_id, source: "build_fix", source_id: "build", source_revision: 0,
+        kind: "quality_failure", summary: "核对构建记录", verification: "pipeline" },
+      { id: mr.feedback_id, source: "mr_discussion", source_id: "691", source_revision: 0,
+        kind: "code_review", summary: "核对兼容性", verification: "reviewer" },
+    ]);
+    writeFileSync(path, "{");
+    internal.summary.status = "running";
+    const agentDir = join(workspace, "691-agent");
+    mkdirSync(agentDir);
+    writeFileSync(join(agentDir, "models.json"), JSON.stringify(model.modelsJson()));
+    const events = new EventLog(join(agentDir, "events.jsonl"));
+    driver = await CloudSession.create({
+      taskId: internal.summary.id, workspace: cwd, agentDir, provider: "maeflow", model: "scripted-v1",
+      eventLog: events, transcript: new TranscriptStore(join(agentDir, "transcript.jsonl"), "main"),
+      gate: new GateService({ workspace, cwd, managedFeedbackReceipts: true }),
+      humanGate: internal.humanGate, extraTools: createTaskHostTools(api.taskHostRuntime(internal)),
+    });
+    internal.driver = driver;
+    await api.settle(internal, driver.start(api.activeFeedbackReceiptInstructions(internal)));
+    assert.match(JSON.stringify(model.requests[1]), /不是完整的 JSON/);
+    assert.match(JSON.stringify(model.requests[2]), /请用 task_feedback_result 登记逐条反馈结果/);
+    assert.match(JSON.stringify(model.requests[3]), /summary 缺少处理说明/);
+    assert.match(JSON.stringify(model.requests[4]), /请继续登记 build_fix:691、mr:691/);
+    assert.match(JSON.stringify(model.requests[6]), /3\/3 条结果/);
+    const batch = readState(cwd).delivery_loop.batches.find((item: any) => item.batch_id === batchId);
+    assert.ok(batch.result_digest, internal.summary.detail);
+    assert.deepEqual(batch.results.map((item: any) => item.id), [pipeline.feedback_id, build.feedback_id, mr.feedback_id]);
+    assert.equal(internal.summary.delivery?.stalled, undefined);
+    assert.equal(events.replay().filter(event => event.kind === "session_started").length, 1);
+    assert.equal(service.get(internal.summary.id)?.feedback?.find(row => row.id === build.feedback_id)?.resolution, build.summary);
+  } finally {
+    driver?.dispose();
+    await model.stop();
+    await stop();
+  }
+});
+
+test("#691 写文件后、原子替换前中断，正式回执保留上一版或保持未创建", () => {
+  const root = mkdtempSync(join(tmpdir(), "mfc-receipt-atomic-"));
+  const input = { feedback_id: "build:1", status: "explained", summary: "已核对" };
+  const previous = JSON.stringify({ batch_id: "batch", results: [
+    { id: "build:1", status: "explained", summary: "旧回执" },
+  ] });
+  try {
+    for (const hasPrevious of [true, false]) {
+      const path = join(root, hasPrevious ? "existing.json" : "new.json");
+      if (hasPrevious) writeFileSync(path, previous);
+      const active = { batchId: "batch", path, items: [{ id: "build:1" }] };
+      assert.throws(() => execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+        import fs from "node:fs";
+        import { syncBuiltinESMExports } from "node:module";
+        import { writeTaskFeedbackResult } from "./src/taskFeedbackReceipt.ts";
+        fs.renameSync = () => process.exit(42);
+        syncBuiltinESMExports();
+        writeTaskFeedbackResult(${JSON.stringify(active)}, ${JSON.stringify(input)});
+      `], { stdio: "pipe" }), { status: 42 });
+      if (hasPrevious) assert.equal(readFileSync(path, "utf8"), previous);
+      else assert.equal(existsSync(path), false);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("结果 A 在推送前登记，发布 B 后幂等收口仍可信，篡改结果必须拒绝", async () => {
@@ -674,5 +920,97 @@ test("396：已登记结果的旧任务停在 feedback_triage 时幂等交还，
     assert.equal(api.recordActiveFeedbackResult(s.internal), undefined);
     assert.equal(readState(s.cwd).current, "external_verify");
     assert.deepEqual(readState(s.cwd).delivery_loop.batches[0], original);
+  } finally { await s.stop(); }
+});
+
+test("#656 工作台确认后同步 MR 记录；历史版本、手动闭环与恢复幂等", async () => {
+  const s = await watchingService("mr-owner-close");
+  try {
+    const id = s.internal.summary.id;
+    const scope = "https://code/mr/1";
+    s.internal.summary.delivery = { mr_url: scope };
+    const notes = new AnnotationStore(join(s.workspace, "annotations.jsonl"));
+    const feedback = new FeedbackStore(join(s.workspace, "feedback/index.jsonl"));
+    const earlier = { id: "thread", revision: 3, body: "原要求" };
+    const current = { ...earlier, revision: 4, body: "新要求" };
+    observeMrDiscussions(s.workspace, "abc", [earlier]);
+    observeMrDiscussions(s.workspace, "abc", [current, { id: "orphan", body: "历史反馈" }]);
+    const [note] = importExternalReviews(notes, { scope, owner: "worker", items: [current] });
+    notes.markSent([note.id], "review_repair");
+    notes.respond(note.id, { outcome: "fixed", summary: "已修改", evidence: ["main.ts:1"] });
+    s.service.verifyAnnotation(id, note.id, "worker");
+    const latest = () => feedback.list().find(row => row.source_revision === 4)!;
+    assert.equal(latest().status, "closed");
+    assert.match(latest().resolution!, /已在工作台闭环/);
+    assert.equal(feedback.list().find(row => row.source_revision === 3)?.status, "superseded");
+    const raw = feedback.list().find(row => row.source_id === "orphan")!;
+    assert.throws(() => s.service.closeMrFeedback(id, raw.id, "stranger"), /责任人/);
+    s.service.closeMrFeedback(id, raw.id, "worker");
+    assert.ok(!s.service.listAnnotations(id).items.some(item => item.external_review?.discussion_id === "orphan"),
+      "后续观察不能把已关闭的同版本记录重新导入为待办");
+    // 旧页面显示的是 MR 记录，点击之前平台已将同一报告同步为批注。
+    const report = { id: "pipeline-report", revision: 6, body: "检查异常分支", author: "流水线" };
+    observeMrDiscussions(s.workspace, "abc", [report]);
+    const rawReport = feedback.list().find(row => row.source_id === report.id)!;
+    const [mirror] = importExternalReviews(notes, { scope, owner: "worker", items: [report] });
+    notes.markSent([mirror.id], "review_repair");
+    const view = await s.service.listAnnotationsAsync(id, { username: "worker", can_override: false, can_route_others: true });
+    const closure = view.closures.find(row => row.id === mirror.id)!;
+    assert.equal(closure.bucket, "agent");
+    assert.equal(closure.can_mark_closed, true);
+    assert.equal(closure.can_verify, false);
+    const observer = await s.service.listAnnotationsAsync(id, { username: "observer", can_override: true, can_route_others: true });
+    assert.equal(observer.closures.find(row => row.id === mirror.id)?.can_mark_closed, false);
+    assert.throws(() => s.service.closeMrFeedback(id, rawReport.id, "observer"), /责任人/);
+    s.service.closeMrFeedback(id, rawReport.id, "worker");
+    s.service.closeMrFeedback(id, rawReport.id, "worker");
+    const closedNote = notes.list().find(item => item.id === mirror.id)!;
+    assert.equal(closedNote.status, "verified");
+    assert.equal(closedNote.resolution?.by, "worker");
+    assert.equal(closedNote.resolution?.outcome, "owner_confirmed");
+    assert.equal(closedNote.response, undefined);
+    assert.equal(feedback.list().find(row => row.id === rawReport.id)?.status, "closed");
+    assert.equal(notes.history().filter(op => op.op === "owner_resolution" && op.id === mirror.id).length, 1);
+    const republished = { ...report, id: "pipeline-report-copy" };
+    observeMrDiscussions(s.workspace, "def", [republished]);
+    (s.service as any).reconcileWorkspaceFeedbackAuthority(s.internal);
+    const refreshed = await s.service.listAnnotationsAsync(id);
+    assert.equal(refreshed.items.filter(row => row.note === report.body).length, 1);
+    assert.ok(!refreshed.mr_feedback.some(row => row.source_id === republished.id));
+    assert.equal(feedback.list().find(row => row.source_id === republished.id)?.status, "closed");
+    const evidence = notes.add({ author: "worker", kind: "code", artifact: "report.md", file: "report.md",
+      line: 1, anchor: "流水线报告", note: "补充复核" });
+    notes.markSent([evidence.id], "pipeline_evidence");
+    assert.throws(() => s.service.verifyAnnotation(id, evidence.id, "worker", false,
+      { revision: 99, outcome: "owner_confirmed", reason: "" }), /版本已变化/);
+    s.service.verifyAnnotation(id, evidence.id, "worker", false, { revision: 0, outcome: "owner_confirmed", reason: "" });
+    notes.respond(evidence.id, { outcome: "fixed", summary: "迟到的答复", evidence: ["report.md"] });
+    assert.equal(notes.list().find(note => note.id === evidence.id)?.resolution?.outcome, "owner_confirmed");
+    const historical = { id: "legacy", body: "旧工作台留下的原文" };
+    observeMrDiscussions(s.workspace, "abc", [historical]);
+    const legacy = notes.add({ author: "reviewer", kind: "code", artifact: "__external_mr_review__",
+      file: "MR 检视报告", line: 0, anchor: "MR 讨论 #legacy", note: historical.body,
+      route: "owner_reply", assignee: "worker" });
+    notes.replyAsOwner(legacy.id, "worker", "已核对原文");
+    const recover = () => (s.service as any).reconcileWorkspaceFeedbackAuthority(s.internal);
+    recover();
+    const legacyRecord = () => feedback.list().find(row => row.source_id === historical.id
+      && row.source_revision === discussionRevision(historical))!;
+    assert.equal(legacyRecord().status, "open", "责任人仅答复时仍需确认");
+    notes.resolveAsOwner(legacy.id, "worker", { revision: 0, outcome: "answered", reason: "" });
+    recover();
+    assert.equal(legacyRecord().status, "closed");
+    const updated = { ...historical, body: "这次是新的修改要求" };
+    observeMrDiscussions(s.workspace, "def", [updated]);
+    recover();
+    const newRow = feedback.list().find(row => row.source_revision === discussionRevision(updated))!;
+    assert.equal(newRow.status, "open", "旧批注确认不能关掉新要求");
+    feedback.resolve(newRow.id, "closed", "CodeHub 已解决");
+    const before = readFileSync(feedback.path, "utf8");
+    s.service.closeMrFeedback(id, raw.id, "worker");
+    feedback.resolve(latest().id, "closed", "CodeHub 后续也已解决");
+    recover();
+    assert.equal(readFileSync(feedback.path, "utf8"), before);
+    assert.equal(s.service.get(id)?.feedback?.some(row => row.status === "open"), false);
   } finally { await s.stop(); }
 });

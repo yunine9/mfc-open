@@ -24,7 +24,7 @@ window.fetch = async (url, options) => {
   else if (path === `/domain-extraction/${job.id}/reader`) value = projected();
   else if (path.endsWith("/source-cleanup/preview")) {
     job.source_cleanup!.plans = repositories.map(repo => {
-      const entries = Array.from({ length: 28 }, (_, index) => ({ path: `docs/old/业务规则-${index + 1}/历史知识及关联接口说明.md`, mode: "100644", oid: "a".repeat(40) }));
+      const entries = Array.from({ length: 28 }, (_, index) => ({ path: `${repo.docs_path}/业务规则-${index + 1}/历史知识及关联接口说明.md`, mode: "100644", oid: "a".repeat(40) }));
       return { id: `plan-${repo.id}`, target_id: repo.id, paths: body.paths_by_target[repo.id], target_revision: "a".repeat(40), entries, selected_paths: entries.map(entry => entry.path) };
     }); value = projected();
   } else if (path.endsWith("/source-cleanup/publish")) {
@@ -62,7 +62,13 @@ async function run() {
       const input = document.querySelector<HTMLTextAreaElement>(`[aria-label="${repo.name}清理路径"]`);
       check(input?.value === repo.docs_path, "模块任务清理默认只包含自己的独占目录，不能包含根AGENTS");
     }
-    check(document.body.textContent?.includes("仓根 AGENTS.md、公共目录和其他模块文档保留"), "明确说明共享仓清理边界");
+    check(document.body.textContent?.includes("清理只删除你选中的仓内文件"), "说明清理只影响用户确认的文件");
+    await click("预览待删文件");
+    const submitted = calls.find(call => call.path.endsWith("/source-cleanup/preview"))?.body.paths_by_target;
+    for (const repo of repositories) {
+      check(submitted?.[repo.id]?.length === 1 && submitted[repo.id][0] === repo.docs_path, "默认预览只提交当前模块的目录");
+      check(job.source_cleanup!.plans.find(plan => plan.target_id === repo.id)?.entries.every(entry => entry.path.startsWith(repo.docs_path + "/")), "预览仅列出模块目录内的文件");
+    }
     root.unmount(); return { passed: true };
   }
   await click("预览待删文件");

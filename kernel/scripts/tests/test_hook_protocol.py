@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -231,6 +232,133 @@ class HookProtocolTests(unittest.TestCase):
         self.assertEqual(1, len(executions))
         self.assertTrue(executions[0]["succeeded"])
         self.assertEqual("make all", executions[0]["command"])
+
+    def _compile_completion(self, project):
+        subprocess.run(["git", "init", "-q", project], check=True,
+                       capture_output=True)
+        state = Path(project) / ".mae-flow.json"
+        state.write_text(json.dumps({
+            "current": "build", "config": {"编译方式": "make all"},
+            "choices": {"workflow": "full"}, "history": [],
+        }), encoding="utf-8")
+        transcript = Path(project) / "compile.jsonl"
+        payload = {
+            "cwd": project, "tool_name": "Task", "tool_use_id": "compile-1",
+            "tool_input": {"subagent_type": "compile-agent"},
+            "tool_response": {"status": "completed"},
+            "agent_transcript_path": str(transcript),
+        }
+        self._strict_hook("pretooluse", payload)
+        return payload, transcript, Path(str(state) + ".quality-executions")
+
+    def _strict_hook(self, event, payload, watchdog=None, host="cloud"):
+        command = [sys.executable, HOOK, event]
+        if watchdog is not None:
+            # Exercise the real watchdog with less time left for this Hook.
+            command = [sys.executable, "-c",
+                       "import sys; sys.path.insert(0, %r); "
+                       "from test_hook_protocol import load_dispatch; "
+                       "dispatch = load_dispatch(); dispatch.WATCHDOG_SECS = %r; "
+                       "dispatch.main()" % (os.path.dirname(__file__), watchdog),
+                       event]
+        result = subprocess.run(
+            command, cwd=payload["cwd"], input=json.dumps(payload) + "\n",
+            env={**os.environ, "MAE_FLOW_HOOK_STRICT": "1", "MAE_FLOW_HOST": host},
+            text=True, capture_output=True, timeout=15)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    @staticmethod
+    def _write_compile_transcript(transcript):
+        rows = (
+            {"message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": "build", "name": "Bash",
+                "input": {"command": "make all"},
+            }]}},
+            {"message": {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": "build",
+                "content": "exit_code: 0",
+            }]}},
+        )
+        temporary = transcript.with_suffix(".tmp")
+        temporary.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        temporary.replace(transcript)
+
+    def test_missing_quality_transcript_returns_before_watchdog(self):
+        with tempfile.TemporaryDirectory() as project:
+            payload, transcript, ledger = self._compile_completion(project)
+            self._strict_hook("posttooluse", payload, watchdog=2)
+            original = ledger.read_text(encoding="utf-8")
+            execution, = json.loads(original)["executions"]
+            self.assertEqual("unresolved", execution["evidence_status"])
+            self.assertFalse(execution["succeeded"])
+
+            # A fresh process must keep the terminal record even if the file
+            # arrives after this invocation's lookup ended.
+            self._write_compile_transcript(transcript)
+            self._strict_hook("posttooluse", payload)
+            self.assertEqual(original, ledger.read_text(encoding="utf-8"))
+            self._strict_hook("posttooluse", {
+                "cwd": project, "tool_name": "Bash",
+                "tool_input": {"command": "pwd"},
+            }, watchdog=2)
+
+    def test_quality_transcript_flushed_three_seconds_later_is_recorded(self):
+        with tempfile.TemporaryDirectory() as project:
+            payload, transcript, ledger = self._compile_completion(project)
+            writer = threading.Timer(
+                3, self._write_compile_transcript, args=(transcript,))
+            writer.start()
+            try:
+                self._strict_hook("posttooluse", payload)
+            finally:
+                writer.cancel()
+                writer.join()
+            execution, = json.loads(ledger.read_text(encoding="utf-8"))["executions"]
+            self.assertTrue(execution["succeeded"])
+            self.assertEqual("make all", execution["command"])
+
+    def test_cloud_ut_still_records_observed_test_artifact(self):
+        with tempfile.TemporaryDirectory() as project:
+            root = Path(project)
+            subprocess.run(["git", "init", "-q", project], check=True,
+                           capture_output=True)
+            test_path = "tests/test_smoke.py"
+            (root / "tests").mkdir()
+            (root / test_path).write_text("def test_smoke(): pass\n", encoding="utf-8")
+            subprocess.run(["git", "add", test_path], cwd=project, check=True)
+            subprocess.run(["git", "-c", "user.name=fixture", "-c",
+                            "user.email=fixture@localhost", "commit", "-qm", "fixture"],
+                           cwd=project, check=True)
+            head = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
+            state = root / ".mae-flow.json"
+            state.write_text(json.dumps({
+                "current": "verify_ut", "config": {}, "history": [],
+                "agent_tasks": {"UT": {"head": head, "step": "verify_ut"}},
+            }), encoding="utf-8")
+            transcript = root / "ut.jsonl"
+            transcript.write_text(
+                "".join(json.dumps({"content": [block]}) + "\n" for block in (
+                    {"type": "tool_use", "id": "read", "name": "Read",
+                     "input": {"file_path": test_path}},
+                    {"type": "tool_result", "tool_use_id": "read",
+                     "content": "def test_smoke(): pass"},
+                )), encoding="utf-8")
+            payload = {
+                "cwd": project, "tool_name": "Task", "tool_use_id": "ut-1",
+                "tool_input": {"subagent_type": "ut-generator-agent"},
+                "tool_response": {"status": "completed"},
+                "agent_transcript_path": str(transcript),
+            }
+            self._strict_hook("pretooluse", payload)
+            self._strict_hook("posttooluse", payload)
+            ledger = root / ".mae-flow.json.quality-executions"
+            execution, = json.loads(ledger.read_text(encoding="utf-8"))["executions"]
+            self.assertTrue(execution["succeeded"])
+            receipt = execution["details"]["ut_artifact"]
+            self.assertEqual([test_path], receipt["inspected_existing"])
+            self.assertTrue(receipt["test_digest"])
 
     def test_production_active_hook_uses_the_user_repository_root(self):
         with tempfile.TemporaryDirectory() as project:

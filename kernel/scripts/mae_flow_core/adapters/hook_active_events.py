@@ -1,6 +1,5 @@
 """Platform adapter for active Flow and Standalone Hook events."""
 
-import json
 import os
 import re
 import tempfile
@@ -17,7 +16,6 @@ from mae_flow_core.application.hooks.models import HookResponse
 from mae_flow_core.adapters.hook_failures import hook_failure
 from mae_flow_core.file_io import (
     load_json,
-    read_lines,
     write_text,
 )
 from mae_flow_core.adapters.hook_agent_lifecycle import HookAgentLifecycle
@@ -283,10 +281,6 @@ class ActiveHookEventAdapter(HookQualityExecutionMixin):
         except Exception:
             pass
         return clue
-
-    @staticmethod
-    def _load_agent_transcript(path):
-        return [json.loads(line) for line in read_lines(path) if line.strip()]
 
     def _explicit_transcript_path(self, payload, invocation_id=""):
         # 宿主 payload 的 agent id 可能错位、也可能贫载荷:显式路径缺失时

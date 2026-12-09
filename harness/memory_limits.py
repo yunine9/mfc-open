@@ -1,5 +1,6 @@
 """检索子进程的资源边界；原文不受索引进程退出影响。"""
 import os
+import math
 import resource
 import sys
 import threading
@@ -7,7 +8,8 @@ import time
 from contextlib import contextmanager
 
 MAX_RSS_BYTES = 4 * 1024**3
-MAX_ADDRESS_BYTES = 8 * 1024**3
+# ONNX/Milvus 的映射和预留地址不等于实际内存；保留有限地址预算，RSS+swap 仍按 4 GiB 保护。
+MAX_ADDRESS_BYTES = 32 * 1024**3
 MAX_ACTIVE_SECONDS = 60
 
 
@@ -47,7 +49,9 @@ class ResourceGuard:
 
     @contextmanager
     def active(self, seconds):
-        deadline = time.monotonic() + min(max(seconds, 0), MAX_ACTIVE_SECONDS) + self.grace_seconds
+        if not math.isfinite(seconds) or not 0 <= seconds <= MAX_ACTIVE_SECONDS:
+            raise ValueError(f'单次工作窗口必须在 0–{MAX_ACTIVE_SECONDS} 秒内；长请求需要分批执行')
+        deadline = time.monotonic() + seconds + self.grace_seconds
         with self.lock:
             self.deadlines.append(deadline)
         try:

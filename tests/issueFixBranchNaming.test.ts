@@ -386,6 +386,31 @@ test("推送门禁收:会话持久化的分支名推送成功,远端真实到位
   assert.equal(remoteTip.stdout.trim(), record?.sha);
 });
 
+test("cleancode 首推只创建新分支，后续可继续推送", async () => {
+  const dataDir = mfcTemp("mfc-fixbranch-cleancode-");
+  const branch = `${BASELINE}_dev_${TICKET}_cleancode`;
+  const { origin, state } = seedPushFixture(dataDir, branch);
+  state.cleancode = true;
+  const clone = join(dataDir, "repo", "origin");
+  const ref = `refs/heads/${branch}`;
+  const { execute } = directPushTool(state, dataDir);
+
+  for (const revision of ["HEAD^", "HEAD"]) {
+    git(clone, "push", "-q", "origin", `${revision}:${ref}`);
+    await assert.rejects(execute("x", {}), /远端已有同名修复分支/);
+    assert.equal(git(origin, "rev-parse", ref), git(clone, "rev-parse", revision));
+    assert.equal(state.pushes, undefined);
+  }
+
+  git(clone, "push", "-q", "origin", "--delete", branch);
+  await execute("x", {});
+  assert.equal(state.pushes?.[0]?.branch, branch);
+  git(clone, "commit", "-q", "--allow-empty", "-m", `[${TICKET}][fix] 补充修复`);
+  await execute("y", {});
+  assert.equal(state.pushes?.[0]?.sha, git(clone, "rev-parse", "HEAD"));
+  assert.equal(git(origin, "rev-parse", ref), git(clone, "rev-parse", "HEAD"));
+});
+
 test("remove_repo 门禁纯读:解不出已定名(无 fix_branch 且账里没有)跳过远端探测", async () => {
   const dataDir = mfcTemp("mfc-fixbranch-rmread-");
   // 立即拒连地址:门禁若发起探测必以「远端状态查不到」保守拒。
@@ -499,7 +524,7 @@ test("无单会话不建分支:拉仓只克隆,不切修复分支,不落 fix_bra
       account: "dev", title: "配置排查", repoUrl: origin,
       moduleId: "pay-core",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });

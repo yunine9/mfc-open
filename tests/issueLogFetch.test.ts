@@ -29,7 +29,7 @@ import { mfcTemp } from "./mfcTmp.ts";
 
 /** 通知词独有的短语:种子里没有,只在 logs.fetch 文案里——它在模型
  * 请求里的出现即注入事实。 */
-const MARKER = "拉取网管侧日志";
+const MARKER = "拉取服务侧日志";
 
 function seedIssue(dataDir: string, options: {
   id?: string;
@@ -121,7 +121,7 @@ test("终态守卫:archived/canceled/failed 拒绝拉取意图(死信防线),打
         `${status} 会话应被终态守卫打回`);
       const state = readStateFile(dataDir, id);
       assert.ok(!(state.transitions ?? []).some((entry) =>
-        /用户请求拉取网管日志/.test(entry.note ?? "")),
+        /用户请求拉取服务日志/.test(entry.note ?? "")),
         `${status} 被拒提交不得留痕`);
     } finally {
       void service.shutdown().catch(() => undefined);
@@ -163,7 +163,7 @@ test("空闲发送=开回合直送:通知进模型上下文,不欠账不落便�
     // 留痕:事件账带 via=logs 的用户消息,转移账记平台递交。
     assert.ok(readEvents(dataDir, id).some((event) =>
       event.kind === "user_message" && event.payload.via === "logs"
-      && String(event.payload.text).includes("请求拉取网管日志")),
+      && String(event.payload.text).includes("请求拉取服务日志")),
     "意图递交落事件账");
   } finally {
     await service.shutdown().catch(() => undefined);

@@ -22,10 +22,24 @@ export function KnowledgeSkillImport({ moduleKey = "", initialText, initialFiles
   const initialSkill = initialFiles?.find(row => row.path === "SKILL.md")?.text ?? initialText;
   const [name, setName] = useState(initialSkill?.match(/^name:\s*["']?([^\n"']+)/m)?.[1] ?? ""), [destination, setDestination] = useState(moduleKey);
   const [error, setError] = useState(""), [busy, setBusy] = useState(false);
+  const latestSelection = useRef(0);
   async function pick(selected: FileList | null) {
-    if (!selected?.length) return; setError("");
-    try { const rows = skillPackageFiles([...selected]); setFiles(rows); const root = rows.find(r => r.path === "SKILL.md")!; const text = await root.file.text(); setName(text.match(/^name:\s*["']?([^\n"']+)/m)?.[1] ?? root.file.webkitRelativePath.split("/")[0] ?? ""); }
-    catch(e) { setFiles([]); setError((e as Error).message); }
+    if (!selected?.length) return;
+    const selection = ++latestSelection.current;
+    setError("");
+    setName("");
+    setFiles([]);
+    try {
+      const rows = skillPackageFiles([...selected]);
+      const root = rows.find(row => row.path === "SKILL.md")!;
+      const text = await root.file.text();
+      if (selection !== latestSelection.current) return;
+      const packageName = text.match(/^name:\s*["']?([^\n"']+)/m)?.[1] ?? root.file.webkitRelativePath.split("/")[0];
+      setName(current => current || packageName);
+      setFiles(rows);
+    } catch (cause) {
+      if (selection === latestSelection.current) setError((cause as Error).message);
+    }
   }
   async function submit() {
     setBusy(true); setError("");

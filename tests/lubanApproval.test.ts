@@ -1,4 +1,4 @@
-/** 通知服务插件纯文本审批：验签、本人隔离、审批码、过期与幂等。 */
+/** 小协作平台插件纯文本审批：验签、本人隔离、审批码、过期与幂等。 */
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -68,17 +68,14 @@ class FakeApprovalService implements LubanApprovalService {
     return this.tasks;
   }
 
-  async decide(id: string, input: {
-    state_version: number;
-    selected_options?: Record<string, string>;
-    free_responses?: Record<string, string>;
-    comment?: string;
-  }): Promise<TaskSummary> {
+  async decide(id: string, input: Parameters<LubanApprovalService["decide"]>[1]): Promise<TaskSummary> {
     const found = this.tasks.find((item) => item.id === id)!;
     if (found.status !== "waiting_for_human" || !found.waiting
         || found.waiting.state_version !== input.state_version) {
       throw new Error("任务状态已变化");
     }
+    assert.equal(input.actor, found.luban_account);
+    assert.equal(input.waiting_id, found.waiting.waiting_id);
     const answers = {
       ...input.selected_options,
       ...input.free_responses,
@@ -150,7 +147,7 @@ test("唯一待办首次查询直接展示完整详情，裸序号提交当前�
   });
   assert.equal(chosen.status, 200);
   assert.deepEqual(service.calls, [{
-    id: "task-1", decision: "通过", notes: "通知服务手机审批",
+    id: "task-1", decision: "通过", notes: undefined,
   }]);
 
   service.tasks[0].status = "waiting_for_human";
@@ -163,6 +160,25 @@ test("唯一待办首次查询直接展示完整详情，裸序号提交当前�
   });
   assert.equal(stale.status, 409);
   assert.match(stale.text, /已更新|已过期/);
+});
+
+test("旧推送卡提交暂缓后，手机回复显示任务已暂停", async () => {
+  const pending = task("task-1", "alice", "旧的推送待办");
+  pending.waiting!.step = "host_push_confirm";
+  pending.waiting!.question = { questions: [{ question: "是否推送？", options: ["确认推送", "先调整"] }] };
+  const service = new FakeApprovalService([pending]);
+  const decide = service.decide.bind(service);
+  service.decide = async (id, input) => {
+    const outcome = await decide(id, input);
+    outcome.status = "paused";
+    return outcome;
+  };
+  const entry = gateway(service);
+  await callback(entry, { message_id: "list-push", sender: "alice", content: "mae-flow 待审批" });
+  const chosen = await callback(entry, { message_id: "pause-push", sender: "alice", content: "2" });
+  assert.equal(chosen.status, 200);
+  assert.match(chosen.text, /任务已暂停/);
+  assert.doesNotMatch(chosen.text, /Agent 已继续/);
 });
 
 test("唯一待办通知建立审批上下文：先 /mfc 激活再回复序号", async () => {
@@ -199,7 +215,7 @@ test("唯一待办通知建立审批上下文：先 /mfc 激活再回复序号",
 
   assert.equal(chosen.status, 200);
   assert.deepEqual(service.calls, [{
-    id: "task-notified", decision: "打回", notes: "通知服务手机审批",
+    id: "task-notified", decision: "打回", notes: undefined,
   }]);
 });
 
@@ -269,7 +285,7 @@ test("多项待办先用裸序号选任务，再用裸序号审批", async () =>
   });
   assert.equal(approved.status, 200);
   assert.deepEqual(service.calls, [{
-    id: "task-2", decision: "通过", notes: "通知服务手机审批",
+    id: "task-2", decision: "通过", notes: undefined,
   }]);
 });
 
@@ -371,7 +387,7 @@ test("选择与退回始终提交选项原文；同 message_id 并发/重放不�
   assert.equal(repeated.status, 200);
   assert.equal(repeated.replayed, true);
   assert.deepEqual(service.calls, [{
-    id: "task-1", decision: "通过", notes: "通知服务手机审批",
+    id: "task-1", decision: "通过", notes: undefined,
   }]);
 
   const rejectService = new FakeApprovalService([task("task-3", "alice", "异常补充")]);
@@ -486,7 +502,7 @@ test("多题澄清按当前题逐题记录，全部答完后一次提交", async
       "需要灰度吗？": "不需要",
       "请填写灰度观察时长": "30 分钟",
     },
-    notes: "通知服务手机审批",
+    notes: undefined,
   }]);
 });
 

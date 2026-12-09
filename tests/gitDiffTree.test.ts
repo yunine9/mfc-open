@@ -1,11 +1,30 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  archivedFilePatch,
   changeTree,
   compactDirectory,
   displayDirectoryPaths,
   parseChanges,
 } from "../web/src/gitDiffTree.ts";
+import { diffReviewRows } from "../web/src/diffLines.ts";
+
+test("从轮次差异还原短文档和长代码的两版全文、行号和增删数", () => {
+  for (const [path, count] of [["spec.md", 22], ["src/example.ts", 180]] as const) {
+    const before = Array.from({ length: count }, (_, i) => "line " + (i + 1));
+    const after = before.slice();
+    after.splice(19, 0, "## 隐私约定", "", "仅保留行号及原因。", "");
+    if (path.endsWith(".ts")) after.splice(145, 1, "revised");
+    const patch = archivedFilePatch(path, before.join("\n") + "\n", after.join("\n") + "\n");
+    assert.ok(patch);
+    assert.deepEqual([patch.additions, patch.deletions], path.endsWith(".ts") ? [5, 1] : [4, 0]);
+    const rows = diffReviewRows(patch.lines);
+    for (const [side, expected] of [["old", before], ["next", after]] as const) {
+      assert.deepEqual(rows.flatMap(row => row.type === "line" && row[side] ? [row[side].text] : []), expected);
+      assert.deepEqual(rows.flatMap(row => row.type === "line" && row[side] ? [row[side].number] : []), expected.map((_, i) => i + 1));
+    }
+  }
+});
 
 function changed(paths: string[]) {
   return parseChanges([

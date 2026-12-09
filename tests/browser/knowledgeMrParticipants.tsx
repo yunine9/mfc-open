@@ -54,12 +54,12 @@ function checkSilentFailure(scope: ParentNode = document) {
 }
 async function run() {
   root.render(<DomainKnowledgePublicationStatus job={job} disabled />);
-  await until(() => button("归档"), "人员失败改变了正常归档入口");
-  check(button("归档")!.disabled, "禁用状态仍可打开归档");
+  await until(() => button("查看 MR"), "人员失败改变了正常归档入口");
+  check(button("查看 MR")!.disabled, "禁用状态仍可打开归档");
   checkSilentFailure();
-  check(document.body.textContent?.includes("已归档") && document.querySelector(`a[href="${receipt.url}"]`), "人员失败丢失归档状态或MR链接");
+  check(document.body.textContent?.includes("MR 待合入") && document.querySelector(`a[href="${receipt.url}"]`), "人员失败丢失归档状态或MR链接");
   root.render(<DomainKnowledgePublicationStatus job={job} />); await pause();
-  button("归档")!.click();
+  button("查看 MR")!.click();
   await until(() => document.querySelector('[role="dialog"]')?.textContent?.includes("已归档"), "归档预览没有正常结果");
   const dialog = () => document.querySelector('[role="dialog"]')!;
   checkSilentFailure(dialog());

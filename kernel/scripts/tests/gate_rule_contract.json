@@ -8,7 +8,7 @@
     "           因此它的出路必须写在自己的拦截文案里，并被 evidence 关键词证实。",
     "tier 是瘦身分层:A=底线(继续拦) B=流程督促(降级/迁移) C=模式定义(仅特定模式生效)。",
     "escape 取值: permit | comply | user-terminal | cli:<子命令>",
-    "2026-08-07 曾把步骤级源码写入误当可逆流程督促退役；2026-08-25 内网 grill 实战证明 done/commit 兜底太晚，现恢复为 flow.json allow_source_edit 驱动的绝对阶段门禁。规格/需求文档、分支命名等其余可逆督促仍保持退役。"
+    "2026-08-07 曾把步骤级源码写入误当可逆流程督促退役；2026-08-25 私有网络 grill 实战证明 done/commit 兜底太晚，现恢复为 flow.json allow_source_edit 驱动的绝对阶段门禁。规格/需求文档、分支命名等其余可逆督促仍保持退役。"
   ],
   "rules": {
     "bash-manual-dispatch": {

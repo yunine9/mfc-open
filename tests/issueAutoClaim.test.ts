@@ -50,7 +50,7 @@ function seedFixture(dataDir: string): void {
   ]));
   createBusinessModule(dataDir, {
     id: "pay-core", name: "支付核心", description: "收单与清结算",
-    owner: "dev1", repositories: ["https://codehub.example.com/pay/core.git"],
+    owner: "dev1", repositories: ["https://git.example.test/pay/core.git"],
   }, "tester");
 }
 

@@ -3,6 +3,7 @@ Story 保持既有业务模板；实施附录只承载 Story 装不下的那一�
 这里不再重复规定：同一件事在两处规定，迟早互相打架。
 
 1. 从项目本地资源取得 `STORY-TEMPLATE.md` 和 `IMPLEMENTATION-TEMPLATE.md` 精确路径。
+   若 `.mae-flow-work/{单号}/story.md` 已存在（包括宿主承接的已确认分析稿），先读取并作为底稿；保留已检视内容与修订标记，只按当前 Spec、Grill 和模板增量补齐缺少章节及实施附录，不从零重写。没有底稿时才生成新 Story。后续联合检视和本步用户确认照常执行。
 2. 执行 `python "{MAEFLOW_PATH}" role-task story-generate`，把输出的唯一启动话术原样交给 story-generator-agent。任务卡明确给出原始用户输入阅读副本（如有）、`decisions.md`、`.mae-flow-work/{单号}/spec.md`、`grill.md`、相关 `docs/specs/*.md`、两个模板和代码路径。
 3. 生成 `.mae-flow-work/{单号}/story.md` 与 `implementation.md` 后，执行 `python "{MAEFLOW_PATH}" role-task story-review`，把输出的唯一启动话术原样交给 craft-reviewer-agent，执行一次联合设计检视；任务卡给出同一组输入和两个输出路径。
 4. 主 Agent 根据检视结果修正真实问题；不得因文件时间戳、摘要、格式或修正动作自动重新派 Reviewer。

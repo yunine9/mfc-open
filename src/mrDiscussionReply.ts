@@ -20,6 +20,7 @@ export interface MrDiscussionReplyRequest {
   repo: string;
   body: string;
   resolve: boolean;
+  expectedRevision?: number;
   /** 幂等键:同键重放不产生第二条 CodeHub 回复。 */
   idempotencyKey: string;
   mr?: string | number;
@@ -31,14 +32,18 @@ export interface MrDiscussionReplyRequest {
   issueId?: string;
 }
 
+export class MrReplyNeedsReview extends Error {
+  constructor(message: string, readonly replied?: true) { super(message); }
+}
+
 export async function postMrDiscussionReply(
   request: MrDiscussionReplyRequest,
-): Promise<void> {
+): Promise<{ resolved: boolean } | undefined> {
   const requestId = request.requestId ?? newRequestId();
   const startedAt = Date.now();
   const response = await fetch(
     `${request.platformUrl.replace(/\/+$/, "")}/mr/discussions/`
-      + `${encodeURIComponent(request.discussionId)}/reply`, {
+      + `${encodeURIComponent(request.discussionId)}/${request.expectedRevision === undefined ? "reply" : "reply-versioned"}`, {
         method: "POST",
         ...(request.signal ? { signal: request.signal } : {}),
         headers: {
@@ -51,6 +56,7 @@ export async function postMrDiscussionReply(
           repo: request.repo,
           ...(request.mr !== undefined ? { mr: request.mr } : {}),
           body: request.body,
+          ...(request.expectedRevision !== undefined ? { expected_revision: request.expectedRevision } : {}),
           resolve: request.resolve,
           idempotency_key: request.idempotencyKey,
         }),
@@ -64,6 +70,17 @@ export async function postMrDiscussionReply(
       resolve: request.resolve },
     ...(response.ok ? {} : { error: `HTTP ${response.status}` }),
   });
+  if (request.expectedRevision !== undefined) {
+    if (response.status === 404 || response.status === 501) throw new MrReplyNeedsReview("平台不支持按评论版本发布，请在 MR 上核对并处理");
+    if (response.status === 422) throw new MrReplyNeedsReview("平台尚未确认回复已发布，请在 MR 上核对");
+    if (response.status === 409) throw new MrReplyNeedsReview("MR 讨论已更新，旧回复已停止发送");
+    if (response.ok) {
+      const result = await response.json().catch(() => undefined) as { replied?: boolean; resolved?: boolean } | undefined;
+      if (result?.replied !== true) throw new MrReplyNeedsReview("平台尚未确认回复已发布，请在 MR 上核对");
+      if (request.resolve && result.resolved !== true) throw new MrReplyNeedsReview("平台已发布回复，讨论尚未标为已解决，请在 MR 上处理", true);
+      return { resolved: result.resolved === true };
+    }
+  }
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
 }
 

@@ -3,6 +3,7 @@ import { DEFAULT_MEMORY_BUDGETS } from "./memorySidecar.ts";
 /** 每轮临时上下文：不写会话历史、不改工具结果、不把检索失败变成任务失败。 */
 export const MEMORY_CONTEXT_TYPE = "mae-memory-context";
 export interface MemoryContextEntry { id: string; text: string; revision?: string }
+export type MemoryContextMode = "per-request" | "on-change";
 export interface MemoryContextOptions {
   search(query: string): Promise<string[] | undefined>;
   resolve(ids: string[]): MemoryContextEntry[];
@@ -10,6 +11,8 @@ export interface MemoryContextOptions {
   onUse?(event: { query: string; ids: string[]; status: "ready" | "unavailable"; assets?: Array<{id:string;revision:string}> }): void;
   budgetMs?: number;
   refreshMs?: number;
+  mode?: MemoryContextMode;
+  canSearch?: () => boolean;
 }
 
 function visibleText(message: any): string {
@@ -19,52 +22,77 @@ function visibleText(message: any): string {
     .map((part: any) => part.text).join("\n") : "";
 }
 
-export function memoryTurnQuery(messages: any[], context: string): string {
-  const recent = messages.filter(message => ["user", "toolResult", "bashExecution"].includes(message.role))
-    .slice(-3).map(message => {
-      const text = visibleText(message).trim();
-      const excerpt = text.length > 1600 ? text.slice(0, 800) + "\n" + text.slice(-800) : text;
-      return `${message.toolName ?? message.role}: ${excerpt}`;
-    });
-  return [...recent, context.slice(0, 1200)].join("\n").slice(0, 6400);
+export function memoryTurnQuery(messages: any[], context: string, mode: MemoryContextMode = "per-request"): string {
+  const onChange = mode === "on-change";
+  const recent: string[] = [];
+  for (let i = messages.length - 1; i >= 0 && recent.length < 3; i--) {
+    const message = messages[i];
+    const failedBash = message.role === "bashExecution" && !message.excludeFromContext
+      && Number.isInteger(message.exitCode) && message.exitCode !== 0;
+    const relevantTool = message.role === "toolResult"
+      && (!onChange || message.isError === true || message.toolName === "AskUserQuestion");
+    if (message.role !== "user" && !relevantTool && !(onChange ? failedBash : message.role === "bashExecution")) continue;
+    const text = (onChange && failedBash && typeof message.output === "string"
+      ? message.output : visibleText(message)).trim();
+    const excerpt = text.length > 1600 ? text.slice(0, 800) + "\n" + text.slice(-800) : text;
+    const evidence = `${message.toolName ?? message.role}: ${excerpt}`;
+    if (!onChange || !recent.includes(evidence)) recent.push(evidence);
+  }
+  recent.reverse();
+  if (context || !onChange) recent.push(context.slice(0, 1200));
+  return recent.join("\n").slice(0, 6400);
 }
 
 export function createMemoryContext(options: MemoryContextOptions): (messages: any[]) => Promise<any[]> {
+  const onChange = options.mode === "on-change";
   let currentQuery = "";
   let ids: string[] = [];
   let expires = 0;
   let pending: Promise<void> | undefined;
   let lastUsage = "";
   let available = false;
+  const canStart = () => !pending && Date.now() >= expires
+    && (!onChange || (Boolean(currentQuery) && options.canSearch?.() !== false));
+  const startSearch = (query: string) => {
+    // 需求会话先继续准备模型请求，之后再读取经验库和发起检索。
+    const start = onChange ? new Promise<void>(resolve => setImmediate(resolve)) : Promise.resolve();
+    pending = start.then(() => {
+      if (onChange && query !== currentQuery) return undefined;
+      return options.search(query);
+    }).then(result => {
+      if (query !== currentQuery) return;
+      ids = result ?? [];
+      available = result !== undefined;
+      expires = onChange ? Infinity : Date.now() + (result ? options.refreshMs ?? 30_000 : 1_000);
+    }).catch(() => {
+      if (query !== currentQuery) return;
+      available = false;
+      expires = onChange ? Infinity : Date.now() + 1_000;
+    }).finally(() => {
+      pending = undefined;
+      if (onChange && currentQuery !== query && canStart()) startSearch(currentQuery);
+    });
+    return pending;
+  };
   return async messages => {
     const clean = messages.filter(message => message.customType !== MEMORY_CONTEXT_TYPE);
     try {
-      const query = memoryTurnQuery(clean, options.context());
+      const query = memoryTurnQuery(clean, options.context(), options.mode);
       if (query !== currentQuery) { currentQuery = query; ids = []; expires = 0; available = false; }
-      let started = false;
-      if (!pending && Date.now() >= expires) {
-        started = true;
-        pending = Promise.resolve().then(() => options.search(query)).then(result => {
-          if (query !== currentQuery) return;
-          ids = result ?? [];
-          available = result !== undefined;
-          expires = Date.now() + (result ? options.refreshMs ?? 30_000 : 1_000);
-        }).catch(() => { if (query === currentQuery) { available = false; expires = Date.now() + 1_000; } })
-          .finally(() => { pending = undefined; });
-      }
-      if (pending && started) {
+      const search = canStart() ? startSearch(query) : undefined;
+      if (search && !onChange) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          await Promise.race([pending, new Promise<void>(resolve => {
+          await Promise.race([search, new Promise<void>(resolve => {
             timer = setTimeout(resolve, options.budgetMs ?? DEFAULT_MEMORY_BUDGETS.searchMs + 500);
           })]);
         } finally { if (timer) clearTimeout(timer); }
       }
       // 每轮重新读取正本；缓存只存 ID，撤回/替代立即生效。
-      const entries = options.resolve(ids).slice(0, 8);
+      const entries = ids.length ? options.resolve(ids).slice(0, 8) : [];
       const status = available && expires > Date.now() ? "ready" : "unavailable";
       const usage = JSON.stringify([query, entries, status]);
-      if (usage !== lastUsage) {
+      if (usage !== lastUsage && !(onChange && pending)) {
         try { options.onUse?.({ query, ids: entries.map(entry => entry.id), status,
           assets: entries.flatMap(entry => entry.revision ? [{id:entry.id,revision:entry.revision}] : []) });
         } catch { /* Failed observation must not remove valid task context. */ }

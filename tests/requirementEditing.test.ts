@@ -37,7 +37,7 @@ test("修改需求时新意见立即入队，串行落实全部意见后仍需�
       edits: [{ oldText: "第二段旧口径", newText: "第二段新口径" }] } } },
     { tool: { name: "write", input: { path: "receipts.json", content: "" } } },
     { text: "第二批已完成" },
-  ], "scripted-v1", { linear: true, beforeScene: async ({ index }) => {
+  ], "scripted-v1", { linear: true, textOnlyReply: "需求检视", beforeScene: async ({ index }) => {
     if (index === 1) { entered(); await held; }
   } });
   await model.start();
@@ -96,13 +96,14 @@ test("修改需求时新意见立即入队，串行落实全部意见后仍需�
     await assert.rejects(confirm(), /正在修改需求文档/);
     release();
     await first;
-    assert.deepEqual((model.requests[0].tools as Array<{ name: string }>).map((tool) => tool.name).sort(),
-      ["edit", "read", "write"], "未配置视觉模型时只有三种文件工具，不影响排队修订");
-    assert.doesNotMatch(JSON.stringify(model.requests[0].system), /Use bash for file operations like ls, rg, find/);
+    const editorRequests = model.requests.filter(request => (request.tools as unknown[])?.length);
+    assert.deepEqual((editorRequests[0].tools as Array<{ name: string }>).map((tool) => tool.name).sort(),
+      ["edit", "read", "task_diagram_check", "write"], "文档修订可读写文件、检查图表");
+    assert.doesNotMatch(JSON.stringify(editorRequests[0].system), /Use bash for file operations like ls, rg, find/);
     const repeatedDone = await service.sendAnnotations(task.id, [b.id], "owner");
     assert.match(repeatedDone.receipt ?? "", /已有处理回执/);
     assert.equal(service.get(task.id)?.requirement, "第一段新口径\n新增一行说明\n\n第二段新口径");
-    assert.match(JSON.stringify(model.requests[3]), /第 4 行/,
+    assert.match(JSON.stringify(editorRequests[3]), /第 4 行/,
       "第一批插入一行后，下一批使命应使用当前行号");
     assert.equal(service.listAnnotations(task.id).items.find((item) => item.id === b.id)?.line, 3,
       "本轮使命使用重定位坐标，但原始批注的历史行号不改写");
@@ -154,10 +155,11 @@ test("新下单先在工作台确认需求，不会提前进入执行队列", ()
 });
 
 test("多人检视意见由 Agent 修改同一份需求，全部闭环后才能确认分析", async () => {
-  // 剧本按请求顺序演:第 1 个会话没有写回执 → 整轮拒收；后两轮都
-  // 用 Edit 修改副本、用 Write 单独留下小型 JSON 回执。
+  // 首轮收到补正提示后仍不写回执，之后两轮才修改副本并写回执。
   const model = new ScriptedModelServer([{
     text: "我没有完成逐条回执。",
+  }, {
+    text: "仍未登记回执。",
   }, {
     tool: { name: "edit", input: {
       path: "requirement.md",
@@ -185,7 +187,7 @@ test("多人检视意见由 Agent 修改同一份需求，全部闭环后才能�
     } },
   }, {
     text: "已修改文档并留下逐条回执。",
-  }], "scripted-v1", { linear: true });
+  }], "scripted-v1", { linear: true, textOnlyReply: "需求检视" });
   await model.start();
   try {
     const dataDir = mkdtempSync(join(tmpdir(), "mfc-requirement-review-"));
@@ -240,7 +242,8 @@ test("多人检视意见由 Agent 修改同一份需求，全部闭环后才能�
     await assert.rejects(
       service.sendAnnotations(created.id, [ownerNote.id], "owner"),
       (error) => error instanceof TaskControlError
-        && /没有留下逐条检视回执/.test(error.message));
+        && /缺少 receipts\.json/.test(error.message));
+    assert.ok(model.requests.some(request => JSON.stringify(request).includes("缺少 receipts.json")));
     assert.equal(service.get(created.id)?.requirement, "# 用户需求\n原始口径");
     assert.equal(service.listAnnotations(created.id).items
       .find((item) => item.id === ownerNote.id)?.status, "draft");
@@ -301,8 +304,11 @@ test("多人检视意见由 Agent 修改同一份需求，全部闭环后才能�
       "# 用户需求\n已补充验收口径\n已明确异常场景");
     assert.equal(service.listAnnotations(created.id).items
       .find((item) => item.id === reviewerNote.id)?.response?.outcome, "fixed");
-    assert.equal(model.requests.length, 7,
-      "需求确认只启动专用文件编辑会话(含被拒收的一轮)，不会提前启动主执行会话");
+    const toolRequests = model.requests.filter(request => (request.tools as unknown[])?.length);
+    assert.equal(toolRequests.length, 8, "仅首轮缺回执时增加一次原会话补正");
+    assert.ok(toolRequests.every(request => (request.tools as Array<{ name: string }>).every(tool =>
+      ["read", "edit", "write", "inspect_image", "task_diagram_check"].includes(tool.name))),
+      "进入分析前只运行专用文件编辑会话");
     const firstRequest = JSON.stringify(model.requests[0]);
     assert.doesNotMatch(firstRequest, /## 当前需求文档/,
       "使命只给文件位置和意见，不再把完整原文塞进模型请求");

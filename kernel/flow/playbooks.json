@@ -41,7 +41,7 @@
     },
     {
       "id": "platform.requirement-clarification",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "title": "需求澄清与边界收敛",
       "summary": "先查材料和代码事实，只把真正需要拍板的业务歧义交给用户。",
       "phase": "澄清需求",
@@ -49,7 +49,7 @@
       "activities": [
         {"id": "multi-angle-precheck", "title": "多维度预检", "description": "从范围、角色、异常、兼容性和验收等维度识别真实缺口。", "required": true},
         {"id": "facts-before-questions", "title": "事实优先查证", "description": "代码和文档能够回答的问题不占用用户决策。", "required": true},
-        {"id": "group-decisions", "title": "成组拍板", "description": "彼此独立的问题每次集中呈现 3～4 个；有前后依赖或高影响的决定单独询问，并给出依据和建议。", "required": true},
+        {"id": "group-decisions", "title": "成组拍板", "description": "同一时点已知且彼此独立的待决问题合成一张卡，最多四题。有前后依赖或高影响的决定单独询问，给出依据和建议。", "required": true},
         {"id": "compatibility-matrix", "title": "兼容性矩阵", "description": "对存量调用方、数据格式或版本组合逐项列出兼容风险与验证方式。", "required": false},
         {"id": "failure-scenarios", "title": "异常场景清单", "description": "把失败、超时、重试和降级等异常路径单独收敛，避免只讨论理想流程。", "required": false}
       ],

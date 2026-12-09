@@ -114,6 +114,7 @@ test("红灯事实发送:不落闸,材料齐全进模型,发送即记一轮预�
     assert.match(requestText, /流水线未通过/);
     assert.match(requestText, /BUILD FAILURE: 模块 notify-service/);
     assert.match(requestText, /逐维度明细/);
+    assert.match(requestText, /跨仓检索.*no_proxy='\*' ec kw/);
     assert.match(requestText, /pipeline\/ 目录/, "镜像产物落点");
     assert.match(requestText, /raise_gate/, "三路处置指引带工具指路");
     assert.match(requestText, /pipeline_evidence/);
@@ -464,8 +465,8 @@ test("374 撤卡范围:跨仓红灯不推翻人工卡——卡照常等人,红�
     const state = readStateFile(dataDir);
     assert.equal(state.gate?.kind, "pipeline_unfixable", "卡原样在场");
     assert.equal(state.status, "waiting_user", "等人状态不变");
-    assert.equal(state.stage_note, MR_GREEN_ENV_VERIFY_NOTE,
-      "卡在场不动 stage_note");
+    assert.match(state.stage_note, /流水线未通过/,
+      "另一仓的卡继续等待，但不能继续显示全绿");
     assert.equal(model.requests.length, 0, "不趁卡在开回合");
   } finally {
     await service.shutdown().catch(() => undefined);

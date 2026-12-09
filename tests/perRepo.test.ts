@@ -18,9 +18,9 @@ import {
 } from "../web/src/issues/perRepo.ts";
 
 test("展示名取地址末段去 .git,与克隆目录取名同源", () => {
-  assert.equal(repoName("https://codehub.example.com/group/media-center.git"),
+  assert.equal(repoName("https://git.example.test/group/media-center.git"),
     "media-center");
-  assert.equal(repoName("https://codehub.example.com/group/play-core/"),
+  assert.equal(repoName("https://git.example.test/group/play-core/"),
     "play-core");
   assert.equal(repoName("repo"), "repo");
 });
@@ -28,21 +28,21 @@ test("展示名取地址末段去 .git,与克隆目录取名同源", () => {
 test("多仓全账:每个仓一行,各带各的推送/MR/流水线事实", () => {
   const rows = repoDeliveryRows({
     repo_urls: [
-      "https://codehub.example.com/g/media-center.git",
-      "https://codehub.example.com/g/play-core.git",
+      "https://git.example.test/g/media-center.git",
+      "https://git.example.test/g/play-core.git",
     ],
     pushes: [{
-      repo: "https://codehub.example.com/g/media-center.git",
+      repo: "https://git.example.test/g/media-center.git",
       branch: "master_z1001_DTS123", sha: "abcdef1234567890", at: "t1",
     }],
     mrs: [{
-      repo: "https://codehub.example.com/g/media-center.git",
+      repo: "https://git.example.test/g/media-center.git",
       branch: "master_z1001_DTS123", title: "[DTS123] 修黑屏",
-      url: "https://codehub.example.com/g/media-center/-/merge_requests/7",
+      url: "https://git.example.test/g/media-center/-/merge_requests/7",
       iid: "7", at: "t2",
     }],
     pipelines: {
-      "https://codehub.example.com/g/media-center.git": {
+      "https://git.example.test/g/media-center.git": {
         sha: "abcdef1234567890", status: "failed", watching: false,
         last_error: "编译失败", round: 1,
         checks: [
@@ -78,18 +78,18 @@ test("多仓全账:每个仓一行,各带各的推送/MR/流水线事实", () =>
 
 test("旧会话单仓形状(服务端 loadState 迁移后):单仓单行,照常成卡", () => {
   const rows = repoDeliveryRows({
-    repo_url: "https://codehub.example.com/g/solo.git",
-    repo_urls: ["https://codehub.example.com/g/solo.git"],
+    repo_url: "https://git.example.test/g/solo.git",
+    repo_urls: ["https://git.example.test/g/solo.git"],
     pushes: [{
-      repo: "https://codehub.example.com/g/solo.git",
+      repo: "https://git.example.test/g/solo.git",
       branch: "master_z1001_DTS9", sha: "1234567890abcdef", at: "t",
     }],
     mrs: [{
-      repo: "https://codehub.example.com/g/solo.git",
+      repo: "https://git.example.test/g/solo.git",
       branch: "master_z1001_DTS9", title: "[DTS9] 修复", at: "t",
     }],
     pipelines: {
-      "https://codehub.example.com/g/solo.git": {
+      "https://git.example.test/g/solo.git": {
         sha: "1234567890abcdef", status: "success", watching: false, round: 1,
       },
     },
@@ -104,8 +104,8 @@ test("旧会话单仓形状(服务端 loadState 迁移后):单仓单行,照常�
 test("转正生成的新会话:只继承登记仓、没有任何交付账——全部如实显示未交付", () => {
   const rows = repoDeliveryRows({
     repo_urls: [
-      "https://codehub.example.com/g/media-center.git",
-      "https://codehub.example.com/g/play-core.git",
+      "https://git.example.test/g/media-center.git",
+      "https://git.example.test/g/play-core.git",
     ],
   });
   assert.equal(rows.length, 2);
@@ -116,9 +116,9 @@ test("转正生成的新会话:只继承登记仓、没有任何交付账——�
 
 test("账里出现登记清单之外的仓也不丢账:追加在尾部", () => {
   const rows = repoDeliveryRows({
-    repo_urls: ["https://codehub.example.com/g/a.git"],
+    repo_urls: ["https://git.example.test/g/a.git"],
     pushes: [{
-      repo: "https://codehub.example.com/g/b.git",
+      repo: "https://git.example.test/g/b.git",
       branch: "x", sha: "s", at: "t",
     }],
   });
@@ -131,10 +131,10 @@ test("流水线徽标只认 status 字段;预算耗尽(running+last_error)不硬
     status: "running" | "success" | "failed";
     last_error?: string;
   }) => repoDeliveryRows({
-    repo_urls: ["https://codehub.example.com/g/a.git"],
-    pushes: [{ repo: "https://codehub.example.com/g/a.git",
+    repo_urls: ["https://git.example.test/g/a.git"],
+    pushes: [{ repo: "https://git.example.test/g/a.git",
       branch: "x", sha: "s", at: "t" }],
-    pipelines: { "https://codehub.example.com/g/a.git":
+    pipelines: { "https://git.example.test/g/a.git":
       { sha: "s", watching: false, round: 1, ...watch } },
   })[0];
   assert.equal(repoPipelineBadge(make({ status: "running" }))?.tone, "running");

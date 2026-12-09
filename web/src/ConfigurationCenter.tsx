@@ -1,10 +1,15 @@
 import { WorkflowAssetWorkspace } from "./workflows";
 import { ComponentRepositories } from "./ComponentRepositories";
 import { TechnologyStacks } from "./TechnologyStackSettings";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
+import { PlGroups } from "./PlGroups";
+import { configurationPeople, PersonName } from "./ConfigurationPeople";
+import { repoIdentity as repositoryIdentity } from "./repoIdentity";
+import { plGroupsForOwner } from "../../src/teamConfigurationTypes";
 import { EnvironmentRegistry } from "./EnvironmentRegistry";
 import { getBusinessModules, createBusinessModule, updateBusinessModule, previewBusinessModuleMigration, migrateBusinessModule, type BusinessModuleMigrationPreview,
-  productVersionRequest, knowledgeRepoRequest, listPeople,
+  productVersionRequest, knowledgeRepoRequest, listPeople, getPlGroups, getRepositoryOwners, saveRepositoryOwner,
+  type PlGroup, type RepositoryOwner,
   type BusinessModule, type MrParticipants, type PersonIdentity, type ProductVersion, type KnowledgeRepoConfig } from "./api";
 import { UserPicker } from "./UserPicker";
 import { MR_PARTICIPANT_ACCOUNT_PATTERN } from "../../src/mrParticipants";
@@ -32,8 +37,8 @@ const participantAccounts = (value = "") => [...new Set(value.split(/[\s,，;；
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const shortRepo = (repo: string) => repo.split(/[/:]/).filter(Boolean).pop()?.replace(/\.git$/, "") || repo;
 export function ConfigurationCenter({ admin = false }: { admin?: boolean }) {
-  const [tab, setTab] = useState(() => { const tab = new URLSearchParams(location.search).get("tab"); return tab === "workflows" || tab === "components" || tab === "technologies" || tab === "modules" || tab === "versions" || (admin && tab === "knowledge") ? tab : "environments"; });
-  const tabs: Array<[string, string]> = [["environments", "环境管理"], ["versions", "版本与分支"], ["modules", "模块与代码仓"], ["technologies", "技术栈"], ["components", "基础组件仓"], ["workflows", "团队工作流"],
+  const [tab, setTab] = useState(() => { const tab = new URLSearchParams(location.search).get("tab"); return tab === "workflows" || tab === "components" || tab === "technologies" || tab === "modules" || tab === "pl-groups" || tab === "versions" || (admin && tab === "knowledge") ? tab : "environments"; });
+  const tabs: Array<[string, string]> = [["environments", "环境管理"], ["versions", "版本与分支"], ["modules", "模块与代码仓"], ["pl-groups", "PL 组"], ["technologies", "技术栈"], ["components", "基础组件仓"], ["workflows", "团队工作流"],
     // 知识仓(#286):全局强制的运营决策,仅管理员可见可维护(ADR-0033)。
     ...(admin ? [["knowledge", "知识仓"] as [string, string]] : [])];
   return <section className="tw-root grid gap-5 text-base">
@@ -42,7 +47,7 @@ export function ConfigurationCenter({ admin = false }: { admin?: boolean }) {
         <Button key={id} variant={tab === id ? "default" : "ghost"}
           aria-pressed={tab === id} onClick={() => { setTab(id); history.replaceState(history.state, "", `/configuration?tab=${id}`); }}>{label}</Button>)}
     </nav>
-    {tab === "workflows" ? <WorkflowAssetWorkspace initialWorkflowId={new URLSearchParams(location.search).get("workflow") || undefined} /> : tab === "technologies" ? <TechnologyStacks /> : tab === "components" ? <ComponentRepositories /> : tab === "environments" ? <EnvironmentRegistry /> : tab === "knowledge" ? <KnowledgeRepoPane /> : <MappingList key={tab} kind={tab} />}
+    {tab === "pl-groups" ? <PlGroups /> : tab === "workflows" ? <WorkflowAssetWorkspace initialWorkflowId={new URLSearchParams(location.search).get("workflow") || undefined} /> : tab === "technologies" ? <TechnologyStacks /> : tab === "components" ? <ComponentRepositories /> : tab === "environments" ? <EnvironmentRegistry /> : tab === "knowledge" ? <KnowledgeRepoPane /> : <MappingList key={tab} kind={tab} />}
   </section>;
 }
 
@@ -86,7 +91,7 @@ function KnowledgeRepoPane() {
       : <form className="grid max-w-xl gap-3" onSubmit={e => { e.preventDefault(); void save(); }}>
         <p className="text-sm text-muted-foreground">{config ? "修改后用于新萃取任务，已有任务保留原目标。" : "尚未配置知识仓。"}</p>
         <label className="grid gap-2">代码仓地址(HTTPS 或本地路径)<Input required value={url}
-          placeholder="https://codehub.example.com/team/domain-knowledge.git" onChange={e => setUrl(e.target.value)} /></label>
+          placeholder="https://git.example.test/team/domain-knowledge.git" onChange={e => setUrl(e.target.value)} /></label>
         <label className="grid gap-2">萃取默认归档分支<Input value={branch} onChange={e => setBranch(e.target.value)} /></label><label className="grid gap-2">领域文档默认目录<Input value={docsPath} onChange={e => setDocsPath(e.target.value)} /></label>
         <div><Button type="submit" disabled={busy || !url.trim()}>{busy ? "保存中…" : "保存"}</Button></div>
       </form>}
@@ -102,7 +107,7 @@ function MappingList({ kind }: { kind: string }) {
   const [error, setError] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  const [edit, setEdit] = useState<{ id?: string; name: string; value: string; description?: string; mrParticipants?: MrParticipantInputs; knowledgePath?: string; knowledgePathEdited?: boolean }>();
+  const [edit, setEdit] = useState<{ id?: string; name: string; value: string; owner?: string; description?: string; mrParticipants?: MrParticipantInputs; knowledgePath?: string; knowledgePathEdited?: boolean }>();
   const [migration, setMigration] = useState<{ source: BusinessModule; targetId: string; preview?: BusinessModuleMigrationPreview; error?: string }>();
   const [notice, setNotice] = useState("");
   async function openMigration(id: string) {
@@ -122,28 +127,31 @@ function MappingList({ kind }: { kind: string }) {
     } catch (error) { setMigration(current => current && { ...current, error: message(error) }); }
     finally { setBusy(false); }
   }
-  const [allRepos, setAllRepos] = useState<BusinessModule>();
-  const [repoQuery, setRepoQuery] = useState("");
+  const [expanded, setExpanded] = useState<string>();
+  const [groups, setGroups] = useState<PlGroup[]>([]);
+  const [owners, setOwners] = useState<RepositoryOwner[]>([]);
+  const [repoEdit, setRepoEdit] = useState<RepositoryOwner>();
+  const [repoError, setRepoError] = useState("");
   const [people, setPeople] = useState<PersonIdentity[]>([]);
   const [peopleLoading, setPeopleLoading] = useState(false);
   const [peopleError, setPeopleError] = useState(false);
-  const editingModule = modulesMode && !!edit;
   useEffect(() => {
-    if (!editingModule) return;
+    if (!modulesMode) return;
     let active = true;
     setPeopleLoading(true); setPeopleError(false);
     void listPeople().then(rows => {
-      if (active) setPeople(rows);
+      if (active) setPeople(rows.length ? rows : [{ username: "local", display_name: "本地用户" }]);
     }).catch(() => {
       if (active) setPeopleError(true);
     }).finally(() => { if (active) setPeopleLoading(false); });
     return () => { active = false; };
-  }, [editingModule]);
+  }, [modulesMode]);
   async function refresh() {
     setLoading(true); setError("");
     try {
       if (modulesMode) {
-        const catalog = await getBusinessModules(); setModules(catalog.modules); setWarnings(catalog.warnings);
+        const [catalog, plGroups, repositoryOwners] = await Promise.all([getBusinessModules(), getPlGroups(), getRepositoryOwners()]);
+        setModules(catalog.modules); setWarnings(catalog.warnings); setGroups(plGroups); setOwners(repositoryOwners);
       }
       else setVersions((await productVersionRequest()).versions);
     } catch (e) { setError(message(e)); } finally { setLoading(false); }
@@ -154,7 +162,7 @@ function MappingList({ kind }: { kind: string }) {
     const params = new URLSearchParams(location.search), selected = params.get("module");
     if (params.get("section") === "knowledge" && selected) {
       const module = modules.find(item => item.id === selected);
-      if (module) setEdit({ id: module.id, name: module.name, value: module.repositories.join("\n"), description: module.description, mrParticipants: participantInputs(module.mr_participants), knowledgePath: module.knowledge_path ?? module.knowledge_location?.docs_path ?? defaultKnowledgePath(module.name), knowledgePathEdited: true });
+      if (module) setEdit({ id: module.id, name: module.name, owner: module.owner, value: module.repositories.join("\n"), description: module.description, mrParticipants: participantInputs(module.mr_participants), knowledgePath: module.knowledge_path ?? module.knowledge_location?.docs_path ?? defaultKnowledgePath(module.name), knowledgePathEdited: true });
     }
   }, [modulesMode, modules]);
   useEffect(() => {
@@ -167,8 +175,8 @@ function MappingList({ kind }: { kind: string }) {
     const url = new URL(location.href); url.searchParams.delete("module"); url.searchParams.delete("section"); history.replaceState(history.state, "", url);
   }
   const rows = modulesMode
-    ? modules.map(m => ({ id: m.id, name: m.name, value: m.repositories.join("\n"), description: m.description, status: m.status, auto: false, mrParticipants: participantInputs(m.mr_participants), knowledgePath: m.knowledge_path ?? m.knowledge_location?.docs_path ?? defaultKnowledgePath(m.name), knowledgePathEdited: true }))
-    : versions.map(v => ({ id: v.id, name: v.version, value: v.branch, description: "", status: "active" as const, auto: v.auto_claim === true, mrParticipants: participantInputs(), knowledgePath: undefined, knowledgePathEdited: undefined }));
+    ? modules.map(m => ({ id: m.id, name: m.name, owner: m.owner, value: m.repositories.join("\n"), description: m.description, status: m.status, auto: false, mrParticipants: participantInputs(m.mr_participants), knowledgePath: m.knowledge_path ?? m.knowledge_location?.docs_path ?? defaultKnowledgePath(m.name), knowledgePathEdited: true }))
+    : versions.map(v => ({ id: v.id, name: v.version, owner: "", value: v.branch, description: "", status: "active" as const, auto: v.auto_claim === true, mrParticipants: participantInputs(), knowledgePath: undefined, knowledgePathEdited: undefined }));
   const filtered = rows.filter(row => `${row.name} ${row.value}`.toLowerCase().includes(query.toLowerCase()));
   const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const current = Math.min(page, pages);
@@ -179,7 +187,8 @@ function MappingList({ kind }: { kind: string }) {
       if (modulesMode) {
         const knowledgePath = edit.knowledgePath ?? defaultKnowledgePath(edit.name);
         if (!knowledgePath.trim()) throw new Error("请填写领域知识的仓内相对目录。");
-        const input = { name: edit.name, description: edit.description?.trim() || edit.name,
+        if (!edit.owner) throw new Error("请选择模块整体 Owner。");
+        const input = { name: edit.name, owner: edit.owner, description: edit.description?.trim() || edit.name,
           repositories: edit.value.split("\n").map(v => v.trim()).filter(Boolean),
           knowledge_path: knowledgePath.trim(),
           mr_participants: {
@@ -201,6 +210,17 @@ function MappingList({ kind }: { kind: string }) {
       await refresh();
     } catch (e) { setError(message(e)); }
   }
+  const repositoryOwner = (moduleId: string, repository: string) => owners.find(row => row.module_id === moduleId && repositoryIdentity(row.repository) === repositoryIdentity(repository))?.owner || "";
+  async function saveOwner() {
+    if (!repoEdit) return;
+    setBusy(true); setRepoError("");
+    try {
+      const row = await saveRepositoryOwner(repoEdit);
+      setOwners(previous => [...previous.filter(item => item.module_id !== row.module_id || repositoryIdentity(item.repository) !== repositoryIdentity(row.repository)), row]);
+      setRepoEdit(undefined);
+    } catch (error) { setRepoError(message(error)); }
+    finally { setBusy(false); }
+  }
   return <div className="rounded-xl border border-line bg-surface p-5 shadow-sm">
     <div className="mb-5 flex items-center gap-3">
       <Input className="max-w-md" aria-label="搜索配置" placeholder={modulesMode ? "搜索模块名称、代码仓" : "搜索版本、分支"}
@@ -213,28 +233,27 @@ function MappingList({ kind }: { kind: string }) {
     {error && <p role="alert" className="mb-3 text-danger">{error}</p>}
     {notice && <p role="status" className="mb-3 text-sm text-muted-foreground">{notice}</p>}
     {!!warnings.length && <p role="alert" className="mb-3 text-attention">{warnings.join("；")}</p>}
-    <p className="mb-4 text-sm text-muted-foreground">{modulesMode
-      ? "维护模块与代码仓的映射。领域知识目录可在编辑模块时设置，知识库读取和后续 MR 共用；所有成员均可维护。"
-      : "一个版本对应一个固定分支。需求与问题单选择版本后自动带出分支；已有任务不受后续修改影响。勾选「自动接单」的版本组,组内新问题单才会被平台自动发起(老版本不勾即静默忽略)。"}</p>
+    {peopleError && modulesMode && <p role="alert" className="mb-3 text-attention">人员列表加载失败，请刷新页面后配置负责人。</p>}
+    {!modulesMode && <p className="mb-4 text-sm text-muted-foreground">一个版本对应一个固定分支。需求与问题单选择版本后自动带出分支；已有任务不受后续修改影响。勾选「自动接单」的版本组,组内新问题单才会被平台自动发起(老版本不勾即静默忽略)。</p>}
     <table className="w-full table-fixed text-left text-base">
       <thead className="border-y border-line bg-surface-2"><tr>
-        <th className="w-1/4 p-4 font-medium">{modulesMode ? "业务模块" : "产品版本"}</th>
+        <th className="w-1/5 p-4 font-medium">{modulesMode ? "业务模块" : "产品版本"}</th>
+        {modulesMode && <th className="w-44 p-4 font-medium">整体 Owner</th>}
         <th className="p-4 font-medium">{modulesMode ? "关联代码仓" : "对应分支"}</th>
+        {modulesMode && <th className="w-1/5 p-4 font-medium">模块 PL 组</th>}
         {!modulesMode && <th className="w-28 p-4 font-medium">自动接单</th>}
         <th className="w-44 p-4 font-medium">操作</th>
       </tr></thead>
-      <tbody>{!loading && filtered.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE).map(row => <tr key={row.id} className="border-b border-line">
+      <tbody>{!loading && filtered.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE).map(row => <Fragment key={row.id}><tr className="border-b border-line">
         <td className="p-4 break-words font-medium">{row.name}{row.status === "archived" && <span className="ml-2 text-sm text-muted-foreground">已归档</span>}
           {modulesMode && <p className="mt-1 text-sm font-normal text-muted-foreground">{MR_ROLES
             .filter(([key]) => row.mrParticipants[key])
             .map(([key, label]) => `${label} ${participantAccounts(row.mrParticipants[key]).length} 人`).join(" · ") || "未配置 MR 默认人员"}</p>}
         </td>
-        <td className="p-4">{modulesMode ? <div className="flex flex-wrap items-center gap-2">
-          {row.value.split("\n").filter(Boolean).slice(0, 3).map(repo => <span key={repo} title={repo}
-            className="max-w-44 truncate rounded-md bg-surface-2 px-2 py-1 text-sm">{shortRepo(repo)}</span>)}
-          <Button variant="outline" size="sm" onClick={() => { setAllRepos(modules.find(m => m.id === row.id)); setRepoQuery(""); }}>
-            查看全部 {modules.find(m => m.id === row.id)?.repositories.length ?? 0} 个</Button>
-        </div> : <code className="break-all text-sm">{row.value}</code>}</td>
+        {modulesMode && <td className="p-4"><PersonName username={row.owner} people={people} /></td>}
+        <td className="p-4">{modulesMode ? <Button variant="outline" size="sm" aria-expanded={expanded === row.id} aria-label={`${expanded === row.id ? "收起" : "展开"} ${row.name}的代码仓`} onClick={() => setExpanded(expanded === row.id ? undefined : row.id)}>
+          {expanded === row.id ? "收起" : "展开"} {modules.find(m => m.id === row.id)?.repositories.length ?? 0} 个</Button> : <code className="break-all text-sm">{row.value}</code>}</td>
+        {modulesMode && <td className="p-4"><OwnerPlGroups groups={groups} owner={row.owner} /></td>}
         {!modulesMode && <td className="p-4">
           <label className="flex items-center gap-2 text-sm" title="勾选后,该版本组名下状态合适的新 DTS 单由平台定时自动发起">
             <Checkbox checked={row.auto} onCheckedChange={checked => void toggleAutoClaim(row, checked === true)} />
@@ -247,7 +266,15 @@ function MappingList({ kind }: { kind: string }) {
             try { await productVersionRequest("DELETE", { id: row.id }); await refresh(); }
             catch (e) { setError(message(e)); }
           }}>删除</Button>}</div></td>
-      </tr>)}</tbody>
+      </tr>{modulesMode && expanded === row.id && <tr><td colSpan={5} className="border-b border-line bg-surface-2 p-5">
+        <table className="w-full table-fixed text-left text-sm" aria-label={`${row.name}的代码仓`}><thead><tr><th className="p-3 font-medium">代码仓</th><th className="w-48 p-3 font-medium">代码仓 Owner</th><th className="w-1/4 p-3 font-medium">代码仓 PL 组</th><th className="w-28 p-3 font-medium">操作</th></tr></thead>
+          <tbody>{row.value.split("\n").filter(Boolean).map(repository => <tr key={repository} className="border-t border-line">
+            <td className="p-3"><span className="font-medium">{shortRepo(repository)}</span><div className="mt-1 break-all text-xs text-muted-foreground">{repository}</div></td>
+            <td className="p-3"><PersonName username={repositoryOwner(row.id, repository)} people={people} /></td>
+            <td className="p-3"><OwnerPlGroups groups={groups} owner={repositoryOwner(row.id, repository)} /></td>
+            <td className="p-3"><Button size="sm" variant="outline" aria-label={`配置 ${shortRepo(repository)}的 Owner`} onClick={() => { setRepoError(""); setRepoEdit({ module_id: row.id, repository, owner: repositoryOwner(row.id, repository) }); }}>配置</Button></td>
+          </tr>)}</tbody></table>
+      </td></tr>}</Fragment>)}</tbody>
     </table>
     {(loading || !filtered.length) && <p className="p-10 text-center text-muted-foreground">{loading ? "正在读取配置…" : query ? "没有匹配项" : "暂无配置，点击右上角新建"}</p>}
     <footer className="mt-5 flex items-center justify-between text-sm text-muted-foreground"><span>共 {filtered.length} 项 · 每页 {PAGE_SIZE} 项</span>
@@ -283,6 +310,8 @@ function MappingList({ kind }: { kind: string }) {
             <label className="grid gap-2">{modulesMode ? "模块名称" : "版本名称"}<Input required value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value, ...(!edit.id && !edit.knowledgePathEdited ? { knowledgePath: defaultKnowledgePath(e.target.value) } : {}) })} /></label>
             {modulesMode && <label className="grid gap-2">模块说明（可选）<Input value={edit.description ?? ""} onChange={e => setEdit({ ...edit, description: e.target.value })} /></label>}
           </div>
+          {modulesMode && <div className="grid gap-2"><span>整体 Owner</span><UserPicker ariaLabel="选择模块整体 Owner" options={configurationPeople(people, edit.owner ? [edit.owner] : [])}
+            value={edit.owner || ""} disabled={peopleLoading || peopleError || busy} emptyLabel="选择模块整体 Owner" onChange={owner => setEdit({ ...edit, owner })} /></div>}
           {modulesMode ? <label className="grid gap-2">关联代码仓<Textarea className="min-h-32" required value={edit.value}
             placeholder="每行一个代码仓地址" onChange={e => setEdit({ ...edit, value: e.target.value })} /></label>
             : <label className="grid gap-2">分支名称<Input required value={edit.value} onChange={e => setEdit({ ...edit, value: e.target.value })} /></label>}
@@ -314,7 +343,7 @@ function MappingList({ kind }: { kind: string }) {
                 <details>
                   <summary className="cursor-pointer text-xs text-muted-foreground">手动填写 CodeHub 账号</summary>
                   <Input className="mt-2" aria-label={`${label} CodeHub 账号`} value={edit.mrParticipants?.[key] ?? ""}
-                    placeholder="如 l00000000，多个账号用逗号或空格分隔" disabled={busy} onChange={e => change(e.target.value)} />
+                    placeholder="如 l00899311，多个账号用逗号或空格分隔" disabled={busy} onChange={e => change(e.target.value)} />
                 </details>
               </div>;
             })}</div>
@@ -324,13 +353,26 @@ function MappingList({ kind }: { kind: string }) {
         </form>}
       </DialogContent>
     </Dialog>
-    <Dialog open={!!allRepos} onOpenChange={open => { if (!open) setAllRepos(undefined); }}>
+    <Dialog open={!!repoEdit} onOpenChange={open => { if (!open && !busy) setRepoEdit(undefined); }}>
       <DialogContent className="tw-root w-[720px] max-w-[90vw] sm:max-w-[720px]">
-        <DialogHeader><DialogTitle>{allRepos?.name} · 关联代码仓</DialogTitle></DialogHeader>
-        <Input aria-label="搜索关联代码仓" placeholder="搜索代码仓" value={repoQuery} onChange={e => setRepoQuery(e.target.value)} />
-        <ul className="max-h-[50vh] overflow-y-auto text-sm">{allRepos?.repositories.filter(repo => repo.toLowerCase().includes(repoQuery.toLowerCase())).map(repo =>
-          <li className="border-b border-line py-3 break-all" key={repo}>{repo}</li>)}</ul>
+        <DialogHeader><DialogTitle>配置代码仓 Owner</DialogTitle></DialogHeader>
+        {repoEdit && <form className="grid gap-5 text-base" onSubmit={event => { event.preventDefault(); void saveOwner(); }}>
+          <div className="grid gap-1"><span className="font-medium">{modules.find(module => module.id === repoEdit.module_id)?.name} / {shortRepo(repoEdit.repository)}</span><span className="break-all text-sm text-muted-foreground">{repoEdit.repository}</span></div>
+          <UserPicker ariaLabel="选择代码仓 Owner" options={configurationPeople(people, repoEdit.owner ? [repoEdit.owner] : [])} value={repoEdit.owner}
+            disabled={peopleLoading || peopleError || busy} emptyLabel="选择代码仓 Owner" onChange={owner => setRepoEdit({ ...repoEdit, owner })} />
+          <div className="grid gap-2"><span className="font-medium">代码仓 PL 组</span><OwnerPlGroups groups={groups} owner={repoEdit.owner} /></div>
+          {peopleError && <p role="alert" className="text-danger">人员列表加载失败，请刷新页面后重试。</p>}
+          {repoError && <p role="alert" className="text-danger">{repoError}</p>}
+          <div className="flex justify-end gap-2"><Button variant="outline" type="button" disabled={busy} onClick={() => setRepoEdit(undefined)}>取消</Button><Button type="submit" disabled={busy || !repoEdit.owner}>{busy ? "保存中…" : "保存"}</Button></div>
+        </form>}
       </DialogContent>
     </Dialog>
   </div>;
+}
+
+function OwnerPlGroups({ groups, owner }: { groups: PlGroup[]; owner?: string }) {
+  const matched = plGroupsForOwner(groups, owner);
+  return <div className="flex flex-wrap gap-1.5">{matched.length
+    ? matched.map(group => <span key={group.id} className="rounded bg-surface-2 px-2 py-1 text-sm break-words">{group.name}</span>)
+    : <span className="text-sm text-muted-foreground">未关联</span>}</div>;
 }

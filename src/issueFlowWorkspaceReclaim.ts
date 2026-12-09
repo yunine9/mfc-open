@@ -5,7 +5,7 @@
  * 判定方向从"猜什么该删"反转成"枚举什么在用":宿主往会话根写的条目
  * 在代码里枚举得出(全在保留名单);枚举不出的只能是会话里 Agent 自建
  * 的,正是该删的。宿主新增工作区根条目必须同步进保留名单,否则当场清
- * 会把它删掉——靠评审把关,不靠时间窗口兜底。
+ * 会把它删掉——用归档后读取测试和评审核对，不靠时间窗口兜底。
  *
  * `repo/` 代码现场不在本模块管辖:它走 IssueFlowService 的专属路径
  * (首次生成归属等待 + issue_repo_reclaim 开关 + repo_reclaimed_at
@@ -28,6 +28,11 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { humanBytes, withinDataDir } from "./workspaceReclaim.ts";
+import { TICKET_TEMPLATE_FILE } from "./issueFlow/ticketTemplate.ts";
+import { ISSUE_METRICS_FILE } from "./issueFlow/metricsSnapshot.ts";
+import { MR_REPLY_OUTBOX_FILE } from "./issueFlow/mrDiscussions.ts";
+import { ISSUE_AUDIT_DIR } from "./issueFlow/audit.ts";
+import { ISSUE_LOG_DIRECTORIES } from "./issueFlow/logDirectories.ts";
 
 /**
  * 保留名单(工作区根一级,终态后永不回收)。准入门是"软件在用,枚举
@@ -41,21 +46,26 @@ export const ISSUE_WORKSPACE_KEEP_FILES: readonly string[] = [
   "knowledge-events.jsonl", // 知识事件账
   "waiting.json",         // 等人卡
   "issue-analysis.md",    // 分析报告(正本)
+  TICKET_TEMPLATE_FILE,   // 确认是问题后供登记人复制的提单文稿
+  ISSUE_METRICS_FILE,     // 回收代码现场前冻结的终态统计
+  MR_REPLY_OUTBOX_FILE,   // 检视回复的发送结果，与审计记录关联
   "reviews.jsonl",        // 检视意见账(reviews.ts REVIEWS_FILE)
   "code-origin.json",     // 首次生成归属的伴生统计(ADR-0044)
   "manual-edits.jsonl",   // 人工编辑账(ADR-0028 遗留口径:历史会话在盘,永不回收)
 ];
 
 export const ISSUE_WORKSPACE_KEEP_DIRS: readonly string[] = [
+  ISSUE_AUDIT_DIR,   // 归档后排障仍需读取的操作与发送记录
   "attachments",    // 登记附件(分析材料)
   "ticket-images",  // 拉单截图(报告证据)
   "issue-images",   // 会话传图(报告证据)
-  "local-logs",     // 现场日志
+  ...ISSUE_LOG_DIRECTORIES, // 现场日志
   "pipeline",       // 流水线取证(红灯修复的依据)
   "feedback",       // 意见账
   "reviews",        // 检视意见快照 + 分析报告版本快照(reviews.ts REVIEWS_DIR)
   "codecheck",      // 宿主的代码检查辅助会话记录
   "warmup",         // 预热会话记录
+  "issue-improvement", // 未一次解决问题单初步分析报告、证据收据与冻结代码差异
 ];
 
 const ATTACHMENT_STAGING_DIR = "issue-attachment-staging";

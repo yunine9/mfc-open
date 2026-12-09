@@ -7,7 +7,7 @@ import { build } from "../web/node_modules/esbuild/lib/main.js";
 import { browserResultDump } from "./fixtures/browserResultDump.ts";
 
 const chrome = process.env.MFC_TEST_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-test("批注真实浏览器：责任人答复、闭环、重开、统一转交状态与删除", {
+test("批注真实浏览器：责任人处置与看板定位、键盘切换、批量交办", {
   skip: !existsSync(chrome) && "需要 Chrome，设置 MFC_TEST_CHROME 后运行",
 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "mfc-archify-browser-"));
@@ -32,7 +32,7 @@ test("批注真实浏览器：责任人答复、闭环、重开、统一转交�
     if (process.env.MFC_ANNOTATION_EVIDENCE) writeFileSync(process.env.MFC_ANNOTATION_EVIDENCE, readFileSync(path));
     const dump = join(dir, "dump.html");
     await browserResultDump(chrome, ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
-        ...(process.env.MFC_ANNOTATION_SCREENSHOT ? [`--screenshot=${process.env.MFC_ANNOTATION_SCREENSHOT}`, "--window-size=1100,850"] : []),
+        ...(process.env.MFC_ANNOTATION_SCREENSHOT ? [`--screenshot=${process.env.MFC_ANNOTATION_SCREENSHOT}`, "--window-size=1920,1080"] : []),
         `--user-data-dir=${join(dir, "chrome")}`, "--virtual-time-budget=10000", "--dump-dom", `file://${path}`], dump);
     const outcome = readFileSync(dump, "utf8").match(/<pre id="result">([^<]+)<\/pre>/)?.[1];
     assert.ok(outcome, "浏览器未完成测试");

@@ -14,12 +14,14 @@ async function until(check: () => boolean) {
   assert.ok(check(), "监听应及时发现远端合入，不等 Agent 收轮");
 }
 async function fixture(t: TestContext) {
-  const remote = { state: "opened", conflict: false, sha: "human-merged-sha", requests: [] as string[] };
+  const remote = { state: "opened", conflict: false, qualityDetail: "", sha: "human-merged-sha", requests: [] as string[] };
   const server = createServer((req, res) => {
     remote.requests.push(`${req.method} ${req.url}`);
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ mr_state: remote.state, sha: remote.sha,
-      gates: [{ name: "ci_state_passed", passed: false }, { name: "conflict_passed", passed: !remote.conflict }] }));
+      gates: [{ name: "ci_state_passed", passed: false, detail: "order_test line 27 failed" },
+        { name: "codequality_passed", passed: !remote.qualityDetail, detail: remote.qualityDetail },
+        { name: "conflict_passed", passed: !remote.conflict }] }));
   });
   await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
   const options = {
@@ -78,7 +80,7 @@ for (const closeDuringPrepare of [false, true]) test(`宿主 push ${closeDuringP
   if (closeDuringPrepare) {
     const runtime = (service as any).taskHostRuntime.bind(service);
     (service as any).taskHostRuntime = (...args: unknown[]) => ({ ...runtime(...args),
-      preparePush: async () => { remote.state = "closed"; }, confirmPush: async () => true });
+      preparePush: async () => { remote.state = "closed"; } });
   }
   const ledger = new TaskHostLedger(task.summary);
   ledger.update({ id: "closed-push", state: "queued", at: new Date().toISOString(),
@@ -132,6 +134,7 @@ test("running 检视修复遇到冲突且没有流水线：通知当前 Agent �
   task.summary.delivery.pipeline = "not_found";
   task.summary.delivery.loop.kind = "review";
   task.mission = "修复四条检视意见并逐条回复";
+  remote.qualityDetail = "CodeCheck src/order.cpp:45";
   const messages: string[] = [];
   task.driver = { steer: async (message: string) => { messages.push(message); }, abort: async () => {}, dispose() {} };
   (service as any).ensureMergeWatch(task);
@@ -139,13 +142,16 @@ test("running 检视修复遇到冲突且没有流水线：通知当前 Agent �
   await until(() => remote.requests.length >= 4);
   assert.equal(messages.length, 1);
   assert.match(messages[0], /sync_branch.*最新目标分支/);
+  assert.match(messages[0], /order_test line 27 failed/);
+  assert.match(messages[0], /CodeCheck src\/order.cpp:45/);
   assert.equal(task.mission, "修复四条检视意见并逐条回复");
   assert.equal(task.summary.delivery.loop.kind, "review");
   assert.equal(task.summary.status, "running");
   remote.conflict = false;
-  await until(() => task.conflictNotice === undefined);
-  remote.conflict = true;
   await until(() => messages.length === 2);
+  assert.doesNotMatch(messages[1], /sync_branch/);
+  remote.conflict = true;
+  await until(() => messages.length === 3);
 });
 
 test("verifying 没有流水线也自动安排冲突修复，并停止旧验证回调", async t => {
@@ -343,4 +349,98 @@ test('新讨论只同步入账;不派 Agent,合入监听不停止(ADR-0032 确�
   assert.equal(task.summary.delivery.waiting_on ?? '', '');
   remote.state = 'merged';
   await until(() => task.summary.status === 'completed');
+});
+
+test("门禁连续失败三次后公布重试时间，退避期间不查询，成功后清除提示", async t => {
+  const { service, task, id } = await fixture(t);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  let attempts = 0;
+  const gate = t.mock.method(service as any, "fetchGates", async () =>
+    ++attempts <= 3 ? undefined : { mrState: "merged", sourceSha: "old-failed-sha", gates: [] });
+  const observation = (service as any).watchMerge(task, task.controlEpoch);
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  await settle();
+  for (let i = 0; i < 2; i++) { t.mock.timers.tick(30); await settle(); }
+  assert.equal(gate.mock.callCount(), 3);
+  assert.match(service.get(id)?.detail ?? "", /门禁查询受阻，将于 1 分钟后重试/);
+  t.mock.timers.tick(59_999);
+  await settle();
+  assert.equal(gate.mock.callCount(), 3);
+  t.mock.timers.tick(1);
+  await observation;
+  assert.equal(gate.mock.callCount(), 4);
+  assert.equal(service.get(id)?.status, "completed");
+  assert.doesNotMatch(service.get(id)?.detail ?? "", /门禁查询受阻/);
+});
+
+for (const syncResult of ["no-conflict", "worktree-in-use", "new-remote-run", "start-conflict-session"] as const) {
+  test(`流水线回调汇总同版本 CI、CodeCheck 与冲突并只启动一个处理者（${syncResult}）`, async t => {
+    const { service, task, remote } = await fixture(t);
+    remote.conflict = true;
+    remote.sha = task.summary.delivery.sha;
+    remote.qualityDetail = "CodeCheck src/order.cpp:45";
+    const internal = service as any;
+    const ciCalls: any[][] = [], syncCalls: any[][] = [];
+    internal.dispatchCiRepair = async (...args: any[]) => { ciCalls.push(args); };
+    internal.dispatchConflictRepair = async (...args: any[]) => {
+      syncCalls.push(args);
+      if (syncResult === "new-remote-run") task.summary.delivery.pipeline_run_id = "next-run";
+      return syncResult === "start-conflict-session";
+    };
+    let release: (() => void) | undefined;
+    if (syncResult === "worktree-in-use") task.branchWriteActive = new Promise<void>(resolve => { release = resolve; });
+    const result = internal.handlePipelineRed(task, remote.sha, "cc fatal error at src/worker.cc:27", task.controlEpoch);
+    if (release) {
+      await until(() => remote.requests.length > 0);
+      assert.equal(syncCalls.length, 0);
+      task.mission = "现有 Agent 已处理分支同步";
+      task.branchWriteActive = undefined;
+      release();
+    }
+    await result;
+    assert.equal(syncCalls.length, syncResult === "worktree-in-use" ? 0 : 1);
+    if (syncCalls.length) {
+      assert.match(syncCalls[0][5], /cc fatal error at src\/worker.cc:27/);
+      assert.match(syncCalls[0][5], /order_test line 27 failed/);
+      assert.match(syncCalls[0][5], /CodeCheck src\/order.cpp:45/);
+    }
+    assert.equal(ciCalls.length, syncResult === "no-conflict" ? 1 : 0);
+    if (ciCalls.length) {
+      assert.equal(ciCalls[0][2], "cc fatal error at src/worker.cc:27");
+      assert.match(ciCalls[0][5], /order_test line 27 failed/);
+      assert.match(ciCalls[0][5], /CodeCheck src\/order.cpp:45/);
+    }
+  });
+}
+
+test("流水线回调发现 MR 指向其他 SHA，不给旧提交派修也不改工作区", async t => {
+  const { service, task } = await fixture(t);
+  const internal = service as any;
+  internal.dispatchCiRepair = internal.dispatchConflictRepair = () => assert.fail("旧提交不能触发修复");
+  await internal.handlePipelineRed(task, task.summary.delivery.sha, "old compile error", task.controlEpoch);
+  assert.match(task.summary.delivery.stalled, /MR 源分支已指向未经本任务验证的提交/);
+});
+
+for (const blocked of ["platform-only", "budget-exhausted"]) test(`当前 Agent 可继续解冲突，未经授权的质量与 CI 失败不混入任务（${blocked}）`, async t => {
+  const { service, task, remote } = await fixture(t);
+  const internal = service as any;
+  remote.sha = task.summary.delivery.sha;
+  remote.qualityDetail = "CodeCheck src/order.cpp:45";
+  task.summary.status = "running";
+  if (blocked === "platform-only") {
+    internal.options.delivery.unfixableTools = ["SuperChecker"];
+    task.summary.delivery.checks = [{ dimension: "CODECHECK", status: "failed", tool: "SuperChecker" }];
+  } else {
+    task.summary.repair_rounds = task.summary.delivery.loop.round;
+  }
+  const messages: string[] = [];
+  task.driver = { steer: async (message: string) => { messages.push(message); }, abort: async () => {}, dispose() {} };
+  internal.ensureMergeWatch(task);
+  await until(() => remote.requests.length >= 3);
+  assert.deepEqual(messages, []);
+  remote.conflict = true;
+  await until(() => messages.length === 1);
+  assert.match(messages[0], /conflict_passed.*未通过/);
+  assert.doesNotMatch(messages[0], /codequality_passed|ci_state_passed|order_test|SuperChecker|src\/order/);
+  assert.equal(task.summary.delivery.loop.round, 3);
 });

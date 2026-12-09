@@ -100,7 +100,7 @@ function shortPath(path: string): string {
  * 三样噪声全是实测出来的(2026-08-22 拿 .pilot 真现场 520 条事件对拍):
  * 1. `cd 长路径 && ` / `cd "$(git rev-parse --show-toplevel)"; ` 前缀——
  *    整链试跑里模型上报 `mvn test`、实发 `cd /很长的路径 && mvn test`;
- * 2. `python3 "/Users/…/mae-flow/scripts/mae-flow.py" done` 这种内核调用,
+ * 2. `python3 "/workspace/user/mae-flow/scripts/mae-flow.py" done` 这种内核调用,
  *    真正有信息的只有末尾那个子命令,前面的绝对路径把抬头全占了——
  *    真现场里连着七八段抬头一模一样,等于什么都没说;
  * 3. `; echo TEST_EXIT=$?` 尾巴。
@@ -162,7 +162,7 @@ function toAtom(event: Record<string, any>): Atom | null {
     if (tool === "AskUserQuestion") return null;
     return { ...base, kind: "tool", subject: tool };
   }
-  if (kind === "assistant_message") {
+  if (kind === "assistant_message" || kind === "codecheck_progress") {
     return {
       ts, ms, kind: "talk", subject: "", isError: false, gateBlocked: false,
       // 160 字砍掉的正是最该看的东西:模型解释"为什么这么改"通常三五百字,

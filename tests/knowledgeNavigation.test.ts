@@ -59,17 +59,18 @@ test("B6验收：管理员和开发者均有独立的一级知识库入口，团
     assert.match(section, /<NavButton view="answers"[^>]+label="知识问答"/);
     assert.doesNotMatch(section, /<NavButton view="knowledge"/);
   }
-  // B6（2026-10 团队资产视图拆散）：经验进知识库，工作流只在配置中心，使用效能进交付分析。
+  // 团队经验在知识库，团队工作流在配置中心。
   assert.doesNotMatch(app, /experience=1|team-assets-tabs|selectTeamAssetTab|<MemoryBoard|KnowledgeInsightsBoard|<WorkflowAssetWorkspace/,
     "App 不再有团队资产页签、经验旧深链或重复的工作流/效能页面");
-  assert.match(app, /\/configuration\?tab=workflows/, "发起页「编辑工作流」改跳配置中心");
+  const config = readFileSync(new URL("../web/src/ConfigurationCenter.tsx", import.meta.url), "utf8");
+  assert.match(config, /tab === "workflows" \? <WorkflowAssetWorkspace/, "团队工作流在配置中心维护");
   const library = readFileSync(new URL("../web/src/KnowledgeLibrary.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(library, /团队经验与维护|onManage/, "＋新增菜单不再挂团队经验与维护");
   assert.equal(library.match(/className="knowledge-hub-add-option"/g)?.length, 2, "＋新增菜单只有研究知识、导入 Skill 两项");
   assert.match(library, /<KnowledgeExperienceCapsule [^\n]*onClick=\{\(\) => navigate\("experience"\)\} \/>/, "知识库页头的团队经验与知识任务同款状态卡（2026-10-08 用户选定）");
   assert.match(library, /route\.page === "experience" && [^\n]*<MemoryBoard onOpenTask=\{onOpenTask\} \/>/, "团队经验页就在知识库内");
   const delivery = readFileSync(new URL("../web/src/DeliveryAnalytics.tsx", import.meta.url), "utf8");
-  assert.match(delivery, /\["knowledge", "知识使用效能"\]/, "使用效能是交付分析的一个页签");
+  assert.doesNotMatch(delivery, /知识使用效能|KnowledgeInsightsPanel/, "交付分析移除知识使用效能入口");
 });
 
 

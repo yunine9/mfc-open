@@ -183,7 +183,7 @@ selftest，才可成为新默认。不要原地覆盖同版本语义，也不要
 12. **插件安装即能力可用，项目初始化不是用户流程**。OpenSpec、Comet、Superpowers、Ponytail 的固定源码和
     可执行运行时全部位于 `runtime/vendor/`，步骤指令由 `render_pack()` 在运行时从固定上游原文选段并做宿主
     适配；不得复制到用户目录、不得依赖全局同名 Skill、不得要求 reload。build-fix、AutoUT、java-autout 是
-    内网插件自身随包发布的真实 Skill，仍必须通过 Skill 工具调用。CodeCheck 是唯一允许首次使用时尽力安装的
+    私有网络插件自身随包发布的真实 Skill，仍必须通过 Skill 工具调用。CodeCheck 是唯一允许首次使用时尽力安装的
     公司 CLI；失败可诊断并走风险出口，不能把整个插件判为不可用。
 
 ### 能力图谱（固定源码直接运行，各管一段、互不越界）
@@ -488,7 +488,7 @@ maxTurns 现值：ut=200 / compile=100 / codecheck=100 / story=60（FIELD-TEST 0
 | `markdown.py` | md 子集 → HTML（只覆盖我们自己模板的语法面，故不引第三方 JS） |
 | `plantuml.py` / `plantuml_sequence.py` / `plantuml_flow.py` | PlantUML 子集 → 内联 SVG（时序/活动/组件类图），识别不了就交回源码 |
 | `diffview.py` | 统一 diff → 左右双排对照，超 700 行**报数**截断 |
-| `page.py` / `assets.py` | 自包含单文件 HTML；内网零依赖、零服务 |
+| `page.py` / `assets.py` | 自包含单文件 HTML；私有网络零依赖、零服务 |
 | `notify.py` | 阶段推进与"需要你裁决"的主动通知 |
 
 **四条铁律**（各有测试钉死，改前先读 `panel/__init__.py`）：
@@ -507,7 +507,7 @@ maxTurns 现值：ut=200 / compile=100 / codecheck=100 / story=60（FIELD-TEST 0
 
 **通知**：`advance()` 落地后调用 `notify.announce()`，只在两种时刻响——到了需要用户
 裁决的步骤、跨入新阶段；同阶段内推进保持安静（噪声化的通知等于没有通知）。
-桌面弹窗默认开启；静音把 `.mae-flow-defaults.json` 的 `"桌面通知"` 写成 `false`，或设 `MAE_FLOW_NO_NOTIFY`。（原来默认关闭——而要人先建个 JSON 才生效的功能等于没有：内网反馈"通知未生效"真因就是它压根没开。）
+桌面弹窗默认开启；静音把 `.mae-flow-defaults.json` 的 `"桌面通知"` 写成 `false`，或设 `MAE_FLOW_NO_NOTIFY`。（原来默认关闭——而要人先建个 JSON 才生效的功能等于没有：私有网络反馈"通知未生效"真因就是它压根没开。）
 `MAE_FLOW_NO_NOTIFY=1` 可强制关闭。阶段表在 `notify.PHASES`，是 step→阶段的唯一来源，
 `test_panel_notify` 用覆盖断言拦住 flow.json 增删步骤造成的漂移。
 

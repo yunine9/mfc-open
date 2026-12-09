@@ -174,8 +174,8 @@ test("举卡决策码:码表钉死(码+文案对),分派纯函数只认 (kind, c
   // 分派直测:每类闸每个码的裁决语义,与协议化之前的分支行为逐项一致。
   assert.equal(gateVerdict("analysis_confirm", "confirm"), "advance");
   assert.equal(gateVerdict("analysis_confirm", "supplement"), "rework");
-  assert.equal(gateVerdict("conclude", "issue"), "archive");
-  assert.equal(gateVerdict("conclude", "non_issue"), "archive");
+  assert.equal(gateVerdict("conclude", "issue"), "conclude");
+  assert.equal(gateVerdict("conclude", "non_issue"), "conclude");
   assert.equal(gateVerdict("conclude", "supplement"), "rework");
   // 验证闸卡面只有「发现问题」一个码(ADR-0043:通过无码——合入即
   // 通过);自定义答复按文本在场归码 note(等待中的插话,闸保持)——
@@ -212,7 +212,7 @@ test("闸卡推荐(ADR-0004):码表定死分析确认,结论闸按提案派生,�
   assert.equal(gateRecommendedCode("conclude", {}), undefined,
     "提案无结论同样不派生");
   // 宿主定不了的不硬给:换库验证通过与否只有用户知道;
-  // 网管环境是语义表单,无选项天然无推荐。
+  // 服务环境是语义表单,无选项天然无推荐。
   assert.equal(gateRecommendedCode("env_verify"), undefined);
   assert.equal(gateRecommendedCode("env_needed"), undefined);
 });

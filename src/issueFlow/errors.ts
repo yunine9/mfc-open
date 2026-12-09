@@ -54,7 +54,11 @@ export class IssueInfraError extends Error {}
 
 /** DTS/MCP 网关失败:网关不可达、上游应答异常、查无此单等。路由层
  * 回 502(上游故障)。原先定义在 gateways.ts,收拢至此。 */
-export class McpGatewayError extends Error {}
+export class McpGatewayError extends Error {
+  constructor(message: string, readonly status?: number, readonly retryAfterMs?: number) {
+    super(message);
+  }
+}
 
 /** 网关未配置变体:部署缺 --dts-mcp-url/token,是环境问题而非上游
  * 故障,路由层回 409(见文件头口径)。是 McpGatewayError 的子类——

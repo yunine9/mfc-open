@@ -19,7 +19,10 @@ import {
   mkdirSync,
   rmSync,
   mkdtempSync,
+  readFileSync,
+  statSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -33,6 +36,7 @@ import {
   deliveryChangeSnapshot,
   DIFF_NAME,
   PIPELINE_EVIDENCE_GAP_ARTIFACT,
+  pipelineEvidenceMaterial,
   listArtifacts,
   listArtifactsAsync,
   listArtifactChangeDirectoryAsync,
@@ -40,6 +44,7 @@ import {
   readArtifactAsync,
   readArtifactFileDiffAsync,
   resolveArtifactRoot,
+  reviewDocumentFiles,
   type ArtifactMeta,
 } from "../src/artifacts.ts";
 import { ScriptedModelServer, type Scene } from "../src/scriptedModel.ts";
@@ -84,6 +89,31 @@ function makeSite(options: {
 }
 
 const names = (items: ArtifactMeta[]) => items.map((item) => item.name);
+
+test("需求设计只合并正文一致的 Story，开发稿分开后仍可按原标识读取", async () => {
+  const content = "x".repeat(530_000) + "A";
+  const root = makeSite({ docs: { "story.md": content, "spec.md": content } });
+  const revision = "11111111-1111-1111-1111-111111111111";
+  const published = "task-materials/overall-story.md";
+  const working = "REQ2026081405/story.md";
+  const sources = { taskMaterialRoot: root };
+  try {
+    mkdirSync(join(root, "overall-story", "revisions", revision), { recursive: true });
+    writeFileSync(join(root, "overall-story", "state.json"), JSON.stringify({ current: revision, revisions: [{ id: revision }] }));
+    writeFileSync(join(root, "overall-story", "revisions", revision, "story.md"), content);
+    writeFileSync(join(root, "chain-plan.md"), content);
+    const list = async () => new Map((await listArtifactsAsync(root, sources, "doc")).map(row => [row.name, row.story_group ?? row.name]));
+    const initial = await list();
+    assert.equal(initial.get(working), published);
+    assert.equal(initial.get("task-materials/chain-plan.md"), published);
+    assert.equal(initial.get("REQ2026081405/spec.md"), "REQ2026081405/spec.md");
+    writeFileSync(join(root, ".mae-flow-work", working), content.slice(0, -1) + "B");
+    const changed = await list();
+    assert.equal(changed.get(working), working, "同大小且预览相同，末尾不同仍是两份");
+    assert.equal(changed.get("task-materials/chain-plan.md"), published);
+    for (const name of initial.keys()) assert.equal(readArtifact(root, name, sources)?.name, name);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 function unzipEntries(zip: Buffer): Map<string, Buffer> {
   const entries = new Map<string, Buffer>();
@@ -143,7 +173,29 @@ test("过程文档打包:保留单号目录层级并下载完整原文件,不混
     ["REQ2026081405/spec.md", "REQ2026081405/survey.md"].sort());
   assert.equal(entries.get("REQ2026081405/spec.md")?.toString("utf-8"), large,
     "打包下载不能复用页面的 512 KB 截断稿");
+  assert.ok(readArtifact(cwd, "REQ2026081405/spec.md", {}, "complete")?.content === large);
   assert.equal(entries.has(DIFF_NAME), false);
+});
+
+test("全文模式保留流水线来源字段，超过 64 MiB 不返回片段或打包", t => {
+  const root = mkdtempSync(join(tmpdir(), "mfc-doc-limit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pipelineRoot = join(root, "pipeline");
+  mkdirSync(pipelineRoot);
+  const path = join(root, PIPELINE_EVIDENCE_GAP_ARTIFACT);
+  const source = { generation: "initial", repo: "repo", ref: "main", sha: "abc" };
+  const body = "x".repeat(512 * 1024) + "最后一行";
+  writeFileSync(path, pipelineEvidenceMaterial(body, source));
+  const preview = readArtifact(undefined, PIPELINE_EVIDENCE_GAP_ARTIFACT, { pipelineRoot });
+  assert.equal(preview?.truncated, true);
+  const complete = readArtifact(undefined, PIPELINE_EVIDENCE_GAP_ARTIFACT, { pipelineRoot }, "complete");
+  assert.equal(complete?.content === body, true);
+  assert.deepEqual(complete?.pipeline_source, source);
+  truncateSync(path, 64 * 1024 * 1024 + 1);
+  const tooLarge = readArtifact(undefined, PIPELINE_EVIDENCE_GAP_ARTIFACT, { pipelineRoot }, "complete");
+  assert.equal(tooLarge?.truncated, true);
+  assert.equal(tooLarge?.content.length, 0);
+  assert.throws(() => bundleArtifactDocuments(undefined, { pipelineRoot }), /64 MiB/);
 });
 
 test("未提交改动:已暂存/未暂存/未跟踪都在快照里", () => {
@@ -327,7 +379,8 @@ test("拆分子任务在排队时也能看到自己的任务书和整体方案",
     "task-materials/unit-brief.md", "task-materials/chain-plan.md",
   ]));
   assert.equal(items.find((item) => item.purpose === "delivery_unit_brief")
-    ?.label, "当前单元任务书");
+    ?.label, "开发任务说明");
+  assert.equal(items.find((item) => item.purpose === "delivery_plan")?.label, "需求设计");
   assert.match(String((await readArtifactAsync(undefined,
     "task-materials/unit-brief.md", sources))?.content), /只实现订单接口/);
   assert.match(String((await readArtifactAsync(undefined,
@@ -346,6 +399,58 @@ test("子任务材料只认固定文件且不跟随越界符号链接", async ()
   assert.deepEqual(await listArtifactsAsync(undefined, { taskMaterialRoot }), []);
   assert.equal(await readArtifactAsync(undefined,
     "task-materials/unit-brief.md", { taskMaterialRoot }), undefined);
+});
+
+test("子任务的文档列表、每轮改动和下载都取当前工作稿，多次读取不回写任何文件", async t => {
+  const workspace = mkdtempSync(join(tmpdir(), "mfc-working-material-"));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const cwd = join(workspace, "repo");
+  mkdirSync(cwd);
+  const sources = { taskMaterialRoot: workspace };
+  const pairs = [
+    ["chain-plan.md", ".mae-flow-chain.md", "更新后的链路设计"],
+    ["unit-brief.md", ".mae-flow-unit.md", "修正后的任务范围"],
+  ];
+  for (const [seed, working, content] of pairs) {
+    writeFileSync(join(workspace, seed), "派发时保存的原稿");
+    writeFileSync(join(cwd, working), content);
+    utimesSync(join(cwd, working), 1, 1);
+    utimesSync(join(workspace, seed), 2, 2);
+  }
+  writeFileSync(join(cwd, "chain-plan-check.md"), "临时检图草稿");
+  const items = await listArtifactsAsync(cwd, sources, "doc");
+  const entries = unzipEntries(bundleArtifactDocuments(cwd, sources)!.data);
+  const rounds = reviewDocumentFiles(cwd, sources);
+  assert.equal(items.length, 2);
+  for (const [seed, working, content] of pairs) {
+    const name = "task-materials/" + seed;
+    const meta = items.find(item => item.name === name)!;
+    assert.equal(meta.bytes, Buffer.byteLength(content));
+    assert.equal(meta.modified_at, new Date(1000).toISOString());
+    assert.equal((await readArtifactAsync(cwd, name, sources))?.content, content);
+    assert.equal(entries.get(name)?.toString(), content);
+    assert.equal(readFileSync(rounds.find(doc => doc.name === name)!.path, "utf8"), content);
+    assert.equal(readFileSync(join(workspace, seed), "utf8"), "派发时保存的原稿");
+    assert.equal(statSync(join(workspace, seed)).mtimeMs, 2000);
+    assert.equal(statSync(join(cwd, working)).mtimeMs, 1000);
+  }
+});
+
+test("失效的工作稿不能把派发时的旧材料当成本轮修订", t => {
+  const workspace = mkdtempSync(join(tmpdir(), "mfc-broken-material-"));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const cwd = join(workspace, "repo"), working = join(cwd, ".mae-flow-chain.md");
+  mkdirSync(cwd);
+  writeFileSync(join(workspace, "chain-plan.md"), "旧图");
+  writeFileSync(join(workspace, "task.json"), "任务数据");
+  const read = () => readArtifact(cwd, "task-materials/chain-plan.md", { taskMaterialRoot: workspace });
+  for (const target of ["task.json", "文件已删除"]) {
+    symlinkSync(join(workspace, target), working);
+    assert.equal(read(), undefined);
+    rmSync(working);
+  }
+  mkdirSync(working);
+  assert.equal(read(), undefined);
 });
 
 test("Mae-Flow 流程状态不混入代码差异,普通未跟踪文件仍展示", () => {
@@ -825,5 +930,50 @@ test("路由 GET /tasks/:id/artifacts[/:name]:能看任务就能看材料", asyn
   } finally {
     server.close();
     await model.stop();
+  }
+});
+
+test("内核归档候选和迁入的规格按工作包相对路径读、打包，同名文档各自保留", () => {
+  const cwd = makeSite({ docs: { "spec.md": "当前规格" } });
+  const ticket = "REQ2026081405", work = join(cwd, ".mae-flow-work", ticket);
+  try {
+    for (const folder of ["domain-archive", "legacy/sku", "diagnostics", "legacy/.cache"]) {
+      mkdirSync(join(work, folder), { recursive: true });
+      writeFileSync(join(work, folder, "spec.md"), folder);
+    }
+    symlinkSync(join(work, "diagnostics"), join(work, "legacy/link"));
+    symlinkSync(join(work, "spec.md"), join(work, "legacy/alias.md"));
+    writeFileSync(join(work, ".ticket-id"), "AR:464");
+    assert.equal(listArtifacts(cwd).find(item => item.name === ticket + "/spec.md")?.work_package_ticket, "AR:464");
+    const expected = ["domain-archive/spec.md", "legacy/sku/spec.md", "spec.md"].map(path => ticket + "/" + path);
+    assert.deepEqual(names(listArtifacts(cwd)).sort(), expected);
+    const archive = unzipEntries(bundleArtifactDocuments(cwd)!.data);
+    assert.deepEqual([...archive.keys()].sort(), expected);
+    for (const name of expected) assert.equal(readArtifact(cwd, name)?.content, archive.get(name)?.toString());
+    assert.equal(readArtifact(cwd, ticket + "/legacy/link/spec.md"), undefined);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("交办同名文档和历史意见时，Agent 能区分工作包中的位置", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "mfc-doc-prompts-"));
+  const service = new TaskService({ dataDir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
+  try {
+    const task = service.create("调整库存规格", { account: "owner", ticket: "REQ-15" });
+    const ticket = "REQ-15", work = join(task.workspace, "repo", ".mae-flow-work", ticket);
+    mkdirSync(join(work, "legacy"), { recursive: true });
+    writeFileSync(join(work, ".ticket-id"), ticket);
+    const items = ["spec.md", "legacy/spec.md", "legacy/prior.md"].map(name => {
+      writeFileSync(join(work, name), "待确认");
+      return service.addAnnotation(task.id, { kind: "doc", author: "owner", artifact: ticket + "/" + name,
+        file: name.split("/").at(-1)!, line: 1, anchor: "待确认", note: "明确规则" });
+    });
+    rmSync(join(work, "legacy/prior.md"));
+    const sent = await service.sendAnnotations(task.id, items.map(item => item.id), "owner");
+    assert.match(sent.text, /【repo\/\.mae-flow-work\/REQ-15\/spec\.md】/);
+    assert.match(sent.text, /【repo\/\.mae-flow-work\/REQ-15\/legacy\/spec\.md】/);
+    assert.match(sent.text, /历史文档 REQ-15\/legacy\/prior\.md/);
+  } finally {
+    await service.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

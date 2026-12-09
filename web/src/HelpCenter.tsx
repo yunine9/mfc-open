@@ -8,29 +8,13 @@ import {
   type HelpAudience,
 } from "./helpAccess";
 import { Markdown } from "./markdown";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { XIcon } from "lucide-react";
 import { cn } from "cn";
 import {
   Breadcrumb, BreadcrumbItem, BreadcrumbList, BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 
 export type HelpGroup = "快速开始" | "需求与问题" | "团队协作" | "知识库与工作流" | "设置与排障";
-
-export interface HelpScreenshot {
-  src: string;
-  alt: string;
-  caption: string;
-}
 
 export interface HelpArticle {
   id: string;
@@ -42,11 +26,9 @@ export interface HelpArticle {
   keywords: string[];
   steps: Array<{ title: string; detail: string }>;
   body: string;
-  screenshots?: HelpScreenshot[];
   related?: string[];
 }
 
-const SHOT_ROOT = "/help";
 
 /**
  * 帮助内容和页面骨架放在一起维护：新增功能时必须同时说明“入口、动作、
@@ -63,7 +45,7 @@ export const HELP_ARTICLES: HelpArticle[] = [
     minutes: 3,
     keywords: ["首页", "导航", "角色", "需求", "问题", "新手"],
     steps: [
-      { title: "选对工作入口", detail: "要开发一个需求，就进“我的需求”；要查线上问题或 工单 问题单，就进“问题处理”。" },
+      { title: "选对工作入口", detail: "要开发一个需求，就进“我的需求”；要查线上问题或 DTS 问题单，就进“问题处理”。" },
       { title: "先看待我处理", detail: "数字角标和顶部待办会把真正需要你行动的事项排在前面。" },
       { title: "不确定就看明确提示", detail: "Mae-Flow 不替你猜模糊决定；处理不了时会说明原因和下一步。" },
     ],
@@ -73,10 +55,10 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
 | 你要做的事 | 从哪里进入 | 平台负责什么 |
 |---|---|---|
 | 交付一个明确需求 | **我的需求** | 从澄清、实现、验证推进到交付与合入 |
-| 研究一个现象或 工单 问题单 | **问题处理** | 先查清原因，再判断要不要建单或改代码 |
+| 研究一个现象或 DTS 问题单 | **问题处理** | 先查清原因，再判断要不要建单或改代码 |
 | 修复已有 MR 的流水线失败 | **问题处理 → 流水线修复** | 读取失败日志、修复并验证，推送原分支后检查新提交的流水线 |
 | 看团队需求全局 | **团队需求** | 汇总需求当前现场、阻塞、责任人与成果档案 |
-| 看团队问题全局 | **团队工单** | 问题会话概览、现场与闭环档案 |
+| 看团队问题全局 | **团队DTS** | 问题会话概览、现场与闭环档案 |
 | 沉淀可复用能力 | **知识库** | 研究和审查领域知识、组件知识与 Skill，查看团队经验；工作流在**配置中心** |
 
 > 核心原则：遇到说不准的事，平台{{red|不会偷偷替你猜}}；做不了的事，也{{red|不会假装做完了}}。需要你决定、运行环境不可用或测试结果不够时，页面会直接告诉你哪里有问题、接下来能怎么做。
@@ -87,11 +69,6 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
 
 ## 状态怎么看
 {{blue|“自动推进中”}}表示开发助手正在工作；{{blue|“待我核对”}}表示任务停在需要你确认的地方；{{red|“需要介入 / 已暂停”}}表示运行出了问题，或者你主动按了暂停；{{green|“待合入 / 完成”}}表示代码和测试结果已经准备好。`,
-    screenshots: [{
-      src: `${SHOT_ROOT}/01-overview.png`,
-      alt: "Mae-Flow 开发成员首页，标注了我的需求、问题处理和待办入口",
-      caption: "开发成员首页：①需求交付入口；②问题研究入口；③真正需要行动的待办。",
-    }],
     related: ["launch-requirement", "handle-waiting"],
   },
   {
@@ -122,11 +99,6 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
 - 你很清楚每一步该怎么做：先复制一份方案，再安排每个阶段要用的提示、知识、工具和可直接执行的做法（Skill）。
 
 > 工作流定制{{red|不能跳过}}必须做的步骤、真实测试和需要人确认的决定，也不能越过代码仓权限。`,
-    screenshots: [{
-      src: `${SHOT_ROOT}/02-launch.png`,
-      alt: "发起新任务界面，标注需求信息、代码仓与自动知识匹配区域",
-      caption: "发起任务：①描述目标；②选择真实代码仓；③确认匹配依据；④普通任务可直接启动。",
-    }],
     related: ["knowledge-assets", "workflow-assets", "requirement-workspace"],
   },
   {
@@ -153,14 +125,9 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
 - 可以主动暂停、恢复、从头重跑，或邀请代码检视人帮你看。
 
 ## “继续”之后会怎样
-确认没问题后，开发助手会进入下一步；如果你提交了批注或补充说明，它会先按意见修改，再把新结果交给你检查。最终要提交的文件发生变化时，平台会重新问你，不能拿之前的确认继续放行。
+确认后，开发助手会进入下一步。已交办的修改会回到检视意见看板等你核对。代码通过交付检查后会自动推送，尚待核对的意见可以继续处理。
 
 > 不要用“继续”表达新的修改意见。先写批注或补充说明再提交，页面会明确显示意见是否送达。`,
-    screenshots: [{
-      src: `${SHOT_ROOT}/03-task-workspace.png`,
-      alt: "需求任务工作台，标注状态、阶段轨迹、材料页签和操作区",
-      caption: "任务工作台：①当前状态；②阶段轨迹；③材料与检视；④暂停、继续和交付操作。",
-    }],
     related: ["handle-waiting", "review-and-notify", "team-dashboard"],
   },
   {
@@ -174,14 +141,14 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
     steps: [
       { title: "逐题检查待办", detail: "多项问题会完整展示并逐项收集答案，不会只提交第一题。" },
       { title: "选项不合适就自由回复", detail: "选择“自由回复”并写清具体答案或修改要求。" },
-      { title: "有意见就先写清楚", detail: "批注和补充说明会先送给开发助手；它改完以后，再回来请你确认。管理员入口只对当前复检仍待闭环的他人意见开放，第一次点击只进入确认，第二次才执行。" },
+      { title: "保存并交办意见", detail: "保存批注后，由任务责任人勾选要处理的意见，点击「交办所选」一起发给 Agent。" },
       { title: "状态冲突时刷新事实", detail: "别人已经决定或任务已经推进时，页面会保留你的文字并说明最新状态，而不是吞掉提交。" },
     ],
     body: `## 选择和意见是两种不同动作
 {{blue|选择}}决定任务接下来往哪走；{{blue|批注 / 补充说明}}是让开发助手修改当前结果。提交意见后，系统会先安排修改，{{green|不会把这次提交当成“确认通过”}}。
 
 ## 多个问题如何回答
-页面逐题展示全部问题；通知服务文本入口也会逐题收集，全部答完后一次提交。全是选项题时可按提示一次回复多个序号。
+页面逐题展示全部问题；小协作平台文本入口也会逐题收集，全部答完后一次提交。全是选项题时可按提示一次回复多个序号。
 
 ## 自由回复
 当预设选项表达不了你的意思时，切换自由回复并写出明确结论。平台不会猜“差不多”“你看着办”等模糊表达；它会保留原话并提示怎样补充到可执行。
@@ -191,25 +158,20 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
 
 ## 为什么会提示“任务状态已变化”
 人工决定采用先到生效。若另一个页面、通知入口或协作者已经完成同一待办，旧页面不能覆盖新事实。刷新后会展示最新决定；尚未送达的补充意见会保留，允许按新的任务状态重新提交。`,
-    screenshots: [{
-      src: `${SHOT_ROOT}/04-decision.png`,
-      alt: "人工决定卡片，标注问题列表、自由回复和提交区域",
-      caption: "需要你确认时：①检查问题；②选择现成选项；③选项不合适就自己写；④提交这次决定。",
-    }],
     related: ["review-and-notify", "requirement-workspace"],
   },
   {
     id: "issue-flow",
     group: "需求与问题",
-    title: "处理问题与 工单 问题单",
+    title: "处理问题与 DTS 问题单",
     summary: "先研究事实，再决定建单、修复或给出“不是问题”的结论。",
     audience: "开发成员",
     minutes: 4,
-    keywords: ["问题", "工单", "日志", "定位", "固定流程"],
+    keywords: ["问题", "DTS", "日志", "定位", "固定流程"],
     steps: [
-      { title: "选对发起入口", detail: "无单问题走手工登记，必选业务模块并自动带出绑定代码仓；已有 工单 单据从独立的 工单 列表筛选和勾选发起。" },
+      { title: "选对发起入口", detail: "无单问题走手工登记，必选业务模块并自动带出绑定代码仓；已有 DTS 单据从独立的 DTS 列表筛选和勾选发起。" },
       { title: "按固定流程推进", detail: "平台按固定步骤查问题，在分析与结论等关键节点停下来等你确认；其余步骤自动推进，不需要你选排查方式。" },
-      { title: "填齐真实现场", detail: "手工登记常开运维环境：从配置中心的环境管理选择环境 IP，自动使用已存后台密码；后台密码供抓日志与部署使用。" },
+      { title: "填齐真实现场", detail: "手工登记常开服务环境：从配置中心的环境管理选择环境 IP，自动使用已存后台密码；后台密码供抓日志与部署使用。" },
       { title: "接受诚实结论", detail: "定位结果可以是缺陷、配置、使用问题，也可以是证据表明“不是问题”。" },
     ],
     body: `## 它和需求交付有什么不同
@@ -218,41 +180,36 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
 ## 固定流程怎么走
 平台按固定阶段推进：先拉取代码仓，再做问题分析；分析确认后进入修复，MR 跑绿后给出结论。在分析确认、结论确认等关键节点，页面会停下来等你拍板，其余步骤由开发助手自动推进。
 
-## 无单和已有 工单 分开登记
-- **手工登记（无单）**：问题标题、现象、业务模块和运维环境都在同一张常开表单里填写。业务模块必选，代码仓只读展示并由模块绑定自动带出；要增删绑定，请到“配置中心 → 模块与代码仓”。
-- **工单 列表（已有单）**：搜索或筛选本人名下可处理单据；所属模块按单据特性名自动带出，没带出的在列上必选后才能勾选发起。想给个别单子定不同的介入节奏，打开列表右上「列」设置勾出「介入档位」列，发起前选好（发起后定格），不选就跟随个人设置。这里是独立入口，不在手工表单重复填写 工单 单号。
+## 无单和已有 DTS 分开登记
+- **手工登记（无单）**：问题标题、现象、业务模块和服务环境都在同一张常开表单里填写。业务模块必选，代码仓只读展示并由模块绑定自动带出；要增删绑定，请到“配置中心 → 模块与代码仓”。
+- **DTS 列表（已有单）**：搜索或筛选本人名下可处理单据；所属模块按单据特性名自动带出，没带出的在列上必选后才能勾选发起。想给个别单子定不同的介入节奏，打开列表右上「列」设置勾出「介入档位」列，发起前选好（发起后定格），不选就跟随个人设置。这里是独立入口，不在手工表单重复填写 DTS 单号。
 
 ## 已有 MR 的流水线修复
-在「问题处理 → 流水线修复」粘贴 MR 链接，先拉取仓库和源分支，再检查报错、修复验证并推回原分支。工作台、代码差异、执行过程、人工接管和恢复复用已有能力，记录独立保存在本工具，不进入问题会话、团队 工单、归档或交付统计。平台只自动处理编译、测试和代码质量失败，不推进检视意见、审批与合入。已由需求任务或问题会话管理的 MR，请回原任务或会话处理。
+在「问题处理 → 流水线修复」粘贴 MR 链接，先拉取仓库和源分支，再检查报错、修复验证并推回原分支。工作台、代码差异、执行过程、人工接管和恢复复用已有能力，记录独立保存在本工具，不进入问题会话、团队 DTS、归档或交付统计。平台只自动处理编译、测试和代码质量失败，不推进检视意见、审批与合入。已由需求任务或问题会话管理的 MR，请回原任务或会话处理。
 
 ## 工具与权限
-拉日志、构建部署、读取 工单 和代码仓，都通过平台提供的专用工具完成。浏览器草稿不保存运维口令，服务端会加密保存；口令不会出现在会话列表、状态摘要或事件流中，但为了让 AI 抓日志和换库，会以明文进入{{red|当前问题的 AI 上下文}}。只填脱敏演示或现场专用口令，绝不要填写个人复用或生产口令。工具失败时，页面会显示真实原因，并告诉你还缺什么。`,
-    screenshots: [{
-      src: `${SHOT_ROOT}/05-issues.png`,
-      alt: "问题处理页面，标注新建问题、会话列表和当前研究现场",
-      caption: "问题处理：①发起研究；②从会话列表回到现场；③按事实补充材料或确认研究结论。",
-    }],
+拉日志、构建部署、读取 DTS 和代码仓，都通过平台提供的专用工具完成。浏览器草稿不保存服务口令，服务端会加密保存；口令不会出现在会话列表、状态摘要或事件流中，但为了让 AI 抓日志和换库，会以明文进入{{red|当前问题的 AI 上下文}}。只填脱敏演示或现场专用口令，绝不要填写个人复用或生产口令。工具失败时，页面会显示真实原因，并告诉你还缺什么。`,
     related: ["personal-settings", "troubleshooting"],
   },
   {
     id: "review-and-notify",
     group: "团队协作",
-    title: "邀请检视与通知服务通知",
+    title: "邀请检视与小协作平台通知",
     summary: "让意见可靠送达，让手机回复不会因为插件未激活而悄悄失效。",
     audience: "开发成员",
     minutes: 4,
-    keywords: ["检视", "review", "Committer", "通知服务", "通知", "/mfc", "手机", "回复"],
+    keywords: ["检视", "review", "Committer", "小协作平台", "通知", "/mfc", "手机", "回复"],
     steps: [
       { title: "在任务中邀请检视", detail: "选择代码检视人后，任务会进入对方的“待我检视”，页面也会告诉你通知有没有送到。" },
-      { title: "检视人提交意见", detail: "可以在具体内容上批注，也可以写一段整体意见；意见会先交给开发助手修改。" },
+      { title: "检视人提交意见", detail: "在具体内容上批注，或写一段整体意见。任务责任人可以将工作台批注和 MR 意见一起交办。" },
       { title: "手机先激活插件", detail: "每条通知都会提示先输入 /mfc 激活；未激活的普通回复不会进入 Mae-Flow。" },
       { title: "按上下文回复", detail: "唯一待办可直接回复；多项待办按通知中的审批码选择，模糊输入会得到明确提示。" },
     ],
     body: `## 检视闭环
-责任人发出邀请后，代码检视人会在“我的需求 → 待我检视”看到任务。批注提前送达，或者在最终确认时又补了新意见，都能正常交给开发助手。即使原来的确认已经被别人点过，也不会因此把新意见丢掉。
+责任人发出邀请后，代码检视人会在“我的需求 → 待我检视”看到任务。打开「检视意见」默认进入「待我处理」。交办后可在看板查看最近的改动和验证。收到答复后，责任人可以确认闭环，也可以填写返工意见。每一轮的要求、答复和依据保存在同一条意见下。
 
-## 通知服务手机回复的前置条件
-手机端{{red|必须先输入 /mfc}}激活 Mae-Flow 插件。通知正文固定包含这条提示；如果部署环境插件还没接通回复能力，通知只提供网页入口，{{green|不会谎称“回复 1 即可”}}。
+## 小协作平台手机回复的前置条件
+手机端{{red|必须先输入 /mfc}}激活 Mae-Flow 插件。通知正文固定包含这条提示；如果私有网络插件还没接通回复能力，通知只提供网页入口，{{green|不会谎称“回复 1 即可”}}。
 
 ## 多项待办和自由回复
 - 只有一项待办：激活后可回复选项序号、确认语句或具体修改意见。
@@ -285,11 +242,6 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
 
 ## 权限
 所有成员都可以了解团队需求；真正影响任务走向的决定，仍然只有责任人和管理员能提交。别人发给你一个任务链接，并不会让你突然拥有操作权限。`,
-    screenshots: [{
-      src: `${SHOT_ROOT}/06-team-dashboard.png`,
-      alt: "团队需求页面，标注当前现场、阶段筛选和成果档案",
-      caption: "团队需求：①当前现场；②阶段与行动筛选；③需要行动的任务；④成果档案。",
-    }],
     related: ["requirement-workspace", "knowledge-assets"],
   },
   {
@@ -341,7 +293,7 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
       { title: "检查后发布", detail: "发布过的版本不能覆盖；不用的方案可以归档，老任务仍然能查到它。" },
     ],
     body: `## 在哪里维护
-工作流在**配置中心 → 团队工作流**里维护；发起需求时点「编辑工作流」也会直达这里对应的方案。
+工作流在**配置中心 → 团队工作流**里维护。
 
 ## 定制面向谁
 普通用户不需要打开工作流编辑器，直接用默认流程就行。只有当你非常清楚每个阶段要做什么、用什么知识和工具时，才需要自己定制。
@@ -357,15 +309,6 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
 
 ## 为什么没有直接删除已发布方案
 已发布的工作流可能已经被任务用过。如果直接删掉，以后就说不清老任务当时按什么做的，所以页面提供“归档”。只有从未发布、也从未被任务使用的草稿，才适合彻底删除。`,
-    screenshots: [{
-      src: `${SHOT_ROOT}/08-workflows.png`,
-      alt: "工作流页面，标注方案列表、复制编辑入口和发布状态",
-      caption: "工作流：①搜索或选择方案；②复制成新草稿；③查看版本状态；④进入详情或编辑。",
-    }, {
-      src: `${SHOT_ROOT}/08-workflow-editor.png`,
-      alt: "工作流编辑页面，标注阶段列表、阶段能力、顺序预览和保存发布操作",
-      caption: "工作流编辑：①选择阶段；②安排本阶段要用的能力；③检查前后顺序；④保存草稿或发布版本。",
-    }],
     related: ["launch-requirement", "knowledge-assets"],
   },
   {
@@ -396,43 +339,33 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
 
 ## 状态不是装饰
 {{blue|待接纳}}表示正在评估；{{blue|已接纳}}表示方向确认但未必已经上线；{{green|已闭环}}表示已经有可验证结果；{{red|未接纳}}必须附理由。评论和状态变化都会留在同一张卡片上。`,
-    screenshots: [{
-      src: `${SHOT_ROOT}/09-wish-wall.png`,
-      alt: "许愿墙页面，标注创建入口、图片粘贴区和状态筛选",
-      caption: "许愿墙：①选择诉求或问题；②写清场景、实际与期望；③粘贴截图；④按状态跟踪。",
-    }],
     related: ["troubleshooting", "workflow-assets"],
   },
   {
     id: "personal-settings",
     group: "设置与排障",
     title: "配置个人接入与人工介入程度",
-    summary: "一次设置好确认频率、代码仓身份和通知服务通知。",
+    summary: "一次设置好确认频率、代码仓身份和小协作平台通知。",
     audience: "开发成员",
     minutes: 4,
-    keywords: ["个人设置", "人工介入", "自动化", "全自动", "Git", "Git 平台", "通知服务", "Token"],
+    keywords: ["个人设置", "人工介入", "月光", "全自动", "Git", "CodeHub", "小协作平台", "Token"],
     steps: [
-      { title: "选择人工介入程度", detail: "需求交付四档、问题处理三档,两条流分别设定、互不影响。" },
-      { title: "配置代码身份", detail: "提交邮箱和 Git 平台 访问凭据用于拉代码、提交、创建合并申请和确认检视身份。" },
-      { title: "配置通知服务", detail: "保存个人通知凭据并测试送达;手机回复仍需先 /mfc 激活插件。" },
+      { title: "选择人工介入程度", detail: "需求交付默认全程把关，也可选择全自动。问题处理另行设置。" },
+      { title: "配置代码身份", detail: "提交邮箱和 CodeHub 访问凭据用于拉代码、提交、创建合并申请和确认检视身份。" },
+      { title: "配置小协作平台", detail: "保存个人通知凭据并测试送达;手机回复仍需先 /mfc 激活插件。" },
     ],
     body: `## 人工介入程度
-设置页有两组旋钮:「需求交付」是四档(过程问你/推送问你两个开关的组合),「问题处理」是三档——全自动、优先报告(默认)、优先对齐。两边独立取值、互不带动。无论怎么选,流水线都必须检查当前这版代码,合并申请也仍然要由人来合并。"全自动"不会关掉这些基本检查。
+「需求交付」默认选中「全程把关」，过程中的决定由你确认。选择「全自动」后，平台会代答可以自动处理的问题。两档都会自动推送代码，流水线检查当前版本，MR 由人合入。「问题处理」单独设置，默认是「优先报告」。
 
-问题处理三档的含义:**全自动**=AI 不再向你提问,一路跑到 MR 变绿(或办不了停下)才提醒你——只有人拿得到的事实照旧停,比如缺运维环境时向你举环境配置卡,等你补配或拒绝;**优先报告**=只在分析报告检视时停一次,你提意见(报告圈注或对话),AI 闭环重出直到你点确认,其余直达变绿;**优先对齐**=现象对齐、结论确认。任何档位下,分支推送都自动执行(推送不再单独过目);缺运维环境都会向你举环境配置卡,流水线红灯需要人在交付平台处理/豁免的卡都照常等真人——这些不是提问,是只有人办得到的事。
+问题处理三档的含义:**全自动**=AI 不再向你提问,一路跑到 MR 变绿(或办不了停下)才提醒你——只有人拿得到的事实照旧停,比如缺服务环境时向你举环境配置卡,等你补配或拒绝;**优先报告**=只在分析报告检视时停一次,你提意见(报告圈注或对话),AI 闭环重出直到你点确认,其余直达变绿;**优先对齐**=现象对齐、结论确认。任何档位下,分支推送都自动执行(推送不再单独过目);缺服务环境都会向你举环境配置卡,流水线红灯需要人在交付平台处理/豁免的卡都照常等真人——这些不是提问,是只有人办得到的事。
 
 需求侧切换到自动时,默认只影响后续节点。若当前已有可处理待办,页面会明确询问是否一并处理;含检视意见的待办不会自动放行。问题侧的闸卡是即到即判,改档位只对之后的卡生效,已在等待的卡仍需你处理。
 
 ## 个人接入
-- **Git 平台**：用于拉代码、提交、推送、创建合并申请和确认检视人；页面只会显示隐去敏感内容后的提示。
-- **通知服务**：用于待办与状态通知；测试通知只验证送达，不代表手机回复插件已经激活。
+- **CodeHub**：用于拉代码、提交、推送、创建合并申请和确认检视人；页面只会显示隐去敏感内容后的提示。
+- **小协作平台**：用于待办与状态通知；测试通知只验证送达，不代表手机回复插件已经激活。
 
 凭据保存失败、权限不足或服务端能力未配置时，发起入口会明确指出缺少哪一项，并提供返回个人设置的快捷入口。`,
-    screenshots: [{
-      src: `${SHOT_ROOT}/10-personal-settings.png`,
-      alt: "个人设置页面，标注人工介入程度和个人接入",
-      caption: "个人设置：①选择人工介入程度；②配置 Git 平台；③配置通知服务通知。",
-    }],
     related: ["review-and-notify", "troubleshooting"],
   },
   {
@@ -457,11 +390,6 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
 
 ## 设置的生效范围
 页面会说明一项设置是立刻生效、只影响以后新建的任务，还是需要重启服务。已经进行中的任务尽量沿用创建时的设置，避免管理员改了全局配置后，任务做到一半突然换规则。`,
-    screenshots: [{
-      src: `${SHOT_ROOT}/11-administration.png`,
-      alt: "管理员服务设置页面，标注模型能力自检、团队约定和文件保留设置",
-      caption: "服务设置：①配置模型和图片识别；②用真实检查确认能用；③维护团队统一约定；④设置任务文件和构建缓存保留时间。",
-    }],
     related: ["team-dashboard", "knowledge-assets"],
   },
   {
@@ -487,7 +415,7 @@ Mae-Flow 是团队的软件交付工作台。开发助手写代码，平台盯�
 ## 团队知识没有自动匹配
 检查这份知识是否已经发布、是否明确选了“业务”或“工程”、代码仓范围、业务模块或开发语言有没有填完整，以及任务选择能不能对上。也要检查所选工作流是否带入了额外知识。发起页会显示服务端最终清单、版本与具体命中依据；点击条目可查看全文。标签没补齐的知识不会参加匹配；任务开始后再改标签，也不会中途换掉它原来的知识名单。
 
-## 通知服务回复没有生效
+## 小协作平台回复没有生效
 先确认手机端已经输入 **/mfc** 激活插件，再检查是否有多个待办需要审批码。网页里查看决定是否已经由其他入口先提交；模糊回复不会被静默当成成功。
 
 ## PlantUML 显示语法不支持
@@ -523,60 +451,6 @@ const QUICK_LINKS = [
 
 function SearchIcon() {
   return <svg viewBox="0 0 20 20" aria-hidden className="size-5 text-primary"><circle cx="8.5" cy="8.5" r="5.5" /><path d="m12.5 12.5 4 4" /></svg>;
-}
-
-function ArticleScreenshot({ shot }: { shot: HelpScreenshot }) {
-  const [failed, setFailed] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-
-  function hideOnError() {
-    setExpanded(false);
-    setFailed(true);
-  }
-
-  if (failed) return null;
-  return <>
-    <figure className="help-shot m-0 px-6 pb-7">
-      <button type="button" className="help-shot-frame group relative w-full cursor-zoom-in overflow-hidden rounded-[13px]
-        border border-line-strong bg-surface-3 p-0 text-left text-text shadow-md outline-offset-[3px]
-        focus-visible:outline-3 focus-visible:outline-primary/60"
-        onClick={() => setExpanded(true)} aria-label={`放大查看：${shot.alt}`}>
-        <img src={shot.src} alt={shot.alt} loading="lazy" onError={hideOnError}
-          className="block h-auto w-full" />
-        <span className="help-shot-zoom pointer-events-none absolute bottom-3 right-3 translate-y-0.5 rounded-full
-          border border-primary-foreground/35 bg-primary/75 px-2.5 py-1.5 text-xs font-bold text-primary-foreground opacity-80
-          shadow-lg transition group-hover:translate-y-0 group-hover:opacity-100
-          group-focus-visible:translate-y-0 group-focus-visible:opacity-100" aria-hidden>放大查看</span>
-      </button>
-      <figcaption className="mx-2 mt-3 flex items-start gap-1.5 text-xs leading-[1.55] text-muted-foreground">
-        <span aria-hidden className="font-extrabold text-primary">↳</span>{shot.caption}
-      </figcaption>
-    </figure>
-
-    <Dialog open={expanded} onOpenChange={(next) => { if (!next) setExpanded(false); }}>
-      <DialogContent showCloseButton={false}
-        className="w-full max-w-[min(1440px,100%)] gap-0 overflow-hidden p-0 sm:max-w-[min(1440px,100%)]">
-        <DialogHeader className="flex-row items-start justify-between gap-4 border-b bg-muted/40 px-4 py-2">
-          <div className="flex min-w-0 flex-col gap-0.5">
-            <DialogTitle>图片预览</DialogTitle>
-            <DialogDescription>点击背景或按 Esc 关闭</DialogDescription>
-          </div>
-          <DialogClose render={<Button variant="outline" size="icon-sm" aria-label="关闭图片预览"
-            className="shrink-0" />}>
-            <XIcon />
-          </DialogClose>
-        </DialogHeader>
-        <div className="help-lightbox-image grid h-[min(70vh,640px)] min-h-0 min-w-0 place-items-center
-          overflow-hidden bg-surface-3 p-3 sm:p-4.5">
-          <img src={shot.src} alt={shot.alt} onError={hideOnError}
-            className="block h-full max-h-full w-full max-w-full min-h-0 min-w-0 object-contain object-center" />
-        </div>
-        <p className="m-0 border-t bg-muted/40 px-4 py-2.5 text-xs leading-relaxed break-words text-muted-foreground">
-          {shot.caption}
-        </p>
-      </DialogContent>
-    </Dialog>
-  </>;
 }
 
 export function HelpCenter({ viewer, initialArticleId, onArticleChange }: {
@@ -626,7 +500,7 @@ export function HelpCenter({ viewer, initialArticleId, onArticleChange }: {
         <span className="text-xs font-extrabold text-primary">FAQ &amp; PRODUCT GUIDE</span>
         <h2 className="mt-2 mb-1.5 text-[clamp(24px,2.3vw,34px)] font-bold leading-[1.18] tracking-[-0.035em] text-text-strong">
           从“我现在要做什么”开始</h2>
-        <p className="m-0 text-[15px] text-muted-foreground">功能说明、真实界面和异常处理都在这里。搜索动作、状态或你看到的提示。</p>
+        <p className="m-0 text-[15px] text-muted-foreground">搜索任务操作、状态或异常提示。</p>
       </div>
       <label className="relative z-1 grid h-[54px] grid-cols-[22px_minmax(0,1fr)_auto] items-center gap-2.5
         rounded-[14px] border border-line-strong bg-surface px-3.5 shadow-md
@@ -713,7 +587,6 @@ export function HelpCenter({ viewer, initialArticleId, onArticleChange }: {
           </div>
         </header>
 
-        {article.screenshots?.map((shot) => <ArticleScreenshot key={shot.src} shot={shot} />)}
 
         <section className="mx-[38px] border-y border-line py-7 max-[980px]:mx-5" aria-labelledby="help-steps-title">
           <div><span className="text-xs font-extrabold text-primary">照着做</span>

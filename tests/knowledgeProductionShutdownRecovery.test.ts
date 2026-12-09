@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics } from "../src/dataIntegrity.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -34,7 +35,7 @@ test("生产线验收2/14：关停记录 EIO 也取消研究与发布器，60秒
     t.mock.timers.tick(59_999); await flush(); assert.equal(ended, false);
     t.mock.timers.tick(1); await flush(); assert.equal(ended, true);
     assert.equal(manager.get(job.id).status, "failed"); assert.match(manager.get(job.id).error!, /停止超时/);
-    assert.ok(manager.warnings().some(message => message.includes(`domain-extraction/${job.id}/job.json`) && message.includes("EIO")));
+    assert.ok(dataIntegrityDiagnostics(dir).some(record => record.task_id === job.id && record.reason.includes("EIO")));
     const before = fs.readFileSync(path, "utf8");
     execution!.update({ stage: "迟到结果" }); releaseExecution("预算后才退出"); releasePublisher(); await flush();
     assert.equal(fs.readFileSync(path, "utf8"), before); assert.notEqual(manager.get(job.id).stage, "迟到结果");

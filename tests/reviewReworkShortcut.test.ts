@@ -14,20 +14,11 @@ test("检视统一提交复用决定，澄清期间排队且不覆盖人的选�
   // 状态词已经收敛到服务端唯一判定处(feedbackPolicy),页面只渲染。
   assert.match(read("src/feedbackPolicy.ts"), /text: "已排队·等决定"/,
     "排队的意见不再冒充已提交");
-  assert.match(panel, /提交修改意见/, "责任人使用统一提交入口");
+  assert.match(panel, /交办所选/, "责任人使用统一提交入口");
   assert.match(read("src/reviewDecisionContract.ts"), /submitAnnotationReviewDecision/, "提交复用正式检视决定，澄清继续排队");
-  const card = read("web/src/TaskCard.tsx");
-  assert.match(card, /export function reworkChoiceOf/);
-  assert.match(card, /const feedbackOption = reworkChoice\?\.option;/,
-    "WaitingCard 与面板共用同一判据");
-  assert.match(card, /const queuedKey = queuedAnnotationIds\.join\("\\0"\)/);
-  assert.match(card, /setPicked\(current => Object\.values\(current\)\.some\(Boolean\) \? current/,
-    "只在用户还没做选择时预选返工，不覆盖人的决定");
   const workspace = read("web/src/TaskWorkspace.tsx");
   assert.match(workspace, /queuedAnnotationIds=\{queuedIds\}/,
     "工作台要把已入队意见交给当前决定卡");
-  assert.match(workspace, /pendingReviewAnnotationIds=\{pendingReviewIds\}/,
-    "决定卡要展示本次会一并送达的意见");
   // 澄清期间保留排队，正式检视走已有决定处理链。
   const service = read("src/taskService.ts");
   assert.match(service, /markSentFor\(\s*picked, "queued_decision", sentBy\)/);
@@ -48,6 +39,8 @@ test("检视统一提交复用决定，澄清期间排队且不覆盖人的选�
   assert.doesNotMatch(panel, /"待你确认"|"等待 Agent 回执"|"已交给 Agent"/,
     "状态词只有服务端一份,页面不许再拼");
   assert.match(service, /pushConfirmCard \|\| item\.sent_via !== "review_repair"\)/,
-    "修复轮意见只在最终推送卡上拦关闭");
-  assert.match(service, /item\.status === "sent" && item\.sent_via === "queued_decision"/);
+    "推送卡允许携带明确交办的修复轮意见");
+  assert.match(service, /closesFeedback \|\| \(stageReview && !adjusting\)/, "阶段决定前检查意见闭环");
+  assert.match(service, /const picked = confirmingPush \? \[\] : handlesFeedback/, "确认推送不随带意见");
+  assert.match(service, /\.list\(\)\.filter\(queuedDecisionAnnotation\)/);
 });

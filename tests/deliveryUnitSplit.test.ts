@@ -101,15 +101,15 @@ test("单仓拆分:同 AR 单号确认→串行子任务+任务书+全局 Story 
       (service as any).tasks.get(parent.id), dataDir);
     assert.ok(prompt.includes(`将语义产物写入 ${join(dataDir, ".mae-flow-work", ticket, "architecture.semantic.json")}，JSON 格式：`));
     assert.match(prompt, /架构语义是本次需求分析必须交付的产物之一/);
-    assert.match(prompt, /缺失时平台不会生成架构图/);
+    assert.match(prompt, /供平台布局和渲染架构图/);
     assert.match(prompt, /4\+1/);
     assert.match(prompt, /原 Story 模板/);
     assert.match(prompt, /后续每个功能模块包含完整接口接入、业务逻辑和测试/);
     assert.match(prompt, /scope.paths 只是可选参考路径/);
     assert.match(prompt, /story_sha256/);
     assert.match(prompt, /不再生成独立 CHAIN/);
-    assert.match(prompt, /建议拆分或不拆分、理由和拟定的交付边界/);
-    assert.match(prompt, /拆与不拆由责任人在现有方案确认卡上决定/);
+    assert.match(prompt, /说明拆或不拆、理由及拟定的交付边界/);
+    assert.match(prompt, /平台会把方案交给责任人确认/);
 
     const card = await until(() => {
       const now = service.get(parent.id)!;
@@ -206,12 +206,12 @@ test("单仓拆分:同 AR 单号确认→串行子任务+任务书+全局 Story 
       join(dataDir, contractChild.id, "unit-brief.md"), "utf-8");
     const filterBrief = readFileSync(
       join(dataDir, filterChild.id, "unit-brief.md"), "utf-8");
-    assert.match(contractBrief, /第 1\/2 个交付单元/);
-    assert.match(filterBrief, /第 2\/2 个交付单元/);
+    assert.match(contractBrief, /第 1\/2 项开发任务/);
+    assert.match(filterBrief, /第 2\/2 项开发任务/);
     assert.match(filterBrief, /未限定目录/);
     assert.match(filterBrief, /依赖的上游[\s\S]*契约骨架/,
       "隐式串行边必须写进下游任务书");
-    assert.match(contractBrief, /依赖本单元的下游[\s\S]*过滤实现/,
+    assert.match(contractBrief, /依赖本任务的下游[\s\S]*过滤实现/,
       "隐式串行边必须让上游知道有人基于它开发");
     assert.match(filterBrief, /\.mae-flow-unit\.md[\s\S]*\.mae-flow-chain\.md/,
       "任务书必须把自己放在整体方案之前");
@@ -431,8 +431,9 @@ test("负责面门禁 HTTP:非主责任人 403 并点名应联系的账号", asy
   }
 });
 
-test("单号延后:勾分析拆分下单免单号,确认卡逐单元补齐后才放行", async () => {
+for (const fixedRepo of [false, true]) test(`正式下单和确认原文免单号，${fixedRepo ? "单单元继续开发" : "同仓拆两个子任务"}时补齐 AR`, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "mfc-unit-split-noticket-"));
+  writeFileSync(join(dataDir, "technology-stacks.json"), JSON.stringify([{ id: "java", name: "Java", enabled: true }]));
   const repo = join(dataDir, "svc-solo");
   execFileSync("git", ["init", "-q", "-b", "master", repo]);
   execFileSync("git", ["-C", repo, "commit", "-q", "--allow-empty",
@@ -440,13 +441,13 @@ test("单号延后:勾分析拆分下单免单号,确认卡逐单元补齐后才
   const chainBody = "# 免单号拆分方案\n契约先行。\n";
   const artifacts = requirementArtifacts(chainBody, {
     repository_assessments: [{ name: "svc-solo", url: repo,
-      outcome: "change_required", reason: "需要拆分契约和实现" }],
+      outcome: "change_required", reason: "需要修改契约和实现" }],
     repositories: [
       { id: "unit-a", name: "svc-solo", url: repo, responsibility: "契约",
         scope: { name: "契约骨架", paths: ["src/a/"] } },
       { id: "unit-b", name: "svc-solo", url: repo, responsibility: "实现",
         scope: { name: "过滤实现", paths: ["src/b/"] } },
-    ],
+    ].slice(0, fixedRepo ? 1 : 2),
     dependencies: [],
   });
   const graphJson = artifacts.graph;
@@ -474,35 +475,80 @@ test("单号延后:勾分析拆分下单免单号,确认卡逐单元补齐后才
     dataDir, provider: "maeflow", model: "scripted-v1",
     modelsJson: model.modelsJson(),
     maxConcurrent: 1,
-    host: { kernelRoot: join(dataDir, "no-kernel") },
+    host: { kernelRoot: join(dataDir, "no-kernel"), ...(fixedRepo ? { repoPath: repo, repoPinned: true } : {}) },
+    delivery: { platformUrl: "https://platform.example.test" },
   });
+  const server = createTaskServer(service);
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const post = (path: string, body: unknown) => fetch(base + path, { method: "POST", body: JSON.stringify(body) });
   try {
     // 内核模式下普通单不填单号照旧拒绝——豁免只给显式勾了分析的主任务。
-    assert.throws(() => service.create("没单号的普通单", {
+    if (!fixedRepo) assert.throws(() => service.create("没单号的普通单", {
       account: "cloudbot", repos: [repo],
     }), /AR 单号/);
-    const parent = service.create("免单号大需求:先拆再定单号", {
-      account: "cloudbot", repos: [repo], requirementAnalysis: true,
+    const preview = await readJson(await post("/launch-knowledge-preview", { repos: fixedRepo ? [] : [repo] }));
+    assert.deepEqual(preview.scope.repositories, [repo], "固定部署仓也使用同一份知识预览范围");
+    const response = await post("/tasks", {
+      requirement: "免单号大需求:先拆再定单号", account: "cloudbot",
+      ...(fixedRepo ? { knowledge_preview_digest: preview.selection_digest } : {
+        repos: [repo], repository_tickets: {},
+        repository_profiles: [{ repository: repo, technologies: ["java"], confirmed: true }],
+      }),
     });
+    const parent = await readJson(response);
+    assert.equal(response.status, 201, parent.error);
     assert.equal(parent.ticket, undefined, "分析主任务不再持有单号");
+    assert.equal(parent.waiting.step, "cloud_requirement_analysis_confirm");
+    const accepted = await post(`/tasks/${parent.id}/decision`, {
+      state_version: parent.waiting.state_version, decision: parent.waiting.question.questions[0].options[0],
+    });
+    assert.equal(accepted.status, 200, await accepted.text());
     const card = await until(() => {
       const now = service.get(parent.id)!;
       if (now.status === "failed") throw new Error(now.detail);
       return now.status === "waiting_for_human" ? now : undefined;
     }, "确认卡");
-    assert.equal(card.requirement_graph?.repositories.length, 2);
+    assert.equal(card.requirement_graph?.repositories.length, fixedRepo ? 1 : 2);
     // 不补单号直接确认:必须收到"逐单元补齐"的人话拒绝,而不是拿
     // 任务 id 兜底后报出莫名其妙的"同单号"撞分支错。
     await assert.rejects(
       () => service.confirmRequirementGraph(parent.id),
       (error: unknown) => error instanceof TaskControlError
         && /确认拆分时逐单元补齐/.test((error as Error).message));
-    const confirmed = await service.confirmRequirementGraph(parent.id, {
-      repository_assignees: { "unit-a": "cloudbot", "unit-b": "cloudbot" },
-      repository_tickets: {
-        "unit-a": "REQ2026090201", "unit-b": "REQ2026090202",
-      },
+    const missingAr = await post(`/tasks/${parent.id}/decision`, {
+      state_version: card.waiting!.state_version, decision: "确认方案",
+      repository_tickets: { "unit-a": null },
     });
+    assert.equal(missingAr.ok, false);
+    assert.match((await readJson(missingAr)).error, /契约骨架.*AR/);
+    if (!fixedRepo) await assert.rejects(() => service.confirmRequirementGraph(parent.id, {
+      repository_tickets: { "unit-a": "REQ2026090201", "unit-b": " REQ2026090201 " },
+    }), /不能共用 AR/);
+    const tickets = { "unit-a": "REQ2026090201", ...(!fixedRepo ? { "unit-b": "REQ2026090202" } : {}) };
+    const missingOwner = await post(`/tasks/${parent.id}/decision`, {
+      state_version: card.waiting!.state_version, decision: "确认方案", repository_tickets: tickets,
+      repository_assignees: { "unit-a": "", ...(!fixedRepo ? { "unit-b": "dev-b" } : {}) },
+    });
+    assert.equal(missingOwner.ok, false);
+    assert.match((await readJson(missingOwner)).error, /尚未选择责任人/);
+    assert.equal(service.get(parent.id)?.waiting?.waiting_id, card.waiting?.waiting_id);
+    assert.equal(service.list().length, 1);
+    const acceptedPlan = await post(`/tasks/${parent.id}/decision`, {
+      state_version: card.waiting!.state_version, decision: "确认方案",
+      repository_tickets: tickets,
+      repository_assignees: { "unit-a": "dev-a", ...(!fixedRepo ? { "unit-b": "dev-b" } : {}) },
+    });
+    const confirmed = await readJson(acceptedPlan);
+    assert.equal(acceptedPlan.status, 200, confirmed.error);
+    if (fixedRepo) {
+      assert.equal(confirmed.id, parent.id);
+      assert.equal(confirmed.ticket, "REQ2026090201");
+      assert.equal(confirmed.luban_account, "dev-a");
+      assert.equal(confirmed.requirement_graph.repositories[0].task_id, parent.id);
+      assert.equal(service.list().length, 1);
+      return;
+    }
     assert.equal(confirmed.status, "coordinating");
     const graph = service.get(parent.id)!.requirement_graph!;
     const first = service.get(graph.repositories[0].task_id!)!;
@@ -511,6 +557,8 @@ test("单号延后:勾分析拆分下单免单号,确认卡逐单元补齐后才
     await service.cancel(second.id, "tester");
     assert.equal(first.ticket, "REQ2026090201");
     assert.equal(second.ticket, "REQ2026090202");
+    assert.equal(first.luban_account, "dev-a");
+    assert.equal(second.luban_account, "dev-b");
     assert.equal(first.requirement, parent.requirement);
     assert.match(readFileSync(
       join(dataDir, first.id, "unit-brief.md"), "utf-8"),
@@ -518,6 +566,8 @@ test("单号延后:勾分析拆分下单免单号,确认卡逐单元补齐后才
     assert.deepEqual(second.blocked_by ?? [], [],
       "独立 AR 的无依赖同仓单元不应增加等待");
   } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await service.shutdown();
     await model.stop();
   }
 });

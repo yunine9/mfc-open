@@ -9,16 +9,25 @@ window.addEventListener("unhandledrejection", event => errors.push(String(event.
 // file:// 测试页只验证深链加载；保留查询参数，不跳转到真实 /work 路由。
 history.replaceState = () => {};
 let slowReplies = 0;
-let taskReads = 0;
+let taskListReplies = 0;
+let workspaceReads = 0;
 const task = { id: "entry", title: "快速进入任务", requirement: "无需等待旁栏就能阅读需求正文",
   status: "completed", created_at: "2026-09-23T00:00:00Z", luban_account: "dev" };
+const nativeTimeout = window.setTimeout.bind(window);
+window.setTimeout = ((fn: TimerHandler, ms = 0, ...args: unknown[]) =>
+  nativeTimeout(fn, ms === 4000 ? 300 : ms, ...args)) as typeof window.setTimeout;
 window.fetch = async input => {
   const path = String(input);
   let value: unknown;
   if (path === "/auth/me") value = { username: "admin", role: "admin" };
-  else if (path === "/tasks") { taskReads++; value = [task]; }
+  else if (path === "/tasks" || path === "/tasks?view=cards") {
+    await pause(2500); taskListReplies++; value = [];
+  }
   else if (path === "/reviews/mine" || path.startsWith("/issues")) {
     await pause(2500); slowReplies++; value = path.startsWith("/issues") ? { issues: [] } : [];
+  } else if (path === "/tasks/entry?view=workspace") {
+    workspaceReads++;
+    value = { ...task, requirement: workspaceReads === 1 ? task.requirement : "单任务状态已刷新" };
   } else if (path === "/tasks/entry") { await pause(2500); value = task; }
   else if (path.includes("/artifacts")) value = [];
   else if (path.endsWith("/conversation")) value = { items: [], problems: [] };
@@ -37,12 +46,14 @@ async function run() {
   if (!document.querySelector(".ws-doc")?.textContent?.includes(task.requirement)) {
     throw Error("任务入口被旁栏慢请求阻塞: " + errors.join(";"));
   }
-  if (slowReplies) throw Error("任务等旁栏全部完成才显示");
-  await pause(1600);
-  if (taskReads < 2) throw Error("旁栏慢请求阻塞后续任务状态刷新");
+  if (slowReplies || taskListReplies) throw Error("工作台晚于旁栏或任务列表打开");
+  await pause(500);
+  if (workspaceReads < 2 || !document.querySelector(".ws-doc")?.textContent?.includes("单任务状态已刷新")) {
+    throw Error("任务列表未返回时，工作台应独立刷新");
+  }
   if (errors.length) throw Error(errors.join(";"));
   root.unmount();
-  return { openedMs, taskReads, taskBeforeSidebars: true };
+  return { openedMs, workspaceReads, taskBeforeSidebars: true };
 }
 run().then(value => { document.getElementById("result")!.textContent = JSON.stringify(value); })
   .catch(error => { document.getElementById("result")!.textContent = JSON.stringify({ error: String(error) }); });

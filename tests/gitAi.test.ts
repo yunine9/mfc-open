@@ -74,8 +74,23 @@ for (const flow of ["requirement", "issue"] as const) {
       const hook = join(f.remote, "hooks", "update"); writeFileSync(hook, '#!/bin/sh\n[ "$1" != "refs/notes/ai" ]\n'); chmodSync(hook, 0o755);
     }
     let push: () => Promise<any>;
-    if (flow === "issue") push = () => pushFromIssueWorkspace({ dataDir: join(f.root, "data"), repoDir: f.repo, repoUrl: f.remote, branch: "feature-OLD", log: text => logs.push(text) });
-    else {
+    const remoteUpdates: Array<boolean | undefined> = [];
+    if (flow === "issue") {
+      push = () => pushFromIssueWorkspace({
+        dataDir: join(f.root, "data"), repoDir: f.repo, repoUrl: f.remote,
+        branch: "feature-OLD", log: text => logs.push(text),
+        onVerified: (receipt) => {
+          assert.equal(git(f.root, `--git-dir=${f.remote}`, "rev-parse", "feature-OLD"), receipt.sha);
+          if (!remoteUpdates.length) {
+            const notes = spawnSync("git", [
+              `--git-dir=${f.remote}`, "show-ref", "--verify", "--quiet", "refs/notes/ai",
+            ]);
+            assert.equal(notes.status, 1, "先记录核验过的代码推送，再同步附注");
+          }
+          remoteUpdates.push(receipt.remoteUpdated);
+        },
+      });
+    } else {
       const service: any = new TaskService({ dataDir: join(f.root, "data"), provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0, log: (text: string) => logs.push(text) });
       t.after(() => service.shutdown());
       const summary = service.create("Git AI synthetic transport"); const task = service.tasks.get(summary.id);
@@ -93,6 +108,9 @@ for (const flow of ["requirement", "issue"] as const) {
       assert.match(remoteNote, /test-model/); assert.doesNotMatch(remoteNote, /PRIVATE|private_extra/);
       const notesHead = git(f.root, `--git-dir=${f.remote}`, "rev-parse", "refs/notes/ai");
       await push(); assert.equal(git(f.root, `--git-dir=${f.remote}`, "rev-parse", "refs/notes/ai"), notesHead);
+    }
+    if (flow === "issue") {
+      assert.deepEqual(remoteUpdates, reject ? [true] : [true, false]);
     }
   });
 }

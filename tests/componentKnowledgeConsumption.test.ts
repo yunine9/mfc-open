@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { componentSection, consumptionFixture, enableComponentHints } from "./componentConsumptionFixture.ts";
 import { componentKnowledgeCatalog, publishedComponentParadigms } from "../src/componentKnowledgeCatalog.ts";
+import { DATA_INTEGRITY_NOTICE, dataIntegrityDiagnostics } from "../src/dataIntegrity.ts";
 import { checkComponentKnowledge } from "../src/componentKnowledgeCheck.ts";
 import { saveKnowledgeDocument } from "../src/knowledgeDocuments.ts";
 import { KnowledgeSearch } from "../src/knowledgeSearch.ts";
@@ -33,7 +34,8 @@ test("正式组件知识按仓库、语言和产品版本消费；无 replaces �
     f.publish([componentSection()], { scope: "repository", repositories: ["https://example.test/other.git"] });
     assert.equal(componentKnowledgeCatalog(f.data, f.context, ["cpp"]).paradigms.length, 0);
     f.publish([componentSection()], { content: doc.content.replace("mfc.component-guide/v1", "mfc.component-guide/v99") });
-    assert.match(componentKnowledgeCatalog(f.data, f.context, ["cpp"]).warnings.join(), /schema/);
+    assert.deepEqual(componentKnowledgeCatalog(f.data, f.context, ["cpp"]).warnings, [DATA_INTEGRITY_NOTICE]);
+    assert.ok(dataIntegrityDiagnostics(f.data).some(record => /schema/.test(record.reason)));
   } finally { f.cleanup(); }
 });
 

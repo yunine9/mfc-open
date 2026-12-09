@@ -11,14 +11,19 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { discoverKernelRoot } from "../src/kernelDiscovery.ts";
 import { KernelHost } from "../src/kernelHost.ts";
 import { ScriptedModelServer } from "../src/scriptedModel.ts";
+import { EventLog } from "../src/semanticEvents.ts";
 import { TaskService } from "../src/taskService.ts";
+import { mfcTemp } from "./mfcTmp.ts";
 
 const GIT_ENV = {
   ...process.env,
@@ -116,6 +121,162 @@ test("普通措辞也先机械 init/current，模型首个 Edit 在配置阶段�
   }
 });
 
+test("需求任务重启后同时收到最新步骤和人工决定，无需重复查询已有信息", async () => {
+  const dataDir = mfcTemp("mfc-managed-decision-resume-");
+  const repo = repository(dataDir);
+  const kernelRoot = discoverKernelRoot(process.cwd());
+  assert.ok(kernelRoot);
+  const firstModel = new ScriptedModelServer([{ tool: { name: "AskUserQuestion", input: {
+    questions: [{ question: "现场需求需要补充什么？" }],
+  } } }]);
+  const nextModel = new ScriptedModelServer([{ text: "按已下发的指引接续。" }]);
+  const serviceFor = (model: ScriptedModelServer) => new TaskService({
+    dataDir, provider: "maeflow", model: "scripted-v1", modelsJson: model.modelsJson(),
+    host: { kernelRoot, repoPath: repo, python: "python3", continuousReview: true },
+  });
+  await firstModel.start();
+  const firstService = serviceFor(firstModel);
+  try {
+    const task = firstService.create("把首页按钮改成蓝色", {
+      account: "dev", lane: "局部修改", ticket: "REQ-604",
+    });
+    await until(() => Boolean(firstService.get(task.id)?.waiting), "第一轮已提出待答问题");
+    const waiting = firstService.get(task.id)?.waiting;
+    assert.ok(waiting);
+    await firstService.shutdown();
+
+    await nextModel.start();
+    const restarted = serviceFor(nextModel);
+    try {
+      restarted.recover();
+      await restarted.decide(task.id, {
+        actor: "dev", waiting_id: waiting.waiting_id, state_version: waiting.state_version,
+        decision: "用户实际答复：按钮只在首页修改。",
+      });
+      await until(() => nextModel.requests.length > 0, "恢复后的真实模型请求");
+      const request = nextModel.requests[0];
+      const latest = JSON.stringify((request.messages as unknown[]).at(-1));
+      assert.match(latest, /═══ 当前步骤: config_confirm/);
+      assert.match(latest, /用户实际答复：按钮只在首页修改/);
+      assert.match(latest, /只有步骤指引或关键答复缺失、与现场冲突时，才按需核对 current 或 messages/);
+      assert.doesNotMatch(latest, /执行 current 核对当前步骤|执行 messages 查看/);
+      assert.match(latest, /已有上下文|原 Pi 会话上下文已恢复/);
+      const system = JSON.stringify(request.system);
+      assert.match(system, /只有信息缺失或冲突[^。]+才按需读取/);
+      assert.match(system, /同一条模型回复并列发出[^。]* Task 调用，每个都设 read_only: true/);
+      assert.doesNotMatch(system, /先读取 \.mae-flow-work\/pending-decisions\.json/);
+      const events = new EventLog(join(task.workspace, "events.jsonl")).replay();
+      assert.equal(events.findLast((event) => event.kind === "session_started")?.payload.context_restored, true);
+    } finally {
+      await restarted.shutdown();
+    }
+  } finally {
+    await firstService.shutdown();
+    await firstModel.stop();
+    await nextModel.stop();
+  }
+});
+
+test("托管需求的普通读取只在需要更新进度时调用内核，越界及凭据路径仍拒绝", async (t) => {
+  const dataDir = mfcTemp("mfc-managed-read-hooks-");
+  const repo = repository(dataDir);
+  const outside = join(dataDir, "outside.txt");
+  writeFileSync(outside, "OUTSIDE-READ-CANARY");
+  const kernelRoot = fileURLToPath(new URL("../kernel", import.meta.url));
+  const hooks: string[] = [];
+  const host = KernelHost.prototype as any;
+  const dispatch = host.dispatchWithRetry;
+  t.mock.method(host, "dispatchWithRetry", function (this: KernelHost, event: string, payload: Record<string, any>) {
+    if (payload.tool_name === "Read" && payload.tool_input?.path === "main.ts") hooks.push(event);
+    return dispatch.call(this, event, payload);
+  });
+  const paths = ["main.ts", "main.ts", "main.ts", "../build.log", `@${outside}`,
+    pathToFileURL(outside).href, "@../pi-agent/forbidden.txt", "secret-link.txt", "blocked.txt"];
+  let taskWorkspace = "";
+  let updatedRevision = 0;
+  const model = new ScriptedModelServer([
+    ...paths.map(path => ({ tool: { name: "read", input: { path } } })),
+    { tool: { name: "AskUserQuestion", input: { questions: [{ question: "是否继续核对？" }] } } },
+  ], "scripted-v1", { linear: true, beforeScene: ({ requestNumber }) => {
+    const cwd = join(taskWorkspace, basename(repo));
+    if (requestNumber === 1) {
+      writeFileSync(join(taskWorkspace, "build.log"), "LEGITIMATE-REPAIR-EVIDENCE");
+      writeFileSync(join(taskWorkspace, "pi-agent", "forbidden.txt"), "HOST-READ-CANARY");
+      writeFileSync(join(cwd, "blocked.txt"), "CUSTOM-READ-CANARY");
+      symlinkSync(join(taskWorkspace, "pi-agent", "forbidden.txt"), join(cwd, "secret-link.txt"));
+    } else if (requestNumber === 3) {
+      const stateFile = join(cwd, ".mae-flow.json");
+      const state = JSON.parse(readFileSync(stateFile, "utf-8"));
+      updatedRevision = Number(state.revision ?? 0) + 1;
+      writeFileSync(stateFile, JSON.stringify({ ...state, revision: updatedRevision }));
+      const old = new Date(Date.now() - 3000);
+      utimesSync(join(cwd, ".mae-flow-work", "panel-pulse.js"), old, old);
+    }
+  } });
+  await model.start();
+  const customReads: string[] = [];
+  const service = new TaskService({
+    dataDir, provider: "maeflow", model: "scripted-v1", modelsJson: model.modelsJson(),
+    host: { kernelRoot, repoPath: repo, continuousReview: true },
+    contract: (name, path) => {
+      if (name !== "Read") return undefined;
+      customReads.push(path);
+      return path === "blocked.txt" ? { action: "deny", reason: "任务附加读取限制" } : undefined;
+    },
+  });
+  try {
+    const task = service.create("核对现有实现后再继续", { account: "dev", ticket: "REQ-604-READ", lane: "局部修改" });
+    taskWorkspace = task.workspace;
+    await until(() => Boolean(service.get(task.id)?.waiting), "读完后提出确认问题");
+    const events = new EventLog(join(task.workspace, "events.jsonl")).replay();
+    const results = events.filter(event => event.kind === "tool_finished" && event.payload.name === "Read");
+    assert.equal(results.length, paths.length);
+    for (const [index, event] of results.entries()) assert.equal(event.payload.is_error, index >= 4, paths[index]);
+    assert.match(String(results[3].payload.result), /LEGITIMATE-REPAIR-EVIDENCE/);
+    assert.doesNotMatch(JSON.stringify(model.requests), /OUTSIDE-READ-CANARY|HOST-READ-CANARY|CUSTOM-READ-CANARY/);
+    assert.equal(customReads.filter(path => path === "main.ts").length, 3);
+    assert.equal(customReads.filter(path => path === "blocked.txt").length, 1);
+    assert.equal(hooks.filter(event => event === "pretooluse").length, 0);
+    assert.equal(hooks.filter(event => event === "posttooluse").length, 2, "仅首次和状态更新后刷新面板");
+    const pulse = readFileSync(join(task.workspace, basename(repo), ".mae-flow-work", "panel-pulse.js"), "utf-8");
+    assert.match(pulse, /config_confirm/);
+    assert.match(pulse, new RegExp(`"revision":\\s*${updatedRevision}\\b`));
+  } finally {
+    await service.shutdown();
+    await model.stop();
+  }
+});
+
+test("托管需求分析主会话按 Read 的实际路径阻止越界，正常候选仓读取仍可用", async () => {
+  const dataDir = mfcTemp("mfc-analysis-read-guard-");
+  const repo = repository(dataDir);
+  const outside = join(dataDir, "outside.txt");
+  writeFileSync(outside, "ANALYSIS-OUTSIDE-READ-CANARY");
+  const model = new ScriptedModelServer([
+    { tool: { name: "read", input: { path: `@${outside}` } } },
+    { tool: { name: "read", input: { path: `1-${basename(repo)}/main.ts` } } },
+    { tool: { name: "AskUserQuestion", input: { questions: [{ question: "是否继续核对？" }] } } },
+  ], "scripted-v1", { linear: true });
+  await model.start();
+  const service = new TaskService({
+    dataDir, provider: "maeflow", model: "scripted-v1", modelsJson: model.modelsJson(),
+    host: { kernelRoot: fileURLToPath(new URL("../kernel", import.meta.url)) },
+  });
+  try {
+    const task = service.create("核对分析所需的仓库范围", {
+      account: "dev", ticket: "REQ-604-ANALYSIS-READ", repos: [repo], requirementAnalysis: true,
+    });
+    await until(() => Boolean(service.get(task.id)?.waiting), "需求分析读完仓库后提出问题");
+    const request = JSON.stringify(model.requests.at(-1)?.messages);
+    assert.equal(request.includes("ANALYSIS-OUTSIDE-READ-CANARY"), false, "越界文件正文不能送给模型");
+    assert.ok(request.includes("文件工具只能访问当前任务的工作区"), "模型看到越界拒绝原因");
+    assert.ok(request.includes("export const colour = 'red'"), "模型仍能读取候选仓文件");
+  } finally {
+    await service.shutdown();
+    await model.stop();
+  }
+});
+
 test("vendored Cloud Hook 在 grill 阶段放行 Edit 与 Bash 写源码(步骤级源码闸已退役)", async () => {
   const root = mkdtempSync(join(tmpdir(), "mfc-managed-grill-"));
   const repo = repository(root);
@@ -143,6 +304,10 @@ test("vendored Cloud Hook 在 grill 阶段放行 Edit 与 Bash 写源码(步骤�
   });
   const guidance = await host.bootstrapManaged("继续梳理需求边界");
   assert.match(guidance, /grill|需求澄清|需求质询/);
+  assert.match(guidance, /独立回答的问题合成一张卡，最多四题/);
+  assert.match(guidance, /有前后依赖或高影响的决定单独问/);
+  assert.match(guidance, /记录依据和当前无待决项的事实，按收尾步骤继续/);
+  assert.doesNotMatch(guidance, /确认八维均无待决项|一次只问一个/);
   const localTemplate = join(
     repo, ".mae-flow-work", "plugin-resources", "assets",
     "GRILL-PREP-TEMPLATE.md");

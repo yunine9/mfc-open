@@ -6,7 +6,7 @@
  * 渲染前必须过这里的 prepareDtsHtml。管线与顺序见该函数注释。
  *
  * 消毒器用 vendor 的 DOMPurify 单文件(vendor/dompurify.es.mjs,不改
- * 源码、保留许可证头;前端零外部依赖,故不进 package.json,内网可用)。
+ * 源码、保留许可证头;前端零外部依赖,故不进 package.json,私有网络可用)。
  * 本模块导出的白名单表与配置装配都是纯数据,node 测试直测;DOM 剥离
  * 行为只能在浏览器发生(node 无 DOM 时 DOMPurify 退化为原样返回)。
  */
@@ -126,7 +126,7 @@ export function resolveDtsImages(html: string | undefined): string {
   // 不会出现二次解码丢字。
   const toProxy = (_m: string, lead: string, path: string, tail: string) =>
     `${lead}/issues/dts-file?path=${encodeURIComponent(path)}${tail}`;
-  // 匹配绝对路径: src="https://dts.example.com/v1/nfs/..."
+  // 匹配绝对路径: src="https://issues.example.test/v1/nfs/..."
   html = html.replace(
     /(<img\s[^>]*src=")https?:\/\/[^/"]*(\/[^"]*)(")/gi,
     toProxy,

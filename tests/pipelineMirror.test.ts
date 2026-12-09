@@ -4,7 +4,7 @@
  *   404/坏响应/网络失败 fail-open 返回空，旧材料移到历史目录；
  *   根目录保持稳定，但不能在当前入口里展示上一轮材料。
  * - isBlindPipelineInput:盲输入三形态(裸链接/标签+链接/真内容)。
- *   标签+链接是内网实测原文形态——只认裸链接的第一版正好漏掉了它
+ *   标签+链接是私有网络实测原文形态——只认裸链接的第一版正好漏掉了它
  *   要防的那个场景(2026-08-21 读进场报告逮住)。
  */
 import { test } from "node:test";
@@ -20,6 +20,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -120,10 +121,33 @@ async function fakePlatform(): Promise<{
   };
 }
 
+test("已知流水线编号时验证平台材料本身，其他 MR、版本、运行和无编号材料不写入", async t => {
+  const platform = await fakePlatform();
+  t.after(platform.stop);
+  const root = mkdtempSync(join(tmpdir(), "mfc-mirror-origin-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "pipeline");
+  const input = { platformUrl: platform.url, dir, repo: "repo", sha: "abc", mrUrl: "https://codehub/repo/mr/7",
+    verifyRun: { id: "42" } };
+  const valid = { sha: "abc", observed_sha: "abc", pipeline_id: 42, mr_url: input.mrUrl };
+  const log = { name: "raw.log", text: "原始诊断" };
+  for (const summary of [undefined, { ...valid, mr_url: input.mrUrl + "9" }, { ...valid, pipeline_id: 43 },
+    { ...valid, sha: "def" }, { ...valid, observed_sha: "def" }]) {
+    platform.setFiles(summary ? [{ name: "pipeline_log_summary.json", text: JSON.stringify(summary) }, log] : [log]);
+    assert.deepEqual(await mirrorPipelineArtifacts(input), []);
+    assert.equal(existsSync(join(dir, "raw.log")), false);
+  }
+  platform.setFiles([{ name: "pipeline_log_summary.json", text: JSON.stringify(valid) }, log]);
+  assert.deepEqual(await mirrorPipelineArtifacts(input), ["pipeline_log_summary.json", log.name]);
+  assert.equal(readFileSync(join(dir, "raw.log"), "utf8"), log.text);
+  platform.setFiles([log]);
+  assert.deepEqual(await mirrorPipelineArtifacts({ ...input, verifyRun: {} }), [log.name], "旧平台未提供运行编号时兼容按 SHA 获取");
+});
+
 test("盲输入判据:裸链接/标签+链接/占位符都算盲,真内容不算", () => {
   const bareLink = "https://ci.example.com/pipelines/12345";
-  // 内网实测原文形态:链接抠掉后只剩 stage/job 标签 = 链接在替内容站岗。
-  const labelAndLink = "FAILED stage=CodeCheck2.0 job=CodeCheck2.0"
+  // 私有网络实测原文形态:链接抠掉后只剩 stage/job 标签 = 链接在替内容站岗。
+  const labelAndLink = "FAILED stage=CodeCCP2.0 job=CodeCCP2.0"
     + "  detail: https://ci.example.com/p/12345";
   const realContent = "BUILD FAILURE: 模块 x 编译失败";
   assert.equal(isBlindPipelineInput(bareLink, false), true);

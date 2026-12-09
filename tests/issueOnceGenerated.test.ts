@@ -148,6 +148,13 @@ test("路由 once-generated:分母三态与达标判定,非完成交付不进", 
     assert.equal(rows.find((row) => row.id === "issue-a")?.pass, true);
     assert.equal(rows.find((row) => row.id === "issue-a")?.solved_pass, true);
     assert.equal(rows.find((row) => row.id === "issue-b")?.solved_pass, true);
+    for (const row of rows.filter(({ state }) => state !== "ok")) {
+      assert.equal(row.solved_pass, true, `${row.state} 会话保留一次解决判定`);
+      assert.equal(row.localization_pass, true, `${row.state} 会话保留一次定位判定`);
+      assert.equal(row.verify_pass, true, `${row.state} 会话保留一次验证判定`);
+      assert.equal(Object.hasOwn(row, "share"), false, `${row.state} 会话省略首次生成占比`);
+      assert.equal(Object.hasOwn(row, "lines"), false, `${row.state} 会话省略工作行数`);
+    }
   } finally {
     await service.shutdown().catch(() => undefined);
   }
@@ -399,6 +406,23 @@ test("featureRepoTree:特性→仓归组/三率/加权占比/排序/by_repo 缺�
   assert.deepEqual(lines.get("网关"), { first: 100, rework: 20, external: 10 },
     "特性层首轮/返工/平台外=跨会话求和,供外层合并列对账");
   assert.equal(repos.get("未分类"), undefined, "全空输入不出组");
+});
+
+test("代码仓 Token 汇总该特性中改过该仓的会话用量", () => {
+  const lines = { first: 10, rework: 0, external: 0 };
+  const repo = (name: string) => ({ repo: name, ...lines });
+  const usage = (total_tokens: number) => ({ total: { total_tokens } });
+  const { repos } = featureRepoTree([
+    { module: "网关", share: 100, lines, by_repo: [repo("api"), repo("ui"), repo("api")], token_usage: usage(100) },
+    { module: "网关", share: 100, lines, by_repo: [repo("api")], token_usage: usage(50) },
+    { module: "网关", share: 100, lines, by_repo: [repo("docs")] },
+    { module: "网关", share: 100, lines, by_repo: [repo("cli")], token_usage: usage(0) },
+    { module: "网关", token_usage: usage(20) },
+    { module: "计费", share: 100, lines, by_repo: [repo("api")], token_usage: usage(200) },
+  ]);
+  assert.deepEqual(Object.fromEntries(repos.get("网关")!.map(row => [row.repo, row.tokenTotal])),
+    { api: 150, ui: 100, docs: undefined, cli: 0 });
+  assert.equal(repos.get("计费")?.[0]?.tokenTotal, 200);
 });
 
 test("featureRepoTree:isBound 绑定外仓沉底,各自再按行数降序(ADR-0065 修订)", () => {

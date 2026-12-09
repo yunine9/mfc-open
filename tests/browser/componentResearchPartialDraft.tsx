@@ -3,12 +3,19 @@ import { createRoot } from "../../web/node_modules/react-dom/client";
 import { ComponentResearch } from "../../web/src/ComponentResearch";
 import type { ComponentResearchRecord } from "../../web/src/componentResearchApi";
 
-const fixtures = (window as unknown as { __COMPONENT_PARTIAL_DRAFT_FIXTURES__: ComponentResearchRecord[] }).__COMPONENT_PARTIAL_DRAFT_FIXTURES__;
+interface ResearchSnapshot {
+  reader: ComponentResearchRecord;
+  work: NonNullable<ComponentResearchRecord["work_documents"]>[number];
+}
+const fixtures = (window as unknown as { __COMPONENT_PARTIAL_DRAFT_FIXTURES__: ResearchSnapshot[] }).__COMPONENT_PARTIAL_DRAFT_FIXTURES__;
 const pause = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
 const errors: string[] = [], mutationCalls: string[] = [], detailTimes: number[] = [];
 window.addEventListener("error", event => errors.push(event.message));
 window.addEventListener("unhandledrejection", event => errors.push(String(event.reason)));
 
+// 只有模拟的研究写入会更新文稿。连续读取同一版本不能改变任务状态。
+let serverRecord = fixtures[0];
+let workRequests = 0;
 window.fetch = async (url, options) => {
   const path = String(url);
   if (options?.method && options.method !== "GET") {
@@ -16,11 +23,17 @@ window.fetch = async (url, options) => {
     throw new Error(`running draft must not mutate: ${path}`);
   }
   let result: unknown;
-  if (path === "/component-research") result = { records: [fixtures[0]] };
-  else if (path === "/component-research/cr-partial-draft") {
+  if (path === "/component-research") result = { records: [serverRecord.reader] };
+  else if (path === "/component-research/cr-partial-draft/reader") {
     detailTimes.push(performance.now());
-    result = fixtures[Math.min(detailTimes.length - 1, fixtures.length - 1)];
-  } else if (path === "/component-repositories") result = { components: fixtures[0].source_repositories };
+    result = serverRecord.reader;
+  } else if (path === "/component-research/cr-partial-draft/work-document/work-inventory") {
+    workRequests++;
+    result = serverRecord.work;
+    await pause(120);
+  } else if (path === "/component-research/cr-partial-draft/evidence") {
+    result = { total: 0, errors: 0, entries: [] };
+  } else if (path === "/component-repositories") result = { components: fixtures[0].reader.source_repositories };
   else if (path === "/business-modules") result = { modules: [] };
   else if (path === "/technology-stacks") result = { stacks: [{ id: "cpp", name: "C++", enabled: true }] };
   else if (path.startsWith("/knowledge-review/")) result = { notes: [], submissions: {} };
@@ -73,19 +86,23 @@ function checkFullGuide() {
 
 async function run() {
   await until(() => !!document.querySelector('[aria-label="组件文稿审查"]'), "running task did not open");
-  check(!fixtures[0].document, "initial fixture must have only a process manuscript");
-  check(document.querySelector('[aria-label="研究过程记录"]'), "workbench starts in the process view");
-  const shortcut = buttons('[aria-label="已生成的过程文稿"] button').find(item => item.textContent?.trim() === "组件能力分析");
+  check(!fixtures[0].reader.document, "initial fixture must have only a process manuscript");
+  await until(() => !!document.querySelector('[aria-label="研究过程记录"]'), "workbench starts in the process view");
+  check(fixtures.every(({ reader }) => reader.deferred_details && reader.work_documents?.every(item => item.content === "")), "reader summaries never include process manuscript bodies");
+  const shortcut = buttons('[aria-label="已生成的过程文稿"] button').find(item => item.textContent?.trim() === "功能组件分析");
   check(shortcut && !shortcut.disabled, "generated process manuscript needs an enabled reading shortcut before a guide exists");
   shortcut!.click(); await pause();
   await until(() => text('[aria-label="组件过程文稿"]').includes("过程文稿第一版"), "generated process manuscript must be readable before any capability draft exists");
   check(document.querySelector('[aria-label="过程文稿目录"]'), "process manuscripts have a separate directory");
-  check(text('[aria-label="过程文稿目录"]').includes("组件能力分析"), "functional analysis appears in process directory");
+  check(text('[aria-label="过程文稿目录"]').includes("功能组件分析"), "functional analysis appears in process directory");
   cannotMutate("process manuscript");
-  await until(() => detailTimes.length >= 2 && text('[aria-label="组件过程文稿"]').includes("分析目录已更新"), "first detail poll must refresh the selected process manuscript", 5200);
-  check(text('[aria-label="过程文稿目录"]').includes("组件能力分析"), "process directory survives capability generation");
+  const workRequestsBeforeDraft = workRequests;
+  const requestsBeforeDraft = detailTimes.length;
+  serverRecord = fixtures[1];
+  await until(() => detailTimes.length > requestsBeforeDraft && workRequests > workRequestsBeforeDraft && text('[aria-label="组件过程文稿"]').includes("分析目录已更新"), "first detail poll must refresh the selected process manuscript", 5200);
+  check(text('[aria-label="过程文稿目录"]').includes("功能组件分析"), "process directory survives capability generation");
   check(text('[aria-label="组件能力目录"]').includes("数据库失败重试"), "generated capability drafts appear beside process manuscripts");
-  check(text('[aria-label="组件过程文稿"]').includes("组件能力分析"), "detail polling must preserve the selected process manuscript");
+  check(text('[aria-label="组件过程文稿"]').includes("功能组件分析"), "detail polling must preserve the selected process manuscript");
   await chooseCapability("数据库失败重试");
   const database = text('[aria-label="组件详细文档"]');
   check(database.includes("数据库草稿第一版"), "unverified incomplete capability body is readable");
@@ -111,7 +128,12 @@ async function run() {
   check(text('[aria-label="文档组件目录"]').includes("数据库失败重试"), "complete-view directory includes the unverified draft");
   await click("逐项审查");
   check(text('[aria-label="组件详细文档"]').includes("数据库草稿第一版"), "switching reading modes retains capability selection");
-  await until(() => detailTimes.length >= 3 && text('[aria-label="组件详细文档"]').includes("数据库草稿第二版"), "second detail poll must update the current capability manuscript", 5200);
+  const requestsDuringReview = detailTimes.length;
+  await until(() => detailTimes.length > requestsDuringReview, "detail polling continues while reading an unchanged draft", 5200);
+  check(text('[aria-label="组件详细文档"]').includes("数据库草稿第一版"), "a repeated poll retains the current draft and capability selection");
+  const requestsBeforeRevision = detailTimes.length;
+  serverRecord = fixtures[2];
+  await until(() => detailTimes.length > requestsBeforeRevision && text('[aria-label="组件详细文档"]').includes("数据库草稿第二版"), "second detail poll must update the current capability manuscript", 5200);
   check(text('[aria-label="组件能力目录"]').includes("P2P 心跳"), "a new capability appears after detail polling");
   const current = document.querySelector<HTMLButtonElement>('[aria-label="组件能力目录"] button[aria-current="page"]');
   check(current?.textContent?.includes("数据库失败重试"), "new items must not reset the selected capability");
@@ -124,7 +146,9 @@ async function run() {
   check(["std::tmpfile", "原子替换草稿", "assert(destination_exists)", "数据库草稿第二版", "assert(db_retry_budget(2) == 2)", "send_p2p_heartbeat", "assert(heartbeat_count == 1)"].every(value => finalGuide.includes(value)), "all generated fields remain readable together before overview completion");
   check(!finalGuide.includes("文稿格式需要修订"), "one partial capability must not clear its siblings");
   checkFullGuide();
-  await until(() => detailTimes.length >= 4 && text('[aria-label="组件文稿审查"]').includes("已停止"), "third detail poll must show task cancellation", 5200);
+  const requestsBeforeStop = detailTimes.length;
+  serverRecord = fixtures[3];
+  await until(() => detailTimes.length > requestsBeforeStop && text('[aria-label="组件文稿审查"]').includes("已停止"), "third detail poll must show task cancellation", 5200);
   const stoppedGuide = text('[aria-label="完整文档阅读区"]');
   check(["数据库草稿第二版", "assert(db_retry_budget(2) == 2)", "P2P 草稿", "assert(heartbeat_count == 1)"].every(value => stoppedGuide.includes(value)), "cancelling research must retain generated unverified capability drafts and unit tests in the complete view");
   check(!stoppedGuide.includes("文稿格式需要修订"), "stopping a partial guide must not replace its body with strict publication validation");
@@ -135,12 +159,16 @@ async function run() {
   check(text('[aria-label="组件详细文档"]').includes("assert(heartbeat_count == 1)"), "generated P2P draft remains readable after cancellation");
   await chooseCapability("数据库失败重试");
   check(text('[aria-label="组件详细文档"]').includes("数据库草稿第二版") && text('[aria-label="组件详细文档"]').includes("assert(db_retry_budget(2) == 2)"), "generated database draft remains selectable and readable after cancellation");
+  const requestsBeforeReopening = workRequests;
+  const stoppedWork = buttons('[aria-label="过程文稿目录"] button').find(item => item.textContent?.includes("功能组件分析"));
+  check(stoppedWork, "stopped task retains its process manuscript link"); stoppedWork!.click();
+  await until(() => workRequests > requestsBeforeReopening && text('[aria-label="组件过程文稿"]').includes("分析目录已更新"), "reopening a stopped task's manuscript reads its final body");
   const workspace = document.querySelector<HTMLElement>('[aria-label="组件审核工作区"]')!;
   check(workspace.scrollWidth <= workspace.clientWidth + 2, "desktop research workspace overflows horizontally");
   check(document.documentElement.scrollWidth <= innerWidth + 2, "desktop page overflows horizontally");
   check(mutationCalls.length === 0, "running readers must issue no mutation requests");
   check(errors.length === 0, errors.join("; "));
-  return { passed: true, width: innerWidth, detailRequests: detailTimes.length, pollIntervals: detailTimes.slice(1).map((time, i) => time - detailTimes[i]) };
+  return { passed: true, width: innerWidth, detailRequests: detailTimes.length, workRequests, pollIntervals: detailTimes.slice(1).map((time, i) => time - detailTimes[i]) };
 }
 
 run().then(value => { document.getElementById("result")!.textContent = JSON.stringify(value); })

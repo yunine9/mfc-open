@@ -1,13 +1,11 @@
 import { useTechnologyStacks } from "./useTechnologyStacks";
 import { ProductVersionPicker } from "./ProductVersionPicker";
-import { RepositoryResourceNotice } from "./RepositoryResourceNotice";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   createTask,
   getLaunchKnowledgePreview,
   getLaunchOptions,
   listCollaborationAssignees,
-  listWorkflowAssets,
   previewRequirementMaterials,
   probeRepositories,
   type AuthUser,
@@ -18,7 +16,6 @@ import {
   type RepositoryProbeResult,
   type RequirementMaterialsPreview,
   type TaskSummary,
-  type WorkflowAssetSummary,
 } from "./api";
 import {
   asRepositoryProfiles,
@@ -31,20 +28,17 @@ import {
   knowledgeAssetPath,
   type KnowledgeAssetFocus,
 } from "./knowledgeNavigation";
-import {
-  SchemeSelector,
-  type WorkflowSchemeSelection,
-} from "./workflows";
 import { Markdown } from "./markdown";
+import { RequirementEditor } from "./RequirementEditor";
 import { KnowledgeMaterialUpload, type MaterialSummary } from "./KnowledgeMaterialUpload";
 import { Empty, EmptyDescription } from "@/components/Empty";
 import { Alert, AlertTitle } from "@/components/Alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "cn";
 import type { ComponentProps, ReactNode } from "react";
 
@@ -58,17 +52,13 @@ type LaunchDraft = {
   title: string;
   requirement: string;
   requirementMaterials?: MaterialSummary[];
-  repos: string[];
-  repositoryTickets?: string[];
+  repos?: string[];
+  supplementalRepos?: string[];
   collaborators?: string[];
-  ticket: string;
   baseline: string;
   productVersion?: string;
   lane: string;
-  repairRounds: string;
-  taskInstructions?: string;
   businessModuleId?: string;
-  workflowSelection?: WorkflowSchemeSelection;
   repositoryTechnologies?: RepositoryTechnologyDraft[];
 };
 type LaunchPreferences = {
@@ -122,27 +112,27 @@ const KNOWLEDGE_FORM_LABEL = {
   example: "示例",
 } as const;
 
-/** #229 去 legacy:launch-* 容器配方退役,换工具类。区块壳/字段名/字段
- * 注记是全页共用版式,先落成一处词典;颜色全部经语义令牌桥或 var()
- * 简写取 tokens,不再按家族复制配方。 */
-const SECTION = "min-w-0 rounded-lg border border-line px-[18px] pt-[17px] pb-[18px] bg-[color-mix(in_srgb,var(--surface-soft)_72%,var(--surface))]";
+const SECTION = "min-w-0 border-t border-line pt-4";
 const FIELD_LABEL = "mb-[7px] block text-sm font-bold text-muted-foreground";
 
-/** 区块头(原 .launch-section-head):编号盒 + 标题/注记 + 右置"必填"药丸。 */
+/** 分区共用标题样式；必填标记只放在字段名称旁。 */
 function SectionHead({ step, title, note, mark, className }: {
   step: string;
   title: ReactNode;
-  note: string;
+  note?: string;
   mark?: ReactNode;
   className?: string;
 }) {
+  const tone = step === "2" ? "bg-(--success-soft) text-success"
+    : step === "3" ? "bg-(--attention-soft) text-attention"
+    : "bg-(--accent-soft) text-primary";
   return <div className={cn("mb-3.5 flex items-center gap-[9px]", className)}>
-    <i aria-hidden className="grid size-[25px] shrink-0 place-items-center rounded-[7px] bg-(--accent-soft) font-mono text-xs font-bold text-primary">{step}</i>
+    <i aria-hidden className={cn("grid size-[25px] shrink-0 place-items-center rounded-[7px] font-mono text-xs font-bold", tone)}>{step}</i>
     <div className="grid min-w-0 gap-0.5">
       <strong className="text-sm text-text-strong">{title}</strong>
-      <small className="text-sm text-muted-foreground">{note}</small>
+      {note && <small className="text-sm text-muted-foreground">{note}</small>}
     </div>
-    {mark !== undefined && <em className="ml-auto shrink-0 rounded-full bg-(--attention-soft) px-[7px] py-0.5 text-sm font-bold not-italic text-attention">{mark}</em>}
+    {mark !== undefined && <em className="ml-auto shrink-0 rounded-full bg-surface-2 px-[7px] py-0.5 text-sm not-italic text-muted-foreground">{mark}</em>}
   </div>;
 }
 
@@ -200,7 +190,7 @@ function LaunchKnowledgeRow({ form, title, summary, whenToUse, scope, version,
     </span>
     <span className="grid min-w-0 gap-0.5 border-l border-line pl-2.5 max-[680px]:col-start-2 max-[680px]:row-start-2 max-[680px]:border-l-0 max-[680px]:border-t max-[680px]:pl-0 max-[680px]:pt-[7px]">
       <small className="text-[9px] text-faint">命中依据</small>
-      <strong title={scope} className="truncate text-xs text-success max-[680px]:whitespace-normal max-[680px]:text-clip max-[680px]:[overflow-wrap:anywhere]">{scope}</strong>
+      <strong title={scope} className="truncate text-xs text-muted-foreground max-[680px]:whitespace-normal max-[680px]:text-clip max-[680px]:[overflow-wrap:anywhere]">{scope}</strong>
       <em className="text-[9px] font-bold not-italic text-primary">查看全文 <span aria-hidden>→</span></em>
     </span>
   </a>;
@@ -228,42 +218,55 @@ function LaunchRequirementTeam({
       choices.push({ username, ready: false, missing: ["账号已不可用"] });
     }
   }
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const needle = query.trim().toLocaleLowerCase();
+  const visibleChoices = choices.filter((person) => !needle
+    || userLabel(person).toLocaleLowerCase().includes(needle));
   const toggle = (username: string) => onChange(selected.includes(username)
     ? selected.filter((account) => account !== username)
     : selected.length < 20 ? [...selected, username] : selected);
 
-  return <section className="requirement-team-picker mt-3"
+  const selectedNames = selected.map(account => userLabel(choices.find(person => person.username === account) ?? { username: account }));
+  return <section className="mt-4 border-t border-line pt-3"
     aria-label="主任务讨论参与人">
-    <header>
-      <div><span>讨论参与人</span><strong>谁一起把需求聊清楚</strong></div>
-      <small>可多选；只邀请，不在这里按仓分工</small>
-    </header>
-    <div className="requirement-team-owner">
-      <i aria-hidden>主</i>
-      <span><strong>{userLabel(owner)}</strong>
-        <small>主责任人 · 最终确认、拆分和任务控制</small></span>
+    <div className="flex items-center justify-between gap-3">
+      <div className="min-w-0 text-sm"><strong>讨论参与人</strong><span className="ml-2 text-muted-foreground">可选</span></div>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger className="shrink-0 rounded-md px-2 py-1.5 text-sm font-medium text-primary hover:bg-primary/5"
+          aria-label="选择讨论参与人">{selected.length ? `管理 ${selected.length} 位参与人` : "添加参与人"}</PopoverTrigger>
+        <PopoverContent className="w-[360px] gap-3 p-3" align="end" onKeyDown={event => {
+          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setOpen(false); }
+        }}>
+          <PopoverTitle>邀请参与讨论</PopoverTitle>
+          <Input type="search" value={query} aria-label="搜索参与人" placeholder="搜索姓名或工号"
+            onChange={event => setQuery(event.target.value)} />
+          <div className="max-h-64 overflow-y-auto" aria-label="可邀请的参与人">
+            {!loaded && <p className="py-3 text-muted-foreground" role="status">正在读取可邀请成员…</p>}
+            {loaded && choices.length === 0 && <p className="py-3 text-muted-foreground">当前没有其他可邀请的成员</p>}
+            {loaded && choices.length > 0 && visibleChoices.length === 0 && <p className="py-3 text-muted-foreground">没有匹配的成员</p>}
+            {visibleChoices.map(person => {
+              const checked = selected.includes(person.username);
+              return <label key={person.username} className={cn("flex min-h-10 cursor-pointer items-center gap-3 rounded-md px-2 py-2 hover:bg-surface-2", checked && "bg-primary/5", !person.ready && !checked && "opacity-60")}>
+                <Checkbox checked={checked} disabled={(!person.ready || selected.length >= 20) && !checked}
+                  onCheckedChange={() => toggle(person.username)} />
+                <span className="min-w-0"><span className="block truncate">{userLabel(person)}</span>
+                  {!person.ready && <span className="block text-xs text-danger">暂不可邀请 · 缺 {person.missing.join("、")}</span>}</span>
+              </label>;
+            })}
+          </div>
+          <div className="flex items-center justify-between border-t border-line pt-2">
+            <span className="text-muted-foreground">已选 {selected.length} / 20 人</span>
+            <Button type="button" size="sm" onClick={() => setOpen(false)}>完成</Button>
+          </div>
+        </PopoverContent>
+      </Popover>
     </div>
-    <div className="requirement-team-members">
-      {!loaded && <p>正在读取可邀请成员…</p>}
-      {loaded && choices.length === 0 && <p>当前没有其他可邀请的成员。</p>}
-      {choices.map((person) => {
-        const checked = selected.includes(person.username);
-        return <label key={person.username}
-          className={`${checked ? "selected" : ""}${person.ready ? "" : " unready"}`}>
-          <Checkbox checked={checked}
-            disabled={(!person.ready || selected.length >= 20) && !checked}
-            onCheckedChange={() => toggle(person.username)} />
-          <span><strong>{userLabel(person)}</strong>
-            <small>{person.ready ? "个人设置已就绪，可参与讨论"
-              : `暂不可邀请 · 缺 ${person.missing.join("、")}`}</small></span>
-        </label>;
-      })}
+    <div className="mt-1 flex min-w-0 items-center gap-2 text-sm text-muted-foreground">
+      <span className="shrink-0">负责人 · {userLabel(owner)}</span>
+      {!!selected.length && <span className="truncate" title={selectedNames.join("、")}>参与 · {selectedNames.join("、")}</span>}
     </div>
-    {error && <p className="requirement-team-error" role="status">{error}</p>}
-    <footer>
-      <p>参与人可以补充材料、送批注并和 AI 讨论；最终决定仍由主责任人提交。</p>
-      <strong>{selected.length ? `已邀请 ${selected.length} 人` : "暂不邀请其他人"}</strong>
-    </footer>
+    {error && <p className="mt-2 text-sm text-danger" role="status">{error}</p>}
   </section>;
 }
 
@@ -271,14 +274,12 @@ export function LaunchWorkspace({
   session,
   onCreated,
   onClose,
-  onOpenWorkflowAssets,
   onOpenKnowledgeAsset,
 }: {
   session: AuthUser;
   /** 创建成功的任务摘要交给调用方,当场打开/高亮,下单不再零反馈。 */
   onCreated: (task: TaskSummary) => void | Promise<void>;
   onClose: () => void;
-  onOpenWorkflowAssets?: (workflowId?: string) => void;
   onOpenKnowledgeAsset: (target: KnowledgeAssetFocus) => void;
 }) {
   useTechnologyStacks();
@@ -331,17 +332,10 @@ export function LaunchWorkspace({
   const [error, setError] = useState("");
   const [optionsLoading, setOptionsLoading] = useState(true);
   const [optionsError, setOptionsError] = useState("");
-  // 任务级可填项(2026-08-18 重定口径):交付仓**必填**、交付方式、修复轮
-  // 预算。模型不给选——管理员统一配一个,这里只显示"这单用谁跑"。
+  // 交付配置由平台提供，代码仓随选中的业务模块带出。
   const [options, setOptions] = useState<LaunchOptions | null>(null);
-  const initialRepos = validDraft?.repos?.length
-    ? validDraft.repos
-    : savedPreferences?.recentRepos?.[0]
-      ? [savedPreferences.recentRepos[0]] : [""];
-  const [repos, setRepos] = useState(initialRepos);
-  const [repositoryTickets, setRepositoryTickets] = useState(() =>
-    initialRepos.map((_, index) => validDraft?.repositoryTickets?.[index]
-      ?? validDraft?.ticket ?? ""));
+  const [supplementalRepos, setSupplementalRepos] = useState(validDraft?.supplementalRepos ?? []);
+  const [supplementOpen, setSupplementOpen] = useState(false);
   const [collaborators, setCollaborators] = useState(() => [...new Set(
     (validDraft?.collaborators ?? []).filter((account) =>
       account && account !== session.username),
@@ -358,9 +352,6 @@ export function LaunchWorkspace({
   const [repositoryProbeLoading, setRepositoryProbeLoading] = useState(false);
   const [repositoryProbeError, setRepositoryProbeError] = useState("");
   const repositoryProbeRequest = useRef(0);
-  // 单号/基线分支:内核配置确认要的两项事实,下单一并收齐——
-  // 不让模型开工后再逐项来问(用户 2026-08-19 拍板,基线默认 master)。
-  const [ticket, setTicket] = useState(validDraft?.ticket ?? "");
   const [productVersion, setProductVersion] = useState(validDraft?.productVersion ?? "");
   const [baseline, setBaseline] = useState(
     validDraft?.baseline ?? savedPreferences?.baseline ?? "");
@@ -368,14 +359,6 @@ export function LaunchWorkspace({
   // 都来自内核,空串=等 options 到了再取第一项。
   const [lane, setLane] = useState(
     validDraft?.lane ?? savedPreferences?.lane ?? "");
-  // 修复轮数是“关闭自动修复”级别的任务手刹，不能像仓库/基线一样
-  // 跨任务记忆。旧实现把一次填写的 0 存成长期偏好，下一单即使没有
-  // 打开折叠区也会静默提交 repair_rounds=0；跨仓拆单还会把它复制给
-  // 每个子任务。只恢复当前未提交草稿，成功下单后下一单重新留空。
-  const [repairRounds, setRepairRounds] = useState(
-    validDraft?.repairRounds ?? "");
-  const [taskInstructions, setTaskInstructions] = useState(
-    validDraft?.taskInstructions ?? "");
   // 预览与提交共用所属模块，不再按公共仓推断其他模块或恢复旧的独立选择。
   const selectedBusinessModuleIds = useMemo(
     () => businessModuleId ? [businessModuleId] : [], [businessModuleId]);
@@ -384,16 +367,6 @@ export function LaunchWorkspace({
   const [repositoryTechnologies, setRepositoryTechnologies] =
     useState<RepositoryTechnologyDraft[]>(() =>
       restoredRepositoryTechnologies(validDraft?.repositoryTechnologies));
-  const [workflowAssets, setWorkflowAssets] = useState<WorkflowAssetSummary[]>([]);
-  const [workflowAssetsLoaded, setWorkflowAssetsLoaded] = useState(false);
-  const [workflowSelection, setWorkflowSelection] = useState<WorkflowSchemeSelection | undefined>(
-    validDraft?.workflowSelection);
-  const [workflowSelectionNotice, setWorkflowSelectionNotice] = useState("");
-  const [advancedOpen, setAdvancedOpen] = useState(() => Boolean(
-    validDraft?.workflowSelection
-    || validDraft?.taskInstructions?.trim()
-    || validDraft?.repairRounds?.trim(),
-  ));
   const latestDraft = useRef<LaunchDraft | undefined>(undefined);
   const discardDraftOnClose = useRef(false);
   const [knowledgePreview, setKnowledgePreview] =
@@ -403,17 +376,19 @@ export function LaunchWorkspace({
   const [knowledgePreviewKey, setKnowledgePreviewKey] = useState("");
   const knowledgePreviewRequest = useRef(0);
   const [knowledgePreviewRefresh, setKnowledgePreviewRefresh] = useState(0);
-  const businessModules = useMemo(() => {
-    const wantedRepos = new Set(repos.map(repositoryIdentity).filter(Boolean));
-    return [...(options?.business_modules ?? [])].sort((left, right) => {
-      const leftMatch = left.repositories.some((repo) =>
-        wantedRepos.has(repositoryIdentity(repo)));
-      const rightMatch = right.repositories.some((repo) =>
-        wantedRepos.has(repositoryIdentity(repo)));
-      return Number(rightMatch) - Number(leftMatch)
-        || left.name.localeCompare(right.name);
-    });
-  }, [options, repos]);
+  const businessModules = useMemo(() => [...(options?.business_modules ?? [])]
+    .sort((left, right) => left.name.localeCompare(right.name)), [options]);
+  const selectedModule = businessModules.find(module => module.id === businessModuleId);
+  const boundRepos = selectedModule?.repositories ?? [];
+  const repos = useMemo(() => {
+    const unique = new Map<string, string>();
+    for (const value of [...(selectedModule?.repositories ?? []), ...(selectedModule ? supplementalRepos : [])]) {
+      const repository = value.trim();
+      const identity = repositoryIdentity(repository);
+      if (identity && !unique.has(identity)) unique.set(identity, repository);
+    }
+    return [...unique.values()];
+  }, [selectedModule, supplementalRepos]);
   const businessModuleNames = useMemo(() => new Map(
     businessModules.map((module) => [module.id, module.name])),
   [businessModules]);
@@ -423,15 +398,9 @@ export function LaunchWorkspace({
   const repositoriesToProbe = useMemo(() => [...new Set(
     repos.map((item) => item.trim()).filter(Boolean),
   )], [repos]);
-  const multiRepository = repositoriesToProbe.length > 1;
   const analysisEligible = repoFieldsEnabled && repositoriesToProbe.length > 0;
-  // 多仓天然先形成主任务共同澄清,参与人属于主任务,不与任何一个仓库预绑定。
-  // 单仓没有"大需求"开关了(2026-09-03 用户拍板):拆不拆是分析的产物,
-  // 由 Agent 读完仓后提议(propose_split),不由下单的人提前判断。
-  const analysisTeamVisible = analysisEligible && multiRepository;
-  // 只要要先分析，最终交付单元就还没有形成；单号此时既无法准确
-  // 归属，也不该让人填两遍，统一延后到拆分确认时逐单元收。
-  const ticketsDeferred = analysisTeamVisible;
+  // 拆不拆由分析后的方案决定，讨论参与人属于主任务。
+  const analysisTeamVisible = analysisEligible;
   const expectedRepositoryProbeKey = JSON.stringify(repositoriesToProbe);
   const repositoryProbeByUrl = useMemo(() => new Map(
     repositoryProbeResults.map((item) => [item.repository, item]),
@@ -450,15 +419,6 @@ export function LaunchWorkspace({
     && repositoriesToProbe.length > 0
     && repositoriesToProbe.some((repository) =>
       !confirmedRepositoryTechnologyIds.has(repositoryIdentity(repository)));
-  const repositoryTicketBlocked = Boolean(options?.ticket.enabled)
-    && !ticketsDeferred
-    && (repoFieldsEnabled
-      ? repos.some((repo, index) => {
-          if (!repo.trim()) return false;
-          const value = repositoryTickets[index]?.trim() ?? "";
-          return (options?.ticket.required && !value) || /\s/.test(value);
-        })
-      : (options?.ticket.required && !ticket.trim()) || /\s/.test(ticket.trim()));
   const collaboratorBlocked = analysisTeamVisible && collaborators.some(
     (account) => !collaborationAssigneesLoaded
       || collaborationAssignees.find((item) => item.username === account)
@@ -471,9 +431,8 @@ export function LaunchWorkspace({
         && repositoryTechnologies.every((item) =>
           item.confirmed && item.technologies.length > 0)
       ? asRepositoryProfiles(repositoryTechnologies) : undefined,
-    workflowSelection,
   }), [repoFieldsEnabled, repos, selectedBusinessModuleIds,
-    repositoryTechnologies, workflowSelection]);
+    repositoryTechnologies]);
   const expectedKnowledgePreviewKey = JSON.stringify(previewInput);
   const matchingModuleKnowledge = knowledgePreview?.business_knowledge ?? [];
   const matchingTeamSkills = knowledgePreview?.team_skills ?? [];
@@ -508,8 +467,31 @@ export function LaunchWorkspace({
     || !!knowledgePreviewError || !knowledgePreview?.complete;
   const blocked = optionsLoading || documentLoading || materialPreviewBlocked
     || blockers.length > 0 || !!optionsError
-    || knowledgeBlocked || repositoryProbeBlocked || repositoryTicketBlocked
-    || repositoryTechnologyBlocked || collaboratorBlocked;
+    || knowledgeBlocked || repositoryProbeBlocked
+    || repositoryTechnologyBlocked || collaboratorBlocked
+    || Boolean(options?.repo.required && !repos.length) || !selectedModule
+    || !title.trim() || (!requirement.trim() && !requirementMaterials.length);
+
+  // 只汇总现有必填条件和阻塞状态，不改变提交按钮与表单的校验规则。
+  const pendingItems = [
+    ...(!title.trim() ? ["任务名称"] : []),
+    ...(!requirement.trim() && !requirementMaterials.length ? ["需求内容"] : []),
+    ...(options?.repo.enabled && options.repo.required && selectedModule && !repos.length
+      ? ["代码仓"] : []),
+    ...(options && !businessModules.some(module => module.id === businessModuleId)
+      ? ["所属业务模块"] : []),
+    ...(options?.baseline.enabled && !productVersion && !baseline.trim()
+      ? ["产品版本或基线分支"] : []),
+    ...(documentLoading || materialPreviewBlocked ? ["需求资料上传与预览"] : []),
+    ...(repositoryTechnologyBlocked ? ["仓库技术栈"] : []),
+    ...(repositoryProbeBlocked ? [repositoryProbeLoading || !repositoryProbeSettled
+      ? "代码仓检查" : "代码仓访问"] : []),
+    ...(collaboratorBlocked ? ["参与人设置"] : []),
+    ...(knowledgeBlocked ? ["知识清单核对"] : []),
+    ...(optionsLoading ? ["任务配置读取"] : []),
+    ...(optionsError ? ["任务配置读取失败"] : []),
+    ...blockers.map(item => item.label),
+  ];
 
   useEffect(() => {
     let alive = true;
@@ -521,9 +503,12 @@ export function LaunchWorkspace({
       // 虽会拒绝,用户却在一个没有仓库输入框的页面上收到"仓库不对"
       // (MFC-033 实证)。拿到配置就把不该存在的字段清干净。
       if (!result.repo.enabled) {
-        setRepos([""]);
-        setRepositoryTickets([""]);
+        setSupplementalRepos([]);
         setRepositoryTechnologies([]);
+      } else if (validDraft?.supplementalRepos === undefined && validDraft?.repos?.length) {
+        const bound = result.business_modules?.find(module => module.id === validDraft.businessModuleId)?.repositories ?? [];
+        const boundIds = new Set(bound.map(repositoryIdentity));
+        setSupplementalRepos(validDraft.repos.filter(repo => repo.trim() && !boundIds.has(repositoryIdentity(repo))));
       }
       setBaseline((current) => current.trim()
         || (result.baseline.enabled ? result.baseline.default : ""));
@@ -661,25 +646,6 @@ export function LaunchWorkspace({
     };
   }, [expectedKnowledgePreviewKey, options, knowledgePreviewRefresh]);
 
-  // 团队工作流是可选增强：目录暂时不可用时仍可用 Mae-Flow 标准方案
-  // 正常下单，不能把团队资产读失败升级成新门禁。
-  useEffect(() => {
-    let alive = true;
-    void listWorkflowAssets().then((result) => {
-      if (!alive) return;
-      setWorkflowAssets(result.items);
-      setWorkflowAssetsLoaded(true);
-      if (result.warnings.length) {
-        setWorkflowSelectionNotice(`部分工作流暂不可见：${result.warnings.join("；")}`);
-      }
-    }).catch(() => {
-      if (!alive) return;
-      setWorkflowAssetsLoaded(true);
-      setWorkflowSelectionNotice("工作流目录暂不可用，本次继续采用 Mae-Flow 标准方案。");
-    });
-    return () => { alive = false; };
-  }, []);
-
   // 始终保留当前渲染对应的完整快照。关闭弹层时组件会立刻卸载，不能
   // 再依赖 300ms 防抖回调读取状态；ref 让卸载/pagehide 都能同步落盘。
   latestDraft.current = {
@@ -688,17 +654,12 @@ export function LaunchWorkspace({
     title,
     requirement,
     requirementMaterials,
-    repos,
-    repositoryTickets,
+    supplementalRepos,
     collaborators,
-    ticket,
     baseline,
     productVersion,
     lane,
-    repairRounds,
-    taskInstructions,
     businessModuleId,
-    workflowSelection,
     repositoryTechnologies: repositoryTechnologies.map((item) => ({
       ...item, technologies: [...item.technologies],
     })),
@@ -719,11 +680,11 @@ export function LaunchWorkspace({
   useEffect(() => {
     const timer = window.setTimeout(persistDraft, 300);
     return () => window.clearTimeout(timer);
-  }, [title, requirement, requirementMaterials, repos, repositoryTickets,
-    collaborators, ticket,
-    baseline, productVersion, lane, repairRounds, taskInstructions,
+  }, [title, requirement, requirementMaterials, supplementalRepos,
+    collaborators,
+    baseline, productVersion, lane,
     businessModuleId,
-    workflowSelection, repositoryTechnologies,
+    repositoryTechnologies,
     session.username]);
 
   useEffect(() => {
@@ -737,20 +698,10 @@ export function LaunchWorkspace({
   }, [session.username]);
 
   useEffect(() => {
-    if (!workflowAssetsLoaded || !workflowSelection) return;
-    const selected = workflowAssets.find((item) => item.id === workflowSelection.id);
-    if (!selected?.selectable_for_tasks) {
-      setWorkflowSelection(undefined);
-      setWorkflowSelectionNotice(
-        "草稿中选择的工作流已归档、未发布或不可见，已明确回退到 Mae-Flow 标准方案。");
-    }
-  }, [workflowAssets, workflowAssetsLoaded, workflowSelection]);
-
-  useEffect(() => {
     const previous = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !submitting && !documentLoading) {
+      if (event.key === "Escape" && !event.defaultPrevented && !submitting && !documentLoading) {
         persistDraft();
         onClose();
       }
@@ -763,25 +714,17 @@ export function LaunchWorkspace({
   }, [onClose, submitting, documentLoading]);
 
   function changeRepository(index: number, value: string) {
-    setRepos((current) => current.map(
+    setSupplementalRepos((current) => current.map(
       (item, itemIndex) => itemIndex === index ? value : item));
   }
 
   function addRepository() {
-    setRepos((current) => [...current, ""]);
-    setRepositoryTickets((current) => [...current, ""]);
+    setSupplementalRepos((current) => [...current, ""]);
   }
 
   function removeRepository(index: number) {
-    setRepos((current) => current.filter(
+    setSupplementalRepos((current) => current.filter(
       (_, itemIndex) => itemIndex !== index));
-    setRepositoryTickets((current) => current.filter(
-      (_, itemIndex) => itemIndex !== index));
-  }
-
-  function changeRepositoryTicket(index: number, value: string) {
-    setRepositoryTickets((current) => current.map(
-      (item, itemIndex) => itemIndex === index ? value : item));
   }
 
   function changeBaseline(value: string) {
@@ -806,31 +749,14 @@ export function LaunchWorkspace({
           repo: repoFieldsEnabled ? repos[0]?.trim() || undefined : undefined,
           repos: repoFieldsEnabled
             ? repos.map((item) => item.trim()).filter(Boolean) : [],
-          repositoryTickets: repoFieldsEnabled && options?.ticket.enabled
-              && !ticketsDeferred
-            ? Object.fromEntries(repos.flatMap((repo, index) => {
-                const normalized = repo.trim();
-                return normalized
-                  ? [[normalized, repositoryTickets[index]?.trim() ?? ""]] : [];
-              })) : undefined,
           // 主任务参与人只参与澄清和讨论，不与仓库绑定；最终交付单元
           // 的执行人在拆分确认时再选择。
           collaborators: analysisTeamVisible ? collaborators : undefined,
           // select 虽然会视觉显示第一项，但用户没手动切换时 state 仍是
           // 空串；提交必须使用屏幕上真正显示的默认项。
           lane: lane || options?.workflows[0]?.label,
-          ticket: ticketsDeferred ? undefined : ((repoFieldsEnabled
-            ? repositoryTickets.find((_, index) => repos[index]?.trim())
-            : ticket) ?? "").trim() || undefined,
           baseline: baseline.trim() || undefined,
           productVersion,
-          repairRounds: repairRounds.trim() === ""
-            ? undefined : Number(repairRounds),
-          // 精确工作流与自由补充不叠加，避免用户选了一个方案，Agent
-          // 又同时收到另一套阶段指令。特殊要求写在需求正文即可。
-          taskInstructions: workflowSelection
-            ? undefined : taskInstructions.trim() || undefined,
-          workflowSelection,
           selectedBusinessModuleIds, businessModuleId,
           knowledgePreviewDigest: knowledgePreview?.selection_digest,
           // 团队通用知识不由下单人逐项治理。字段始终缺席，服务端按
@@ -902,20 +828,11 @@ export function LaunchWorkspace({
 
       {/* 原 .launch-workspace-body:占满弹层剩余高度自滚动,页面底色上
           洗一层右上角 accent 光晕(背景两段式经任意值直译)。 */}
-      <main className="min-h-0 flex-1 overflow-y-auto bg-(--page) px-8 pt-[26px] pb-[42px] [background-image:radial-gradient(circle_at_78%_0,var(--accent-soft),transparent_34%)] max-[760px]:px-3.5 max-[760px]:pt-5 max-[760px]:pb-9">
-        <section className="mx-auto w-[min(1380px,100%)] rounded-lg border border-line bg-surface shadow-(--shadow-xs) max-[480px]:rounded-md" aria-labelledby="launch-title">
-          <div className="min-w-0 rounded-lg px-[26px] pt-6 pb-7 max-[1080px]:px-6 max-[1080px]:pt-[22px] max-[1080px]:pb-6 max-[760px]:px-3.5 max-[760px]:pt-[17px] max-[760px]:pb-5">
-            <div className="mb-[18px] flex min-h-[42px] items-center justify-between gap-[18px]">
-              <div className="grid gap-0.5">
-                <span className="font-mono text-xs font-bold text-primary">发起任务</span>
-                <strong id="launch-title" className="text-xl text-text-strong">说清任务，确认交付位置</strong>
-                <p className="mt-0.5 text-[13px] leading-normal text-muted-foreground">必填信息都在当前页面；模块知识随所属业务模块自动带入。</p>
-              </div>
-              <small className="inline-flex items-center gap-1.5 text-sm text-muted-foreground max-[760px]:hidden">
-                <i aria-hidden className="size-1.5 rounded-full bg-primary" /> 必填项始终可见</small>
-            </div>
+      <main className="min-h-0 flex-1 overflow-y-auto bg-(--page) px-8 py-6 [background-image:radial-gradient(circle_at_78%_0,var(--accent-soft),transparent_34%)] max-[760px]:px-3.5 max-[760px]:pt-5 max-[760px]:pb-9">
+        <section className="mx-auto w-[min(1380px,100%)] rounded-lg border border-line bg-surface shadow-(--shadow-xs) max-[480px]:rounded-md" aria-labelledby="launch-workspace-title">
+          <div className="min-w-0 rounded-lg px-[26px] pt-5 pb-0 max-[1080px]:px-6 max-[1080px]:pt-[22px] max-[1080px]:pb-6 max-[760px]:px-3.5 max-[760px]:pt-[17px] max-[760px]:pb-5">
             {(title.trim() || requirement.trim() || requirementMaterials.length > 0 || repos.some((repo) => repo.trim()))
-              && draftSavedAt && <div className="-mt-1 mb-3.5 flex items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 px-[11px] py-[9px] text-sm text-muted-foreground" role="status">
+              && draftSavedAt && <div className="-mt-1 mb-3 flex items-center justify-between gap-3 text-sm text-muted-foreground" role="status">
                 <span>草稿已自动保存 · {new Date(draftSavedAt).toLocaleTimeString([], {
                   hour: "2-digit", minute: "2-digit",
                 })}</span>
@@ -924,20 +841,12 @@ export function LaunchWorkspace({
                   setRequirement("");
                   setRequirementMaterials([]);
                   setMaterialPreview(undefined);
-                  setRepos([""]);
-                  setRepositoryTickets([""]);
+                  setSupplementalRepos([]);
                   setCollaborators([]);
-                  setTicket("");
                   setBusinessModuleId("");
                   setRepositoryTechnologies([]);
-                  // 清空必须清干净:执行补充/交付方式/基线/修复轮/工作流
-                  // 选择原来被留着,上一单的指示会悄悄跟进下一单,而且
-                  // 下一拍自动保存又把它们写回草稿(2026-08-30 审计)。
-                  setTaskInstructions("");
-                  setWorkflowSelection(undefined);
                   setLane("");
                   setBaseline("");
-                  setRepairRounds("");
                   setError("");
                   try { localStorage.removeItem(storageKey("draft", session.username)); } catch { /* noop */ }
                 }}>清空草稿</Button>
@@ -965,29 +874,31 @@ export function LaunchWorkspace({
               </Alert>
             )}
 
-            {/* 原 .composer.launch-composer:双栏工作面——左需求右交付,
-                交付方式/知识区/按需区/提交栏跨双栏;1120px 起退单列。 */}
-            <form className="grid grid-cols-[minmax(0,1.58fr)_minmax(360px,0.92fr)] items-start gap-3.5 max-[1120px]:grid-cols-1" onSubmit={submit}>
-              <RepositoryResourceNotice repositories={repositoriesToProbe} baseline={baseline} />
-              <section className={cn(SECTION, "col-start-1 row-start-1 h-full max-[1120px]:col-start-1 max-[1120px]:row-auto")}>
-                <SectionHead step="1" title="任务与需求" note="说清目标、范围和完成标准即可" mark="必填" />
-                <label className="block max-w-[680px]">
-                  <span className={FIELD_LABEL}>任务名称</span>
-                  <Input type="text" value={title} maxLength={80}
-                    onChange={(event) => setTitle(event.target.value)}
-                    placeholder="例如：修复通知模板变量缺失"
-                    autoFocus required />
-                </label>
-                <div className="space-y-3 pt-1">
-                  <label className="grid gap-2 text-sm font-bold text-muted-foreground" htmlFor="launch-requirement">
-                    {requirementMaterials.length ? "补充说明（可选）" : "需求说明"}
-                    <Textarea id="launch-requirement" className="min-h-40 resize-y font-normal"
-                      value={requirement} onChange={event => setRequirement(event.target.value)}
-                      placeholder="可直接填写需求，也可上传多份文档；这里填写的说明会与所有文档一起保留"
-                      rows={6} required={!requirementMaterials.length} disabled={submitting} />
-                  </label>
-                  <KnowledgeMaterialUpload purpose="requirement" materials={requirementMaterials}
-                    onChange={setRequirementMaterials} onBusy={setDocumentLoading} disabled={submitting} />
+            {/* 名称通栏，需求与交付位置并排；提交栏随主内容滚动并保持可见。 */}
+            <form className="grid grid-cols-[minmax(0,1fr)_440px] items-stretch gap-x-7 gap-y-4 max-[1120px]:grid-cols-1" onSubmit={submit}>
+              <label className="col-span-full block">
+                <span className={FIELD_LABEL}>任务名称 <span aria-hidden>*</span></span>
+                <Input type="text" value={title} maxLength={80}
+                  onChange={(event) => setTitle(event.target.value)}
+                  placeholder="例如：修复通知模板变量缺失"
+                  autoFocus required />
+              </label>
+              <div className="col-start-1 flex min-w-0 flex-col gap-4">
+              <section className={cn(SECTION, "flex min-w-0 flex-1 flex-col")}>
+                <SectionHead step="1" title="需求内容" />
+                <div className="flex flex-1 flex-col gap-3 pt-1">
+                  <div className="flex flex-1 flex-col gap-2 text-sm font-bold text-muted-foreground">
+                    <label htmlFor="launch-requirement">{requirementMaterials.length
+                      ? "补充说明（可选）" : <>需求说明 <span aria-hidden>*</span></>}</label>
+                    <RequirementEditor id="launch-requirement" value={requirement}
+                      onChange={setRequirement} disabled={submitting}
+                      className="flex flex-1 flex-col"
+                      required={!requirementMaterials.length}
+                      placeholder="描述任务目标、范围和验收标准，或在下方上传需求资料">
+                      <KnowledgeMaterialUpload purpose="requirement" materials={requirementMaterials}
+                        onChange={setRequirementMaterials} onBusy={setDocumentLoading} disabled={submitting} />
+                    </RequirementEditor>
+                  </div>
                   {requirementMaterials.length > 0 && <div aria-label="完整需求预览" className="rounded-lg border border-line bg-surface p-3">
                     <div className="mb-3 flex items-center justify-between gap-3 border-b border-line pb-2 text-sm">
                       <strong>完整需求预览</strong><span className="text-muted-foreground">补充说明与全部资料共同构成需求</span>
@@ -1016,106 +927,91 @@ export function LaunchWorkspace({
                   </div>}
                 </div>
               </section>
+              {options && options.workflows.length > 0 &&
+                <section className="min-w-0 rounded-lg border border-line bg-surface p-4">
+                  <SectionHead step="3" title={<>交付方式 <span aria-hidden>*</span></>} />
+                  <fieldset className="col-span-full m-0 min-w-0 border-0 p-0">
+                    {/* 原生 radio 换 RadioGroup:required/name 交由组级
+                        属性(表单校验语义不变),选中皮交 RadioGroupItem。 */}
+                    <RadioGroup
+                      className="grid grid-cols-[repeat(auto-fit,minmax(180px,1fr))] gap-2"
+                      name="delivery-workflow"
+                      required
+                      value={lane || options.workflows[0].label}
+                      onValueChange={(value) => setLane(value)}>
+                      {options.workflows.map((item) => (
+                        <label key={item.key}
+                          className={cn("relative grid min-h-[44px] min-w-0 cursor-pointer grid-cols-[18px_minmax(0,1fr)] items-center gap-[9px] rounded-[10px] border px-[11px] py-2 text-text transition-[border-color,background,box-shadow] hover:border-line-strong focus-within:border-primary focus-within:ring-3 focus-within:ring-[color-mix(in_srgb,var(--accent)_11%,transparent)]",
+                            (lane || options.workflows[0].label) === item.label
+                              ? "border-primary bg-(--accent-soft) shadow-[0_0_0_1px_color-mix(in_srgb,var(--accent)_8%,transparent)]"
+                              : "border-line")}>
+                          <RadioGroupItem value={item.label} />
+                          <strong className="truncate text-sm text-text-strong">{item.label}</strong>
+                        </label>
+                      ))}
+                    </RadioGroup>
+                  </fieldset>
+                </section>}
+              </div>
 
+              <div className="col-start-2 flex min-w-0 flex-col gap-4 max-[1120px]:col-start-1">
               {options && deliveryLocationVisible && (
-                <section className={cn(SECTION, "col-start-2 row-start-1 max-[1120px]:col-start-1 max-[1120px]:row-auto")}>
-                  <SectionHead step="2" title="交付定位" note="让 Agent 进入正确仓库和基线" mark="必填" />
-                  {!options.repo.enabled && <div className="grid gap-1.5" role="status">
-                    <label className="block">
-                      <span className={FIELD_LABEL}>代码仓</span>
-                      <Input type="text" disabled placeholder="当前部署不支持逐单选择代码仓"
-                        aria-describedby="launch-repository-unavailable" />
-                    </label>
-                    <p id="launch-repository-unavailable" className="mb-0 text-sm text-muted-foreground">
-                      {options.repo.disabled_reason
-                        || "当前部署未开放代码仓选择，请联系管理员检查部署模式。"}
-                    </p>
-                  </div>}
-                  {options.repo.enabled && (
-                    <div className="grid gap-1.5">
-                      <div className="flex flex-wrap items-end justify-between gap-x-3 gap-y-1">
-                        <span className="text-sm font-bold text-text">{ticketsDeferred ? "待分析的代码仓" : "代码仓与对应 AR 单号"}
-                          {options.repo.required ? "（至少一个）" : ""}</span>
-                        <small className="shrink-0 text-right text-sm text-muted-foreground">{ticketsDeferred
-                          ? "给 AI 查看代码的候选范围；不代表已经拆分或分工"
-                          : "一个仓一行；需要共同讨论的人在下方统一邀请"}</small>
+                <section className="min-w-0 rounded-lg border border-line bg-surface p-4" aria-label="交付范围">
+                  <SectionHead step="2" title="交付范围" />
+                  <div className="pt-1">
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                      <label htmlFor="launch-business-module" className="text-sm font-bold text-muted-foreground">
+                        所属业务模块 <span aria-hidden>*</span></label>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+                        <span>{businessModules.length ? "找不到目标模块？" : "暂无业务模块"}</span>
+                        <a href="/configuration?tab=modules" target="_blank" rel="noopener noreferrer"
+                          className="shrink-0 whitespace-nowrap text-primary underline" onClick={() => persistDraft(false)}>
+                          {businessModules.length ? "去配置中心" : "去配置中心创建"} <span aria-hidden>↗</span>
+                        </a>
+                        <button type="button" aria-label="刷新模块" className="shrink-0 whitespace-nowrap text-primary underline"
+                          onClick={() => window.dispatchEvent(new Event("refresh-business-modules"))}>刷新</button>
                       </div>
-                      <div className="grid gap-[7px]">
-                        {repos.map((value, index) => (
-                          <div key={index}
-                            className={cn("grid grid-cols-[28px_minmax(0,1fr)_30px] items-center gap-[7px]",
-                              options.ticket.enabled && !ticketsDeferred
-                              && "grid-cols-[28px_minmax(0,1.35fr)_minmax(135px,0.58fr)_30px] max-[760px]:grid-cols-[28px_minmax(0,1fr)] max-[760px]:[&>input:nth-of-type(2)]:col-[2/-1]")}>
-                            <span className="text-center font-mono text-xs font-bold text-muted-foreground">{String(index + 1).padStart(2, "0")}</span>
-                            <Input type="text" value={value}
-                              onChange={(event) => changeRepository(index, event.target.value)}
-                              placeholder="https://codehub…/team/project.git"
-                              aria-label={`第 ${index + 1} 个代码仓地址`}
-                              list="launch-recent-repositories"
-                              spellCheck={false}
-                              aria-invalid={Boolean(value.trim()
-                                && repositoryProbeSettled
-                                && repositoryProbeByUrl.get(value.trim())
-                                  ?.reachable === false)}
-                              required={options.repo.required} />
-                            {options.ticket.enabled && !ticketsDeferred
-                              && <Input type="text"
-                              value={repositoryTickets[index] ?? ""}
-                              onChange={(event) => changeRepositoryTicket(
-                                index, event.target.value)}
-                              placeholder="该仓对应的 AR 单号"
-                              aria-label={`第 ${index + 1} 个仓库的 AR 单号`}
-                              aria-invalid={Boolean((repositoryTickets[index] ?? "").trim()
-                                && /\s/.test((repositoryTickets[index] ?? "").trim()))}
-                              spellCheck={false}
-                              required={options.ticket.required && Boolean(value.trim())} />}
-                            {repos.length > 1 && <Button type="button"
-                              variant="outline" size="icon-sm"
-                              className="text-muted-foreground hover:text-destructive"
-                              aria-label={`移除第 ${index + 1} 个仓库`}
-                              onClick={() => removeRepository(index)}>×</Button>}
-                            {value.trim() && <small
-                              className={cn("col-[2/-1] -mt-0.5 flex items-center gap-1.5 text-sm leading-tight before:size-1.5 before:shrink-0 before:rounded-full before:bg-current",
-                                repositoryProbeLoading || !repositoryProbeSettled
-                                  ? "text-primary"
-                                  : repositoryProbeByUrl.get(value.trim())?.reachable
-                                    ? "text-success" : "text-danger")}
-                              role={repositoryProbeSettled
-                                && repositoryProbeByUrl.get(value.trim())?.reachable === false
-                                ? "alert" : "status"}>
-                              {repositoryProbeLoading || !repositoryProbeSettled
-                                ? "正在检查仓库地址…"
-                                : repositoryProbeByUrl.get(value.trim())?.message
-                                  ?? repositoryProbeError
-                                  ?? "仓库地址暂时无法检查"}
-                            </small>}
-                          </div>
-                        ))}
-                      </div>
-                      <Button type="button" variant="outline" size="sm"
-                        className="w-fit border-dashed text-primary"
-                        onClick={addRepository}>
-                        <span>＋</span> 添加代码仓
-                      </Button>
-                      {options.ticket.enabled && !ticketsDeferred
-                        && <small className="text-sm text-muted-foreground">
-                        请填写每个仓自己的 AR 对应 REQ 单号，不要填 FuR；两者格式相同，系统无法自动识别。
-                      </small>}
-                      {/* 多仓天然先形成主任务共同分析,开关开不开结果一样;
-                          留着它只会让人以为还有得选(2026-09-02 检视)。 */}
-                      {analysisEligible && multiRepository && (
-                        <small className="text-sm text-muted-foreground">
-                          多个代码仓会先形成主任务共同分析，拆分后再逐单元填写执行人与 AR 单号。
-                        </small>
-                      )}
-                      {analysisTeamVisible && <LaunchRequirementTeam
-                        owner={session}
-                        people={collaborationAssignees}
-                        selected={collaborators}
-                        loaded={collaborationAssigneesLoaded}
-                        error={collaborationAssigneesError}
-                        onChange={setCollaborators}
-                      />}
+                    </div>
+                    <select id="launch-business-module" required className="mt-2 h-10 w-full rounded-md border border-line bg-surface px-3 text-base"
+                      value={businessModuleId} onChange={event => setBusinessModuleId(event.target.value)}>
+                      <option value="">请选择所属业务模块</option>
+                      {businessModules.map(module => <option key={module.id} value={module.id}>{module.name}</option>)}
+                    </select>
+                  </div>
+                  {options.repo.enabled && selectedModule && (
+                    <div className="mt-4 grid gap-2">
+                      <RepositoryTechnologyPicker repositories={repos} boundRepositories={boundRepos}
+                        value={repositoryTechnologies} onChange={setRepositoryTechnologies}
+                        actions={<Popover open={supplementOpen} onOpenChange={open => {
+                          setSupplementOpen(open);
+                          if (open && !supplementalRepos.length) addRepository();
+                        }}>
+                          <PopoverTrigger className="rounded-md px-2 py-1.5 text-xs font-medium text-primary hover:bg-primary/5">补充代码仓</PopoverTrigger>
+                          <PopoverContent className="w-[480px] gap-3 p-4" align="end" aria-label="补充本单代码仓"
+                            onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setSupplementOpen(false); } }}>
+                            <div className="flex items-center justify-between"><PopoverTitle>补充代码仓</PopoverTitle><span className="text-xs text-muted-foreground">仅用于本次需求</span></div>
+                            <div className="grid max-h-60 gap-2 overflow-y-auto">
+                              {supplementalRepos.map((value, index) => <div key={index} className="flex min-w-0 items-center gap-2">
+                                <Input type="text" value={value} onChange={event => changeRepository(index, event.target.value)}
+                                  placeholder="代码仓 HTTPS 地址" aria-label={`第 ${index + 1} 个补充代码仓地址`}
+                                  list="launch-recent-repositories" spellCheck={false} />
+                                <Button type="button" variant="outline" size="icon-sm" aria-label={`移除第 ${index + 1} 个补充代码仓`} onClick={() => removeRepository(index)}>×</Button>
+                              </div>)}
+                            </div>
+                            <div className="flex items-center justify-between border-t border-line pt-3">
+                              <Button type="button" variant="outline" size="sm" onClick={addRepository}>添加一行</Button>
+                              <Button type="button" size="sm" onClick={() => setSupplementOpen(false)}>完成</Button>
+                            </div>
+                          </PopoverContent>
+                        </Popover>} />
+                      {repositoryProbeSettled && repos.flatMap(repository => {
+                        const result = repositoryProbeByUrl.get(repository);
+                        return result && !result.reachable
+                          ? [<p key={repository} className="break-all text-sm text-danger" role="alert">{repository} · {result.message}</p>] : [];
+                      })}
+                      {repositoryProbeSettled && repositoryProbeError && <p className="text-sm text-danger" role="alert">{repositoryProbeError}</p>}
+                      {(repositoryProbeLoading || !repositoryProbeSettled) && repos.length > 0
+                        && <p className="text-sm text-muted-foreground" role="status">正在检查仓库地址…</p>}
                       <datalist id="launch-recent-repositories">
                         {(savedPreferences?.recentRepos ?? []).map((repo) => (
                           <option key={repo} value={repo} />
@@ -1123,88 +1019,34 @@ export function LaunchWorkspace({
                       </datalist>
                     </div>
                   )}
-                  {options.repo.enabled && <RepositoryTechnologyPicker
-                    repositories={repos}
-                    value={repositoryTechnologies}
-                    onChange={setRepositoryTechnologies} />}
-                  {((options.ticket.enabled && !options.repo.enabled)
-                    || options.baseline.enabled) && (
-                    <div className="mt-3 grid grid-cols-[repeat(2,minmax(0,1fr))] gap-3 max-[760px]:grid-cols-1 max-[760px]:gap-2.5">
-                      {options.ticket.enabled && !options.repo.enabled && (
-                        <label className="block">
-                          <span className={FIELD_LABEL}>AR 对应的 REQ 单号
-                            {options.ticket.required ? "（必填）" : ""}</span>
-                          <Input type="text" value={ticket}
-                            onChange={(event) => setTicket(event.target.value)}
-                            placeholder="例如：REQ2026xxxx"
-                            spellCheck={false}
-                            required={options.ticket.required} />
-                          <small className="mt-[7px] block text-sm font-semibold leading-normal text-attention">
-                            请确认这是 AR 对应的 REQ 单号，不要填写 FuR 对应的 REQ 单号；
-                            两者格式相同，系统无法自动识别。
-                          </small>
-                        </label>
-                      )}
-                      {options.baseline.enabled && (
-                        <ProductVersionPicker value={productVersion} baseline={baseline}
-                          onLegacyBranch={changeBaseline}
-                          onChange={(version, branch) => { setProductVersion(version); changeBaseline(branch); }} />
-                      )}
+                  {options.baseline.enabled && (
+                    <div className="mt-3">
+                      <ProductVersionPicker value={productVersion} baseline={baseline}
+                        onLegacyBranch={changeBaseline}
+                        onChange={(version, branch) => { setProductVersion(version); changeBaseline(branch); }} />
                     </div>
                   )}
-                  <label className="mt-3 block">
-                    <span className={FIELD_LABEL}>所属业务模块（必填）</span>
-                    <select required className="h-10 w-full rounded-md border border-line bg-surface px-3 text-base"
-                      value={businessModuleId} onChange={event => setBusinessModuleId(event.target.value)}>
-                      <option value="">请选择所属业务模块</option>
-                      {businessModules.map(module => <option key={module.id} value={module.id}>{module.name}</option>)}
-                    </select>
-                    {!businessModules.length && <span className="mt-1 block text-sm text-muted-foreground">暂无业务模块，请先到配置中心创建。</span>}
-                  </label>
-                  <div className="mt-2 flex items-center gap-3 text-sm">
-                    <a href="/configuration?tab=modules" target="_blank" rel="noopener noreferrer"
-                      className="text-primary underline" onClick={() => persistDraft(false)}>没有合适的模块？去配置中心新建 ↗</a>
-                    <button type="button" className="text-primary underline"
-                      onClick={() => window.dispatchEvent(new Event("refresh-business-modules"))}>刷新模块</button>
-                    <span className="text-muted-foreground">原页草稿保留，返回后自动刷新</span>
-                  </div>
+                  {analysisTeamVisible && <LaunchRequirementTeam owner={session} people={collaborationAssignees}
+                    selected={collaborators} loaded={collaborationAssigneesLoaded}
+                    error={collaborationAssigneesError} onChange={setCollaborators} />}
+                  {!options.repo.enabled && <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 pt-3 text-xs text-muted-foreground" role="status">
+                    <span title={options.repo.disabled_reason}>代码交付未启用 · 管理员配置后带出代码仓</span>
+                    <a href="/configuration" target="_blank" rel="noopener noreferrer"
+                      className="shrink-0 whitespace-nowrap text-primary underline"
+                      onClick={() => persistDraft(false)}>管理员配置 ↗</a>
+                  </div>}
                   {moduleRefreshError && <p role="status" className="mt-1 text-sm text-danger">{moduleRefreshError}</p>}
                 </section>
               )}
-              {options && options.workflows.length > 0 &&
-                <section className={cn(SECTION, "col-span-full row-start-2 max-[1120px]:row-auto",
-                  !deliveryLocationVisible && "col-start-2 row-auto self-stretch")}>
-                  <SectionHead step="3" title="交付方式" note="选择最接近本次任务的交付规模" mark="必填" />
-                  <fieldset className="col-span-full m-0 min-w-0 border-0 p-0">
-                    {/* 原生 radio 换 RadioGroup:required/name 交由组级
-                        属性(表单校验语义不变),选中皮交 RadioGroupItem。 */}
-                    <RadioGroup
-                      className="grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2 max-[760px]:grid-cols-1"
-                      name="delivery-workflow"
-                      required
-                      value={lane || options.workflows[0].label}
-                      onValueChange={(value) => setLane(value)}>
-                      {options.workflows.map((item) => (
-                        <label key={item.key}
-                          className={cn("relative grid min-h-[82px] min-w-0 cursor-pointer grid-cols-[18px_minmax(0,1fr)] items-start gap-[9px] rounded-[10px] border px-[11px] py-2.5 text-text transition-[border-color,background,box-shadow] hover:border-line-strong focus-within:border-primary focus-within:ring-3 focus-within:ring-[color-mix(in_srgb,var(--accent)_11%,transparent)]",
-                            (lane || options.workflows[0].label) === item.label
-                              ? "border-primary bg-(--accent-soft) shadow-[0_0_0_1px_color-mix(in_srgb,var(--accent)_8%,transparent)]"
-                              : "border-line",
-                            "max-[760px]:min-h-0")}>
-                          <RadioGroupItem value={item.label} />
-                          <span className="grid min-w-0 gap-0.5"><strong className="text-sm text-text-strong">{item.label}</strong>
-                            {item.description && <small className="line-clamp-2 text-sm leading-snug text-muted-foreground">{item.description}</small>}</span>
-                        </label>
-                      ))}
-                    </RadioGroup>
-                  </fieldset>
-                </section>}
+              </div>
 
               {/* 原 .launch-knowledge-quick:accent 软底的自动匹配速览,
                   degraded/blocked 态原是区块类驱动计数药丸变色,现直接
                   落在 Badge 的条件类上。 */}
-              {options && <section
-                className="col-span-full min-w-0 rounded-lg border border-[color-mix(in_srgb,var(--accent)_24%,var(--line))] bg-[color-mix(in_srgb,var(--accent-soft)_38%,var(--surface))] px-3.5 py-[13px]"
+              {options && !knowledgeBlocked && !knowledgePreview?.degraded && selectedKnowledgeCount === 0
+                ? null
+                : options && <section
+                className="col-span-full min-w-0 border-t border-line pt-4"
                 aria-label="自动匹配的平台知识清单">
                 <header className="flex items-center justify-between gap-3.5">
                   <div className="grid min-w-0 gap-0.5"><span className="font-mono text-xs font-bold text-primary">自动匹配</span><strong className="text-[15px] text-text-strong">平台管理的本任务知识</strong>
@@ -1218,9 +1060,6 @@ export function LaunchWorkspace({
                       : knowledgePreviewError ? "暂不可用"
                         : `${selectedKnowledgeCount} 项`}</em>
                 </header>
-                <p className="mt-2.5 mb-0 text-[13px] leading-normal text-faint">
-                  下单页自动带入知识库已同步并保留的模块文档与平台 Skill；仓库里的 <code>AGENTS.md</code> 和其他未纳入知识库的项目规则，仍由 Agent 运行时自行读取。
-                </p>
                 {knowledgePreviewLoading || !previewSettled ? (
                   <div className="mt-2.5 rounded-lg bg-surface px-[11px] py-2.5 text-xs text-muted-foreground">正在核对知识名称、版本与作用域…</div>
                 ) : knowledgePreviewError ? (
@@ -1288,79 +1127,17 @@ export function LaunchWorkspace({
                 </>}
               </section>}
 
-              {options && <details className="group col-span-full min-w-0 overflow-hidden rounded-lg border border-line bg-surface" open={advancedOpen}
-                onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
-                <summary className="grid min-h-[68px] cursor-pointer list-none grid-cols-[34px_minmax(250px,1fr)_auto_20px] items-center gap-3 bg-[color-mix(in_srgb,var(--surface-soft)_74%,var(--surface))] px-4 py-3 transition-colors hover:bg-surface-2 [&::-webkit-details-marker]:hidden max-[680px]:grid-cols-[34px_minmax(0,1fr)_18px] max-[680px]:items-start max-[680px]:gap-x-2.5 max-[680px]:gap-y-2 max-[680px]:px-3 max-[680px]:py-[11px]">
+              {options && <details className="group col-span-full min-w-0 overflow-hidden rounded-lg border border-line bg-surface">
+                <summary className="grid min-h-[56px] cursor-pointer list-none grid-cols-[34px_minmax(250px,1fr)_auto_20px] items-center gap-3 bg-surface px-4 py-2 transition-colors hover:bg-surface-2 [&::-webkit-details-marker]:hidden max-[680px]:grid-cols-[34px_minmax(0,1fr)_18px] max-[680px]:items-start max-[680px]:gap-x-2.5 max-[680px]:gap-y-2 max-[680px]:px-3 max-[680px]:py-[11px]">
                   <span aria-hidden className="grid size-[34px] place-items-center rounded-lg bg-(--accent-soft) text-primary max-[680px]:col-start-1 max-[680px]:row-span-2 max-[680px]:row-start-1">
                     <svg viewBox="0 0 20 20" className="size-[18px] fill-none stroke-current stroke-[1.5] [stroke-linecap:round]"><path d="M4 5h12M7 10h9M4 15h12M7 3v4M13 8v4M9 13v4" /></svg>
                   </span>
-                  <span className="grid min-w-0 gap-[3px] max-[680px]:col-start-2 max-[680px]:row-start-1"><strong className="text-sm text-text-strong">按需配置</strong>
-                    <small className="text-sm text-muted-foreground max-[680px]:[overflow-wrap:anywhere]">工作流、修复设置和 Mae-Flow 平台知识清单</small></span>
-                  <span className="flex flex-wrap justify-end gap-1.5 max-[680px]:col-span-2 max-[680px]:col-start-2 max-[680px]:row-start-2 max-[680px]:justify-start">
-                    <Badge variant="neutral">{workflowSelection ? "定制工作流" : "标准工作流"}</Badge>
-                    {knowledgePreviewLoading || !previewSettled
-                      ? <Badge variant="neutral">知识核对中</Badge>
-                      : selectedKnowledgeCount > 0
-                        ? <Badge variant="neutral">{selectedKnowledgeCount} 项平台知识</Badge>
-                        : <Badge variant="neutral">无平台知识</Badge>}
-                    {knowledgePreview?.degraded && <Badge variant="warning">{
-                      knowledgePreview.complete ? "知识已降级" : "知识需处理"}</Badge>}
-                    {repairRounds && <Badge variant={repairRounds === "0"
-                      ? "warning" : "neutral"}>{repairRounds === "0"
-                        ? "自动修复已关闭" : `${repairRounds} 轮修复`}</Badge>}
-                  </span>
+                  <strong className="text-sm text-text-strong">知识清单</strong>
+                  <span className="text-sm text-muted-foreground">{selectedKnowledgeCount} 项</span>
                   <svg viewBox="0 0 20 20" aria-hidden className="size-[18px] fill-none stroke-muted-foreground stroke-[1.7] transition-transform [stroke-linecap:round] [stroke-linejoin:round] group-open:rotate-180 max-[680px]:col-start-3 max-[680px]:row-start-1">
                     <path d="m6 8 4 4 4-4" /></svg>
                 </summary>
                 <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] items-start gap-3 border-t border-line p-3.5 max-[680px]:grid-cols-1 max-[680px]:p-2.5">
-                  <section className={cn(SECTION, "col-span-full",
-                    "[&_.wf-scheme-selector]:grid-cols-[minmax(170px,0.65fr)_minmax(280px,1.35fr)_auto_auto]",
-                    "max-[680px]:[&_.wf-scheme-selector]:grid-cols-[minmax(0,1fr)]!",
-                    "max-[680px]:[&_.wf-scheme-title]:min-w-0!")}>
-                    <SectionHead step="流" title="工作流与执行提醒" note="只有对阶段编排有明确要求时才调整" />
-                    <SchemeSelector workflows={workflowAssets} value={workflowSelection}
-                      disabled={!workflowAssetsLoaded}
-                      onChange={(selection) => {
-                        setWorkflowSelection(selection);
-                        setWorkflowSelectionNotice("");
-                      }}
-                      onOpenEditor={(workflowId) => {
-                        persistDraft();
-                        onOpenWorkflowAssets?.(workflowId);
-                      }} />
-                    {workflowSelectionNotice && <p className="mb-0 mt-2.5 text-sm text-attention"
-                      role="status">{workflowSelectionNotice}</p>}
-                    <div className="mt-3 grid grid-cols-[repeat(2,minmax(0,1fr))] gap-3 max-[760px]:grid-cols-1 max-[760px]:gap-2.5">
-                      <label className="block max-w-[300px] max-[760px]:max-w-none">
-                        <span className={FIELD_LABEL}>修复轮预算</span>
-                        <Input type="text" inputMode="numeric" pattern="[0-9]*"
-                          value={repairRounds}
-                          onChange={(event) => {
-                            const value = event.target.value.trim();
-                            if (/^\d*$/.test(value)) setRepairRounds(value);
-                          }}
-                          placeholder={options.repair_rounds !== undefined
-                            ? `留空=团队默认 ${options.repair_rounds} 轮；填 0=关闭`
-                            : "留空=平台默认 20 轮；填 0=关闭"} />
-                        <small className={cn("mt-1.5 block text-sm leading-snug text-muted-foreground",
-                          repairRounds === "0"
-                            && "rounded-lg border border-[color-mix(in_srgb,var(--danger)_28%,var(--line))] bg-(--danger-soft) px-[9px] py-[7px] font-bold text-danger")}>
-                          {repairRounds === "0"
-                            ? "本任务已关闭自动修复；检视、冲突或流水线失败将等人处理。"
-                            : "留空沿用团队设置；只有明确要关闭自动修复时才填 0。"}
-                        </small>
-                      </label>
-                      {!workflowSelection && <label className="relative col-span-full block rounded-[10px] border border-line bg-[color-mix(in_srgb,var(--surface)_88%,var(--accent-soft))] px-3.5 py-3">
-                        <span className={FIELD_LABEL}>给标准方案的补充提醒</span>
-                        <Textarea value={taskInstructions} maxLength={2000}
-                          className="mt-2 min-h-21 resize-y"
-                          onChange={(event) => setTaskInstructions(event.target.value)}
-                          placeholder="例如：不确定时明确说明，不要猜；优先兼容旧数据。" />
-                        <small className="mt-[7px] block max-w-[calc(100%-80px)] text-sm leading-normal text-muted-foreground">选择定制工作流后不再叠加，避免两套指令摩擦。</small>
-                        <em className="absolute bottom-3 right-3.5 font-mono text-xs font-medium not-italic text-faint">{taskInstructions.length}/2000</em>
-                      </label>}
-                    </div>
-                  </section>
               {/* 原 .launch-task-resources:发起前的权威知识清单,区块内
                   自滚动(max-h 410px),窄屏摘要换成两行铺排。 */}
               {options && <section className={cn(SECTION, "col-span-full grid gap-[11px]")}>
@@ -1455,8 +1232,11 @@ export function LaunchWorkspace({
                     <EmptyDescription>没有匹配到 Mae-Flow 平台管理的知识；不影响发起。</EmptyDescription>
                   </Empty>}
                 </div>
+                <p className="mt-2.5 mb-0 text-[13px] leading-normal text-faint">
+                  下单页自动带入知识库已同步并保留的模块文档与平台 Skill；仓库里的 <code>AGENTS.md</code> 和其他未纳入知识库的项目规则，仍由 Agent 运行时自行读取。
+                </p>
                 <div className="flex items-baseline gap-2 px-0.5 text-xs leading-normal text-muted-foreground max-[680px]:grid max-[680px]:gap-0.5">
-                  <strong className="whitespace-nowrap text-success max-[680px]:whitespace-normal">{knowledgePreviewLoading || !previewSettled
+                  <strong className="whitespace-nowrap text-muted-foreground max-[680px]:whitespace-normal">{knowledgePreviewLoading || !previewSettled
                     ? "正在核对最终名单"
                     : selectedKnowledgeCount
                       ? `将固定 ${selectedKnowledgeCount} 项平台知识` : "将固定 0 项平台知识"}</strong>
@@ -1470,34 +1250,16 @@ export function LaunchWorkspace({
                 </div>
               </details>}
               {error && <div className="col-span-full mt-2.5 text-base text-danger" role="alert">{error}</div>}
-              {/* 原 .launch-submit-bar:贴住弹层可视区底边的提交栏
-                  (bottom 负值吃掉 main 的下内边距)。 */}
-              <footer className="sticky bottom-[-28px] z-[4] col-span-full flex min-h-[62px] items-center justify-between gap-4 border-t border-line bg-[color-mix(in_srgb,var(--surface)_96%,transparent)] px-0.5 pt-3 max-[760px]:flex-col max-[760px]:items-stretch">
-                <div className="grid gap-[3px]"><strong className="text-sm text-text-strong">{blocked
-                  ? documentLoading || materialPreviewBlocked
-                    ? "需求资料尚未准备完整"
-                  : collaboratorBlocked
-                    ? "参与人尚未就绪"
-                  : repositoryTicketBlocked
-                    ? "请补齐逐仓 AR 单号"
-                  : repositoryTechnologyBlocked
-                    ? "请选择仓库技术栈"
-                  : repositoryProbeBlocked
-                    ? repositoryProbeLoading || !repositoryProbeSettled
-                      ? "正在检查代码仓"
-                      : "代码仓暂不可用"
-                  : knowledgePreviewLoading || !previewSettled
-                    ? "正在核对知识清单"
-                    : knowledgePreviewError || !knowledgePreview?.complete
-                      ? "知识清单尚未核对完整"
-                      : "暂时不能发起"
-                  : "信息确认后即可启动"}</strong><small>{blocked
+              {/* 底部反馈仅展示待完善项，原有提交条件保持不变。 */}
+              <footer className="sticky bottom-[-24px] z-[4] col-span-full flex min-h-[62px] items-center justify-between gap-4 border-t border-line bg-surface px-0.5 py-4 max-[1600px]:pr-28 max-[760px]:flex-col max-[760px]:items-stretch">
+                <div className="grid min-w-0 gap-[3px]" role="status" aria-live="polite">
+                  <strong className="text-sm text-text-strong">{pendingItems.length
+                    ? `还差 ${pendingItems.length} 项：${pendingItems.join("、")}`
+                    : "已填写完整，可以发起任务"}</strong>{blocked && <small className="text-muted-foreground">{blocked
                   ? documentLoading || materialPreviewBlocked
                     ? "请查看需求资料中的上传、解析或预览结果后重试"
                   : collaboratorBlocked
                     ? "请移除个人设置未就绪的参与人，再发起主任务"
-                  : repositoryTicketBlocked
-                    ? "每个已填写的代码仓都需要自己的 AR 单号，且单号不能含空格"
                   : repositoryTechnologyBlocked
                     ? "每个代码仓至少选择一种技术栈，系统才能准确匹配工程知识和 Skill"
                   : repositoryProbeBlocked
@@ -1509,8 +1271,8 @@ export function LaunchWorkspace({
                     : knowledgePreviewError || !knowledgePreview?.complete
                       ? "请查看“本任务知识”中的明确原因后重试"
                       : "请先处理上方配置项"
-                  : "任务创建后会自动进入你的工作台"}</small></div>
-                <Button type="submit" size="lg" className="h-10 min-w-[126px] shadow-[0_6px_16px_color-mix(in_srgb,var(--accent)_23%,transparent)] max-[760px]:w-full"
+                  : "任务创建后会自动进入你的工作台"}</small>}</div>
+                <Button type="submit" size="lg" className="h-10 min-w-[126px] shrink-0 shadow-[0_6px_16px_color-mix(in_srgb,var(--accent)_23%,transparent)] max-[760px]:w-full"
                   disabled={submitting || blocked}>
                   <span>{submitting
                     ? "正在发起"
@@ -1520,8 +1282,6 @@ export function LaunchWorkspace({
                       ? "需求资料未就绪"
                     : collaboratorBlocked
                       ? "参与人未就绪"
-                    : repositoryTicketBlocked
-                      ? "逐仓单号未完成"
                     : repositoryTechnologyBlocked
                       ? "请选择技术栈"
                     : repositoryProbeBlocked

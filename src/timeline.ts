@@ -274,15 +274,17 @@ function fromQualityLedger(cwd: string): TimelineEntry[] {
     if (!row || typeof row !== "object") continue;
     const kind = String(row.kind ?? "");
     const ok = row.succeeded === true;
+    const unresolved = row.evidence_status === "unresolved";
+    const quality = label[kind] ?? kind;
     entries.push({
       // 台账由宿主 dispatch 进程写(非容器),裸串是服务器本地时区。
       ts: normalizeTimestamp(row.at, "local"),
       kind: "quality",
-      title: `${label[kind] ?? kind}执行:${ok ? "成功" : "失败"}`,
+      title: unresolved ? `${quality}缺少执行证据` : `${quality}执行:${ok ? "成功" : "失败"}`,
       detail: [clip(row.step, 40) && `步骤 ${clip(row.step, 40)}`,
-        clip(row.command, 80) || "(台账没记到命令)"]
+        clip(row.command, 80) || (unresolved ? "" : "(台账没记到命令)")]
         .filter(Boolean).join(" · "),
-      tone: ok ? "success" : "danger",
+      tone: unresolved ? "attention" : ok ? "success" : "danger",
     });
   }
   return entries;
@@ -297,6 +299,8 @@ function fromMemoryUsage(workspace: string): TimelineEntry[] {
     const ids = Array.isArray(row.ids) ? row.ids.map(String) : [];
     const count = ids.length;
     const moment = String(row.moment ?? "");
+    // 与知识足迹同一口径：空检索/检索不可用只是运行噪声，不进过程时间线。
+    if (!row.digest && (count === 0 || (row.status && row.status !== "ready"))) continue;
     let title = "";
     let detail: string | undefined;
     switch (moment) {

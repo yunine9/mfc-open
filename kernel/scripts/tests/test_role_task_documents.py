@@ -90,6 +90,8 @@ class RoleTaskDocumentTests(unittest.TestCase):
         self.assertIn("仅允许写入", generated)
         self.assertIn("implementation.md", generated)
         self.assertIn("不得拆开发批次", generated)
+        self.assertIn("不从零重写", generated)
+        self.assertIn("增量补齐", generated)
         self.assertIn("只执行一次", reviewed)
         self.assertIn("禁止修改任何文件", reviewed)
 

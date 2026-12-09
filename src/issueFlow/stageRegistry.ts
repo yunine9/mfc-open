@@ -22,6 +22,7 @@
  */
 
 import type { IssueGateKind, IssueScenario } from "./state.ts";
+import { PRESERVE_PIPELINE_REPAIR_BEHAVIOR } from "../pipelineRepairGuidance.ts";
 
 // ---- 阶段词表与路线 ----
 
@@ -35,7 +36,7 @@ export const FIXED_TICKET_STAGES = [
   "mr_green",      // 提交 MR+流水线跑绿(建齐 MR 后 complete_stage 申报清单,平台验绿收口)
 ] as const;
 
-/** 无单场景三节点:测试/开发自行定位用,结论"是问题"即闭环归档出提单模板。 */
+/** 无单登记三节点，确认是问题后生成提单模板。 */
 export const FIXED_NO_TICKET_STAGES = [
   "prep_repo",     // 拉取代码仓(无单不建分支——分支名规范需要单号)
   "analyze",       // 问题分析(同有单,产出报告)
@@ -108,7 +109,7 @@ export interface IssueStageSpec {
 
 /**
  * 阶段注册表。工具列 = 该阶段门禁实际放行的全集(含工读类:
- * request_env(缺网管环境举配置卡)与 select_environment(用户对话
+ * request_env(缺服务环境举配置卡)与 select_environment(用户对话
  * 给出 IP 时按台账直选)全程可调、dts_get_ticket 任意阶段可重查、
  * get_issue_meta
  * 任意阶段可查登记元信息,2026-08-28 拍板"作业自由,门只守流程出口
@@ -167,7 +168,7 @@ export const FIXED_STAGE_SPECS: Record<FixedStage, IssueStageSpec> = {
       + "不写远端,无须等绿)",
     exitAction: "complete_stage",
     tools: [
-      { name: "request_env", note: "缺网管环境先要配置" },
+      { name: "request_env", note: "缺服务环境先要配置" },
       { name: "select_environment", note: "用户对话给出 IP 直选" },
       { name: "get_issue_meta" },
       { name: "dts_get_ticket" },
@@ -327,6 +328,7 @@ export function stageBriefLines(
   const spec = fixedStageSpec(stage);
   if (scenario === "mr_repair") return [
     "当前阶段「修复已有 MR 流水线」：读取已有 MR 的失败材料，只修复编译、测试和代码质量问题。",
+    `以 MR 源分支已有的业务变更为需求依据。${PRESERVE_PIPELINE_REPAIR_BEHAVIOR}`,
     "先用 pull_repo 拉取 MR 的源分支，拉取完成后检查当前提交的流水线报错。首次按仓库标准完整构建，后续复用同一工作区增量验证；提交后用 push_branch 推送原分支，再用 complete_stage 申报已有 MR。",
     "不新建 MR、不绑定 DTS、不重走问题分析；检视意见不自动修改，不推进审批、合入或归档；工具记录不计入 DTS 交付统计。",
     `可用工具：${stageToolLine(stage, scenario)}。`,
@@ -374,7 +376,7 @@ export const GATE_OPTIONS: Record<IssueGateKind, GateOptionTable> = {
   conclude: {
     // 结论推荐跟 AI 提案走(提案是问题→推荐「是问题」码),不在此定死。
     options: [
-      { code: "issue", label: "确认是问题,闭环归档出提单模板" },
+      { code: "issue", label: "确认是问题，生成提单模板" },
       { code: "non_issue", label: "确认非问题,闭环归档" },
       { code: "supplement", label: "有补充意见(填写补充说明)" },
     ],
@@ -444,7 +446,7 @@ export function gateOptionLabel(kind: IssueGateKind, code: string): string {
 export type GateVerdict =
   | "advance"       // analysis_confirm+confirm:推进到 confirmTo
   | "rework"        // 有补充意见/自由作答:留在或回流分析
-  | "archive"       // conclude+issue/non_issue:闭环归档(issue 出提单模板,ADR-0048)
+  | "conclude"      // conclude+issue/non_issue:确定登记研究结论
   | "fail"          // env_verify+fail:验证发现问题回退(通过无码——合入即通过)
   | "note"          // env_verify+note:自定义答复=等待中插话,闸保持原样递 AI
   | "resume_watch"  // pipeline_unfixable+resume:重置监看账重看同一 SHA
@@ -454,8 +456,7 @@ export type GateVerdict =
 /** 决策码分派单点。语义钉死:
  * - analysis_confirm:confirm 推进;其余(补充意见码/自由文本)一律
  *   留在分析阶段完善重提——与旧 startsWith 前缀匹配的 else 分支一致;
- * - conclude:issue 与 non_issue 都闭环归档(issue 出提单模板,
- *   ADR-0048);其余回流分析(旧的 includes 匹配同样认不得就回流);
+ * - conclude:issue 与 non_issue 确定研究结论，其余回到分析阶段;
  * - env_verify:fail 回退(通过没有码——MR 全部合入即视为通过,
  *   ADR-0034);自定义答复(服务端按文本在场归码 note,不在卡面码表)
  *   是等待中的插话——验证等很久,冒出合并冲突这类插曲要说得上话;
@@ -465,9 +466,7 @@ export function gateVerdict(kind: IssueGateKind, code: string): GateVerdict {
     case "analysis_confirm":
       return code === "confirm" ? "advance" : "rework";
     case "conclude":
-      // ADR-0048:确认是问题与非问题都直接闭环归档(前者出提单模板),
-      // 挂起与转正退役;认不得的回流分析。
-      return code === "issue" || code === "non_issue" ? "archive" : "rework";
+      return code === "issue" || code === "non_issue" ? "conclude" : "rework";
     case "env_verify":
       if (code === "fail") return "fail";
       if (code === "note") return "note";

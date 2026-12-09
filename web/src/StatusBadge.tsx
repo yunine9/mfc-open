@@ -58,6 +58,7 @@ const ISSUE_STATUS_VARIANT: Record<IssueStatus, StatusVariant> = {
   running: "info",
   waiting_user: "warning",
   idle: "brand",
+  waiting_dts_continuation: "warning",
   archived: "success",
   canceled: "neutral",
   failed: "destructive",

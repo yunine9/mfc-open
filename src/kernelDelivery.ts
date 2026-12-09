@@ -1,3 +1,4 @@
+import type { FlowEngine, TsAttestationTrust } from "./tsDeliveryProof.ts";
 /** Trusted Cloud adapter for Mae-Flow's continuous-review delivery commands. */
 
 import {
@@ -23,10 +24,24 @@ import { spawn, spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { probeKernelCapabilities } from "./kernelCapabilities.ts";
 import { createSafeGitView } from "./safeGit.ts";
+import {
+  adoptTsDeliveryWatch,
+  attestTsFlowState,
+  closeTsDelivery,
+  closeTsWorkspaceFeedback,
+  controlTsFeedback,
+  correctTsTicket,
+  openTsFeedbackBatch,
+  readTsFlowState,
+  recordTsFeedbackResult,
+  recordTsPublishedPush,
+  writeTsFlowState,
+} from "./requirementFlowEngine.ts";
 
 export interface KernelDeliveryHost {
   kernelRoot: string;
   python?: string;
+  flowEngine?: FlowEngine;
 }
 
 export interface KernelFeedbackItem {
@@ -397,6 +412,15 @@ export function refreshKernelPanel(input: {
   host: KernelDeliveryHost;
   cwd: string;
 }): Promise<boolean> {
+  const tsState = input.host.flowEngine === "python" ? undefined : readTsFlowState(input.cwd);
+  if (tsState) {
+    try {
+      writeTsFlowState(input.cwd, tsState);
+      return Promise.resolve(true);
+    } catch {
+      return Promise.resolve(false);
+    }
+  }
   return new Promise((resolve) => {
     const gitView = createSafeGitView(input.cwd);
     let settled = false;
@@ -556,6 +580,7 @@ export function attestKernelHost(input: {
   lifecycle?: KernelHostAction[];
   activeBatch?: KernelHostAction[];
   feedbackLoop?: boolean;
+  trust?: Partial<TsAttestationTrust>;
 }): { lifecycle: boolean; activeBatch: boolean; feedbackLoop: boolean } {
   let state: Record<string, any>;
   try {
@@ -567,6 +592,11 @@ export function attestKernelHost(input: {
   if (!state || typeof state !== "object" || Array.isArray(state)) {
     throw new KernelUnavailableError(`${KERNEL_UNAVAILABLE}：核验状态格式损坏`);
   }
+  const engine = input.trust?.flowEngine ?? input.host.flowEngine;
+  const tsAttest = engine === "python" ? undefined
+    : attestTsFlowState(state, { ...input.trust, cwd: input.cwd, lifecycle: input.lifecycle });
+  if (engine === "ts" && !tsAttest) return { lifecycle: false, activeBatch: false, feedbackLoop: false };
+  if (tsAttest) return tsAttest;
   // Transport only receipt inputs; hashing, signatures and decisions stay in Python.
   // Keep the complete loop: old batches are part of the signed lifecycle.
   const snapshot = {
@@ -645,12 +675,14 @@ export function trustedKernelHostLifecycle(input: {
   cwd: string;
   actions: KernelHostAction[];
   state?: Record<string, any>;
+  trust?: Partial<TsAttestationTrust>;
 }): boolean {
   return attestKernelHost({
     host: input.host,
     cwd: input.cwd,
     state: input.state,
     lifecycle: input.actions,
+    trust: input.trust,
   }).lifecycle;
 }
 
@@ -688,6 +720,9 @@ export function openKernelFeedback(input: {
   workspace: string;
   batch: KernelFeedbackBatch;
 }): KernelDeliveryRecord {
+  const ts = input.host.flowEngine === "python" ? undefined : openTsFeedbackBatch(input.cwd, input.batch);
+  if (ts) return ts;
+  if (input.host.flowEngine === "ts") throw new KernelDeliveryError("任务的 TS 流程状态缺失或无效");
   const path = factsPath(input.workspace, "feedback-open", input.batch);
   return invoke({
     host: input.host, cwd: input.cwd, workspace: input.workspace,
@@ -703,6 +738,9 @@ export function adoptKernelDeliveryWatch(input: {
   migrationId: string;
   taskId: string;
 }): KernelDeliveryRecord {
+  const ts = input.host.flowEngine === "python" ? undefined : adoptTsDeliveryWatch(input.cwd, input.migrationId);
+  if (ts) return ts;
+  if (input.host.flowEngine === "ts") throw new KernelDeliveryError("任务的 TS 流程状态缺失或无效");
   const payload = {
     schema: "mae-flow-feedback-batch/1",
     mode: "adopt-watch",
@@ -722,6 +760,9 @@ export function controlKernelFeedback(input: {
   operationId: string; target: string; actor: string; requestId: string;
   reason: string; feedbackId?: string;
 }): KernelDeliveryRecord {
+  const ts = input.host.flowEngine === "python" ? undefined : controlTsFeedback(input);
+  if (ts) return ts;
+  if (input.host.flowEngine === "ts") throw new KernelDeliveryError("任务的 TS 流程状态缺失或无效");
   const capability = probeKernelCapabilities({ kernelRoot: input.host.kernelRoot, python: input.host.python, cwd: input.cwd });
   if (!capability.agent_host_control) throw new KernelDeliveryError("当前内核版本尚不支持 Agent 目标调整，请同步部署 Cloud 配套内核；未改变原目标");
   const payload = { schema: "mae-flow-feedback-batch/1", mode: "control",
@@ -738,8 +779,25 @@ export function recordKernelPublishedPush(input: {
   host: KernelDeliveryHost; cwd: string; workspace: string; taskId: string;
   receipt: { sha: string; ref: string; remote: string };
 }): KernelDeliveryRecord {
+  const ts = input.host.flowEngine === "python" ? undefined : recordTsPublishedPush(input.cwd, input.receipt);
+  if (ts) return ts;
+  if (input.host.flowEngine === "ts") throw new KernelDeliveryError("任务的 TS 流程状态缺失或无效");
   const payload = { schema: "mae-flow-feedback-batch/1", mode: "published", receipt: input.receipt };
   const path = factsPath(input.workspace, "feedback-published", payload);
+  return invokeAfterRevisionConflict({ ...input, action: "feedback-open", payload,
+    args: ["feedback-open", "--file", path] });
+}
+
+export function closeKernelWorkspaceFeedback(input: {
+  host: KernelDeliveryHost; cwd: string; workspace: string; taskId: string;
+  batchIds: string[];
+}): KernelDeliveryRecord {
+  const ts = input.host.flowEngine === "python" ? undefined : closeTsWorkspaceFeedback(input);
+  if (ts) return ts;
+  if (input.host.flowEngine === "ts") throw new KernelDeliveryError("任务的 TS 流程状态缺失或无效");
+  const payload = { schema: "mae-flow-feedback-batch/1", mode: "workspace-resolution",
+    batch_ids: input.batchIds };
+  const path = factsPath(input.workspace, "feedback-workspace-resolution", payload);
   return invokeAfterRevisionConflict({ ...input, action: "feedback-open", payload,
     args: ["feedback-open", "--file", path] });
 }
@@ -753,6 +811,9 @@ export function recordKernelFeedbackResult(input: {
   changed: boolean;
   results: KernelFeedbackResultItem[];
 }): KernelDeliveryRecord {
+  const ts = input.host.flowEngine === "python" ? undefined : recordTsFeedbackResult(input);
+  if (ts) return ts;
+  if (input.host.flowEngine === "ts") throw new KernelDeliveryError("任务的 TS 流程状态缺失或无效");
   const payload = {
     schema: "mae-flow-feedback-result/1",
     batch_id: input.batchId,
@@ -772,6 +833,9 @@ export function correctKernelTicket(input: {
   host: KernelDeliveryHost; cwd: string; workspace: string; taskId: string;
   correction: Record<string, unknown>;
 }): KernelDeliveryRecord {
+  const ts = input.host.flowEngine === "python" ? undefined : correctTsTicket(input);
+  if (ts) return ts;
+  if (input.host.flowEngine === "ts") throw new KernelDeliveryError("任务的 TS 流程状态缺失或无效");
   const payload = { ...input.correction, schema: "mae-flow-ticket-correction/1" };
   const path = factsPath(input.workspace, "ticket-correction", payload);
   return invokeAfterRevisionConflict({ ...input, action: "ticket-correction", payload,
@@ -785,7 +849,12 @@ export function closeKernelDelivery(input: {
   taskId: string;
   sha: string;
   eventId: string;
+  mrUrl?: string;
+  mrId?: number | string;
 }): KernelDeliveryRecord {
+  const ts = input.host.flowEngine === "python" ? undefined : closeTsDelivery(input);
+  if (ts) return ts;
+  if (input.host.flowEngine === "ts") throw new KernelDeliveryError("任务的 TS 流程状态缺失或无效");
   const payload = { reason: "merged", sha: input.sha, event_id: input.eventId };
   return invokeAfterRevisionConflict({
     host: input.host, cwd: input.cwd, workspace: input.workspace,

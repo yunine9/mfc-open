@@ -3,6 +3,9 @@
 from mae_flow_core.state_store import safe_read_json, update_json
 
 
+EVIDENCE_UNRESOLVED = "unresolved"
+
+
 def quality_execution_path(state_path):
     return str(state_path) + ".quality-executions"
 
@@ -22,26 +25,33 @@ def quality_input_snapshot(state, kind, step):
     }
 
 
-def _supersedes(existing, incoming):
-    """Whether a later lifecycle event may replace an earlier execution fact.
+def _same_invocation(item, kind, invocation_id):
+    return (isinstance(item, dict) and item.get("kind") == kind
+            and item.get("invocation_id") == invocation_id)
 
-    SubagentStop and the PostToolUse fallback both report the same Agent
-    invocation, and only one of them may be able to resolve the subagent
-    transcript. A second event that observed no quality call at all
-    (``command`` empty) carries strictly less evidence than a proven success:
-    letting it overwrite the record would erase real machine evidence and
-    leave ``done`` demanding a rerun that can never be recorded either.
-    Genuine new evidence (a command that actually failed) still wins.
-    """
-    if not (existing.get("succeeded") is True
-            and str(existing.get("lifecycle", "")) == "returned"):
-        return True
-    return bool(incoming.get("succeeded")) or bool(incoming.get("command"))
+
+def quality_execution_for_invocation(state_path, kind, invocation_id):
+    data, error = safe_read_json(quality_execution_path(state_path))
+    if error or not isinstance(data, dict):
+        return {}
+    return next((item for item in reversed(data.get("executions", []))
+                 if _same_invocation(item, kind, invocation_id)), {})
+
+
+def _supersedes(existing, incoming):
+    """Keep a returned result or exhausted lookup across duplicate events."""
+    if (existing.get("evidence_status") == EVIDENCE_UNRESOLVED
+            or (existing.get("lifecycle") == "returned"
+                and (existing.get("succeeded") or existing.get("command")))):
+        return (incoming.get("evidence_status") != EVIDENCE_UNRESOLVED
+                and bool(incoming.get("succeeded") or incoming.get("command")))
+    return True
 
 
 def record_quality_execution(
         state_path, kind, step, invocation_id, command, succeeded,
-        input_snapshot, at, lifecycle="returned", details=None):
+        input_snapshot, at, lifecycle="returned", details=None,
+        evidence_status=""):
     record = {
         "kind": str(kind), "step": str(step),
         "invocation_id": str(invocation_id), "command": str(command or ""),
@@ -50,13 +60,11 @@ def record_quality_execution(
     }
     if details:
         record["details"] = dict(details)
+    if evidence_status:
+        record["evidence_status"] = evidence_status
 
     def same_invocation(item):
-        return (
-            isinstance(item, dict)
-            and item.get("invocation_id") == record["invocation_id"]
-            and item.get("kind") == record["kind"]
-        )
+        return _same_invocation(item, record["kind"], record["invocation_id"])
 
     def mutate(data):
         records = data.setdefault("executions", [])

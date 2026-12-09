@@ -26,6 +26,8 @@ test("确认判断不将否定、备注引用或历史自由文案当作拆单�
   assert.equal(confirmsRequirementGraph("暂不确认并继续开发"), false);
   const source = { questions: [{ question: "处理方式", options: ["确认不生成任务", "暂不确认，生成任务前先修改"] }] };
   assert.deepEqual(requirementDecisionContract(source, true), source);
+  const clarification = { questions: [{ question: "采用哪种接口约束？", options: ["确认使用方案 A", "使用方案 B"], recommended: "确认使用方案 A" }] };
+  assert.deepEqual(requirementDecisionContract(clarification, true), clarification);
 });
 
 

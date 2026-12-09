@@ -4,6 +4,7 @@ import { Type } from "typebox";
 import { readFileSync } from "node:fs";
 import type { TaskSummary } from "./taskService.ts";
 import { listArtifactDocuments, readArtifact } from "./artifacts.ts";
+import { readReviewEvidenceRecords } from "./requirementFlowEngine.ts";
 
 export interface ReportEvidence { id: string; source: string; content: string }
 export interface ReportEvidenceSet { records: ReportEvidence[]; limitations: string[] }
@@ -45,12 +46,26 @@ async function collectPipelineEvidence(summary: TaskSummary): Promise<ReportEvid
 // 报告只读已有材料；长任务保留近期原始执行记录，并把裁剪边界交给读者。
 export async function collectReportEvidence(repo: string, summary: TaskSummary): Promise<ReportEvidenceSet> {
   const records: ReportEvidence[] = [], limitations: string[] = [];
-  const sources = { taskMaterialRoot: summary.workspace };
-  for (const doc of listArtifactDocuments(repo, sources).filter(doc =>
+  const sources = { taskMaterialRoot: summary.workspace, singleUnitDelivery: !summary.parent_task_id };
+  const designCandidates = listArtifactDocuments(repo, sources).filter(doc =>
     /(?:^|\/)(?:spec|story|implementation|decisions|overall-story|chain-plan)\.md$/i.test(doc.name)
-    && (!summary.ticket || doc.name.startsWith(`${summary.ticket}/`) || doc.name.startsWith("task-materials/")))) {
+    && (!summary.ticket || doc.name.startsWith(`${summary.ticket}/`) || doc.name.startsWith("task-materials/")));
+  const hasLiveStory = designCandidates.some(doc =>
+    Boolean(summary.ticket) && doc.name === `${summary.ticket}/story.md`);
+  const seenDesignContents = new Set<string>();
+  for (const doc of designCandidates) {
+    // 非子任务且已有正式开发 Story 时，跳过分析阶段的旧快照副本，防止下游读到 Grill 前的过时内容
+    if (hasLiveStory && !summary.parent_task_id
+        && (doc.name === "task-materials/overall-story.md" || doc.name === "task-materials/chain-plan.md")) {
+      continue;
+    }
     const document = readArtifact(repo, doc.name, sources);
-    if (document?.content) records.push({ id: `design:${records.length + 1}`, source: doc.name, content: document.content });
+    if (document?.content) {
+      // 子任务也对完全相同正文的 overall-story / chain-plan 去重，避免重复喂入两份相同内容
+      if (doc.name.startsWith("task-materials/") && seenDesignContents.has(document.content)) continue;
+      seenDesignContents.add(document.content);
+      records.push({ id: `design:${records.length + 1}`, source: doc.name, content: document.content });
+    }
     if (document?.truncated) limitations.push(`${doc.name} 超过材料读取上限，末尾内容未纳入，不能声称已覆盖全部设计用例。`);
   }
   if (!records.some(row => !row.source.endsWith("/decisions.md"))) limitations.push("未找到本次 Spec/Story/实施附录，不能编造编码前用例设计或设计对照。");
@@ -107,6 +122,24 @@ export async function collectReportEvidence(repo: string, summary: TaskSummary):
       records.push(...executions.slice(-250));
     } catch { limitations.push(`${path} 无法读取，相关执行情况未确认。`); }
     finally { await file?.close(); }
+  }
+  for (const row of readReviewEvidenceRecords(repo, summary.ticket, summary.workspace)) {
+    const idPrefix = row.kind === "design_consistency_review" ? "design-review:file" : `review:${row.kind}`;
+    records.push({
+      id: `${idPrefix}:${row.id}`,
+      source: `review-evidence.jsonl#${row.id}`,
+      content: JSON.stringify({
+        at: row.at,
+        step: row.step,
+        kind: row.kind,
+        verdict: row.verdict,
+        head_sha: row.head_sha,
+        final_text: [
+          row.summary,
+          ...(row.findings.length ? ["发现与处置：", ...row.findings.map((f, i) => `${i + 1}. ${f}`)] : []),
+        ].join("\n"),
+      }),
+    });
   }
   if (!records.some(row => row.id.startsWith("design-review:"))) limitations.push("未取得本轮独立设计检视结论。");
   const pipeline = await collectPipelineEvidence(summary);

@@ -64,7 +64,7 @@ function toBrowserPath(path: string): string {
 
 function toBrowserFileUrl(path: string): string {
   if (!WIN_BROWSER) return `file://${path}`;
-  // C:\Users\...\a.html → file:///C:/Users/.../a.html
+  // C:\Users\...\a.html → file:///C:/workspace/user/a.html
   return `file:///${toBrowserPath(path).replace(/\\/g, "/")}`;
 }
 

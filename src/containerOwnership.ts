@@ -25,7 +25,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { CODECHECK_CLI_DESTINATION } from "./buildCacheMounts.ts";
 
 const CACHE_DESTINATIONS = new Set([
   "/cache/maven",
@@ -33,6 +34,7 @@ const CACHE_DESTINATIONS = new Set([
   "/cache/npm",
   "/cache/ccache",
   "/cache/xdg",
+  CODECHECK_CLI_DESTINATION,
 ]);
 const OWNER_MARKER_PREFIX = ".mae-flow-container-owner-v1";
 
@@ -116,7 +118,7 @@ function chownTree(path: string, owner: NumericOwner): number {
         + `——继续会污染源仓。请重新发起任务以获得隔离克隆:${entry}`);
     }
     if (stat.uid !== owner.uid || stat.gid !== owner.gid) {
-      chownSync(entry, owner.uid, owner.gid);
+      lchownSync(entry, owner.uid, owner.gid);
       changed += 1;
     }
     if (!stat.isDirectory()) return;
@@ -353,6 +355,90 @@ export function repairContainerCloneOwnership(input: {
   // fail-loud（chownTree 自带存在性守卫），不吞成静默 false。
   chownTree(dir, owner);
   return true;
+}
+
+function taskGitRepository(input: {
+  workspace: string;
+  repository: string;
+}): string | undefined {
+  const workspace = resolve(input.workspace);
+  const repository = resolve(input.repository);
+  const subpath = relative(workspace, repository);
+  if (subpath === ".." || subpath.startsWith(`..${sep}`) || isAbsolute(subpath)) return undefined;
+  const realRepository = join(realpathSync(workspace), subpath);
+  const gitDir = join(realRepository, ".git");
+  const info = lstatSync(gitDir, { throwIfNoEntry: false });
+  if (!info) return undefined;
+  if (!info.isDirectory() || realpathSync(gitDir) !== gitDir) {
+    throw new Error(`任务 Git 元数据必须位于真实仓目录内：${gitDir}`);
+  }
+  return realRepository;
+}
+
+function rootOwnsGitMetadata(path: string, descend: boolean): boolean {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  return !!stat && (stat.uid === 0 || (descend && stat.isDirectory()
+    && readdirSync(path).some(name => rootOwnsGitMetadata(join(path, name),
+      basename(path) !== "objects" || name === "pack" || name === "info"))));
+}
+
+/** 需求任务的宿主 Git 写入后，交接实际代码仓的元数据。 */
+export function repairContainerTaskGitOwnership(input: {
+  workspace: string;
+  repository: string;
+  user?: string;
+  onlyIfRootOwned?: boolean;
+}): boolean {
+  const owner = input.user?.trim() && rootContainerOwner(input.user);
+  if (!owner) return false;
+  const repository = taskGitRepository(input);
+  if (!repository) return false;
+  const gitDir = join(repository, ".git");
+  if (input.onlyIfRootOwned) {
+    // 续跑时检查索引、配置、引用与对象目录，跳过已经可写的松散对象目录内部。
+    const rootOwned = rootOwnsGitMetadata(gitDir, false) || readdirSync(gitDir).some(name =>
+      rootOwnsGitMetadata(join(gitDir, name), ["objects", "refs", "logs", "info"].includes(name)));
+    if (!rootOwned) return false;
+  }
+  chownTree(gitDir, owner);
+  return true;
+}
+
+/** 合并或切分支会写出普通文件。按 Git 报告的路径交接，避免遍历业务仓。 */
+export function repairContainerGitWorktreeOwnership(input: {
+  workspace: string;
+  repository: string;
+  paths: readonly string[];
+  user?: string;
+}): void {
+  const owner = input.user?.trim() && rootContainerOwner(input.user);
+  if (!owner || !input.paths.length) return;
+  const repository = taskGitRepository(input);
+  if (!repository) return;
+  const visitedDirectories = new Map<string, boolean>();
+  for (const file of input.paths) {
+    const parts = file.split("/");
+    if (parts.some(part => !part || part === "." || part === ".." || part === ".git")) continue;
+    let path = repository;
+    let valid = true;
+    for (const part of parts.slice(0, -1)) {
+      path = join(path, part);
+      let directory = visitedDirectories.get(path);
+      if (directory === undefined) {
+        const stat = lstatSync(path, { throwIfNoEntry: false });
+        directory = stat?.isDirectory() ?? false;
+        visitedDirectories.set(path, directory);
+        if (directory && stat!.uid === 0) lchownSync(path, owner.uid, owner.gid);
+      }
+      if (!directory) { valid = false; break; }
+    }
+    if (!valid) continue;
+    const target = join(path, parts.at(-1)!);
+    const stat = lstatSync(target, { throwIfNoEntry: false });
+    if (stat?.uid === 0 && (stat.isSymbolicLink() || (stat.isFile() && stat.nlink === 1))) {
+      lchownSync(target, owner.uid, owner.gid);
+    }
+  }
 }
 
 /** 宿主 KernelHost 使用原子 replace 写状态，会把原本属于容器用户的

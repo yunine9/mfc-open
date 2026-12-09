@@ -20,7 +20,7 @@ window.fetch = async (url, options) => {
   if (path === "/business-modules") result = { modules: [] };
   else if (path === "/domain-extraction") result = { records: [current] };
   else if (path === `/domain-extraction/${current.id}/reader`) result = current;
-  else if (path.startsWith("/knowledge-review/")) result = { notes: [] };
+  else if (path.startsWith("/knowledge-review/")) result = { notes: [], submissions: {} };
   else if (path === `/domain-extraction/${current.id}/resume`) {
     calls.push(input);
     if (calls.length === 1) {

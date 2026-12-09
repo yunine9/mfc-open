@@ -126,6 +126,8 @@ def _append_story_contract(document, role, context):
     if role == "story-generate":
         document.extend((
             "职责:根据本地 Grill、Spec、相关领域文档、两个模板和真实代码生成 Story 与实施附录。",
+            "若输出路径已有 Story，先读取并沿用现有底稿，不从零重写；保留已确认设计与修订标记，按当前 Spec、Grill 和模板增量补齐缺口。",
+            "模板章节不一致时补齐缺少章节，不整体覆盖已检视内容；实施附录同样保留已有有效内容。没有底稿时才按模板生成。",
             "仅允许写入:",
             "- Story: " + (context.write_output or "（缺失；返回 NEEDS_INPUT）"),
             "- 实施附录: " + (

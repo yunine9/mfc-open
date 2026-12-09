@@ -12,6 +12,9 @@ let posts = 0, fail = true;
 window.fetch = async (input, options) => {
   const path = String(input);
   if (path === "/business-modules") return Response.json({ modules: rows, warnings: [], operations: [] });
+  if (path === "/pl-groups") return Response.json({ groups: [] });
+  if (path === "/repository-owners") return Response.json({ owners: [] });
+  if (path === "/auth/people") return Response.json([{ username: "expert", display_name: "模块负责人" }]);
   check(path === "/business-modules/old/migration", `未知请求 ${path}`);
   if (options?.method === "POST") {
     posts++; check(JSON.parse(String(options.body)).target_id === "new", "目标模块错误");

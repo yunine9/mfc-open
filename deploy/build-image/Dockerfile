@@ -87,7 +87,7 @@ RUN set -eu; \
         find "${certificates}" -maxdepth 1 -type f -exec chmod a+r {} +; \
       fi; \
     done; \
-    for tool in java mvn node npm gcc g++ ld bison flex ccache git python3 codehub-cli spes; do \
+    for tool in java mvn node npm gcc g++ ld bison flex ccache git python3; do \
       executable="$(command -v "${tool}" 2>/dev/null || true)"; \
       if [ -n "${executable}" ]; then \
         chmod a+rx "${executable}"; \
@@ -121,7 +121,6 @@ RUN sh -lc 'set -eu; \
     for script in /etc/profile.d/*.sh; do [ ! -e "$script" ] || [ -r "$script" ]; done; \
     for directory in /etc/pki /etc/pki/tls /etc/pki/tls/certs; do [ ! -e "$directory" ] || [ -x "$directory" ]; done; \
     for ca in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt; do [ ! -e "$ca" ] || [ -r "$ca" ]; done; \
-    for optional in codehub-cli spes; do path="$(command -v "$optional" 2>/dev/null || true)"; [ -z "$path" ] || [ -x "$path" ]; done; \
     java -version; \
     mvn_info="$(mvn --version 2>&1)"; printf "%s\\n" "$mvn_info"; \
     printf "%s\\n" "$mvn_info" | grep -Eq "Java version: 21([., ]|$)"; \

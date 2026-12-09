@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, symlinkSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OverallStoryCoordinator, collectStoryInput, type StoryRun } from "../src/overallStory.ts";
-import { OVERALL_STORY_ARTIFACT, readStoryState, writeStoryState, currentStoryFile, readCurrentStory, readCurrentStoryArchitecture } from "../src/overallStoryStore.ts";
+import { OVERALL_STORY_ARTIFACT, readStoryState, writeStoryState, currentStoryFile, readCurrentStory, readCurrentStoryArchitecture, storyHash } from "../src/overallStoryStore.ts";
 import { AnnotationStore, reanchor } from "../src/annotations.ts";
 import { annotationClosure } from "../src/feedbackPolicy.ts";
 import { readArtifact, listArtifactDocuments } from "../src/artifacts.ts";
@@ -211,15 +211,26 @@ test("整体 Story 来源、缺失、版本与确认：只认文件变化，主�
     assert.equal(listArtifactDocuments(undefined, { taskMaterialRoot: f.task.summary.workspace })[0].story_published, true);
     f.child.summary.updated_at = new Date().toISOString();
     assert.equal(f.coordinator.status("parent").stale, false);
-    writeFileSync(f.childDoc, "# Story\n新的场景");
+    const oldSource = first.sources[0];
+    const newContent = "# Story\n新的场景";
+    writeFileSync(f.childDoc, newContent);
     assert.equal(f.coordinator.status("parent").stale, true);
     assert.equal(f.calls(), 1, "源变化不自动生成");
     f.task.summary.requirement_graph!.repositories.pop();
     f.coordinator.generate("parent", "owner"); await f.coordinator.settled("parent");
     const second = f.coordinator.status("parent");
     assert.equal(second.can_confirm, true); assert.notEqual(second.current, first.current);
-    assert.match(f.coordinator.revision("parent", second.current!).diff, /新增说明/);
-    assert.match(f.coordinator.revision("parent", first.current!).content, /验收口径/);
+    const updated = f.coordinator.revision("parent", second.current!);
+    assert.match(updated.diff, /新增说明/);
+    assert.equal(updated.sources[0].artifact, oldSource.artifact);
+    assert.equal(updated.sources[0].sha256, storyHash(newContent));
+    assert.deepEqual(updated.source_changes, [
+      { id: "web", name: "用户界面", kind: "content", before: oldSource, after: updated.sources[0] },
+      { id: "api", name: "服务接口", kind: "source", before: first.sources[1] },
+    ]);
+    const original = f.coordinator.revision("parent", first.current!);
+    assert.match(original.content, /验收口径/);
+    assert.deepEqual(original.source_changes, []);
     assert.throws(() => f.coordinator.confirm("parent", first.current!, "owner"), /已变化/);
     assert.equal(f.coordinator.confirm("parent", second.current!, "owner").confirmed!.by, "owner");
     f.note(); assert.equal(f.coordinator.status("parent").can_confirm, false);
@@ -300,6 +311,39 @@ test("发布指针已写入、回执尚未登记时重启，恢复已有回执�
   } finally { f.dispose(); }
 });
 
+for (const fixDiagram of [false, true]) test(`整体 Story 在原会话补正${fixDiagram ? "图证据" : "回执"}后发布，保留已改正文`, async () => {
+  const f = fixture();
+  const after = "# 整体 Story\n\n验收口径已更新";
+  const withDiagram = after + "\n\n" + ["```plantuml", "@startuml", "Alice -> Bob: check", "@enduml", "```"].join("\n");
+  const model = new ScriptedModelServer([
+    { tool: { name: "write", input: { path: "story.md", content: after } } },
+    { tool: { name: "write", input: { path: "receipts.json", content: "{" } } },
+    { text: "已修改正文。" },
+    { tool: { name: "write", input: { path: fixDiagram ? "story.md" : "receipts.json", content: withDiagram } } },
+    { text: "已补齐材料。" },
+  ], "scripted-v1", { linear: true });
+  await model.start();
+  try {
+    f.coordinator.adoptAnalysis("parent", "# 整体 Story\n\n验收口径", "owner");
+    const originalRevision = f.coordinator.status("parent").current;
+    const note = f.note(fixDiagram ? "补上可渲染的 PlantUML 图" : "补充验收口径");
+    model.script[fixDiagram ? 1 : 3].tool!.input.content = JSON.stringify([{ annotation_id: note.id, outcome: "fixed",
+      summary: "已按批注更新整体 Story 的验收口径", evidence: ["story.md:3"] }]);
+    f.runner((task, job) => runOverallStorySession(task, job, { taskId: "parent", workspace: task.summary.workspace,
+      kernelRoot: KERNEL_ROOT, model: { provider: "maeflow", model: "scripted-v1" }, models: model.modelsJson() }));
+    f.coordinator.submit("parent", [note]);
+    await f.coordinator.settled("parent");
+    assert.equal(f.coordinator.status("parent").error, undefined);
+    assert.notEqual(f.coordinator.status("parent").current, originalRevision);
+    assert.equal(readCurrentStory(f.task.summary.workspace), fixDiagram ? withDiagram : after);
+    assert.equal(f.store.list()[0].response?.outcome, "fixed");
+    assert.equal(f.calls(), 1);
+    assert.equal(model.requests.length, 5);
+    assert.match(JSON.stringify(model.requests[3]), fixDiagram ? /未找到可渲染的 PlantUML 图/ : /receipts\.json 不是合法 JSON/);
+    assert.match(JSON.stringify(model.requests[3]), /保留 story\.md 中已完成的修改/);
+  } finally { await model.stop(); f.dispose(); }
+});
+
 test("文件边界禁止链接逃逸；缺失或歧义的子任务 Story 不被猜测", () => {
   const f = fixture();
   try {
@@ -329,6 +373,14 @@ test("真实文档会话沿用内核 Story 模板并单独生成平台图源，�
   ]);
   await model.start();
   try {
+    const previousContent = readFileSync(f.childDoc, "utf8");
+    f.coordinator.adoptAnalysis("parent", "# 已确认整体 Story\n跨模块验收。", "owner");
+    const originalRevision = f.coordinator.status("parent").current;
+    const newContent = "# Story\n更新后的模块设计。";
+    f.child.summary.ticket = "REQ-2";
+    const updatedSourceDir = join(f.child.summary.workspace, ".mae-flow-work", "REQ-2");
+    mkdirSync(updatedSourceDir);
+    writeFileSync(join(updatedSourceDir, "story.md"), newContent);
     f.runner(async (task, job) => {
       await runOverallStorySession(task, job, { taskId: "parent", workspace: task.summary.workspace,
         kernelRoot: KERNEL_ROOT, model: { provider: "maeflow", model: "scripted-v1" }, models: model.modelsJson() });
@@ -337,12 +389,23 @@ test("真实文档会话沿用内核 Story 模板并单独生成平台图源，�
       assert.match(overallStoryMission(job), /不要生成 Archify 字段、坐标、尺寸、端口或折线/);
     });
     f.coordinator.generate("parent", "owner"); await f.coordinator.settled("parent");
-    assert.equal(f.coordinator.status("parent").error, undefined);
+    const status = f.coordinator.status("parent");
+    assert.equal(status.error, undefined);
+    assert.ok(status.current);
+    assert.notEqual(status.current, originalRevision);
     assert.match(readCurrentStory(f.task.summary.workspace), /整体 Story/);
     const architecture = JSON.parse(readCurrentStoryArchitecture(f.task.summary.workspace)!);
     assert.match(architecture.story_sha256, /^[a-f0-9]{64}$/);
     assert.equal(architecture.diagrams.length, 1);
-    assert.ok(new EventLog(join(f.task.summary.workspace, "events.jsonl")).replay().some((e) => e.kind === "tool_requested"));
+    const events = new EventLog(join(f.task.summary.workspace, "events.jsonl")).replay();
+    assert.ok(events.some(event => event.kind === "tool_requested"));
+    const sourceChange = events.find(event => event.sessionId === `overall-story:${status.current}`
+      && event.kind === "user_message" && String(event.payload.text).includes("本轮输入来源变化"));
+    assert.ok(sourceChange, "生成会话的事件记录实际送达模型的来源变化");
+    const message = String(sourceChange.payload.text);
+    for (const fact of [status.current, "REQ-1/story.md", "REQ-2/story.md", storyHash(previousContent), storyHash(newContent)]) {
+      assert.ok(message.includes(fact), `会话事件含有来源事实 ${fact}`);
+    }
   } finally { await model.stop(); f.dispose(); }
 });
 
@@ -379,6 +442,111 @@ test("分析缺少架构产物时发布立即成功，自动会话只生成架�
     assert.match(readCurrentStoryArchitecture(f.task.summary.workspace)!, /订单模块/);
     assert.equal(readCurrentStory(f.task.summary.workspace), "# Story\n订单模块负责处理订单");
   } finally { await f.coordinator.shutdown(); await model.stop(); f.dispose(); }
+});
+
+for (const initial of ["missing", "invalid", "render"] as const) {
+  test(`架构图自动修复（${initial}）：向同一 Pi 会话反馈具体错误并发布可渲染的图`, async () => {
+    const f = fixture(true);
+    const story = "# Story\n订单模块负责处理订单";
+    const valid = { schema_version: 1, title: "订单模块", modules: [
+      { id: "api", name: "订单 API", type: "backend", summary: "处理订单" },
+    ], relations: [] };
+    const invalid = JSON.stringify({ ...valid, relations: [{ from: "api", to: "missing", label: "提交" }] });
+    const legacy = JSON.stringify({ schema_version: 1, diagrams: [{ id: "api", view: "logical", source: {
+      schema_version: 1, diagram_type: "architecture", meta: { title: "旧订单模块" },
+      components: [{ id: "api", type: "backend", label: "接口", pos: [40, 40], size: [180, 64] }],
+      connections: [{ from: "api", to: "missing" }],
+    } }] });
+    const model = new ScriptedModelServer([
+      ...(initial === "missing" ? [{ text: "第一次漏写了图源" }] : []),
+      { tool: { name: "write", input: { path: "architecture.semantic.json", content: invalid } } },
+      { text: "已生成语义" },
+      { tool: { name: "write", input: { path: "architecture.semantic.json", content: JSON.stringify(valid) } } },
+      { text: "已修正语义" },
+    ], "scripted-v1", { linear: true });
+    await model.start();
+    try {
+      f.runner((task, job) => runOverallStorySession(task, job, { taskId: "parent", workspace: task.summary.workspace,
+        kernelRoot: KERNEL_ROOT, model: { provider: "maeflow", model: "scripted-v1" }, models: model.modelsJson() }));
+      f.coordinator.adoptAnalysis("parent", story, "owner", initial === "render" ? legacy : undefined,
+        initial === "invalid" ? invalid : undefined);
+      const confirmed = f.coordinator.status("parent").confirmed;
+      assert.equal(readCurrentStory(f.task.summary.workspace), story);
+      await f.coordinator.settled("parent");
+      assert.equal(f.coordinator.status("parent").error, undefined);
+      assert.match(readCurrentStoryArchitecture(f.task.summary.workspace)!, /订单模块/);
+      assert.equal(f.calls(), 1, "多次修图复用同一个 Agent 会话");
+      const requests = model.requests.map(request => JSON.stringify(request.messages)).join("\n");
+      assert.match(requests, /关系 api → missing 引用了未知模块/);
+      if (initial === "missing") assert.match(requests, /未生成 architecture\.semantic\.json/);
+      if (initial === "render") assert.match(requests, /「旧订单模块」渲染失败/);
+      assert.deepEqual(f.coordinator.status("parent").confirmed, confirmed);
+      assert.equal(readCurrentStory(f.task.summary.workspace), story);
+    } finally { await f.coordinator.shutdown(); await model.stop(); f.dispose(); }
+  });
+}
+
+test("手动更新架构图耗尽自动修复后保留旧图与 Story 确认", async () => {
+  const f = fixture(true);
+  const story = "# Story\n订单模块负责处理订单";
+  const semantic = JSON.stringify({ schema_version: 1, title: "可用旧图",
+    modules: [{ id: "api", name: "订单 API", summary: "处理订单" }], relations: [] });
+  const model = new ScriptedModelServer(Array.from({ length: 3 }, () => ({ text: "未写图源" })), "scripted-v1", { linear: true });
+  await model.start();
+  try {
+    f.coordinator.adoptAnalysis("parent", story, "owner", undefined, semantic);
+    await f.coordinator.settled("parent");
+    const previous = readCurrentStoryArchitecture(f.task.summary.workspace);
+    assert.match(previous!, /可用旧图/);
+    const confirmed = f.coordinator.status("parent").confirmed;
+    f.runner((task, job) => runOverallStorySession(task, job, { taskId: "parent", workspace: task.summary.workspace,
+      kernelRoot: KERNEL_ROOT, model: { provider: "maeflow", model: "scripted-v1" }, models: model.modelsJson() }));
+    f.coordinator.generateArchitecture("parent", "owner");
+    await f.coordinator.settled("parent");
+    const status = f.coordinator.status("parent");
+    assert.equal(model.requests.length, 3);
+    assert.match(status.error!, /自动修复 2 次后仍未通过.*未生成 architecture\.semantic\.json/);
+    assert.equal(status.error_kind, "architecture");
+    assert.equal(status.job, undefined);
+    assert.equal(readCurrentStoryArchitecture(f.task.summary.workspace), previous);
+    assert.deepEqual(status.confirmed, confirmed);
+  } finally { await f.coordinator.shutdown(); await model.stop(); f.dispose(); }
+});
+
+test("Story 更新先发布正文，缺图自动补齐，补图期间提交的检视意见继续处理", async () => {
+  const f = fixture(true);
+  f.task.summary.requirement_graph!.source_document = "story.md";
+  let release!: () => void, started!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const drawing = new Promise<void>(resolve => { started = resolve; });
+  f.runner(async (_task, job) => {
+    if (job.architectureOnly) {
+      started();
+      await hold;
+      writeFileSync(join(job.root, "architecture.json"), JSON.stringify({ schema_version: 1, diagrams: [{ id: "api", view: "logical",
+        source: { schema_version: 1, diagram_type: "architecture", meta: { title: "订单图" },
+          components: [{ id: "api", type: "backend", label: "接口", pos: [40, 40], size: [180, 64] }], connections: [] } }] }));
+      return;
+    }
+    mkdirSync(job.root, { recursive: true });
+    writeFileSync(join(job.root, "story.md"), job.annotations.length ? "# Story\n已补充验收" : "# Story\n验收口径");
+    writeFileSync(join(job.root, "receipts.json"), JSON.stringify(job.annotations.map(item => ({
+      annotation_id: item.id, outcome: "fixed", summary: "已补充订单创建成功后的页面验收口径", evidence: ["story.md:2"],
+    }))));
+  });
+  try {
+    f.coordinator.generate("parent", "owner");
+    await drawing;
+    assert.match(readCurrentStory(f.task.summary.workspace), /验收口径/);
+    assert.equal(f.coordinator.status("parent").can_confirm, true);
+    f.coordinator.submit("parent", [f.note()], "reviewer");
+    release();
+    await f.coordinator.settled("parent");
+    assert.equal(f.coordinator.status("parent").error, undefined);
+    assert.match(readCurrentStory(f.task.summary.workspace), /已补充验收/);
+    assert.equal(f.store.list()[0].response?.outcome, "fixed");
+    assert.match(readCurrentStoryArchitecture(f.task.summary.workspace)!, /订单图/);
+  } finally { release(); await f.coordinator.shutdown(); f.dispose(); }
 });
 
 test("自动补图默认开启，失败保留原因，同一修订再次发布或重启均不重试", async () => {
@@ -614,7 +782,7 @@ test("旧单仓 confirmed 且无子任务时，Story 批注交给当前任务，
   try {
     const task = service.create("修改服务", { account: "owner", ticket: "REQ-43" });
     const internal = (service as any).tasks.get(task.id);
-    internal.summary.requirement_graph = { stage: "confirmed", repositories: [{ id: "repo-1", name: "FMEMateService", ticket: "REQ-43" }], dependencies: [] };
+    internal.summary.requirement_graph = { stage: "confirmed", repositories: [{ id: "repo-1", name: "ExampleService", ticket: "REQ-43" }], dependencies: [] };
     internal.cwd = task.workspace;
     writeFileSync(join(task.workspace, ".mae-flow.json"), "{}");
     mkdirSync(join(task.workspace, ".mae-flow-work/REQ-43"), { recursive: true });
@@ -644,7 +812,7 @@ for (const selfLinked of [false, true]) {
     try {
       const task = service.create("修改服务", { ticket: "REQ-43" });
       const internal = (service as any).tasks.get(task.id);
-      internal.summary.requirement_graph = { stage: "confirmed", repositories: [{ id: "repo-1", name: "FMEMateService",
+      internal.summary.requirement_graph = { stage: "confirmed", repositories: [{ id: "repo-1", name: "ExampleService",
         ticket: "REQ-43", ...(selfLinked ? { task_id: task.id } : {}) }], dependencies: [] };
       internal.cwd = task.workspace;
       writeFileSync(join(task.workspace, ".mae-flow.json"), "{}");

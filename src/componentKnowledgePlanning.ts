@@ -5,10 +5,9 @@ import type { KnowledgeSearch } from "./knowledgeSearch.ts";
 export const COMPONENT_ANALYST = "component-plan-agent";
 export const COMPONENT_ANALYST_MISSION = readFileSync(new URL("../skills/component-plan/SKILL.md", import.meta.url), "utf8").replace(/^---\n[\s\S]*?\n---\n/, "");
 export const COMPONENT_PLANNING_GUIDANCE = [
-  "在实施环节（内核 build 步骤）中，读清本次 implementation 工作项和相关代码后、开始编码前，调用 Task(subagent_type=component-plan-agent, description=分析本次实现可复用的组件, prompt=完整任务上下文)，等待分析报告再编码。这是现有实施环节内的工作方法，不新增流程阶段或人工审批。",
-  "任务卡同时提供本次业务目标、已确认要求和约束、全部实施工作项、相关代码与依赖文件路径、现有 implementation 的准确路径，以及初步方案和待确认问题。区分已确认事实和初步设想，让子 Agent 自己发现可能复用的能力，也能提出不同实现办法。不要预先限定为几个接口或仅传组件名单。",
-  "子 Agent 收到能力目录后可继续翻页、搜索并读取正式用法，自行补读代码。收到报告后，将各工作项的组件或封装职责、业务代码职责、使用条件及落实方式、正式来源和待核实问题整合进现有 implementation，再开始编码；保留原有任务，不另建组件计划文档。",
-  "编码时按报告中的正式来源查阅所选用法的公共接入配置、完整示例和约束；子 Agent 的最终报告不等于全部原文已进入主会话。已有分析且任务和关键条件未变时复用结果；出现会改变选型的新要求或事实时，只补查受影响的部分。分析失败或资料缺失时保留真实缺口，依据代码继续可确定的工作，不能写成已经确认适用。",
+  "实施时沿用已核实的调用和依赖，局部改动直接完成。已有调查且适用条件未变时复用结论，只补查受变化影响的部分。",
+  "需要引入或替换组件、调整依赖，或遇到影响实现的复用取舍时，按需调用 Task(subagent_type=component-plan-agent, read_only=true)。提供受影响的工作项、已确认约束、相关代码和依赖路径、现有 implementation 路径及待判断问题。继续推进无需依赖选型结果的工作。",
+  "将相关职责、适用条件、正式来源和待核实问题整合进现有 implementation。落地选型前查阅完整用法并核对当前依赖。资料不足时标明缺口，先完成已有依据的工作。",
 ].join("\n");
 
 export type ComponentAnalysisContext = ReturnType<KnowledgeSearch["componentContext"]>;
@@ -28,8 +27,8 @@ export function componentAnalysisPrompt(task: string, directory?: ComponentAnaly
   return [COMPONENT_ANALYST_MISSION, "【本次实施任务】\n" + task, catalog].join("\n\n");
 }
 
-/** 子会话继承统一知识工具，不继承推进阶段、推送等宿主工具。 */
-export function childKnowledgeTools(tools: unknown[] = []): unknown[] {
+/** 子会话可以查知识、渲染当前任务的图。改变流程或登记修复结果只由主会话操作。 */
+export function childReadTools(tools: unknown[] = []): unknown[] {
   return tools.filter(tool => !!tool && typeof tool === "object"
-    && "name" in tool && tool.name === "knowledge");
+    && "name" in tool && (tool.name === "knowledge" || tool.name === "task_diagram_check"));
 }

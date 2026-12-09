@@ -1,13 +1,17 @@
+import { isStoryDocument } from "../../src/storyDocumentList";
+import { hasCurrentReviewReport, REVIEW_ADJUST } from "../../src/reviewDecisionContract";
 import { DeliveryReportMenu } from "./DeliveryReportMenu";
 import { LatestRead } from "./latestRead";
-import type { AnnotationSubmissionView } from "./api";
 import { RequirementBusinessModule } from "./RequirementBusinessModule";
 import { ReviewBody } from "./ReviewBody";
+import { feedbackReviewProgress, ReviewStatus } from "./ReviewLifecycle";
 import { TaskEarlyStart } from "./TaskEarlyStart";
-import { feedbackCategory, feedbackStatusLabel, feedbackSummary } from "./feedbackPresentation";
-import { pendingReviewAnnotation } from "../../src/reviewDecisionContract";
+import { mrReviewMatches } from "../../src/mrReviewFeedback";
+import { feedbackCategory, feedbackEnded, feedbackStatusLabel, feedbackSummary } from "./feedbackPresentation";
+import { unclosedReviewAnnotation } from "../../src/annotationPending";
 import { PersonName } from "./People";
-import { RefreshMrButton } from "./RefreshMrButton";
+import { ChooseTaskMr } from "./ChooseTaskMr";
+import { AMBIGUOUS_TASK_MR } from "../../src/stallPolicy";
 import { StoryArchitecture } from "./StoryArchitecture";
 import { StoryViewNotice } from "./StoryViewNotice";
 import { STORY_VIEWS, storyViewCoverage } from "../../src/storyViewCoverage";
@@ -26,22 +30,23 @@ import { OverallStoryTools, OVERALL_STORY_ARTIFACT } from "./OverallStoryTools";
  * 单文件 HTML，工作台自己承接材料、决策与过程观察，避免形成两套入口。
  */
 
-import { useEffect, useRef, useState, type ComponentProps, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type ComponentProps, type CSSProperties } from "react";
 import { isInvitedReviewParticipant, isReviewTaskEnded } from "../../src/reviewParticipation";
 import { Markdown } from "./markdown";
 import { isPushConfirmation, queuedDecisionAnnotationIds } from "./decisionSelection";
-import { GitDiff } from "./GitDiff";
-import { RequirementDiff } from "./RequirementDiff";
+import type { ChangePeriod } from "./api";
+import { ArchivedDiff, ChangeScopeBar, ReviewRoundNavigation } from "./ReviewRoundDiff";
+import { DiffReaderLayout, GitDiff } from "./GitDiff";
 import { QuickWishButton } from "./WishQuickCreate";
-import { ConversationStream, type StreamFilter } from "./ConversationStream";
+import { ConversationStream } from "./ConversationStream";
 import { Composer, takeoverActiveOf } from "./Composer";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "./components/Alert";
 import { Empty, EmptyDescription } from "@/components/Empty";
 import { TaskWaitingFacts } from "./TaskWaitingFacts";
-import { AnnotationExcerpt } from "./AnnotationExcerpt";
 import { Annotatable } from "./Annotatable";
 import { annotationLocationRow, graphAnnotationLocationKey, resolvedAnnotationRange } from "./annotateTargets";
-import { AnnotationPanel, type ReviewFilter } from "./AnnotationPanel";
+import type { PipelineEvidenceSource } from "./api";
+import { AnnotationPanel, ConfirmReviewClosure, OverallReviewForm, type ReviewFilter } from "./AnnotationPanel";
 import { requirementGraphVisible } from "./taskHierarchy";
 import { RequirementGraph } from "./RequirementGraph";
 import { PrepushBadge } from "./PrepushStatus";
@@ -56,13 +61,16 @@ import { OverlayDialog, WarmupBadge, WarmupPanel } from "./WarmupPanel";
 import { TaskStatusBadge } from "./StatusBadge";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "cn";
-import { KnowledgeFootprint } from "./KnowledgeFootprint";
+import { listTaskMemories, type MemoryRecord } from "./api";
+import { memoryCounts } from "./memoryPresentation";
 import { TaskJourney } from "./TaskJourney";
-import { TaskContinueDelivery } from "./TaskContinueDelivery";
 import { TaskInspector, type TaskInspectorKind } from "./TaskInspector";
 import { taskHealthFacts } from "./taskHealth";
 import { relativeTime } from "./time";
-import { startVisiblePolling } from "./visiblePolling";
+import { formatWait, waitedMs } from "./taskTime";
+import { startVisiblePolling, startVisibleRequestPolling } from "./visiblePolling";
+import { requirementRevisionActive } from "../../src/requirementRevisionState";
+import { currentTaskWaiting, isBoardReviewAnswer, isFinalCodeReview, waitingAnswerMode } from "./taskWaiting";
 import {
   EMPTY_REPOSITORY_ASSIGNEE_SELECTION,
   RepositoryAssigneePicker,
@@ -80,9 +88,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { ArrowUpRightIcon, BarChart3Icon, XIcon } from "lucide-react";
+import { ArrowLeft, ArrowRightIcon, ChevronRight, ClipboardCheckIcon, CircleAlertIcon, DownloadIcon, ArrowUpRightIcon, BarChart3Icon, FilePenLineIcon, Maximize2Icon, Minimize2Icon, TerminalIcon, XIcon } from "lucide-react";
 import {
   completeReview,
+  closeMrFeedback,
   controlTask,
   getConversation,
   deleteHistoryTask,
@@ -96,21 +105,16 @@ import {
   putRepositoryAssignees,
   readArtifact,
   readArtifactFileDiff,
-  readPushReviewDiff,
-  readDiffReview,
-  type PushReviewPresentation,
-  readRequirementRevision,
   repairStopped,
   requestCommitterReview,
   statusText,
   TASK_REQUIREMENT_ARTIFACT,
   REQUIREMENT_GRAPH_ARTIFACT,
-  type AnchorCheck,
-  type AnnotationClosure,
   type Annotation,
   type ArtifactMeta,
   type AuthUser,
   type ConversationItem,
+  type ConversationView,
   type DeveloperAssistantView,
   type FeedbackRecord,
   type FeedbackSource,
@@ -119,21 +123,41 @@ import {
 } from "./api";
 import {
   isChainReviewWaiting,
+  isStageReviewWaiting,
   isClarificationWaiting,
   isOwnerOnlyWaiting,
   RetryButton,
   TaskProgress,
-  WaitBadge,
   WaitingCard,
 } from "./TaskCard";
 
-type WorkspaceView = "focus" | "materials" | "execution" | "knowledge";
+type WorkspaceView = "focus" | "materials" | "execution";
 
 /** 右栏宽度:人拖过就记住(浏览器本地),没拖过走样式表的默认档。 */
 const SIDE_WIDTH_KEY = "mae-flow:ws-side-w";
 const SIDE_WIDTH_MIN = 360;
-const DEMO_DELIVERY_REPORT = "task-materials/交付报告.md";
+const DELIVERY_REPORT_DOCUMENT = "task-materials/交付报告.md";
 type MaterialView = "source" | "doc" | "chain" | "diff";
+
+function documentsForReview(task: TaskSummary, items: ArtifactMeta[]) {
+  const waiting = currentTaskWaiting(task);
+  if (!waiting || isClarificationWaiting(task)) return [];
+  if (isFinalCodeReview(waiting)) {
+    return hasCurrentReviewReport(task.delivery_report, waiting.waiting_id)
+      ? [{ name: DELIVERY_REPORT_DOCUMENT, label: "查看交付报告" }] : [];
+  }
+  const step = !waiting.step || waiting.step === task.progress?.step
+    ? task.progress?.step_id ?? waiting.step : waiting.step;
+  const files = step === "open" || step === "本地 Spec 确认" ? [["spec.md", "查看 Spec"]]
+    : step === "story" || step === "Story 与实施附录生成及一次设计检视"
+      ? [["story.md", "查看 Story"], ["implementation.md", "查看编码计划"]] : [];
+  return files.flatMap(([file, label]) => {
+    const candidates = items.filter(item => item.name.endsWith("/" + file) && item.name.split("/").length === 2 && !item.purpose);
+    const doc = candidates.find(item => (item.work_package_ticket ?? item.name.split("/")[0]) === (task.ticket ?? task.id))
+      ?? (!task.ticket && candidates.length === 1 ? candidates[0] : undefined);
+    return doc ? [{ name: doc.name, label }] : [];
+  });
+}
 
 const WORKSPACE_VIEW_SHORTCUTS: Partial<Record<string, WorkspaceView>> = {
   Digit1: "focus",
@@ -198,18 +222,10 @@ export function preferredWorkspaceArtifact(
     if (brief) return brief.name;
   }
   const preferredKind = recommendedView === "diff" ? "diff" : "doc";
-  return items.find((item) => item.kind === preferredKind)?.name
-    ?? items[0]?.name ?? "";
+  const preferred = items.find((item) => item.kind === preferredKind) ?? items[0];
+  return preferred?.story_group ?? preferred?.name ?? "";
 }
 
-/** 决定只能携带当前操作者自己尚未送达的草稿；别人的草稿只是其记录。 */
-export function decisionAnnotationIds(
-  items: readonly Annotation[],
-  viewerUsername: string,
-): string[] {
-  return items.filter((item) => item.status === "draft"
-    && item.author === viewerUsername && (item.route ?? "agent") === "agent").map((item) => item.id);
-}
 
 /** 当前材料搜索只认正文行，不搜索页签、按钮等界面文案。 */
 export function matchingMaterialRowIndexes(
@@ -243,7 +259,7 @@ export function workspaceNextActionCopy(
     return { title: "任务已失败", detail: "看原因，决定重跑或接手" };
   }
   if (task.status === "verifying") {
-    if (task.delivery?.final_mr) return { title: "正在核对最终 MR", detail: task.detail || "可刷新 MR 状态查看最新结果" };
+    if (task.delivery?.final_mr) return { title: "正在核对最终 MR", detail: task.detail || "" };
     return { title: "交付验证中", detail: "流水线与自动修复由系统跟进" };
   }
   if (task.status === "await_merge") {
@@ -292,11 +308,11 @@ function DiagnosticsLink({ taskId }: { taskId: string }) {
 
   return (
     <span className="diagnostics-action">
-      <Button type="button" variant="outline" size="sm"
-        className="w-fit gap-1.5 border-dashed bg-transparent text-muted-foreground"
+      <Button type="button" variant="ghost" size="xs"
+        className="w-fit gap-1.5 text-muted-foreground"
         disabled={state === "loading"} onClick={downloadDiagnostics}
         title="把任务状态、内核现场、Git/容器事实、会话事件与服务日志汇成一个文件">
-        {state === "loading" ? "正在生成诊断包…" : "导出诊断包"}
+        <DownloadIcon aria-hidden />{state === "loading" ? "正在生成…" : "导出诊断包"}
       </Button>
       {state === "done" && <small role="status">已开始下载</small>}
       {state === "error" && <small role="alert">生成失败，请重试</small>}
@@ -319,10 +335,10 @@ function MergeWaitLine({ task, canOperate }: {
         className="text-ink underline underline-offset-2 hover:text-ink-hover">
         {finalMr ? "打开最终 MR" : "打开合入请求"} ↗
       </a>
-    : <em className="not-italic text-faint">平台尚未返回 MR 链接，请稍后刷新。</em>;
+    : <em className="not-italic text-faint">平台尚未返回 MR 链接。</em>;
   if (finalMr) return <div className="grid gap-1.5 text-sm">
     <strong>{finalMr.state === "closed" ? "最终 MR 已关闭，任务尚未完成" : finalMr.state === "merged" ? "最终 MR 已合入" : "等待最终 MR 合入"}</strong>
-    {task.delivery?.stalled && <p className="m-0 text-sm text-danger" role="status">{task.delivery.stalled} · 可刷新 MR 状态。</p>}
+    {task.delivery?.stalled && <p className="m-0 text-sm text-danger" role="status">{task.delivery.stalled}</p>}
     {mrLink}
   </div>;
   if (task.delivery?.mr_state === "已关闭") {
@@ -358,35 +374,6 @@ function MergeWaitLine({ task, canOperate }: {
       )}
     </div>
   );
-}
-
-export type PushReviewDiffLoadState =
-  | { kind: "idle" | "checking" | "ready" }
-  | { kind: "error"; message: string; expired: boolean };
-
-export function normalizePushReviewDiffResult(result: {
-  content?: string;
-  branch?: string;
-  unavailable?: string;
-  status?: number;
-}): {
-  content: string;
-  branch: string;
-  state: PushReviewDiffLoadState;
-} {
-  const message = result.unavailable?.trim();
-  if (message) {
-    return {
-      content: "",
-      branch: "",
-      state: { kind: "error", message, expired: result.status === 404 },
-    };
-  }
-  return {
-    content: result.content ?? "",
-    branch: result.branch ?? "",
-    state: { kind: "ready" },
-  };
 }
 
 export function defaultWorkspaceView(_task: TaskSummary): WorkspaceView {
@@ -425,62 +412,70 @@ const FEEDBACK_BADGE: Record<FeedbackRecord["status"], ComponentProps<typeof Bad
   superseded_by_merge: "neutral",
 };
 
-/** 一份来源的意见列表,竖排、正文原样换行、Agent 的回复单独成块——
- * 和批注卡片同一套版式,放进「检视意见」里不违和。
- * #227 换装:feedback-* 皮肤类退役,改 shadcn Badge/Button + 工具类。 */
-export function FeedbackList({ kicker, title, hint, items, mrUrl }: {
-  kicker: string;
+function FeedbackList({ title, items, mrUrl, inReview = false, onCloseMr }: {
   title: string;
-  hint?: string;
   items: FeedbackRecord[];
   /** CodeHub 意见给一个回到 MR 的入口;讨论级链接平台不给,只到 MR。 */
   mrUrl?: string;
+  inReview?: boolean;
+  onCloseMr?: (id: string) => Promise<void>;
 }) {
+  const [closing, setClosing] = useState("");
+  const [closeError, setCloseError] = useState("");
+  async function close(id: string) {
+    if (!onCloseMr || closing) return;
+    setClosing(id);
+    setCloseError("");
+    try { await onCloseMr(id); }
+    catch (error) { setCloseError(error instanceof Error ? error.message : String(error)); }
+    finally { setClosing(""); }
+  }
+  const orderedItems = [...items].sort((left, right) => Number(feedbackEnded(left)) - Number(feedbackEnded(right)));
   return <section className="grid gap-2 rounded-xl border border-line bg-surface p-3" aria-label={title}>
     <header className="flex flex-wrap items-start justify-between gap-3">
-      <div className="grid min-w-0 gap-0.5">
-        <span className="font-mono text-xs font-bold tracking-wide text-ink">{kicker}</span>
-        <strong className="text-[15px] text-text-strong">{title}</strong>
-        {hint && <p className="m-0 max-w-[72ch] text-xs leading-relaxed text-muted-foreground">{hint}</p>}
-      </div>
+      <strong className="text-[15px] text-text-strong">{title}</strong>
       <div className="flex items-center gap-1.5 text-xs">
-        <i className="rounded-full bg-surface-3 px-2 py-0.5 not-italic text-muted-foreground">{items.length} 条</i>
-        <em className="rounded-full bg-surface-3 px-2 py-0.5 not-italic text-muted-foreground">{feedbackSummary(items)}</em>
+        {!inReview && <>
+          <i className="rounded-full bg-surface-3 px-2 py-0.5 not-italic text-muted-foreground">{items.length} 条</i>
+          <em className="rounded-full bg-surface-3 px-2 py-0.5 not-italic text-muted-foreground">{feedbackSummary(items)}</em>
+        </>}
         {mrUrl && <a href={mrUrl} target="_blank" rel="noreferrer"
           className="text-ink underline underline-offset-2 hover:text-ink-hover">打开 MR</a>}
       </div>
     </header>
     <ol className="m-0 flex list-none flex-col gap-2 p-0">
-      {items.map((item) => <li key={item.id} className="grid gap-1.5 rounded-lg bg-surface-2 p-2.5 text-[13px]">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          {item.file
-            ? <code className="font-mono text-xs text-muted-foreground">{item.file}{item.line !== undefined ? `:${item.line}` : ""}</code>
-            : <code className="font-mono text-xs text-faint">未指向具体文件</code>}
+      {orderedItems.map((item) => <li key={item.id} className="grid gap-1.5 rounded-lg bg-surface-2 p-2.5 text-[13px]">
+        {!inReview && <div className="flex flex-wrap items-center justify-between gap-2">
+          <strong className="text-xs text-text-strong">{FEEDBACK_SOURCE_LABEL[item.source]}</strong>
           <Badge variant={FEEDBACK_BADGE[item.status]}>{feedbackStatusLabel(item)}</Badge>
-        </div>
+        </div>}
+        {item.file && <code className="font-mono text-xs text-muted-foreground">{item.file}{item.line !== undefined ? `:${item.line}` : ""}</code>}
         <ReviewBody text={item.summary} />
+        {inReview && <ReviewStatus progress={feedbackReviewProgress(item)}
+          source={FEEDBACK_SOURCE_LABEL[item.source]} />}
         {item.resolution && <div className="grid gap-1 border-l-2 border-l-line-strong pl-2.5">
-          <strong className="text-xs text-text-strong">{item.source === "mr_discussion" ? "Agent 回复" : "处理结果"}</strong>
-          <p className="m-0 whitespace-pre-wrap [overflow-wrap:anywhere] text-muted-foreground">{item.resolution}</p>
+          <strong className="text-xs text-text-strong">{item.source === "mr_discussion" && !feedbackEnded(item) ? "处理记录"
+            : item.status === "needs_human" ? "原因与处理建议"
+            : item.status === "deferred" ? "后续安排" : "处理结果"}</strong>
+          {inReview ? <p className="m-0 whitespace-pre-wrap [overflow-wrap:anywhere] text-muted-foreground">{item.resolution}</p>
+            : <ReviewBody text={item.resolution} />}
         </div>}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <small className="text-xs text-muted-foreground">
-            {FEEDBACK_SOURCE_LABEL[item.source]}
-            {item.author && ` · 检视人 ${item.author}`}
-            {` · ${relativeTime(item.updated_at) || item.updated_at}`}
+            {[
+              item.author && `检视人 ${item.author}`,
+              relativeTime(item.updated_at) || item.updated_at,
+            ].filter(Boolean).join(" · ")}
           </small>
-
+          {onCloseMr && !feedbackEnded(item) &&
+            <ConfirmReviewClosure disabled={!!closing} onConfirm={() => void close(item.id)} />}
         </div>
 
       </li>)}
     </ol>
+    {closeError && <p role="alert" className="text-sm text-danger">{closeError}</p>}
   </section>;
 }
-
-/** 缺陷单等没有「检视意见」弹层的页面用的按来源分节列表(FeedbackPanel)
- *  已随 2026-09-17 退役:唯一使用方问题会话把 MR 检视批注收编成页签、
- *  持续检视面板随流水线显示面撤除恒空,整块退场;FeedbackList 留给
- *  任务侧检视画布的机器门禁告警节。 */
 
 /** 进度只有一个来源:任务 API 的 progress(服务端按内核 flow/phases.json
  * 一份词表给出,没有内核脉冲时也由服务端按状态占位)。前端不再自带任何
@@ -560,39 +555,46 @@ export function TaskWorkspace({
   const recommendedMaterialView = task.waiting?.recommended_view
     ?? (task.parent_task_id ? "doc"
       : task.requirement_graph?.stage === "confirmed" ? "chain" : "source");
-  // 审批导航与只读浏览分开：没有待办也可从任务历史计算增量范围。
-  const approvalReview = (isPushConfirmation(task.waiting)
-      || task.waiting?.step === "cloud_push_confirm")
-    ? task.delivery?.push_review : undefined;
-  const [browsingReview, setBrowsingReview] = useState<{ taskId: string; review?: PushReviewPresentation }>();
-  const pushReview = (browsingReview?.taskId === task.id ? browsingReview.review : undefined) ?? approvalReview;
   const [items, setItems] = useState<ArtifactMeta[]>();
   const overallStoryPublished = !task.parent_task_id && !!items?.some(item => item.name === OVERALL_STORY_ARTIFACT && item.story_published);
   const [unavailable, setUnavailable] = useState("");
-  const [active, setActive] = useState("");
+  const [diffReader, setDiffReader] = useState<{ taskId: string; note?: string }>();
+  const readingDiff = diffReader?.taskId === task.id;
+  const readerOpener = useRef<HTMLElement | null>(null);
+  const [workspaceArtifact, setWorkspaceArtifact] = useState("");
+  const [readerArtifact, setReaderArtifact] = useState("");
+  const active = readingDiff ? readerArtifact : workspaceArtifact;
+  const setActive = readingDiff ? setReaderArtifact : setWorkspaceArtifact;
   const activeRef = useRef(active);
   activeRef.current = active;
-  const [materialView, setMaterialView] =
+  const [workspaceMaterial, setMaterialView] =
     useState<MaterialView>(recommendedMaterialView);
-  const materialViewRef = useRef(materialView);
-  materialViewRef.current = materialView;
+  const materialView = readingDiff ? "diff" : workspaceMaterial;
   const [architectureLine, setArchitectureLine] = useState<number>();
   const [moduleLocation, setModuleLocation] = useState<{ taskId: string; id: string; name: string; request: number }>();
   const [moduleLocationRetry, setModuleLocationRetry] = useState<string>();
-  const [content, setContent] = useState("");
+  const [material, setMaterial] = useState<{ content: string; source?: PipelineEvidenceSource }>({ content: "" });
+  const content = material.content;
+  const setContent = (text: string) => setMaterial({ content: text });
   const [branch, setBranch] = useState("");
   const [loading, setLoading] = useState(false);
   const loadedMaterialKey = useRef("");
   const [selectedDiffPath, setSelectedDiffPath] = useState("");
   const [diffFileLoading, setDiffFileLoading] = useState(false);
-  const materialReader = useRef(new LatestRead<Awaited<ReturnType<typeof readPushReviewDiff>>>());
+  const materialReader = useRef(new LatestRead<Awaited<ReturnType<typeof readArtifact>>>());
   const artifactReader = useRef(new LatestRead<Awaited<ReturnType<typeof listArtifacts>>>());
-  const comparisonReader = useRef(new LatestRead<Awaited<ReturnType<typeof readDiffReview>>>());
+  const changeListReader = useRef(new LatestRead<Awaited<ReturnType<typeof listArtifacts>>>());
   useEffect(() => () => {
-    materialReader.current.cancel(); artifactReader.current.cancel(); comparisonReader.current.cancel();
+    materialReader.current.cancel(); artifactReader.current.cancel();
+    changeListReader.current.cancel();
   }, [task.id]);
   const [diffFileError, setDiffFileError] = useState("");
-  const [notes, setNotes] = useState<Annotation[]>([]);
+  const [reviewSnapshot, setReviewSnapshot] = useState<{ taskId: string; readKey: string; value: Awaited<ReturnType<typeof listAnnotations>> }>();
+  const [reviewLoadError, setReviewLoadError] = useState<{ taskId: string; message: string }>();
+  const reviewReader = useRef(new LatestRead<Awaited<ReturnType<typeof listAnnotations>>>());
+  const snapshot = reviewSnapshot?.taskId === task.id ? reviewSnapshot.value : undefined;
+  const { items: notes = [], checks = [], closures = [], submission: annotationSubmission, reply } = snapshot ?? {};
+  useEffect(() => () => reviewReader.current.cancel(), [task.id]);
   const locationRequest = useRef(0);
   const [materialReload, setMaterialReload] = useState(0);
   const [loadedMaterialReload, setLoadedMaterialReload] = useState(-1);
@@ -602,12 +604,8 @@ export function TaskWorkspace({
     artifact?: string; line?: number;
   }>();
   useEffect(() => () => { locationRequest.current++; }, [task.id]);
-  const [checks, setChecks] = useState<AnchorCheck[]>([]);
-  // 闭环结论由服务端算好(feedbackPolicy 唯一判定处),这里只搬运。
-  const [closures, setClosures] = useState<AnnotationClosure[]>([]);
-  const [annotationSubmission, setAnnotationSubmission] = useState<AnnotationSubmissionView>();
-  const [reply, setReply] =
-    useState<{ texts: string[]; truncated: boolean } | undefined>();
+  const [savedStageReply, setSavedStageReply] = useState<{ key: string; text: string; answer: string; open: boolean }>();
+  const overallReviewButton = useRef<HTMLButtonElement>(null);
   const [notesPulse, setNotesPulse] = useState(0);
   const [livePulse, setLivePulse] = useState(0);
   const [committers, setCommitters] = useState<AuthUser[]>([]);
@@ -620,8 +618,7 @@ export function TaskWorkspace({
   const [taskReviews, setTaskReviews] = useState<ReviewRequest[]>([]);
   const [completeBusy, setCompleteBusy] = useState(false);
   const [completeError, setCompleteError] = useState("");
-  const [locationExcerpt, setLocationExcerpt] = useState<Annotation>();
-  const [locationNotice, setLocationNotice] = useState("");
+  const [moduleLocationNotice, setModuleLocationNotice] = useState("");
   const [controlBusy, setControlBusy] =
     useState<"pause" | "resume" | "cancel" | "delete" | "">("");
   const [controlError, setControlError] = useState("");
@@ -631,14 +628,6 @@ export function TaskWorkspace({
     useState<RepositoryAssigneeSelection>(EMPTY_REPOSITORY_ASSIGNEE_SELECTION);
   const [repositoryAssigneeSave, setRepositoryAssigneeSave] =
     useState<"idle" | "saving" | "saved" | "error">("idle");
-  const [pushDiffState, setPushDiffState] = useState<PushReviewDiffLoadState>(
-    pushReview ? { kind: "checking" } : { kind: "idle" },
-  );
-  const [diffScope, setDiffScope] = useState<"changes" | "full">(
-    pushReview?.has_focused_changes ? "changes" : "full");
-  // 全部改动始终按文件加载；待确认卡不应退回下载整仓 Diff。
-  const scopedDiff = Boolean(pushReview && diffScope === "changes");
-  const [diffReviewRequest, setDiffReviewRequest] = useState(0);
   /** 点进度条阶段名弹该阶段执行方案;空串=不显示。 */
   const [planPhase, setPlanPhase] = useState("");
   const [demoOpen, setDemoOpen] = useState(false);
@@ -653,7 +642,7 @@ export function TaskWorkspace({
   const demoContent = demo ? getTaskDemoGuideContent(demo.phase) : undefined;
   const demoCompleted = demo?.phase === "已合入";
   const demoReviewReport = demo?.phase === TASK_DEMO_REVIEW_PHASE
-    ? items?.find(item => item.kind === "doc" && item.name === DEMO_DELIVERY_REPORT) : undefined;
+    ? items?.find(item => item.kind === "doc" && item.name === DELIVERY_REPORT_DOCUMENT) : undefined;
   const demoReportOpen = Boolean(demoReviewReport && materialView === "doc" && active === demoReviewReport.name);
   const deliveryAnalysisQuery = new URLSearchParams({ deliveryAnalysis: "1", deliveryTask: demo?.sourceTaskId ?? task.id });
   if (demo?.preview) {
@@ -664,9 +653,10 @@ export function TaskWorkspace({
   if (displayTheme === "light" || displayTheme === "dark") deliveryAnalysisQuery.set("theme", displayTheme);
   const deliveryAnalysisHref = `/?${deliveryAnalysisQuery}`;
   const demoMessageId = demo ? demoMessages[demo.phase] ?? demo.suggestedMessageId : undefined;
-  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(
+  const [workspaceTab, setWorkspaceView] = useState<WorkspaceView>(
     defaultWorkspaceView(task),
   );
+  const workspaceView = readingDiff ? "materials" : workspaceTab;
   const [materialsFullscreen, setMaterialsFullscreen] = useState(false);
   const [materialSearchOpen, setMaterialSearchOpen] = useState(false);
   const [materialSearchQuery, setMaterialSearchQuery] = useState("");
@@ -675,28 +665,45 @@ export function TaskWorkspace({
   const [documentsDownloading, setDocumentsDownloading] = useState(false);
   const [documentsDownloadError, setDocumentsDownloadError] = useState("");
   const [taskInspector, setTaskInspector] = useState<TaskInspectorKind>();
+  const isTaskOwner = viewerUsername === (task.luban_account ?? "本地用户");
+  const readExperiences = isTaskOwner || taskInspector === "details" || taskInspector === "knowledge";
+  const [experienceSnapshot, setExperienceSnapshot] = useState<{ taskId: string; rows: MemoryRecord[] }>();
+  useEffect(() => {
+    if (!readExperiences) return;
+    const polling = startVisibleRequestPolling(async signal => {
+      const rows = await listTaskMemories(task.id, signal);
+      if (!signal.aborted) setExperienceSnapshot({ taskId: task.id, rows });
+    }, 15_000, document);
+    return polling.stop;
+  }, [task.id, readExperiences, demoRevision]);
+  const experiences = experienceSnapshot?.taskId === task.id ? experienceSnapshot.rows : [];
+  const pendingExperiences = isTaskOwner ? memoryCounts(experiences).pending : 0;
   const [warmupOpen, setWarmupOpen] = useState(false);
-  const [reviewPanelOpen, setReviewPanelOpen] = useState(false);
+  const [changePeriod, setChangePeriod] = useState<ChangePeriod>();
+  const [archiveRetry, setArchiveRetry] = useState(0);
+  const [boardOpen, setReviewPanelOpen] = useState(false);
+  const reviewPanelOpen = boardOpen && !readingDiff;
+  const [reviewFilter, setReviewFilter] = useState<ReviewFilter>("mine");
+  const focusOverallReview = useRef(false);
   const [reviewRevealRequest, setReviewRevealRequest] = useState(0);
   const [reviewFocus, setReviewFocus] = useState<{
     ids: string[]; request: number;
   }>();
   const [reviewInviteOpen, setReviewInviteOpen] = useState(false);
-  /** 需求原文页签上"这一轮改了什么"的对比;null = 看全文。 */
-  const [revisionDiff, setRevisionDiff] = useState<{
-    id: string; text: string; unavailable?: string;
-  } | null>(null);
   const artifactTask = useRef("");
   const openedEvidenceGap = useRef("");
   const openedDeliverySummary = useRef("");
   const [decisionFooterTarget, setDecisionFooterTarget] = useState<HTMLDivElement | null>(null);
+  const requestedReviewQuestion = useRef<string>(undefined);
   // 右栏会话流:服务端投影(事件账/决定账/批注账/反馈索引拼成的回合)。
   // 每 4 秒一拍,决定/插话/批注落账后立刻补取一次,不等下一拍。
   const [conversation, setConversation] = useState<{
     items: ConversationItem[]; problems: string[]; loaded: boolean; unavailable?: string;
+    reviewActivity?: ConversationView["review_activity"];
   }>({ items: [], problems: [], loaded: false });
-  const [streamFilter, setStreamFilter] = useState<StreamFilter>("all");
   const [streamThread, setStreamThread] = useState<string>();
+  const progressKey = [task.id, task.status, task.waiting?.waiting_id, task.progress?.step_id, task.updated_at].join("|");
+  const [submittedAction, setSubmittedAction] = useState<{ taskId: string; key: string; message: string }>();
   const [assistantView, setAssistantView] = useState<DeveloperAssistantView>();
   const [recoveryRequest, setRecoveryRequest] = useState(0);
   const [sideWidth, setSideWidth] = useState<number | undefined>(() => {
@@ -735,45 +742,45 @@ export function TaskWorkspace({
     handle.addEventListener("pointerup", stop);
     handle.addEventListener("pointercancel", stop);
   }
-  const conversationRequest = useRef(0);
-  const loadConversation = (taskId: string) => {
-    const sequence = ++conversationRequest.current;
-    return getConversation(taskId).then((result) => {
-      if (sequence !== conversationRequest.current) return;
-      if (result.view) {
-        setConversation({ items: result.view.items, problems: result.view.problems, loaded: true });
-      } else {
-        setConversation((current) => ({ ...current, loaded: true, unavailable: result.unavailable }));
-      }
-    }).catch(() => {
-      if (sequence === conversationRequest.current) {
-        setConversation((current) => ({ ...current, loaded: true, unavailable: "会话流暂时读不到,稍后自动重试。" }));
-      }
-    });
-  };
+  const conversationPolling = useRef<ReturnType<typeof startVisibleRequestPolling> | undefined>(undefined);
   useEffect(() => {
     setConversation({ items: [], problems: [], loaded: false });
-    setStreamFilter("all");
     setStreamThread(undefined);
     setAssistantView(undefined);
-    const stop = startVisiblePolling(() => void loadConversation(task.id), 4000, document);
-    return () => { stop(); conversationRequest.current += 1; };
+    const unavailable = "会话流暂时读不到，稍后自动重试。";
+    const polling = startVisibleRequestPolling(async signal => {
+      try {
+        const result = await getConversation(task.id, signal);
+        if (signal.aborted) return;
+        if (!result.view) throw new Error(result.unavailable || unavailable);
+        const { items, problems, review_activity } = result.view;
+        setConversation({ items, problems, loaded: true, reviewActivity: review_activity });
+      } catch (error) {
+        if (!signal.aborted) setConversation(current => ({ ...current, loaded: true,
+          unavailable: error instanceof Error && error.name !== "TypeError" ? error.message : unavailable }));
+        throw error;
+      }
+    }, 4000, document);
+    conversationPolling.current = polling;
+    return () => {
+      polling.stop();
+      conversationPolling.current = undefined;
+    };
   }, [task.id]);
   useEffect(() => {
     if (!livePulse && !notesPulse) return;
-    void loadConversation(task.id);
+    void conversationPolling.current?.refresh();
   }, [livePulse, notesPulse, task.status, task.waiting?.waiting_id]);
-  // 深链:#thread=<批注 id> 打开时直接落到那条意见的往来(通知里带的链接)。
-  useEffect(() => {
-    const match = /(?:^#|&)thread=([^&]+)/.exec(window.location.hash);
-    if (match) {
-      setStreamThread(decodeURIComponent(match[1]));
-    }
-  }, [task.id]);
   function showThread(id?: string) {
     setStreamThread(id);
     const base = window.location.pathname + window.location.search;
     window.history.replaceState(null, "", id ? `${base}#thread=${encodeURIComponent(id)}` : base);
+  }
+  function followSubmittedAction(message: string) {
+    if (streamThread) showThread(undefined);
+    setSubmittedAction({ taskId: task.id, key: progressKey, message });
+    setLivePulse(tick => tick + 1);
+    return onChanged();
   }
   const workspaceRoot = useRef<HTMLElement>(null);
   const headRef = useRef<HTMLElement>(null);
@@ -814,13 +821,57 @@ export function TaskWorkspace({
   }
 
   // 工作区内切换材料、检视和运行记录；右栏只承接决定与回复。
+  function selectChangePeriod(scope?: ChangePeriod, inReader = readingDiff) {
+    const url = new URL(window.location.href);
+    for (const key of ["workTurn", "reviewNote", "reviewAt", "workChanges"]) url.searchParams.delete(key);
+    if (!scope && inReader) url.searchParams.set("workChanges", "1");
+    if (scope?.kind === "agent") {
+      url.searchParams.set("workTurn", scope.id);
+      if (inReader && diffReader?.note) url.searchParams.set("reviewNote", diffReader.note);
+    }
+    if (scope?.kind === "review") {
+      url.searchParams.set("reviewNote", scope.id);
+      url.searchParams.set("reviewAt", scope.at);
+    }
+    if (url.href !== window.location.href) window.history.replaceState(window.history.state, "", url);
+    setChangePeriod(scope);
+  }
+
+  function openDiffReader(scope?: ChangePeriod, note?: string) {
+    if (!readingDiff) {
+      readerOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setReaderArtifact(items?.find(item => item.kind === "diff")?.name ?? "");
+      setDiffReader({ taskId: task.id, note: note ?? (scope?.kind === "review" ? scope.id : undefined) });
+    }
+    setMaterialSearchOpen(false);
+    setModuleLocationNotice("");
+    selectChangePeriod(scope, true);
+  }
+
+  function dismissDiffReader(restoreFocus = true) {
+    selectChangePeriod(undefined, false);
+    setDiffReader(undefined);
+    const opener = readerOpener.current;
+    readerOpener.current = null;
+    if (restoreFocus) requestAnimationFrame(() => {
+      const tab = workspaceRoot.current?.querySelector<HTMLElement>('.ws-source-switch [aria-selected="true"]');
+      (opener?.isConnected ? opener : tab)?.focus({ preventScroll: true });
+    });
+  }
+
+  function returnFromDiffReader() {
+    if (diffReader?.note) openAnnotationReview([diffReader.note]);
+    else dismissDiffReader();
+  }
+
   function openMaterial(view: MaterialView, diagram: "decomposition" | "architecture" = "architecture") {
+    if (view !== "diff" && changePeriod) selectChangePeriod();
     if (view === "chain") setDemoDiagram(diagram);
     if (view !== "doc") {
       setModuleLocation(undefined); setModuleLocationRetry(undefined);
-      setLocationNotice("");
+      setModuleLocationNotice("");
     }
-    if (workspaceView === "execution" || workspaceView === "knowledge") selectWorkspaceView("materials");
+    if (workspaceView === "execution") selectWorkspaceView("materials");
     setMaterialView(view);
   }
   function openDemoDecomposition() {
@@ -830,7 +881,7 @@ export function TaskWorkspace({
   }
   useEffect(() => {
     if (!demo) return;
-    setStreamFilter("all"); setStreamThread(undefined);
+    setStreamThread(undefined);
     setDemoMessages(current => { const next = { ...current }; delete next[demo.phase]; return next; });
   }, [demo?.phase, demo?.focusKey]);
   useEffect(() => {
@@ -838,28 +889,28 @@ export function TaskWorkspace({
     const selectionKey = `${demo.phase}:${demo.focusKey ?? 0}:${demoReviewReport?.name ?? ""}`;
     if (demoPhaseOpened.current === selectionKey) return;
     demoPhaseOpened.current = selectionKey;
-    setStreamFilter("all"); setStreamThread(undefined);
+    setStreamThread(undefined);
     const document = demoReviewReport ?? items.find(item => item.kind === "doc"
       && demoContent?.artifactPatterns.some(pattern => pattern.test(item.name)));
-    const code = demo.phase === TASK_DEMO_BUILD_PHASE ? items.find(item => item.kind === "diff") : undefined;
-    setWorkspaceView(demoCompleted && !document ? "knowledge" : "materials");
+    const coding = demo.phase === TASK_DEMO_BUILD_PHASE;
+    setWorkspaceView("materials");
     setDemoDiagram(demoAnalysis ? "decomposition" : "architecture");
-    setMaterialView(demoAnalysis ? "chain" : code ? "diff" : document ? "doc" : "source");
-    const selected = code ?? document;
+    setMaterialView(demoAnalysis ? "chain" : coding ? "diff" : document ? "doc" : "source");
+    const selected = coding ? items.find(item => item.kind === "diff") : document;
     if (selected) { activeRef.current = selected.name; setActive(selected.name); }
-  }, [demo?.phase, demo?.focusKey, items, demoContent, demoAnalysis, demoCompleted, demoReviewReport]);
+  }, [demo?.phase, demo?.focusKey, items, demoContent, demoAnalysis, demoReviewReport]);
   useEffect(() => {
     if (!demo) return;
     setNotesPulse(value => value + 1);
     setLivePulse(value => value + 1);
-    void loadConversation(task.id);
   }, [demoRevision]);
   // 架构图和“阅读 Story”必须回到同一份设计来源：主任务用整体 Story，
   // 子任务用自己的模块 story.md。子任务没有 requirement graph 页签，不能
   // 再借 requirementGraphVisible 决定是否显示架构入口。
-  const architectureStory = task.parent_task_id
-    ? items?.find((item) => item.kind === "doc" && /(^|\/)story\.md$/.test(item.name))
-    : items?.find((item) => item.kind === "doc" && item.purpose === "overall_story");
+  const publishedStory = items?.find(item => item.purpose === "overall_story");
+  const workingStory = items?.find(item => item.name === `${task.ticket ?? task.id}/story.md`);
+  const architectureSource = task.parent_task_id ? workingStory : publishedStory ?? workingStory;
+  const architectureStory = items?.find(item => item.name === architectureSource?.story_group) ?? architectureSource;
   const architectureStoryName = architectureStory?.name;
   const hasArchitectureStory = Boolean(architectureStoryName);
   function openModuleStory(id: string) {
@@ -869,7 +920,7 @@ export function TaskWorkspace({
     setPendingLocation(undefined); setModuleLocation(undefined); setModuleLocationRetry(undefined);
     openMaterial("doc"); if (architectureStoryName) setActive(architectureStoryName);
     setContent(""); setLoading(true); setMaterialReload(request);
-    setLocationNotice(module ? "正在定位设计说明…" : "模块分工已更新，已打开完整 Story，请核对最新方案。");
+    setModuleLocationNotice(module ? "正在定位设计说明…" : "模块分工已更新，已打开完整 Story，请核对最新方案。");
     if (module) setModuleLocation({ taskId: task.id, id, name: module.scope?.name ?? module.name, request });
   }
   function materialTabOn(view: MaterialView): boolean {
@@ -893,7 +944,7 @@ export function TaskWorkspace({
     artifactTask.current = "";
     openedEvidenceGap.current = "";
     setItems(undefined);
-    setModuleLocation(undefined); setModuleLocationRetry(undefined); setLocationNotice("");
+    setModuleLocation(undefined); setModuleLocationRetry(undefined); setModuleLocationNotice("");
     setActive("");
     setContent("");
     setSelectedDiffPath("");
@@ -912,40 +963,38 @@ export function TaskWorkspace({
     setDocumentsDownloading(false);
     setDocumentsDownloadError("");
     setReviewPanelOpen(false);
+    const query = new URLSearchParams(window.location.search);
+    const turn = query.get("workTurn"), note = query.get("reviewNote"), at = query.get("reviewAt");
+    const archived: ChangePeriod | undefined = turn && /^(?:r[1-9]\d*|\d+)$/.test(turn)
+      ? { kind: "agent", id: turn, at: "", label: "任务改动" }
+      : note && at ? { kind: "review", id: note, at, label: at === "all" ? "历次合计" : "检视答复" } : undefined;
+    setChangePeriod(archived);
+    const openReader = archived || query.get("workChanges") === "1";
+    setDiffReader(openReader ? { taskId: task.id, note: note ?? undefined } : undefined);
+    readerOpener.current = null;
+    setReaderArtifact("");
+    setReviewFilter("mine");
     setTaskInspector(undefined);
     setWarmupOpen(false);
     setReviewFocus(undefined);
     repositoryAssigneeSaveTask.current = task.id;
     setRepositoryAssigneeSave("idle");
     setRepositoryAssignees(EMPTY_REPOSITORY_ASSIGNEE_SELECTION);
-    setRevisionDiff(null);
-    setPushDiffState(pushReview ? { kind: "checking" } : { kind: "idle" });
-    setDiffScope(pushReview?.has_focused_changes ? "changes" : "full");
-    setDiffReviewRequest(0);
   }, [task.id]);
 
+  // 复检通知打开点名的意见和它的处理记录。
   useEffect(() => {
-    if (materialView !== "diff") return;
-    let alive = true;
-    void comparisonReader.current.read(task.id, signal => readDiffReview(task.id, signal)).then(review => {
-      if (!alive) return;
-      setBrowsingReview(previous => previous?.taskId === task.id
-        && JSON.stringify(previous.review) === JSON.stringify(review) ? previous : { taskId: task.id, review });
-    }).catch(() => { /* 元数据暂不可用时保留阅读，不改变任务状态。 */ });
-    return () => { alive = false; };
-  }, [task.id, materialView, livePulse, materialReload, approvalReview]);
+    const openThreadFromLink = () => {
+      const id = new URLSearchParams(window.location.hash.slice(1)).get("thread");
+      if (!id) return;
+      openAnnotationReview([id]);
+    };
+    openThreadFromLink();
+    window.addEventListener("hashchange", openThreadFromLink);
+    return () => window.removeEventListener("hashchange", openThreadFromLink);
+  }, [task.id]);
 
-  useEffect(() => {
-    if (!pushReview) {
-      setPushDiffState({ kind: "idle" });
-      setDiffScope("full");
-      return;
-    }
-    setPushDiffState({ kind: "checking" });
-    setContent("");
-    setDiffScope(pushReview.has_focused_changes ? "changes" : "full");
-  }, [task.id, task.waiting?.waiting_id]);
-
+  const showChangeList = !changePeriod && materialView === "diff" && (workspaceView === "materials" || workspaceView === "focus");
   useEffect(() => {
     if (demo) return;
     const waitingId = task.waiting?.waiting_id;
@@ -961,7 +1010,7 @@ export function TaskWorkspace({
       if (first) setActive(first.name);
     } else if (recommended === "doc") {
       const first = items?.find((item) => item.kind === "doc");
-      if (first) setActive(first.name);
+      if (first) setActive(first.story_group ?? first.name);
     }
   }, [task.status, task.waiting?.waiting_id, task.waiting?.recommended_view]);
 
@@ -1096,8 +1145,9 @@ export function TaskWorkspace({
         setMaterialSearchOpen(false);
         setMaterialSearchQuery("");
       } else if (reviewInviteOpen) setReviewInviteOpen(false);
-      else if (reviewPanelOpen) setReviewPanelOpen(false);
+      else if (readingDiff) returnFromDiffReader();
       else if (materialsFullscreen) setMaterialsFullscreen(false);
+      else if (reviewPanelOpen) setReviewPanelOpen(false);
       else onClose();
     };
     window.addEventListener("keydown", escape);
@@ -1108,7 +1158,19 @@ export function TaskWorkspace({
       document.body.style.overflow = previous;
     };
   }, [taskInspector, warmupOpen, materialSearchOpen, materialsFullscreen, reviewInviteOpen,
-    reviewPanelOpen, onClose]);
+    reviewPanelOpen, diffReader, onClose]);
+
+  const toggleReviewPanel = useCallback(() => {
+    if (readingDiff) dismissDiffReader(false);
+    if (reviewPanelOpen) {
+      setReviewPanelOpen(false);
+      return;
+    }
+    setReviewFocus(undefined);
+    setReviewFilter("mine");
+    setReviewPanelOpen(true);
+    setReviewRevealRequest((request) => request + 1);
+  }, [reviewPanelOpen, readingDiff]);
 
   // ⌥/Alt+R 在任何布局下切换批注 Inspector:按 code 不按
   // key——Mac 上 ⌥R 的 key 是 "®";焦点在输入框里不抢,输入法合成中不抢。
@@ -1118,11 +1180,11 @@ export function TaskWorkspace({
           || event.code !== "KeyR" || event.isComposing) return;
       if (isEditableTarget(event.target)) return;
       event.preventDefault();
-      setReviewPanelOpen((open) => !open);
+      toggleReviewPanel();
     };
     window.addEventListener("keydown", toggle);
     return () => window.removeEventListener("keydown", toggle);
-  }, []);
+  }, [toggleReviewPanel]);
 
   // 熟练用户可以不离开键盘切换三块稳定画布；输入区与输入法合成期间
   // 永远不抢键。快捷键只改变呈现，不触碰任何任务状态。
@@ -1130,6 +1192,7 @@ export function TaskWorkspace({
     const switchView = (event: KeyboardEvent) => {
       if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
           || event.isComposing || isEditableTarget(event.target)) return;
+      if (readingDiff) return;
       const next = WORKSPACE_VIEW_SHORTCUTS[event.code];
       if (!next) return;
       event.preventDefault();
@@ -1137,7 +1200,7 @@ export function TaskWorkspace({
     };
     window.addEventListener("keydown", switchView);
     return () => window.removeEventListener("keydown", switchView);
-  }, [workspaceView]);
+  }, [workspaceView, readingDiff]);
 
   // 搜索范围就是当前渲染出来的这一份材料。普通文档取带 data-l 的最深
   // 正文行；两种差异视图取各自的真实内容行，删除行没有新行号也能搜到。
@@ -1172,7 +1235,7 @@ export function TaskWorkspace({
     }, 80);
     return () => window.clearTimeout(timer);
   }, [active, content, loading, materialSearchOpen, materialSearchQuery,
-    materialView, revisionDiff, task.requirement, workspaceView]);
+    materialView, task.requirement, workspaceView]);
 
   function moveMaterialSearch(step: -1 | 1) {
     const rows = materialSearchRows.current;
@@ -1195,34 +1258,27 @@ export function TaskWorkspace({
     window.requestAnimationFrame(() => materialSearchInput.current?.focus());
   }
 
-  // 产物列表按最近修改倒序(服务端排好),默认打开第一份——
-  // "哪一步该看哪个文件"是内核语义,前端不复刻,只用修改时间定位。
+  // 文档与代码清单分别读取。普通文档刷新无需扫描 Git 工作区。
   useEffect(() => {
     let alive = true;
-    const showArtifacts = (result: Awaited<ReturnType<typeof listArtifacts>>, documentsOnly = false) => {
+    const showDocuments = (result: Awaited<ReturnType<typeof listArtifacts>>) => {
       if (!alive) return;
-      setUnavailable(result.unavailable ?? "");
-      setItems(previous => documentsOnly
-        ? [...(result.items ?? []), ...(previous ?? []).filter(item => item.kind === "diff")]
-        : result.items);
-      // 代码检视仍等真实变更清单；后台刷文档也不能覆盖用户已选的文件。
-      if (documentsOnly && (materialViewRef.current === "diff" || artifactTask.current === task.id)) return;
-      // 列表可能随任务轮询/状态切换重新读取。默认项只用于首次进入；
-      // 用户已经切到代码改动时绝不能被后台刷新拽回最近文档。
+      if (!showChangeList) setUnavailable(result.unavailable ?? "");
+      setItems(previous => [...(result.items ?? []), ...(previous ?? []).filter(item => item.kind === "diff")]);
       const evidenceKey = pipelineEvidenceNeedsHuman(task)
         ? `${task.id}:${task.delivery?.evidence_gap?.sha ?? ""}` : "";
       const newlyActionable = Boolean(evidenceKey
         && openedEvidenceGap.current !== evidenceKey);
-      let current = artifactTask.current === task.id && !newlyActionable
+      const current = artifactTask.current === task.id && !newlyActionable
         ? activeRef.current : "";
-      // 等待清单期间可能已切到代码页签，迟到响应应打开代码，不能把文档当 Diff。
-      if (materialViewRef.current === "diff"
-          && result.items?.find(item => item.name === current)?.kind !== "diff") current = "";
       const summaryLink = new URLSearchParams(window.location.search).get("deliverySummary") === "1"
         && openedDeliverySummary.current !== task.id
-        && result.items?.some(item => item.name === "task-materials/交付报告.md");
-      const next = summaryLink ? "task-materials/交付报告.md" : preferredWorkspaceArtifact(
-        result.items ?? [], current, materialViewRef.current === "diff" ? "diff" : recommendedMaterialView,
+        && result.items?.some(item => item.name === DELIVERY_REPORT_DOCUMENT);
+      if (changePeriod || readingDiff) return;
+      if (showChangeList && !summaryLink && !(newlyActionable
+          && result.items?.some(item => item.purpose === "pipeline_evidence_gap"))) return;
+      const next = summaryLink ? DELIVERY_REPORT_DOCUMENT : preferredWorkspaceArtifact(
+        result.items ?? [], current, recommendedMaterialView,
         pipelineEvidenceNeedsHuman(task));
       artifactTask.current = task.id;
       openedEvidenceGap.current = evidenceKey;
@@ -1235,14 +1291,36 @@ export function TaskWorkspace({
         setMaterialView("doc");
       }
     };
-    void artifactReader.current.read(task.id, signal => listArtifacts(task.id, signal,
-      result => showArtifacts(result, true))).then(result => showArtifacts(result))
-      .catch(reason => { if (alive && reason?.name !== "AbortError") setUnavailable(String(reason)); });
+    void artifactReader.current.read(task.id, signal => listArtifacts(task.id, signal, "doc"))
+      .then(showDocuments)
+      .catch(reason => { if (alive && !showChangeList && reason?.name !== "AbortError") setUnavailable(String(reason)); });
     return () => { alive = false; };
   }, [task.id, livePulse, task.updated_at, task.delivery?.evidence_gap?.state,
-    task.delivery?.evidence_gap?.sha, recommendedMaterialView]);
+    task.delivery?.evidence_gap?.sha, recommendedMaterialView, showChangeList, changePeriod, readingDiff]);
+
+  useEffect(() => {
+    if (!showChangeList) {
+      changeListReader.current.cancel();
+      return;
+    }
+    let alive = true;
+    void changeListReader.current.read(task.id, signal => listArtifacts(task.id, signal, "diff"))
+      .then(result => {
+        if (!alive) return;
+        setUnavailable(result.unavailable ?? "");
+        const changes = result.items ?? [];
+        setItems(previous => [...(previous ?? []).filter(item => item.kind !== "diff"), ...changes]);
+        const current = changes.find(item => item.name === activeRef.current);
+        if (!current && changes[0]) {
+          activeRef.current = changes[0].name;
+          setActive(changes[0].name);
+        }
+      }).catch(reason => { if (alive && reason?.name !== "AbortError") setUnavailable(String(reason)); });
+    return () => { alive = false; };
+  }, [task.id, showChangeList, livePulse, task.updated_at, materialReload]);
 
   const activeArtifactForRead = items?.find((item) => item.name === active);
+  const activeDocumentModifiedAt = activeArtifactForRead?.kind === "doc" ? activeArtifactForRead.modified_at : undefined;
   const activeChangeFiles = activeArtifactForRead?.change_files;
   const activeUntrackedDirectories =
     activeArtifactForRead?.untracked_directories ?? [];
@@ -1257,35 +1335,32 @@ export function TaskWorkspace({
 
   useEffect(() => {
     if (!active) return;
+    if (!showChangeList && activeArtifactForRead?.kind === "diff") {
+      materialReader.current.cancel();
+      return;
+    }
     let alive = true;
     setMaterialReadError("");
-    const pushDiffActive = Boolean(scopedDiff
-      && items?.find((item) => item.name === active)?.kind === "diff");
-    const lazyWorkspaceDiff = !pushDiffActive
-      && activeArtifactForRead?.kind === "diff"
+    const lazyWorkspaceDiff = activeArtifactForRead?.kind === "diff"
       && Boolean(requestedDiffPath);
     // 同一份材料后台更新时保留正文、选区和滚动位置；切文件才显示加载态。
     // 原来每 5 秒把差异正文换成“正在读取”，连未变化的文件也会闪一下。
-    const readKey = JSON.stringify([task.id, active, pushDiffActive
-      ? [diffScope, pushReview?.base_sha, pushReview?.head_sha, task.waiting?.waiting_id]
-      : lazyWorkspaceDiff ? requestedDiffPath : activeUntrackedDirectoryKey]);
+    const readKey = JSON.stringify([task.id, active, lazyWorkspaceDiff ? requestedDiffPath : activeUntrackedDirectoryKey]);
     const opening = loadedMaterialKey.current !== readKey;
     // 差异内部换文件只替换正文，保留文件树、分栏宽度及检视选择。
     setLoading((was) => was || (opening && (!lazyWorkspaceDiff || !content)));
     setDiffFileLoading(lazyWorkspaceDiff && opening);
     setDiffFileError("");
-    if (pushDiffActive && opening) setPushDiffState({ kind: "checking" });
-    const directoryOnlyWorkspaceDiff = !pushDiffActive
-      && activeArtifactForRead?.kind === "diff"
+    const noFileToRead = activeArtifactForRead?.kind === "diff"
       && !requestedDiffPath
-      && activeUntrackedDirectories.length > 0;
-    const reading = materialReader.current.read(readKey, signal => pushDiffActive
-      ? readPushReviewDiff(task.id, diffScope, signal)
-      : lazyWorkspaceDiff
+      && activeArtifactForRead.change_files !== undefined;
+    const requestKey = activeDocumentModifiedAt ? JSON.stringify([readKey, activeDocumentModifiedAt]) : readKey;
+    const reading = materialReader.current.read(requestKey, signal => lazyWorkspaceDiff
         ? readArtifactFileDiff(task.id, requestedDiffPath, signal)
-        : directoryOnlyWorkspaceDiff
+        : noFileToRead
           ? Promise.resolve({
-              content: "未跟踪目录已折叠；展开目录后再按需读取文件。",
+              content: activeUntrackedDirectories.length
+                ? "未跟踪目录已折叠；展开目录后再按需读取文件。" : "本任务暂无代码变更。",
               branch: undefined,
               unavailable: undefined,
             })
@@ -1294,21 +1369,11 @@ export function TaskWorkspace({
       if (!alive) return;
       loadedMaterialKey.current = readKey;
       setLoadedMaterialReload(materialReload);
-      if (pushDiffActive) {
-        const normalized = normalizePushReviewDiffResult(result);
-        setPushDiffState(normalized.state);
-        setMaterialReadError(normalized.state.kind === "error" ? normalized.state.message : "");
-        setContent((current) => current === normalized.content
-          ? current : normalized.content);
-        setBranch(normalized.branch);
-        setLoading(false);
-        setDiffFileLoading(false);
-        return;
-      }
       setMaterialReadError(result.unavailable ?? "");
       const next = result.content ?? result.unavailable ?? "";
-      // 内容没变就别 setState:轮询期间无谓重渲染会把正在写的批注打断。
-      setContent((current) => current === next ? current : next);
+      setMaterial(current => current.content === next
+        && JSON.stringify(current.source) === JSON.stringify(result.pipeline_source)
+        ? current : { content: next, source: result.pipeline_source });
       setBranch(result.branch ?? "");
       setDiffFileError(lazyWorkspaceDiff ? result.unavailable ?? "" : "");
       setLoading(false);
@@ -1318,96 +1383,87 @@ export function TaskWorkspace({
       setLoadedMaterialReload(materialReload);
       const message = reason instanceof Error ? reason.message : String(reason);
       setMaterialReadError(message);
-      if (pushDiffActive) {
-        setPushDiffState({ kind: "error", message, expired: false });
-        setContent("");
-        setBranch("");
-      } else {
-        setContent(message);
-        setBranch("");
-        if (lazyWorkspaceDiff) setDiffFileError(message);
-      }
+      setContent(message);
+      setBranch("");
+      if (lazyWorkspaceDiff) setDiffFileError(message);
       setLoading(false);
       setDiffFileLoading(false);
     });
     return () => { alive = false; };
-  }, [task.id, active, livePulse, materialReload, diffScope, scopedDiff, pushReview?.base_sha, pushReview?.head_sha,
-    task.waiting?.waiting_id,
-    activeArtifactForRead?.kind, requestedDiffPath,
+  }, [task.id, active, livePulse, materialReload,
+    activeArtifactForRead?.kind, activeDocumentModifiedAt, requestedDiffPath, showChangeList,
     activeUntrackedDirectoryKey]);
-
-  // 主任务协调/完成后仍可能有整体 Story 文档会话，检视回执需要独立刷新。
-  useEffect(() => {
-    if (task.requirement_graph?.stage !== "confirmed" || task.status === "canceled") return;
-    return startVisiblePolling(() => setNotesPulse((tick) => tick + 1), 5000, document);
-  }, [task.id, task.status, task.requirement_graph?.stage]);
 
   // 批注随任务加载,也随"圈了一条/送出一批/任务状态变了"重取——
   // 进展(那处动没动)和闭环结论都是服务端现算的,前端不自己推断。
   // 结论的输入还有当前卡和复检标记:两张人工卡背靠背换、status 不变时,
   // 只盯 status 会让结论停在上一张卡上(收敛后才有的时序,原来前端按
   // props 现推没这个问题),所以卡版本与复检标记也要触发重取。
+  const latestFinishedTurn = conversation.items.filter(item => item.kind === "turn" && !item.open).at(-1);
+  const latestReviewReceipt = conversation.items.filter(item => item.kind === "receipts").at(-1);
+  const reviewReceiptVersion = latestReviewReceipt
+    ? JSON.stringify([latestReviewReceipt.id, latestReviewReceipt.items]) : "";
+  const stageReview = isStageReviewWaiting(task);
+  const reviewReadKey = JSON.stringify([task.id, task.status, task.waiting?.waiting_id, task.waiting?.state_version,
+    task.requirement_revision?.id, task.requirement_revision?.state, task.delivery?.loop?.workspace_review_recheck_required,
+    notesPulse, reviewReceiptVersion,
+    task.feedback?.filter(row => row.source === "mr_discussion").map(row => [row.id, row.status, row.updated_at])]);
   useEffect(() => {
     let alive = true;
-    void listAnnotations(task.id).then((result) => {
-      if (!alive) return;
-      setNotes(result.items);
-      setChecks(result.checks);
-      setClosures(result.closures);
-      setAnnotationSubmission(result.submission);
-      setReply(result.reply);
-    });
-    return () => { alive = false; };
-  }, [task.id, task.status, task.waiting?.state_version,
-    task.requirement,
-    task.requirement_revision?.id, task.requirement_revision?.state,
-    task.delivery?.loop?.workspace_review_recheck_required,
-    notesPulse, livePulse]);
+    const refresh = () => {
+      void reviewReader.current.read(reviewReadKey, signal => listAnnotations(task.id, signal)).then(value => {
+        if (!alive) return;
+        setReviewSnapshot({ taskId: task.id, readKey: reviewReadKey, value });
+        setReviewLoadError(undefined);
+      }).catch((error: Error) => {
+        if (alive) setReviewLoadError({ taskId: task.id, message: error.message });
+      });
+    };
+    refresh();
+    const stop = stageReview || (task.requirement_graph?.stage === "confirmed" && task.status !== "canceled")
+      ? startVisiblePolling(refresh, 5000, document, { runOnStart: false }) : undefined;
+    return () => { alive = false; stop?.(); };
+  }, [task.id, task.status, task.requirement_graph?.stage, task.requirement, reviewReadKey, livePulse, stageReview]);
 
   const requirementAnalysisConfirmation = task.status === "waiting_for_human"
     && task.waiting?.step === "cloud_requirement_analysis_confirm";
-  // 决定卡只展示会阻塞团队流转的事实：已送达意见，以及责任人自己的
-  // 未送达草稿。需求确认是多人共同检视，已经留下的任何草稿都必须先
-  // 处理，不能被主责任人的确认按钮越过。
-  const unresolvedNotes = notes.filter((item) =>
-    item.status === "sent" || (item.status === "draft"
-      && (requirementAnalysisConfirmation
-        || !task.luban_account || item.author === task.luban_account)));
-  // sent 仍是“未闭环”，要继续展示并阻止误放行；但它已经主动送给
-  // Agent，不能再冒充本次决定要附带的草稿。两组 ID 混用会让决定接口
-  // 按 draft 校验时拒绝整次提交，连人刚写的补充说明也一起被挡住。
-  const draftIds = decisionAnnotationIds(notes, viewerUsername);
+  const openNotes = notes.filter(unclosedReviewAnnotation);
+  const reviewError = reviewLoadError?.taskId === task.id ? reviewLoadError.message : undefined;
+  const checkingReview = !snapshot || reviewSnapshot?.readKey !== reviewReadKey || !!reviewError;
+  const reviewFirst = stageReview && (checkingReview || openNotes.length > 0);
   const queuedIds = queuedDecisionAnnotationIds(notes);
-  const pendingReviewIds = [...new Set([...queuedIds, ...notes.filter(item => pendingReviewAnnotation(item)
-    && !(overallStoryPublished && item.artifact === OVERALL_STORY_ARTIFACT)).map(item => item.id)])];
 
   /** 切换材料、刷新正文与锚点，再由渲染完成后的 effect 定位。 */
   async function locate(item: Annotation) {
-    setLocationExcerpt(item);
+    setModuleLocationNotice("");
     setModuleLocation(undefined); setModuleLocationRetry(undefined);
     const request = ++locationRequest.current;
     setPendingLocation(undefined);
-    setWorkspaceView("materials");
     const graph = item.artifact === REQUIREMENT_GRAPH_ARTIFACT;
     const source = item.artifact === TASK_REQUIREMENT_ARTIFACT;
     const targetArtifact = item.artifact === "__workspace_diff__"
       ? items?.find((artifact) => artifact.kind === "diff")?.name : item.artifact;
-    if (!source && !graph && targetArtifact && targetArtifact !== active) setActive(targetArtifact);
     const targetView = materialViewForAnnotation(item.artifact, items);
-    setMaterialView(targetView);
-    if (graph && demoHasDecomposition) openDemoDecomposition();
-    if (targetView === "diff" && item.file) setSelectedDiffPath(item.file);
-    setLocationNotice("正在核对批注的当前位置…");
+    if (targetView === "diff") {
+      openDiffReader(undefined, item.id);
+      if (targetArtifact) setReaderArtifact(targetArtifact);
+      if (item.file) setSelectedDiffPath(item.file);
+    } else {
+      if (changePeriod) selectChangePeriod();
+      setWorkspaceView("materials");
+      setMaterialView(targetView);
+      if (!source && !graph && targetArtifact && targetArtifact !== active) setActive(targetArtifact);
+      if (graph && demoHasDecomposition) openDemoDecomposition();
+    }
     let fresh;
     try {
       await onChanged();
       fresh = await listAnnotations(task.id);
     } catch {
-      if (request === locationRequest.current) setLocationNotice("暂时无法核对当前位置，先展示批注时原文。");
       return;
     }
     if (request !== locationRequest.current) return;
-    setNotes(fresh.items); setChecks(fresh.checks); setClosures(fresh.closures); setAnnotationSubmission(fresh.submission);
+    setReviewSnapshot({ taskId: task.id, readKey: reviewReadKey, value: fresh });
     if (!source && !graph) {
       setLoading(true);
       setMaterialReload(request);
@@ -1418,21 +1474,7 @@ export function TaskWorkspace({
     }
     const check = fresh.checks.find((candidate) => candidate.id === item.id);
     const range = resolvedAnnotationRange(item, check);
-    if (check?.state === "gone") {
-      setLocationNotice(
-        `“${item.anchor.slice(0, 46)}${item.anchor.length > 46 ? "…" : ""}”`
-        + " 已变化，下面保留批注时原文和意见。",
-      );
-      return;
-    } else if (check?.state === "ambiguous") {
-      setLocationNotice("原文有多处匹配，先展示批注时的片段，不跳转到不确定的位置。");
-      return;
-    } else if (!range) {
-      setLocationNotice("暂时无法确认当前位置，先展示批注时原文。");
-      return;
-    } else {
-      setLocationNotice(""); setLocationExcerpt(undefined);
-    }
+    if (!range) return;
     setPendingLocation({ request, item, view: targetView,
       artifact: targetArtifact, line: range.line });
   }
@@ -1447,8 +1489,6 @@ export function TaskWorkspace({
       && (loading || diffFileLoading || loadedMaterialReload !== pending.request)) return;
     if (pending.view !== "source" && pending.view !== "chain" && materialReadError) {
       setPendingLocation(undefined);
-      setLocationExcerpt(pending.item);
-      setLocationNotice("当前材料暂不可读，先展示批注时原文。");
       return;
     }
     const node = pending.view === "chain"
@@ -1457,18 +1497,13 @@ export function TaskWorkspace({
       : annotationLocationRow([...reader.querySelectorAll<HTMLElement>("[data-l]")],
         pending.line!, pending.view === "diff" ? pending.item.file : undefined);
     setPendingLocation(undefined);
-    if (!node) {
-      setLocationExcerpt(pending.item);
-      setLocationNotice(`已打开 ${pending.item.file}，当前版本没有可定位的对应位置；请结合原文和 Agent 回应核对。`);
-      return;
-    }
+    if (!node) return;
     // 图可能被用户折叠，先展开再滚动；不改变右侧意见面板。
     let ancestor = node.parentElement;
     while (ancestor && ancestor !== reader) {
       if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
       ancestor = ancestor.parentElement;
     }
-    setLocationNotice("");
     node.scrollIntoView({ block: "center", behavior: "smooth" });
     node.classList.add("annot-flash");
     window.setTimeout(() => node.classList.remove("annot-flash"), 1700);
@@ -1480,7 +1515,7 @@ export function TaskWorkspace({
     const timer = window.setTimeout(() => {
       setModuleLocation(undefined); setModuleLocationRetry(moduleLocation.id);
       setLoading(false); setContent("");
-      setLocationNotice("Story 加载超时，请重试定位；你可以继续查看分工。");
+      setModuleLocationNotice("Story 加载超时，请重试定位；你可以继续查看分工。");
     }, 15000);
     return () => window.clearTimeout(timer);
   }, [moduleLocation]);
@@ -1501,23 +1536,31 @@ export function TaskWorkspace({
     reader?.querySelectorAll(".annot-flash").forEach((node) => node.classList.remove("annot-flash"));
     if (!row) {
       setModuleLocationRetry(moduleLocation.id);
-      setLocationNotice(materialReadError ? "Story 读取失败，请重试。" : `已打开最新 Story，未找到「${moduleLocation.name}」的唯一对应段落，请在正文中核对。`);
+      setModuleLocationNotice(materialReadError ? "Story 读取失败，请重试。" : `已打开最新 Story，未找到「${moduleLocation.name}」的唯一对应段落，请在正文中核对。`);
       reader?.scrollTo({ top: 0 });
       return;
     }
     setModuleLocationRetry(undefined);
-    setLocationNotice("");
+    setModuleLocationNotice("");
     row.scrollIntoView({ block: "center", behavior: "smooth" });
     row.classList.add("annot-flash");
     window.setTimeout(() => row.classList.remove("annot-flash"), 2500);
   }, [moduleLocation, task.id, materialView, active, architectureStoryName,
     loading, loadedMaterialReload, content, materialReadError]);
   const activeMeta = items?.find((item) => item.name === active);
+  const activeGroup = activeMeta?.story_group ?? active;
+  const allDocuments = items?.filter(item => item.kind === "doc") ?? [];
   const materialPriority = (item: ArtifactMeta): number =>
-    item.purpose === "delivery_unit_brief" ? 0
-      : item.purpose === "delivery_plan" ? 1 : 2;
-  const documents = (items?.filter((item) => item.kind === "doc") ?? [])
+    item.purpose === "delivery_unit_brief" ? 0 : ["overall_story", "delivery_plan"].includes(item.purpose ?? "") ? 1 : 2;
+  const documents = allDocuments.filter(item => !item.story_group || item.story_group === item.name)
     .sort((left, right) => materialPriority(left) - materialPriority(right));
+  function documentLabel(item: ArtifactMeta): string {
+    if (item.label === "implementation.md") return "编码计划";
+    if (item.purpose === "overall_story") return "需求设计";
+    if (item.purpose === "delivery_plan" && publishedStory) return "交付时的需求设计";
+    if (isStoryDocument(item) && !item.purpose) return "开发 Story";
+    return item.label;
+  }
   const primaryDocument = task.parent_task_id
     ? documents.find((item) => item.purpose === "delivery_unit_brief")
       ?? documents[0]
@@ -1572,16 +1615,43 @@ export function TaskWorkspace({
     : materialView === "chain"
     ? { kicker: "ARCHITECTURE", title: demoShowsDecomposition ? "需求拆分" : "架构图" }
     : materialView === "diff"
-      ? pushReview
-        ? { kicker: "PUSH REVIEW", title: diffScope === "changes"
-            ? pushReview.title : "完整交付内容" }
-        : { kicker: "WORKTREE CHANGES", title: "代码改动" }
+      ? { kicker: "WORKTREE CHANGES", title: "代码改动" }
       : activeMeta?.purpose === "delivery_unit_brief"
-        ? { kicker: "CURRENT DELIVERY UNIT", title: "当前单元任务书" }
+        ? { kicker: "DEVELOPMENT TASK", title: "开发任务说明" }
         : activeMeta?.purpose === "delivery_plan"
-          ? { kicker: "REVIEWED DELIVERY PLAN", title: "整体拆分方案" }
+          ? { kicker: "REQUIREMENT DESIGN", title: "需求设计" }
           : { kicker: "WORK DOCUMENTS", title: "产出文档" };
-  const waiting = task.status === "waiting_for_human" && task.waiting;
+  const revisingRequirement = requirementRevisionActive(task);
+  const waitDuration = waitedMs(task);
+  const waiting = currentTaskWaiting(task);
+  const reviewDocuments = documentsForReview(task, allDocuments);
+  const reviewDocumentLinks = reviewDocuments.length > 0 && (
+    <span className="inline-flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+      {reviewDocuments.map(doc => <button key={doc.name} type="button" className="text-primary hover:underline"
+        onClick={() => {
+          if (readingDiff) dismissDiffReader(false);
+          locationRequest.current++;
+          setPendingLocation(undefined);
+          setModuleLocation(undefined);
+          setModuleLocationNotice("");
+          setModuleLocationRetry(undefined);
+          openMaterial("doc");
+          activeRef.current = doc.name;
+          setActive(doc.name);
+        }}>{doc.label}</button>)}
+    </span>
+  );
+  const needsMrChoice = !task.delivery?.mr_url && task.delivery?.mr_id == null
+    && task.delivery?.stalled?.startsWith(AMBIGUOUS_TASK_MR);
+  const stageReplyKey = stageReview && waiting ? JSON.stringify([task.id, viewerUsername, waiting.waiting_id, waiting.state_version]) : undefined;
+  const questionIds = waiting && isClarificationWaiting(task) ? waiting.question?.annotation_ids ?? [] : [];
+  const clarificationRespondent = notes.some(item => item.author === viewerUsername && questionIds.includes(item.id));
+  const decides = isOwnerOnlyWaiting(task)
+    ? viewerUsername === (task.luban_account ?? "本地用户")
+    : canOperate || canCollaborate || clarificationRespondent;
+  const replyableQuestionIds = decides ? questionIds : [];
+  const boardClosures = closures.map(closure => closure.bucket === "agent" && closure.needs_clarification
+      && replyableQuestionIds.includes(closure.id) ? { ...closure, bucket: "mine" as const } : closure);
   const workspaceReviewReady = task.status === "waiting_for_human"
     && task.waiting?.step === "cloud_push_confirm"
     && task.delivery?.loop?.review_source === "workspace"
@@ -1589,59 +1659,71 @@ export function TaskWorkspace({
   const workspaceReviewAnnotationIds = workspaceReviewReady
     ? task.delivery?.loop?.workspace_review_annotation_ids ?? []
     : [];
-  // 检视意见里除了工作台批注,还列 CodeHub 检视意见与机器检视结果。
-  // 工作台来源的反馈已经以批注卡片的身份在场(带作者裁决权),不重复列。
-  const machineFeedback = (task.feedback ?? [])
+  const deliveryFeedback = (task.feedback ?? [])
     .filter((item) => item.source !== "mr_discussion" && item.source !== "workspace");
-  const importedMrIds = new Set(notes.flatMap(item => item.external_review ? [item.external_review.discussion_id] : []));
-  const mrFeedback = (task.feedback ?? []).filter(item => item.source === "mr_discussion" && !importedMrIds.has(item.source_id));
-  const pipelineHumanFeedback = machineFeedback.filter(item =>
+  // 已同步为批注的 MR 意见只显示一份。
+  const mrFeedback = snapshot?.mr_feedback ?? (snapshot ? (task.feedback ?? []).filter(item =>
+    item.source === "mr_discussion" && !notes.some(note => mrReviewMatches(item, note, task.delivery?.mr_url))) : []);
+  const pipelineHumanFeedback = deliveryFeedback.filter(item =>
     ["pipeline", "build_fix"].includes(item.source) && item.status === "needs_human");
+  const deliveryNeedsYou = canOperate ? deliveryFeedback.filter(item => item.status === "needs_human").length : 0;
+  const reviewNeedsYou = boardClosures.filter(closure => closure.bucket === "mine"
+    && (closure.can_resolve || closure.can_verify || closure.can_route || closure.can_override_verify
+      || (closure.needs_clarification && replyableQuestionIds.includes(closure.id)))).length;
   const codeReviewCount = notes.length + mrFeedback.length;
-  const reviewRecordCount = notes.length
-    + machineFeedback.length + mrFeedback.length;
-  // 抽屉顶部筛选条:三节共用一套档位。批注按作者/裁决就绪归档,反馈按
-  // 状态归档(needs_human 压在人这;closed 已闭环;其余在 Agent 或门禁手里)。
-  const [reviewFilter, setReviewFilter] = useState<ReviewFilter>("all");
   // 服务端已经把移动过的原文重锚到当前行。材料标记必须使用这个当前
   // 行号；原文已删除则不在别的内容上制造一个同号假标记。
   const locatableNotes = notes.flatMap((item) => {
     if (item.status === "dropped") return [];
     const check = checks.find((candidate) => candidate.id === item.id);
     const range = resolvedAnnotationRange(item, check);
-    return range ? [{ ...item, line: range.line, line_end: range.lineEnd }] : [];
+    if (!range) return [];
+    const origin = allDocuments.find(doc => doc.name === item.artifact);
+    const sameDocument = origin && activeMeta && origin.name !== active && (origin.story_group ?? origin.name) === activeGroup;
+    return [{ ...item, line: range.line, line_end: range.lineEnd,
+      ...(sameDocument ? { artifact: active, file: activeMeta.label } : {}) }];
   });
   const openAnnotationReview = (ids: string[]) => {
     if (!ids.length) return;
+    if (readingDiff) dismissDiffReader(false);
     reviewFocusRequest.current += 1;
     setReviewFilter("all");
     setReviewFocus({ ids, request: reviewFocusRequest.current });
     setReviewPanelOpen(true);
   };
   // 归档也照服务端结论:页面不再按 status/sent_via 自己分档。
-  const closureOf = (id: string) => closures.find((one) => one.id === id);
+  const closureById = new Map(boardClosures.map(closure => [closure.id, closure]));
   const noteCategory = (item: Annotation): Exclude<ReviewFilter, "all"> =>
-    closureOf(item.id)?.bucket ?? "agent";
-  const reviewCounts = { all: reviewRecordCount, mine: 0, agent: 0, closed: 0 };
-  for (const item of notes) reviewCounts[noteCategory(item)] += 1;
-  for (const item of [...machineFeedback, ...mrFeedback]) {
-    reviewCounts[feedbackCategory(item)] += 1;
-  }
-  const filteredMachine = reviewFilter === "all" ? machineFeedback
-    : machineFeedback.filter((item) => feedbackCategory(item) === reviewFilter);
+    closureById.get(item.id)?.bucket ?? "agent";
+  const awaitingAgent = openNotes.length > 0 && openNotes.every(note => note.status === "sent"
+    && note.sent_via !== "owner_pending" && closureById.get(note.id)?.bucket === "agent");
+  const boardCounts = { all: codeReviewCount, mine: 0, agent: 0, closed: 0 };
+  for (const item of notes) boardCounts[noteCategory(item)] += 1;
+  for (const item of mrFeedback) boardCounts[feedbackCategory(item)] += 1;
   const filteredMr = reviewFilter === "all" ? mrFeedback
     : mrFeedback.filter(item => feedbackCategory(item) === reviewFilter);
-  function openPipelineFeedback() {
-    setReviewFilter("mine"); setReviewPanelOpen(true);
-    setReviewRevealRequest(request => request + 1);
-  }
+  const hasVisibleAnnotations = notes.some(item => reviewFilter === "all" || noteCategory(item) === reviewFilter);
   useEffect(() => {
     if (reviewPanelOpen) {
       const feedback = workspaceRoot.current?.querySelector<HTMLElement>("#ws-review-canvas");
 
-      feedback?.focus({ preventScroll: true });
+      const input = focusOverallReview.current && feedback?.querySelector<HTMLTextAreaElement>('textarea[aria-label="整体意见"]');
+      focusOverallReview.current = false;
+      if (input) input.focus();
+      else feedback?.focus({ preventScroll: true });
     }
   }, [reviewPanelOpen, materialsFullscreen, reviewFocus?.request, reviewRevealRequest]);
+  useEffect(() => {
+    if (readingDiff || reviewPanelOpen || materialsFullscreen || !requestedReviewQuestion.current) return;
+    const card = document.getElementById(`conv-card-${requestedReviewQuestion.current}`);
+    if (!card) return;
+    requestedReviewQuestion.current = undefined;
+    card.scrollIntoView({ block: "center" });
+    const input = card.querySelector<HTMLElement>("textarea:not(:disabled)")
+      ?? decisionFooterTarget?.querySelector<HTMLElement>("textarea:not(:disabled)")
+      ?? card.querySelector<HTMLElement>("button:not(:disabled)");
+    input?.focus({ preventScroll: true });
+  }, [readingDiff, reviewPanelOpen, materialsFullscreen, decisionFooterTarget, streamThread]);
 
   const nextAction = workspaceNextActionCopy(task, Boolean(waiting));
   const canContributeReview = canOperate
@@ -1650,15 +1732,7 @@ export function TaskWorkspace({
   // 多仓分析过程中的普通澄清也处于 analysis；分工只应在最终 Chain 方案
   // 检视卡出现。判据和卡片标题共用 isChainReviewWaiting,别两处各抄一份。
   const chainReview = !!waiting && isChainReviewWaiting(task);
-  // 受邀参与讨论的人在分析期能答卡(2026-09-04 用户拍板:邀请了就得能
-  // 回答);拍板类卡只认责任人。服务端 decide 是同一口径的硬闸。
-  // 澄清卡问的是意见作者:被追问的人即使不是责任人也能答(服务端同口径)。
-  const clarificationRespondent = !!waiting && isClarificationWaiting(task)
-    && notes.some((item) => item.author === viewerUsername
-      && (task.waiting?.question?.annotation_ids ?? []).includes(item.id));
-  const decides = isOwnerOnlyWaiting(task)
-    ? viewerUsername === (task.luban_account ?? "本地用户")
-    : canOperate || canCollaborate || clarificationRespondent;
+  const inlineDecision = stageReview || waitingAnswerMode(waiting) !== "general";
   const controllable = canOperate && task.delivery?.final_mr?.state !== "merged" && [
     "queued", "running", "pausing", "paused", "waiting_for_human", "verifying",
     "await_merge",
@@ -1691,7 +1765,8 @@ export function TaskWorkspace({
       if (result.error) setControlError(result.error);
       else {
         setCancelArmed(false);
-        await onChanged();
+        if (action === "resume") await followSubmittedAction("已提交恢复请求");
+        else await onChanged();
       }
     } catch (reason) {
       setControlError(reason instanceof Error
@@ -1733,31 +1808,28 @@ export function TaskWorkspace({
   const streamTail = streamTailVisible ? (
     <>
       {task.status === "failed" && (
-        <>
-          {task.detail && (
-            <Alert variant="destructive" className="mb-3">
-              <AlertTitle>任务执行失败</AlertTitle>
-              <AlertDescription>{task.detail}</AlertDescription>
-            </Alert>
-          )}
+        <section className="overflow-hidden rounded-xl border border-line bg-surface" aria-label="任务执行失败">
+          <header className="flex items-center justify-between gap-2 px-4 pt-3">
+            <h3 className="m-0 flex items-center gap-2 text-sm font-semibold text-text-strong">
+              <CircleAlertIcon className="size-4 shrink-0 text-danger" aria-hidden />任务执行失败
+            </h3>
+            {canOperate && !waiting && <DiagnosticsLink taskId={task.id} />}
+          </header>
+          {task.detail && <p role="alert" className="mx-4 mt-2 mb-3 whitespace-pre-wrap text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{task.detail}</p>}
           {canOperate && !waiting && (
-            <div className="grid gap-2">
-              <div className="flex flex-wrap gap-2">
-                <Button size="sm" onClick={() => { setWorkspaceView("materials"); setMaterialView("diff"); }}>查看代码与未提交文件</Button>
-                <Button size="sm" variant="outline" onClick={() => setRecoveryRequest(value => value + 1)}>补充处理要求</Button>
-              </div>
-              <p className="m-0 text-xs text-muted-foreground">可先核对文件，再说明哪些保留、哪些不交付，让 Agent 从当前现场处理；只有原因已解除时才按原流程重试。</p>
-              <RetryButton taskId={task.id} onDone={onChanged} label="按原流程重试" allowFromStart />
-              <DiagnosticsLink taskId={task.id} />
+            <div className="mt-3 border-t border-line bg-surface-2 px-4 py-2.5">
+              <RetryButton taskId={task.id} onDone={() => followSubmittedAction("已提交重试请求")} label="按原流程重试" allowFromStart onInspectFiles={() => openDiffReader()}>
+                <Button size="sm" onClick={() => setRecoveryRequest(value => value + 1)}>补充处理要求</Button>
+              </RetryButton>
             </div>
           )}
-        </>
+        </section>
       )}
       {task.status === "canceled" && (
         <div className="grid gap-1 text-[13px] text-muted-foreground">
           <strong className="text-sm font-medium text-text">任务已取消</strong>
           <span>执行已停止；此前产生的文档、代码和过程记录仍可查看。</span>
-          {canOperate && <RetryButton taskId={task.id} onDone={onChanged} allowFromStart />}
+          {canOperate && <RetryButton taskId={task.id} onDone={() => followSubmittedAction("已提交重试请求")} allowFromStart />}
         </div>
       )}
       {!waiting && (task.status === "await_merge" || task.status === "verifying" && task.delivery?.final_mr) && (
@@ -1766,29 +1838,25 @@ export function TaskWorkspace({
       {!waiting && task.status === "verifying" && !task.delivery?.final_mr && (
         <div aria-label="交付验证" className="grid gap-2 rounded-xl border border-line bg-surface p-4">
           <strong className="text-[15px] text-text-strong">{pipelineHumanFeedback.length ? "流水线待人工处理" : "交付验证进行中"}</strong>
-          <div aria-label="验证反馈来源统计" className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground"><span>代码检视 {codeReviewCount} 条</span><span>流水线与交付反馈 {machineFeedback.length} 条</span></div>
           {pipelineHumanFeedback.length ? <section aria-label="流水线人工处理" className="grid gap-3">
-            <p className="m-0 text-sm text-text">以下 {pipelineHumanFeedback.length} 项需要你判断，流水线反馈与代码检视分别记录。</p>
             {pipelineHumanFeedback.map(item => <article key={item.id} className="grid min-w-0 gap-2 rounded-lg border border-attention/40 bg-attention/5 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2"><strong className="text-sm">{FEEDBACK_SOURCE_LABEL[item.source]}反馈</strong><Badge variant="warning">{feedbackStatusLabel(item)}</Badge></div>
               <p className="m-0 whitespace-pre-wrap break-words text-sm leading-relaxed">{item.summary}</p>
               {item.resolution && <div className="grid gap-1 border-l-2 border-l-attention/50 pl-2.5"><strong className="text-xs text-text-strong">Agent 的原因说明与处理建议</strong><p className="m-0 whitespace-pre-wrap break-words text-sm leading-relaxed">{item.resolution}</p></div>}
             </article>)}
-            <p className="m-0 text-xs text-muted-foreground">{canOperate ? "核对原因与建议，并通过补充处理要求告诉 Agent 采用哪种方案。" : <>请联系任务责任人 <PersonName account={task.luban_account} fallback="或协作者" /> 确认处理方案。</>}</p>
-            <Button size="sm" variant="outline" className="w-fit" onClick={openPipelineFeedback}>查看流水线反馈</Button>
+            {!canOperate && <p className="m-0 text-xs text-muted-foreground">请联系任务责任人 <PersonName account={task.luban_account} fallback="或协作者" /> 确认处理方案。</p>}
           </section> : task.delivery?.waiting_on ? (
-            <p className="min-w-0 max-w-full whitespace-pre-wrap [overflow-wrap:anywhere] break-words text-sm text-text">{task.delivery.waiting_on}</p>
+            <p className="min-w-0 max-w-full whitespace-pre-wrap [overflow-wrap:anywhere] break-words text-sm text-text">{needsMrChoice ? AMBIGUOUS_TASK_MR : task.delivery.waiting_on}</p>
           ) : (
             <p className="m-0 whitespace-pre-wrap text-sm leading-relaxed text-muted-foreground">{task.detail || "流水线运行与自动修复由系统跟进；需要人时会在这里出卡。"}</p>
           )}
+          {needsMrChoice && canOperate && <ChooseTaskMr key={task.id} taskId={task.id} onChanged={onChanged} />}
           {canOperate && repairStopped(task) && (
-            <div className="grid gap-2">
-              <Button size="sm" variant="outline" className="w-fit" onClick={() => setRecoveryRequest(value => value + 1)}>补充处理要求</Button>
-              <RetryButton taskId={task.id} onDone={onChanged}
-              label={task.delivery?.stalled && !task.delivery?.loop
-                  && !task.delivery?.evidence_gap
-                ? "重新尝试交付" : "按原流程重试"} />
-            </div>
+            <RetryButton taskId={task.id} onDone={() => followSubmittedAction("已提交重试请求")}
+              label={task.delivery?.stalled && !task.delivery?.loop && !task.delivery?.evidence_gap
+                ? "重新尝试交付" : "按原流程重试"}>
+              <Button size="sm" onClick={() => setRecoveryRequest(value => value + 1)}>补充处理要求</Button>
+            </RetryButton>
           )}
           {task.delivery?.stalled && <DiagnosticsLink taskId={task.id} />}
         </div>
@@ -1816,22 +1884,64 @@ export function TaskWorkspace({
     </>
   ) : undefined;
 
+  const ownerCanSubmit = viewerUsername === (task.luban_account ?? "本地用户");
+  const adjustmentAnswer = requirementAnalysisConfirmation ? REVIEW_ADJUST : waiting?.question?.questions?.[0]?.options?.find(answer =>
+    isBoardReviewAnswer(waiting, answer));
+  const canOfferOverall = ownerCanSubmit && !!stageReplyKey && !!adjustmentAnswer;
+  function openOverallReview() {
+    const answer = adjustmentAnswer;
+    if (!canOfferOverall || !stageReplyKey || !answer) return;
+    setSavedStageReply(current => ({ key: stageReplyKey, answer, open: true, text: current?.key === stageReplyKey ? current.text : "" }));
+    if (readingDiff) dismissDiffReader(false);
+    setReviewFocus(undefined);
+    focusOverallReview.current = true;
+    setReviewPanelOpen(true);
+    setReviewRevealRequest(request => request + 1);
+  }
+  function closeOverallReview() {
+    setSavedStageReply(current => current && { ...current, open: false });
+    requestAnimationFrame(() => overallReviewButton.current?.focus({ preventScroll: true }));
+  }
+  const adjustment = canOfferOverall && waiting && savedStageReply?.open && savedStageReply.key === stageReplyKey ? {
+    text: savedStageReply.text,
+    reply: { waiting_id: waiting.waiting_id, state_version: waiting.state_version, answer: savedStageReply.answer },
+    onText: (text: string) => setSavedStageReply({ ...savedStageReply, text }),
+    onSaved: (id: string) => {
+      openAnnotationReview([id]);
+      setReviewFilter("mine");
+      setSavedStageReply(current => current?.key === stageReplyKey ? undefined : current);
+      setNotesPulse(tick => tick + 1);
+      onChanged();
+    },
+  } : undefined;
   const renderAnnotations = (selectedNotes: Annotation[], inline = false) => (
         <AnnotationPanel
           taskId={task.id}
           viewerUsername={viewerUsername}
           items={selectedNotes}
+          board={!inline}
+          conversationItems={inline ? undefined : conversation.items}
           checks={checks}
-          closures={closures}
+          closures={boardClosures}
           reply={inline ? undefined : reply}
-          canOperate={viewerUsername === (task.luban_account ?? "本地用户")}
+          canOperate={ownerCanSubmit}
           submission={annotationSubmission}
           taskStatus={task.status}
+          deliveryMerged={["merged", "已合入"].includes(task.delivery?.mr_state ?? "")}
           overallStoryPublished={overallStoryPublished}
           reviewReady={workspaceReviewReady}
           reviewAnnotationIds={workspaceReviewAnnotationIds}
           filter={inline ? "all" : reviewFilter}
           focus={inline ? undefined : reviewFocus}
+          clarificationCard={waiting && replyableQuestionIds.length ? {
+            ids: replyableQuestionIds,
+            open: () => {
+              requestedReviewQuestion.current = waiting.waiting_id;
+              setReviewPanelOpen(false);
+              setMaterialsFullscreen(false);
+              showThread(undefined);
+            },
+          } : undefined}
           people={[
             ...(viewerDisplayName ? [{
               username: viewerUsername, display_name: viewerDisplayName,
@@ -1839,53 +1949,64 @@ export function TaskWorkspace({
             ...reviewPeople.filter((person) => person.username !== viewerUsername),
           ]}
           onLocate={locate}
-          onShowThread={showThread}
+          onShowThread={(id) => { setMaterialsFullscreen(false); showThread(id); }}
           onChanged={() => { setNotesPulse((tick) => tick + 1); onChanged(); }}
         />
   );
 
   const reviewWorkspaceContent = (
-    <div className="workspace-review-notes">
-      <div aria-label="反馈来源统计" className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-        <span>代码检视 {codeReviewCount} 条</span><span>流水线与交付反馈 {machineFeedback.length} 条</span>
-      </div>
-      {/* (#210)手搓 role=tablist 换 base-ui Tabs 原语(键盘箭头归原语);
-          #227 换装:.review-filter 皮肤类退役,筛选档位改胶囊工具类
-          (选中=墨底、等我确认有积压=attention 描边),语义与词表原样。 */}
-      {reviewRecordCount > 0 && <Tabs value={reviewFilter} className="contents"
-          onValueChange={(value) => setReviewFilter(value as ReviewFilter)}>
-        <TabsList variant="line" aria-label="按处理归属筛选"
-            className="h-auto w-full justify-start gap-1.5 bg-transparent p-0">
+    <div className="workspace-review-notes review-board">
+      <header className="review-board-header">
+        <div className="review-board-heading">
+          <h2>检视意见</h2>
+          {canOfferOverall && !adjustment && <Button ref={overallReviewButton} type="button" size="sm" className="ml-2 gap-1.5"
+            onClick={() => openOverallReview()}><FilePenLineIcon size={14} aria-hidden />提整体意见</Button>}
+          <button type="button" className="review-board-action" aria-label="专注检视"
+            aria-pressed={materialsFullscreen} title={materialsFullscreen ? "退出专注" : "专注检视"}
+            onClick={() => setMaterialsFullscreen(value => !value)}>
+            {materialsFullscreen ? <Minimize2Icon size={15} aria-hidden /> : <Maximize2Icon size={15} aria-hidden />}
+          </button>
+          <button type="button" className="review-board-action" aria-label="收起检视意见" title="收起检视意见"
+            onClick={() => { setMaterialsFullscreen(false); setReviewPanelOpen(false); }}>
+            <XIcon size={17} aria-hidden />
+          </button>
+        </div>
+        {adjustment && <OverallReviewForm key={stageReplyKey} taskId={task.id} draft={adjustment} onClose={closeOverallReview} />}
+        {boardCounts.all > 0 && <div role="group" aria-label="按状态筛选" className="review-filter-list">
           {([
-            ["all", "全部"],
-            ["mine", "等我确认"],
-            ["agent", "待处理／核验"],
-            ["closed", "已完成"],
+            ["mine", "待我处理"],
+            ["agent", "处理中"],
+            ["closed", "已闭环"],
           ] as const).map(([key, label]) => (
-            <TabsTrigger key={key} value={key}
-              className={cn("h-auto flex-none gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium after:hidden",
-                reviewFilter === key
-                  ? "border-ink bg-accent-soft text-ink hover:text-ink"
-                  : "border-line text-muted-foreground",
-                key === "mine" && reviewCounts.mine > 0
-                  && "border-attention/60 text-attention")}>
-              {label}<i className="inline-grid h-4 min-w-4 place-items-center rounded-full bg-muted px-1 font-mono text-[11px] not-italic tabular-nums">{reviewCounts[key]}</i>
-            </TabsTrigger>
+            <button type="button" key={key} className="review-filter-option" aria-pressed={reviewFilter === key}
+              title={reviewFilter === key ? "取消筛选，查看所有记录" : undefined}
+              onClick={() => setReviewFilter(reviewFilter === key ? "all" : key)}>
+              {label}{boardCounts[key] > 0 && <span>{boardCounts[key]}</span>}
+            </button>
           ))}
-        </TabsList>
-      </Tabs>}
+        </div>}
+        {!conversation.unavailable && conversation.reviewActivity && <section className="review-agent-activity" aria-label="Agent 最近进展">
+          {conversation.reviewActivity.edit && <div>
+            <FilePenLineIcon size={13} aria-hidden />
+            <span>最近改动</span>
+            <code title={conversation.reviewActivity.edit}>{conversation.reviewActivity.edit}</code>
+          </div>}
+          {conversation.reviewActivity.validation && <div data-running={conversation.reviewActivity.validation.running || undefined}>
+            <TerminalIcon size={13} aria-hidden />
+            <span>{conversation.reviewActivity.validation.running ? "正在验证" : "最近验证"}</span>
+            <code title={conversation.reviewActivity.validation.command}>{conversation.reviewActivity.validation.command}</code>
+          </div>}
+        </section>}
+      </header>
       {reviewAssignment?.status === "pending" && !isReviewTaskEnded(task.status) && (
         <section aria-labelledby="review-assignment-title"
-          className="grid gap-2.5 rounded-xl border border-ink/30 bg-surface p-3.5 sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:items-center">
-          <div aria-hidden className="grid size-9 place-items-center rounded-full bg-surface-3 text-sm font-bold text-ink">审</div>
+          className="review-invitation">
           <div className="grid min-w-0 gap-1">
-            <span className="font-mono text-xs font-bold tracking-wide text-ink">COMMITTER REVIEW</span>
             <strong id="review-assignment-title" className="text-sm text-text-strong">
               {reviewPeople.find((person) =>
                 person.username === reviewAssignment.requester)
                 ?.display_name ?? reviewAssignment.requester} 邀请你检视
             </strong>
-            <p className="m-0 text-xs leading-relaxed text-muted-foreground">看完材料并留下必要批注后即可完成；这不会代替任务责任人提交决定。</p>
             {completeError && <small className="text-xs text-danger">
               {completeError}
             </small>}
@@ -1897,30 +2018,35 @@ export function TaskWorkspace({
         </section>
       )}
       <section className="workspace-review-opinions" aria-label="检视意见">
-        {renderAnnotations(notes)}
-        {!notes.length && (
-          <div className="px-1 py-1 text-[13px] text-muted-foreground">
-            在原文、产出文档或代码上圈选，即可原位写下反馈。
+        {!snapshot && <p className="review-empty" role="status">{reviewLoadError?.taskId === task.id
+          ? `检视意见读取失败：${reviewLoadError.message}` : "正在读取检视意见…"}</p>}
+        {snapshot && (hasVisibleAnnotations || !filteredMr.length) && renderAnnotations(notes)}
+        {snapshot && !notes.length && !filteredMr.length && <p className="review-empty">
+          {!codeReviewCount ? "在原文、文档或代码上圈选即可添加意见。"
+            : reviewFilter === "mine" ? "没有需要你处理的意见。" : "这一筛选下暂无意见。"}
+        </p>}
+        {filteredMr.length > 0 && <details className="review-external-list" open={!hasVisibleAnnotations}>
+          <summary>CodeHub 检视记录 <span>{filteredMr.length} 条</span></summary>
+          <div className="review-secondary-scroll">
+            <FeedbackList title="CodeHub 代码检视" items={filteredMr} mrUrl={task.delivery?.mr_url} inReview
+              onCloseMr={viewerUsername === (task.luban_account ?? "本地用户") && task.status !== "canceled" ? async id => {
+                await closeMrFeedback(task.id, id);
+                setNotesPulse(tick => tick + 1);
+                await onChanged();
+              } : undefined} />
           </div>
-        )}
-        {filteredMr.length > 0 && <FeedbackList kicker="CODEHUB REVIEW" title="CodeHub 代码检视"
-          hint="来自检视人的代码意见；处理状态由对应检视记录决定，与流水线验证分别记录。"
-          items={filteredMr} mrUrl={task.delivery?.mr_url} />}
-        {filteredMachine.length > 0 && <FeedbackList
-          kicker="AUTOMATED GATES"
-          title="流水线与交付反馈"
-          hint="流水线失败、自动修复、合并冲突和推送前复检分别保留原因及处理结果。需要人工判断的条目请先核对建议并补充处理要求，是否通过仍以实际核验为准。"
-          items={filteredMachine} />}
+        </details>}
       </section>
     </div>
   );
 
   return (
+    <ReviewRoundNavigation.Provider value={openDiffReader}>
     <main
-      className={`workspace-overlay task-workspace-v2 workspace-studio${demo ? " task-demo-mode" : ""}${materialsFullscreen
+      className={`workspace-overlay task-workspace-v2 workspace-studio${readingDiff ? " diff-reader" : ""}${materialTabOn("diff") ? " reading-diff" : ""}${demo ? " task-demo-mode" : ""}${materialsFullscreen || readingDiff
         ? " materials-fullscreen" : ""}`}
       ref={workspaceRoot}
-      aria-label={`任务工作台：${task.title ?? task.requirement}`}
+      aria-label={`${readingDiff ? "代码改动" : "任务工作台"}：${task.title ?? task.requirement}`}
       style={sideWidth ? { ["--ws-side-w" as string]: `${sideWidth}px` } as CSSProperties : undefined}
     >
       {demoOpen && canPresent && !demo && <TaskDemoFrame taskId={task.id} onClose={() => setDemoOpen(false)} />}
@@ -1931,45 +2057,43 @@ export function TaskWorkspace({
           <Button variant="outline" size="sm" onClick={demo.onExit}>退出演示</Button></div>
       </div>}
       <header className="ws-head" ref={headRef}>
-        <Button type="button" variant="outline" size="sm"
-          className="ws-back-button gap-1 bg-surface-2 hover:border-ink hover:bg-surface-2 hover:text-ink"
-          aria-label={demo?.backLabel ?? "返回列表"} onClick={onClose} autoFocus>
-          <svg viewBox="0 0 20 20" aria-hidden className="size-3.5"><path d="m12.5 5-5 5 5 5" /></svg>
-          <span>{demo?.backLabel ?? "返回列表"}</span>
-        </Button>
-        <div className="ws-identity">
-          {task.ticket && <Badge variant="outline" className="font-mono tracking-wide">{task.ticket}</Badge>}
-          <strong id="task-workspace-title" title={task.title ?? task.requirement}
-            className="min-w-0 truncate text-[15px] leading-tight font-semibold tracking-tight text-text-strong">
-            {task.title ?? task.requirement}
-          </strong>
-          <div className="ws-identity-line">
-            <code title={demo ? "演示阶段与原任务实际进度分开" : "平台内部编号"}>{demo ? `正在讲解：${demoPhaseTitle(demo.phase)}` : task.id}</code>
-            {!task.parent_task_id && <RequirementBusinessModule task={task} onChanged={onChanged} />}
-            {/* 身份行徽标:#216 收编为 Badge;≤640px 沿用原 .pill 窄屏
-                行为(收成一颗放大的点,文字隐藏)。 */}
-            <TaskStatusBadge status={task.status}
-              className="text-sm max-[640px]:gap-0 max-[640px]:px-1"
-              dotClassName="max-[640px]:size-2"
-              textClassName="max-[640px]:hidden">
-              {statusText(task)}
-            </TaskStatusBadge>
-            <Button type="button" variant="outline" size="sm"
-              className="gap-1"
-              aria-haspopup="dialog"
-              onClick={() => setTaskInspector("details")}>任务详情 <span aria-hidden>↗</span></Button>
-            <WaitBadge task={task} personal={canOperate} className="max-[900px]:hidden" />
-            {canOperate && !task.requirement_graph && !["completed", "canceled"].includes(task.status)
-              && <RefreshMrButton key={task.id} taskId={task.id} onChanged={onChanged} />}
+        <div className="ws-task-heading">
+          <div className="ws-task-meta">
+            <button type="button" className="ws-back-button ws-heading-action"
+              aria-label={demo?.backLabel ?? "返回列表"} onClick={onClose} autoFocus>
+              <ArrowLeft size={13} aria-hidden />{demo?.backLabel ?? "返回列表"}
+            </button>
+            <span className="ws-path-divider" aria-hidden>/</span>
+            {task.parent_task_id
+              ? <button type="button" className="ws-heading-action ws-parent-link"
+                title={task.parent_task?.title ?? "跨仓大任务"} onClick={() => onOpenTask?.(task.parent_task_id!)}>
+                返回主任务 <span className="truncate">{task.parent_task?.title ?? "跨仓大任务"}</span>
+              </button>
+              : <RequirementBusinessModule task={task} onChanged={onChanged} />}
+            <span className="ws-path-divider" aria-hidden>/</span>
+            <span className="ws-task-reference" title={demo ? undefined : task.id}>
+              {demo ? `正在讲解：${demoPhaseTitle(demo.phase)}` : task.ticket || task.id}
+            </span>
             <PrepushBadge task={task} canOperate={canOperate && !task.delivery?.final_mr}
               onChanged={onChanged} />
           </div>
-          {task.parent_task_id && <Button type="button" variant="outline" size="sm"
-            className="h-[26px] w-fit gap-1.5 rounded-full border-line px-2 text-xs text-muted-foreground hover:bg-background hover:text-text-strong"
-            onClick={() => onOpenTask?.(task.parent_task_id!)}>
-            <span>返回主任务</span>
-            <strong className="max-w-[200px] truncate font-medium">{task.parent_task?.title ?? "跨仓大任务"}</strong>
-          </Button>}
+          <div className="ws-task-title-row">
+            <h1 aria-labelledby="task-workspace-title">
+              <button type="button" className="ws-heading-action ws-title-trigger"
+                aria-label="任务详情" aria-describedby="task-workspace-title" title={`任务详情 · ${task.title ?? task.requirement}`} aria-haspopup="dialog"
+                onClick={() => setTaskInspector("details")}>
+                <span id="task-workspace-title" className="truncate">{task.title ?? task.requirement}</span>
+                <ChevronRight size={14} aria-hidden />
+              </button>
+            </h1>
+            <TaskStatusBadge status={revisingRequirement ? "running" : task.status}
+              className="ws-heading-status" textClassName="inline-flex items-center">
+              {revisingRequirement ? "正在修改需求" : statusText(task)}
+              {waitDuration >= 0 && <span className="ws-wait-duration" title="已等待">
+                {formatWait(waitDuration)}
+              </span>}
+            </TaskStatusBadge>
+          </div>
         </div>
         <div className={`ws-progress${task.progress ? "" : " is-fallback"}`
           + `${health?.needs_attention ? " attention" : ""}`
@@ -2069,11 +2193,10 @@ export function TaskWorkspace({
         )}
       </header>
       {demo && <TaskDemoGuide phase={demo.phase} decomposition={demoAnalysis} />}
-      <TaskContinueDelivery key={task.id} task={task}
-        canOperate={canOperate && (!canOverride || !!demo) && viewerUsername === (task.luban_account ?? "本地用户")} onChanged={onChanged} />
-
       {taskInspector && <TaskInspector task={task} canOperate={canOperate} onChanged={onChanged} kind={taskInspector} onClose={() => setTaskInspector(undefined)}
-        onInspect={setTaskInspector} onOpenProcess={() => { setTaskInspector(undefined); selectWorkspaceView("execution"); }} />}
+        canContinue={canOperate && (!canOverride || !!demo) && viewerUsername === (task.luban_account ?? "本地用户")}
+        experiences={experiences} canSyncSkills={isTaskOwner}
+        onInspect={setTaskInspector} />}
       {warmupOpen && <OverlayDialog ariaLabel="开工前编译详情" title="开工前编译与准备状态" onClose={() => setWarmupOpen(false)}>
         <WarmupPanel task={task} />
       </OverlayDialog>}
@@ -2104,22 +2227,20 @@ export function TaskWorkspace({
                   转换:面板仍是下方按 materialView/workspaceView 的条件
                   渲染块(挂载/卸载语义原样)。 */}
               <Tabs className="contents"
-                  value={workspaceView === "knowledge" ? "knowledge"
-                    : workspaceView === "execution" ? "execution"
+                  value={workspaceView === "execution" ? "execution"
                     : materialView === "chain" && demoShowsDecomposition ? "demo-decomposition" : materialView}
                   onValueChange={(value) => {
                     if (value === "doc") { openMaterial("doc"); if (primaryDocument) setActive(primaryDocument.name); }
                     else if (value === "source") openMaterial("source");
                     else if (value === "demo-decomposition") openDemoDecomposition();
                     else if (value === "chain") openMaterial("chain");
-                    else if (value === "diff") { openMaterial("diff"); if (changes[0]) setActive(changes[0].name); }
-                    else if (value === "knowledge") selectWorkspaceView("knowledge");
+                    else if (value === "diff") openDiffReader();
                     else if (value === "execution") selectWorkspaceView("execution");
                   }}>
                 <TabsList variant="line" aria-label="工作区内容"
                     className="ws-source-switch h-auto justify-start">
                   {task.parent_task_id ? <>
-                    {/* 子任务的文档树里任务书只是默认选中的第一份(还有整体拆分方案、
+                    {/* 子任务的文档树里任务书只是默认选中的第一份(还有需求设计、
                         spec/decisions/grill……),页签名得说整体,不能拿其中一项当名字
                         (2026-09-06 实战用户实锤"这里不应该叫当前任务书")。 */}
                     <TabsTrigger value="doc" className={`h-auto flex-none${materialTabOn("doc") ? " on" : ""}`}>
@@ -2144,18 +2265,13 @@ export function TaskWorkspace({
                     className={`h-auto flex-none${materialTabOn("chain") && !demoShowsDecomposition ? " on" : ""}${demo?.phase === "写设计" ? " task-demo-artifact" : ""}`}>
                     <span>架构图</span>
                   </TabsTrigger>}
-                  <TabsTrigger value="diff"
+                  <TabsTrigger value="diff" onClick={() => { if (materialTabOn("diff")) openDiffReader(); }}
                     className={`h-auto flex-none${materialTabOn("diff") ? " on" : ""}${demo?.phase === TASK_DEMO_BUILD_PHASE ? " task-demo-artifact" : ""}`}
                     title={untrackedDirectoryCount
                       ? `${changeFileCount} 个文件，另有 ${untrackedDirectoryCount} 个未跟踪目录`
-                      : `${changeFileCount} 个文件`}
-                    disabled={!changeFileCount && !untrackedDirectoryCount}>
+                      : `当前工作区 · ${changeFileCount} 个文件`}>
                     <span>代码改动</span>{Boolean(changeFileCount || untrackedDirectoryCount) && <i>{changeFileCount}{untrackedDirectoryCount
                       ? ` + ${untrackedDirectoryCount}目录` : ""}</i>}
-                  </TabsTrigger>
-                  <TabsTrigger value="knowledge"
-                    className={`h-auto flex-none${workspaceView === "knowledge" ? " on" : ""}${demoCompleted ? " task-demo-artifact" : ""}`}>
-                    <span>用到的知识</span>{Boolean(task.knowledge_usage?.resources.length) && <i>{task.knowledge_usage!.resources.length}</i>}
                   </TabsTrigger>
                   <TabsTrigger value="execution"
                     className={`ws-activity-tab h-auto flex-none${
@@ -2167,22 +2283,23 @@ export function TaskWorkspace({
               </Tabs>
               <div className="ws-material-tools" role="group" aria-label="阅读与检视工具">
                 {materialTabOn("doc") && <DeliveryReportMenu key={task.id} task={task} canOperate={canOperate} onChanged={onChanged}
-                  available={artifactTask.current === task.id && !!items?.some(item => item.name === "task-materials/交付报告.md")}
-                  onOpen={() => { openMaterial("doc"); setActive("task-materials/交付报告.md"); }} />}
+                  available={artifactTask.current === task.id && !!items?.some(item => item.name === DELIVERY_REPORT_DOCUMENT)}
+                  onOpen={() => { openMaterial("doc"); setActive(DELIVERY_REPORT_DOCUMENT); }} />}
                 {materialView === "diff" && <a className="materials-fullscreen-toggle" href={deliveryAnalysisHref} target="_blank" rel="noopener noreferrer">交付分析 ↗</a>}
                 <button type="button"
                   className={`ws-review-launch${reviewPanelOpen ? " on" : ""}`}
                   aria-label="检视意见" aria-expanded={reviewPanelOpen} aria-controls="ws-review-canvas"
-                  title={`查看意见、Agent 回应并复检（${REVIEW_SHORTCUT}）`}
-                  onClick={() => {
-                    setReviewPanelOpen((open) => !open);
-                    setReviewRevealRequest((request) => request + 1);
-                  }}>
+                  data-review-attention={!reviewPanelOpen && reviewNeedsYou > 0 || undefined}
+                  aria-description={reviewNeedsYou > 0 ? `${reviewNeedsYou} 条待你处理，共 ${codeReviewCount} 条意见`
+                    : codeReviewCount > 0 ? `共 ${codeReviewCount} 条意见` : undefined}
+                  title={reviewNeedsYou > 0 ? `${reviewNeedsYou} 项待你处理（${REVIEW_SHORTCUT}）`
+                    : `查看检视意见（${REVIEW_SHORTCUT}）`}
+                  onClick={toggleReviewPanel}>
                   <svg viewBox="0 0 20 20" aria-hidden><path d="M4 3.5h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H9l-5 3v-3H3v-9a1 1 0 0 1 1-1Z" /><path d="M6.5 7h7M6.5 10h4" /></svg>
                   <span className="ws-review-label">检视意见</span>
-                  {Boolean(reviewCounts.mine || reviewRecordCount) && <em>{reviewCounts.mine || reviewRecordCount}</em>}
+                  {codeReviewCount > 0 && <em>{codeReviewCount}</em>}
                 </button>
-                {workspaceView !== "execution" && <button type="button" className="materials-fullscreen-toggle"
+                {workspaceView !== "execution" && !reviewPanelOpen && <button type="button" className="materials-fullscreen-toggle"
                   aria-pressed={materialsFullscreen}
                   title={materialsFullscreen ? "返回检视与决定同屏" : "让当前交付材料占满工作台"}
                   onClick={() => setMaterialsFullscreen((current) => !current)}>
@@ -2191,7 +2308,7 @@ export function TaskWorkspace({
                     : <path d="M7 3H3v4M13 3h4v4M3 13v4h4M17 13v4h-4" />}</svg>
                   <span>{materialsFullscreen ? "退出全屏" : "全屏查看"}</span>
                 </button>}
-                {materialView !== "chain" && workspaceView !== "execution" && workspaceView !== "knowledge" && <button type="button"
+                {materialView !== "chain" && workspaceView !== "execution" && <button type="button"
                   className={`material-search-toggle${materialSearchOpen ? " on" : ""}`}
                   aria-expanded={materialSearchOpen}
                   title="只搜索当前打开的这份内容"
@@ -2203,26 +2320,20 @@ export function TaskWorkspace({
           </div>
           <div className="ws-material-stage">
           <ResizableReviewPane open={reviewPanelOpen}>
-            <header className="ws-view-intro">
-              <div><h2>检视意见</h2><p>对照材料查看意见和回应，点击位置即可定位。</p></div>
-              <button type="button" aria-label="收起检视意见" onClick={() => setReviewPanelOpen(false)}>×</button>
-            </header>
             {reviewWorkspaceContent}
           </ResizableReviewPane>
           <div className="ws-material-content">
-          {workspaceView === "knowledge" ? (
-            <div className="ws-primary-scroll ws-knowledge-view">
-              <KnowledgeFootprint usage={task.knowledge_usage} utMethod={task.ut_generation_method}
-                taskId={task.id} taskStatus={task.status}
-                canSyncSkills={viewerUsername === (task.luban_account ?? "本地用户")} onChanged={onChanged} />
-            </div>
-          ) : workspaceView === "execution" ? (
+          <DiffReaderLayout key={readingDiff ? "reader" : "workspace"} active={readingDiff}>
+          {workspaceView === "execution" ? (
             <div className="ws-primary-scroll ws-execution-view">
-              <TaskJourney task={task} onLogs={() => setTaskInspector("logs")}
-                onTiming={() => setTaskInspector("timing")}
-                />
+              <TaskJourney task={task} key={task.id}
+                onTiming={() => setTaskInspector("timing")} />
             </div>
           ) : <>
+          {materialView === "diff" && <ChangeScopeBar key={task.id} task={task.id}
+            refresh={`${task.status}:${reviewReceiptVersion}:${latestFinishedTurn?.id ?? ""}`}
+            selected={changePeriod} onSelect={selectChangePeriod} onReturn={id => openAnnotationReview([id])}
+            readerBack={readingDiff ? { note: diffReader.note, close: returnFromDiffReader } : undefined}/>}
           {materialSearchOpen && materialView !== "chain" && (
             <div className="flex min-h-11 flex-none items-center gap-2 border-b border-line bg-surface-2 px-5 py-1.5" role="search">
               <span aria-hidden className="text-[17px] leading-none text-muted-foreground">⌕</span>
@@ -2260,7 +2371,7 @@ export function TaskWorkspace({
                 aria-label="关闭搜索" onClick={toggleMaterialSearch}>×</Button>
             </div>
           )}
-          {evidenceGapActionable && evidenceGapArtifact && (
+          {!readingDiff && evidenceGapActionable && evidenceGapArtifact && (
             <section role="status"
               className="flex flex-none flex-wrap items-center justify-between gap-4 border-b border-line bg-attention-soft px-5 py-3">
               <div className="grid gap-0.5">
@@ -2282,7 +2393,7 @@ export function TaskWorkspace({
           )}
           {materialView === "doc" && active === OVERALL_STORY_ARTIFACT && !task.parent_task_id
             && overallStoryPublished && (
-            <OverallStoryTools key={task.id} taskId={task.id} canOperate={canOperate} fileName={architectureStory?.label}
+            <OverallStoryTools key={task.id} taskId={task.id} canOperate={canOperate} fileName={publishedStory?.label}
               canceled={task.status === "canceled"} onOpenTask={onOpenTask}
               onUpdated={() => { setLivePulse((tick) => tick + 1); setNotesPulse((tick) => tick + 1); }} />
           )}
@@ -2290,40 +2401,44 @@ export function TaskWorkspace({
           {materialView === "doc" && documents.length > 0 && (
             <div className="ws-tabs ws-document-tabs">
               {documents.map((item) => (
-                <button key={item.name} className={"ws-tab" + (item.name === active ? " on" : "")
+                <button key={item.name} className={"ws-tab" + (item.name === activeGroup ? " on" : "")
                   + (demo && demoContent?.artifactPatterns.some(pattern => pattern.test(item.name)) ? " task-demo-artifact" : "")}
                   onClick={() => setActive(item.name)}>
-                  <span>{item.label}</span><i>{item.purpose === "delivery_unit_brief"
+                  <span>{documentLabel(item)}</span><i>{item.purpose === "delivery_unit_brief"
                     ? "主任务书" : item.purpose === "delivery_plan"
                       ? "参考" : sizeText(item.bytes)}</i>
                 </button>
               ))}
               <Button type="button" variant="outline" size="sm" className="my-auto ml-auto"
                 disabled={documentsDownloading}
-                title={`下载全部 ${documents.length} 份产出文档(完整原文件)`}
+                title={`下载全部 ${allDocuments.length} 份原文件`}
                 onClick={() => void downloadDocuments()}>
                 <span aria-hidden>⇩</span>
                 {documentsDownloading ? "打包中…" : "打包下载"}
               </Button>
             </div>
           )}
-          {documentsDownloadError && <div className="utility-note" role="alert">
+          {!readingDiff && documentsDownloadError && <div className="utility-note" role="alert">
             打包下载失败：{documentsDownloadError}
           </div>}
           <div className={`ws-doc${materialView === "diff" ? " is-diff" : materialView === "chain" ? " is-chain" : ""}${demoReportOpen ? " task-demo-report-highlight" : ""}`}
             data-artifact={materialView === "source" ? TASK_REQUIREMENT_ARTIFACT
               : materialView === "chain" ? REQUIREMENT_GRAPH_ARTIFACT : active}
             data-loading={materialView !== "source" && loading ? "true" : "false"}>
-            {locationNotice && (
+            {moduleLocationNotice && (
               <div className="annotation-location-notice" role="status">
-                <div><strong>{moduleLocation || moduleLocationRetry ? "设计定位" : "批注定位"}</strong><span>{locationNotice}</span></div>
+                <div><strong>设计定位</strong><span>{moduleLocationNotice}</span></div>
                 {moduleLocationRetry && <button className="module-location-retry" type="button" onClick={() => openModuleStory(moduleLocationRetry)}>重试定位</button>}
                 <button type="button" aria-label="关闭定位提示"
-                  onClick={() => setLocationNotice("")}>×</button>
+                  onClick={() => setModuleLocationNotice("")}>×</button>
               </div>
             )}
-            {locationNotice && locationExcerpt && !moduleLocation && !moduleLocationRetry && <AnnotationExcerpt item={locationExcerpt} onOpen={() => { setLocationNotice(""); setLocationExcerpt(undefined); }} />}
-            {materialView === "source" ? (
+            {materialView === "diff" && changePeriod ? <ArchivedDiff
+              key={JSON.stringify([task.id, changePeriod.kind, changePeriod.id, changePeriod.at, archiveRetry])}
+              task={task.id} scope={changePeriod} retry={() => setArchiveRetry(n => n + 1)}/>
+              : materialView === "diff" && !changeFileCount && !untrackedDirectoryCount && items && !loading
+              ? <div className="utility-note">当前工作区没有代码改动。</div>
+              : materialView === "source" ? (
               <>
               {!!task.requirement_document?.sources?.length && <section aria-label="需求原始文件" className="mb-4 rounded-lg border border-line bg-surface-2 p-3 text-sm">
                 <strong>{task.requirement_document.sources.length} 份原始文件</strong>
@@ -2352,15 +2467,8 @@ export function TaskWorkspace({
                 onOpenAnnotations={openAnnotationReview}
                 renderInlineReview={(ids) => renderAnnotations(notes.filter((note) => ids.includes(note.id)), true)}
               >
-                <article className="requirement-source">
-                  <div className="mb-5 border-b border-line pb-2.5 text-xs text-muted-foreground">
-                    <span className="font-medium text-text">{task.requirement_document?.bundle_name
-                      ?? task.requirement_document?.name
-                      ?? "用户提交的完整内容"}
-                      {task.requirement_document?.context_mode === "file"
-                        && <em className="ml-1.5 rounded-full bg-surface-3 px-1.5 py-px not-italic text-muted-foreground">Agent 分段读取</em>}</span>
-                    <small className="block">{task.requirement.split(/\r?\n/).length} 行 · {task.requirement.length} 字符</small>
-                  </div>
+                <article className="requirement-source"
+                  aria-label={task.requirement_document?.bundle_name ?? task.requirement_document?.name ?? "当前需求"}>
                   {/* 上一轮修改被拒收或失败时,原来只有 API 里有原因,页面上人
                       只看到"文档没变"——这里把原因摆在正文上方。 */}
                   {task.requirement_revision?.state === "failed" && (
@@ -2371,51 +2479,11 @@ export function TaskWorkspace({
                       <small className="text-muted-foreground">意见仍在待提交，修正后可以重新提交</small>
                     </div>
                   )}
-                  {/* Agent 每改一轮都留了改前全文和 diff。复检的人原来只能靠
-                      锚点猜"改了什么",要真核对得把整篇重读——这里直接给对比。 */}
-                  {(task.requirement_revisions?.length ?? 0) > 0 && (() => {
-                    const revisions = task.requirement_revisions!;
-                    const latest = revisions[revisions.length - 1];
-                    const showing = revisionDiff?.id === latest.id;
-                    return (
-                      <div role="status"
-                        className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface-2 px-3 py-2 text-xs">
-                        <span className="inline-flex flex-wrap items-center gap-1.5 text-text">
-                          Agent 已修改 {revisions.length} 轮 · 最近一轮
-                          <b className="font-mono font-bold text-success">+{latest.additions}</b>
-                          <b className="font-mono font-bold text-danger">-{latest.deletions}</b>
-                          <small className="text-muted-foreground">{relativeTime(latest.at)}</small>
-                        </span>
-                        <Button type="button" size="xs"
-                          variant={showing ? "secondary" : "outline"}
-                          onClick={() => {
-                            if (showing) { setRevisionDiff(null); return; }
-                            setRevisionDiff({ id: latest.id, text: "" });
-                            void readRequirementRevision(task.id, latest.id)
-                              .then((result) => setRevisionDiff({
-                                id: latest.id,
-                                text: result.diff ?? "",
-                                unavailable: result.unavailable,
-                              }));
-                          }}>
-                          {showing ? "回到全文" : "看这一轮改了什么"}
-                        </Button>
-                      </div>
-                    );
-                  })()}
-                  {revisionDiff ? (
-                    revisionDiff.unavailable
-                      ? <p className="requirement-revision-missing">{revisionDiff.unavailable}</p>
-                      : revisionDiff.text
-                        ? <RequirementDiff text={revisionDiff.text} />
-                        : <p className="requirement-revision-missing">正在读取对比…</p>
-                  ) : (
-                    <Markdown showLineNumbers text={task.requirement} resolveImage={(path) =>
-                      task.requirement_document?.assets?.some(
-                        (asset) => asset.path === path)
-                        ? resolveTaskDemoAsset(task.id, path) ?? `/tasks/${encodeURIComponent(task.id)}/requirement-asset?path=${encodeURIComponent(path)}`
-                        : undefined} />
-                  )}
+                  <Markdown showLineNumbers text={task.requirement} resolveImage={(path) =>
+                    task.requirement_document?.assets?.some(
+                      (asset) => asset.path === path)
+                      ? resolveTaskDemoAsset(task.id, path) ?? `/tasks/${encodeURIComponent(task.id)}/requirement-asset?path=${encodeURIComponent(path)}`
+                      : undefined} />
                 </article>
               </Annotatable>
               </>
@@ -2443,78 +2511,18 @@ export function TaskWorkspace({
                 openMaterial("doc"); if (architectureStoryName) setActive(architectureStoryName);
               }} />
             ) : <>
-              {materialView === "diff" && pushReview && (
-                <div aria-label="代码检视范围"
-                  className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-surface px-5 py-3">
-                  {pushReview.has_focused_changes ? <>
-                    <Button type="button" variant="outline"
-                      className={cn("h-8 min-w-0 gap-1.5 rounded-full px-3 text-left",
-                        diffScope === "changes"
-                          ? "border-ink bg-ink text-ink-fg hover:bg-ink hover:text-ink-fg"
-                          : "border-line-strong bg-surface text-text hover:border-text-strong hover:bg-surface")}
-                      onClick={() => {
-                        if (diffScope === "changes") return;
-                        setContent("");
-                        setPushDiffState({ kind: "checking" });
-                        setDiffScope("changes");
-                      }}>
-                      <strong className="text-[13px] font-medium">这次改的</strong>
-                      <span className={cn("text-xs", diffScope === "changes" ? "opacity-75" : "text-muted-foreground")}>{pushReview.title}</span>
-                    </Button>
-                    <Button type="button" variant="outline"
-                      className={cn("h-8 min-w-0 gap-1.5 rounded-full px-3 text-left",
-                        diffScope === "full"
-                          ? "border-ink bg-ink text-ink-fg hover:bg-ink hover:text-ink-fg"
-                          : "border-line-strong bg-surface text-text hover:border-text-strong hover:bg-surface")}
-                      onClick={() => {
-                        if (diffScope === "full") return;
-                        setContent("");
-                        setPushDiffState({ kind: "checking" });
-                        setDiffScope("full");
-                      }}>
-                      <strong className="text-[13px] font-medium">全部改动</strong>
-                      <span className={cn("text-xs", diffScope === "full" ? "opacity-75" : "text-muted-foreground")}>从任务起点到当前代码</span>
-                    </Button>
-                  </> : (
-                    // 只有一个范围时不是"可切换":按钮外观点了没反应,
-                    // 用户会当成坏了(MFC-035)。老实渲染成状态标签。
-                    <div role="note"
-                      className="inline-flex h-8 min-w-0 cursor-default items-center gap-1.5 rounded-full border border-ink bg-ink px-3 text-ink-fg">
-                      <strong className="text-[13px] font-medium">全部改动</strong>
-                      <span className="text-xs opacity-75">从任务起点到当前代码;本轮没有可单看的增量修改</span>
-                    </div>
-                  )}
-                  <p className="m-0 min-w-[240px] flex-1 text-[13px] text-muted-foreground">{diffScope === "changes"
-                    ? "这里只看这次处理产生的变化；浏览代码不会发起推送或要求再次确认。"
-                    : approvalReview ? "这里查看完整交付改动；需要调整文件时，直接在右侧回复中说明。" : "这里查看任务的全部改动，包括尚未提交的工作区修改。"}</p>
-                </div>
-              )}
               {unavailable && <div className="utility-note">{unavailable}</div>}
               {!unavailable && !items && <div className="utility-note">正在读取现场…</div>}
               {items?.length === 0 && (
                 <div className="utility-note">这一单还没有可检视的产物。</div>
               )}
-              {materialView === "diff" && pushReview
-                && pushDiffState.kind === "error" && (
-                <div className="utility-note" role="alert">
-                  <strong>{!approvalReview ? "代码差异暂不可用，请刷新重试" : pushDiffState.expired
-                    ? "这版代码已失效，暂不能确认推送"
-                    : "代码检视暂不可用，暂不能确认推送"}</strong>
-                  <span>{pushDiffState.message}</span>
-                  <Button type="button" variant="outline" size="xs" className="mt-1.5 w-fit" onClick={() => {
-                    setContent("");
-                    setPushDiffState({ kind: "checking" });
-                    setLivePulse((tick) => tick + 1);
-                    onChanged();
-                  }}>刷新任务并重新读取</Button>
-                </div>
-              )}
               {loading && <div className="utility-note">正在打开 {activeMeta?.label}…</div>}
-              {((!loading && content) || (materialView === "diff" && !scopedDiff && !!activeMeta?.change_files?.length)) && (
+              {((!loading && content) || (materialView === "diff" && !!activeMeta?.change_files?.length)) && (
               <Annotatable
                 taskId={task.id}
                 artifact={active}
                 fallbackFile={activeMeta?.label ?? active}
+                pipelineSource={activeMeta?.purpose === "pipeline_evidence_gap" ? material.source : undefined}
                 kind={activeMeta?.kind === "diff" ? "code" : "doc"}
                 items={locatableNotes}
                 enabled={canContributeReview && canCreateAnnotation}
@@ -2526,27 +2534,14 @@ export function TaskWorkspace({
                   ? <GitDiff text={content} branch={branch} embeddedBrowser
                       annotationLocation={pendingLocation?.view === "diff"
                         ? { file: pendingLocation.item.file, request: pendingLocation.request } : undefined}
-                      manifest={!scopedDiff ? activeMeta?.change_files : undefined}
-                      untrackedDirectories={!scopedDiff
-                        ? activeMeta?.untracked_directories : undefined}
+                      manifest={activeMeta?.change_files}
+                      untrackedDirectories={activeMeta?.untracked_directories}
                       onRetry={() => setLivePulse(tick => tick + 1)}
-                      onDirectoryLoad={!scopedDiff
-                        ? (path, offset) => listArtifactChangeDirectory(
-                            task.id, path, offset)
-                        : undefined}
-                      onFileSelect={!scopedDiff ? setSelectedDiffPath : undefined}
+                      onDirectoryLoad={(path, offset) => listArtifactChangeDirectory(task.id, path, offset)}
+                      onFileSelect={setSelectedDiffPath}
                       activeFileLoading={loading || diffFileLoading}
                       activeFileError={diffFileError}
-                      hideKey={task.id}
-                      scopeLabel={pushReview
-                        ? diffScope === "changes"
-                          ? `本次修改 · ${(pushReview.base_sha ?? "").slice(0, 7)}`
-                            + ` → ${(pushReview.head_sha ?? "").slice(0, 7)}`
-                          : `完整交付 · ${(pushReview.baseline_sha
-                              ?? pushReview.base_sha ?? "").slice(0, 7)}`
-                            + ` → ${(pushReview.head_sha ?? "").slice(0, 7)}`
-                        : undefined}
-                      focusRequest={diffReviewRequest} />
+                      hideKey={task.id} />
                   : <Markdown showLineNumbers text={content} onOpenArchitecture={active === OVERALL_STORY_ARTIFACT || /(^|\/)story\.md$/.test(active)
                     ? (line) => { setArchitectureLine(line); openMaterial("chain"); } : undefined} />}
               </Annotatable>
@@ -2555,13 +2550,14 @@ export function TaskWorkspace({
           </div>
           </div>
           </>}
+          </DiffReaderLayout>
           </div>
           </div>
         </section>
         <section className="ws-side" aria-label="与 Agent 协作">
           {demo && <div className="task-demo-message-caption">
             <select aria-label="选择本阶段展示回复" value={demoMessageId ?? ""}
-              onChange={event => { setStreamFilter("all"); setStreamThread(undefined);
+              onChange={event => { setStreamThread(undefined);
                 setDemoMessages(current => ({ ...current, [demo.phase]: event.target.value })); }}>
               <option value="">选择本阶段的关键回复</option>
               {conversation.items.filter((item): item is Extract<ConversationItem, { kind: "turn" }> => item.kind === "turn").map(item =>
@@ -2578,6 +2574,10 @@ export function TaskWorkspace({
               try { localStorage.removeItem(SIDE_WIDTH_KEY); } catch { /* 私密模式 */ }
             }} />
           <div className="ws-side-notices">
+            {pendingExperiences > 0 && <a className="flex items-center justify-between gap-3 rounded-md px-3 py-2 text-sm text-primary hover:bg-accent-soft"
+              href={`/?kbPage=experience&source_task=${encodeURIComponent(task.id)}`}>
+              {pendingExperiences} 条经验待确认 <ArrowRightIcon size={14} aria-hidden />
+            </a>}
       {(pauseFeedback || controlError) && (
         <div className="task-control-feedback" aria-live="polite">
           {/* #227 换装:控制反馈行改工具类皮(.task-control-feedback 容器
@@ -2617,12 +2617,12 @@ export function TaskWorkspace({
             </Alert>}
             {task.notify?.settled && !task.notify.delivered && task.notify.attempts > 0 && (
               <Alert variant="destructive" role="status" className="mb-3">
-                <AlertTitle>通知服务通知未送达</AlertTitle>
+                <AlertTitle>小协作平台通知未送达</AlertTitle>
                 <AlertDescription>已尝试 {task.notify.attempts} 次{task.notify.last_error?.match(/HTTP\s+\d{3}/)?.[0]
                   ? `（${task.notify.last_error.match(/HTTP\s+\d{3}/)![0]}）` : ""}；待办仍然有效，请在本页处理。</AlertDescription>
               </Alert>
             )}
-            <TaskEarlyStart task={task} onChanged={onChanged} onOpenTask={onOpenTask} />
+            <TaskEarlyStart task={task} onChanged={() => followSubmittedAction("已提交提前开始请求")} onOpenTask={onOpenTask} />
             {task.status === "queued" && Boolean(task.blocked_by?.length) && (
               <div className="mt-5 grid gap-1.5 rounded-lg border border-line bg-surface p-3 text-sm">
                 <strong className="font-semibold text-text-strong">等待前置任务完成后自动开始</strong>
@@ -2648,56 +2648,61 @@ export function TaskWorkspace({
             unavailable={conversation.unavailable}
             viewerUsername={viewerUsername}
             people={streamPeople}
-            filter={streamFilter}
-            onFilterChange={setStreamFilter}
+            followRequest={submittedAction?.taskId === task.id ? submittedAction : undefined}
+            actionNotice={submittedAction?.key === progressKey ? submittedAction.message : undefined}
             thread={streamThread}
             onThreadChange={showThread}
             annotations={notes}
             decides={Boolean(waiting) && decides}
-            awaitingYou={reviewCounts.mine}
+            reviewFirst={reviewFirst}
+            awaitingYou={boardCounts.mine}
+            awaitingDeliveryFeedback={deliveryNeedsYou}
             fallbackHeadline={nextAction.title}
             fallbackDetail={nextAction.detail}
-            currentCard={waiting ? (decides ? (
+            currentCard={waiting ? (reviewFirst ? (
+              <section className="rounded-xl border border-line bg-surface px-4 py-3.5" aria-label="阶段检视">
+                <div className="flex items-center gap-3" aria-live="polite">
+                  <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-accent-soft text-primary">
+                    <ClipboardCheckIcon className="size-5" aria-hidden />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="m-0 text-sm font-semibold text-text-strong">{checkingReview
+                      ? reviewError ? "检视意见读取失败" : "正在核对检视意见…" : awaitingAgent ? "等待 Agent 答复" : "本阶段已完成"}</h3>
+                    {!checkingReview && <p className="m-0 mt-0.5 text-xs text-muted-foreground">{openNotes.length} 条检视意见{awaitingAgent ? "已交办" : "待处理"}</p>}
+                    {reviewDocumentLinks}
+                  </div>
+                  {!checkingReview && <Button variant="ghost" size="sm" className="shrink-0 gap-1 text-primary" onClick={() => {
+                    if (readingDiff) dismissDiffReader(false);
+                    setReviewFocus(undefined);
+                    setReviewFilter(openNotes.some(note => noteCategory(note) === "mine") ? "mine" : "agent");
+                    setReviewPanelOpen(true);
+                    setReviewRevealRequest(request => request + 1);
+                  }}>{awaitingAgent ? "查看进展" : "处理检视意见"}<ArrowRightIcon aria-hidden /></Button>}
+                  {checkingReview && reviewError && <Button variant="outline" size="sm" onClick={() => setNotesPulse(tick => tick + 1)}>重新读取</Button>}
+                </div>
+              </section>
+            ) : decides ? (
                 <WaitingCard
                   task={task}
                   presentation="studio"
-                  footerTarget={chainReview ? undefined : decisionFooterTarget}
+                  footerTarget={inlineDecision ? undefined : decisionFooterTarget}
                   participant={!canOperate}
-                  onDecided={() => { setNotesPulse((tick) => tick + 1); onChanged(); }}
-                  annotationIds={requirementAnalysisConfirmation ? undefined : draftIds}
-                  unresolvedAnnotationCount={unresolvedNotes.length}
+                  canGiveFeedback={canOfferOverall}
+                  onRefresh={onChanged}
+                  onDecided={() => { setNotesPulse(tick => tick + 1); followSubmittedAction("决定已提交"); }}
                   queuedAnnotationIds={queuedIds}
-                  pendingReviewAnnotationIds={pendingReviewIds}
                   repositoryAssigneeSelection={chainReview && canOperate
                     && task.requirement_graph?.projection_state === "ready"
                     && task.requirement_graph.repositories.length > 0
                     ? repositoryAssignees : undefined}
-                  pushReview={pushReview}
-                  onLocateDelivery={isPushConfirmation(task.waiting)
-                    ? (scope) => {
-                        setWorkspaceView("materials");
-                        setMaterialView("diff");
-                        setContent("");
-                        setPushDiffState({ kind: "checking" });
-                        const nextScope = scope
-                          ?? (pushReview?.has_focused_changes ? "changes" : "full");
-                        if (nextScope === diffScope) {
-                          setLivePulse((tick) => tick + 1);
-                        } else {
-                          setDiffScope(nextScope);
-                        }
-                        setDiffReviewRequest((request) => request + 1);
-                        const first = items?.find((item) => item.kind === "diff");
-                        if (first) setActive(first.name);
-                      }
-                    : undefined}
-                  activeDeliveryScope={isPushConfirmation(task.waiting)
-                    ? diffScope : undefined}
-                  attachment={requirementAnalysisConfirmation ? undefined :
+                  pushReview={isPushConfirmation(task.waiting) ? task.delivery?.push_review : undefined}
+                  reviewDocumentLinks={reviewDocumentLinks}
+                  onLocateDelivery={isPushConfirmation(task.waiting) || isFinalCodeReview(task.waiting) ? () => openDiffReader() : undefined}
+                  attachment={chainReview &&
                     <>
                       {/* 分工和依赖随确认卡直接展示，不要求用户另找架构图。 */}
-                      {chainReview && <StoryViewNotice taskId={task.id} onOpen={() => openMaterial("chain")} />}
-                      {chainReview && canOperate
+                      <StoryViewNotice taskId={task.id} onOpen={() => openMaterial("chain")} />
+                      {canOperate
                         && task.requirement_graph?.projection_state === "ready"
                         && task.requirement_graph.repositories.length > 0 && (
                         <RepositoryAssigneePicker
@@ -2713,20 +2718,17 @@ export function TaskWorkspace({
                           saveState={repositoryAssigneeSave}
                         />
                       )}
-                      {draftIds.length > 0 && <div role="note"
-                        className="rounded-lg bg-surface-2 px-3 py-2 text-xs text-muted-foreground">
-                        本次决定将附带你的 {draftIds.length} 条未发送反馈；已发送意见不重复附带。
-                      </div>}
                     </>
                   }
                 />
               ) : (
-                <TaskWaitingFacts task={task} />
+                <><TaskWaitingFacts task={task} />{reviewDocumentLinks}</>
               )) : undefined}
             tail={streamTail}
             assistantTools={assistantView?.tools}
             takeover={assistantView ? takeoverActiveOf(assistantView) : false}
-            statusText={waiting && !decides ? "等待负责人决定" : statusText(task)}
+            statusText={revisingRequirement ? "正在修改需求"
+              : waiting && !decides ? "等待负责人决定" : statusText(task)}
             actor={health?.actor?.startsWith("你 · ")
               ? "由你负责" : health?.actor ?? `责任 · ${task.luban_account ?? "系统"}`}
             onLocateAnnotation={(id) => {
@@ -2737,25 +2739,23 @@ export function TaskWorkspace({
             }}
             onOpenReview={(ids) => {
               if (ids.length) { openAnnotationReview(ids); return; }
-              setReviewFilter("mine");
+              setReviewFilter("all");
               setReviewPanelOpen(true);
             }}
-            onOpenSteps={() => selectWorkspaceView("execution")}
           />
-          {task.delivery?.final_mr || (chainReview && decides) ? null : canCollaborate || decides ? (
+          {task.delivery?.final_mr || reviewFirst || (inlineDecision && decides) ? null : canCollaborate || decides ? (
             <Composer task={task}
               recoveryRequest={recoveryRequest}
               isOwner={viewerUsername === (task.luban_account ?? "本地用户")}
               crossRepository={Boolean(task.parent_task_id)}
               steerOnly={task.requirement_graph?.stage === "analysis"}
               decisionDock={Boolean(waiting) && decides}
-              dockContext={draftIds.length > 0 && !requirementAnalysisConfirmation
-                ? `这里写的说明和你的 ${draftIds.length} 条排队批注会随选项一起送给 Agent`
-                : isClarificationWaiting(task)
-                  ? "答复只把缺的信息给 Agent，它接着处理；这不是最终验收"
-                  : "这里写的说明会随选项一起送给 Agent"}
+              dockContext={isClarificationWaiting(task)
+                ? "答复当前问题后，Agent 会继续处理。"
+                : "这里写的说明会随选项一起送给 Agent"}
               dockRef={setDecisionFooterTarget}
-              onChanged={() => {
+              onChanged={message => {
+                if (message) { followSubmittedAction(message); return; }
                 setLivePulse((value) => value + 1);
                 onChanged();
               }}
@@ -2814,5 +2814,6 @@ export function TaskWorkspace({
         </DialogContent>
       </Dialog>}
     </main>
+    </ReviewRoundNavigation.Provider>
   );
 }

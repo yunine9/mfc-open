@@ -50,6 +50,7 @@ export function applyFinalMrLink(task: TaskState, mr: DeliveryMr): FinalDelivery
   task.assistantEpoch = (task.assistantEpoch ?? 0) + 1;
   task.pendingAssistantHandoff = undefined;
   task.pendingResume = undefined;
+  task.pendingOwnerMessages = undefined;
   task.mission = undefined;
   task.summary.status = "await_merge";
   task.summary.waiting = undefined;

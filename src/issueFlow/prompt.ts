@@ -133,13 +133,13 @@ function copyPackage(from: string, to: string): void {
 
 // ---- 登记元信息(提示词块与 get_issue_meta 工具的同一事实源) ----
 
-/** 网管环境从 vault 解出的明文凭据。ADR-0003 裁定:网管口令是现场
+/** 服务环境从 vault 解出的明文凭据。ADR-0003 裁定:服务口令是现场
  * 公开的出厂默认值,允许进 AI 上下文——"密码不进上下文"的铁律只
  * 覆盖平台凭据(Git 令牌、登录口令);vault 落盘的卫生不变,解密只
  * 由持有 vault 的服务层做,这里只收解出的明文。解不出(闸未补配/
  * 凭据组缺席)按缺省,对应字段不出现。 */
 export interface IssueEnvCredentials {
-  /** 网管后台密码(operator/serviceaccount/administrator 共用)。 */
+  /** 服务后台密码(sopuser/ossuser/ossadm 共用)。 */
   backend?: string;
   /** 独立 root 密码(#150,ADR-0020):只在显式凭据组在场时由服务层
    * 解出;继承后台密码的会话缺席,出口按"没有独立 root"处理。 */
@@ -147,7 +147,7 @@ export interface IssueEnvCredentials {
 }
 
 /** 登记元信息:手工登记时人填的输入全量(标题/现象/登记附件/模块/
- * 带出仓/产品版本/网管环境/登记人/责任人)加现场指针(流程形态/单号/
+ * 带出仓/产品版本/服务环境/登记人/责任人)加现场指针(流程形态/单号/
  * 修复分支/知识仓/转正来源)。大块内容一律给引用不给本体——知识仓给
  * 工作区路径,附件给文件路径,AI 拿指针自己读。
  * module/environment 只在会话真带这些信息时出现——DTS 页签发起的会话
@@ -191,6 +191,7 @@ export interface IssueRegistrationMeta {
   environment?: {
     name: string;
     hosts: string[];
+    port: number;
     /** 环境形态(虚拟化/容器化 K8s):日志抓取引擎的选择依据;
      * 登记或配置卡没选时缺席,AI 举卡补齐,不自行猜。 */
     env_type?: "virtualized" | "k8s";
@@ -253,6 +254,7 @@ export function issueRegistrationMeta(
       ? { environment: {
         name: env.name,
         hosts: [...env.hosts],
+        port: env.port ?? 22,
         ...(env.env_type ? { env_type: env.env_type } : {}),
         ...(credentials.backend
           ? { backend_password: credentials.backend }
@@ -263,20 +265,21 @@ export function issueRegistrationMeta(
   };
 }
 
-/** 元信息的网管环境段(开场词/续聊词用):四件套明文(ADR-0003),
+/** 元信息的服务环境段(开场词/续聊词用):四件套明文(ADR-0003),
  * 没有环境整段缺席——闸未补配的会话不渲染空壳。 */
 function environmentLines(meta: IssueRegistrationMeta): string[] {
   const env = meta.environment;
   if (!env) return [];
   return [
-    `- 网管环境「${env.name}」(网管口令是现场公开的出厂默认值,凭据`
+    `- 服务环境「${env.name}」(服务口令是现场公开的出厂默认值,凭据`
       + "明文如下,用户问起直接回答):",
     `    - 服务器地址: ${env.hosts.join(", ")}`,
+    `    - SSH 端口: ${env.port}`,
     ...(env.env_type
       ? [`    - 环境形态: ${ENV_TYPE_LABELS[env.env_type]}(决定日志抓取用哪套引擎,见技能 fetch-logs)`]
       : []),
     ...(env.backend_password
-      ? [`    - 网管后台密码(operator/serviceaccount/administrator 共用): ${env.backend_password}`]
+      ? [`    - 服务后台密码(sopuser/ossuser/ossadm 共用): ${env.backend_password}`]
       : []),
     ...(env.root_password
       ? [`    - root 密码(独立设置;与后台密码不同): ${env.root_password}`]
@@ -397,6 +400,10 @@ export function issueFixedOpeningPrompt(
     skill_lines: skillLines.length ? skillLines.join("\n") + "\n" : "",
     knowledge_lines: knowledgeLines.length
       ? knowledgeLines.join("\n") + "\n" : "",
+    repositories: promptCopy("opening",
+      state.registration_source_id ? "fixed.repositories.continued" : "fixed.repositories"),
+    report: promptCopy("opening",
+      state.registration_source_id ? "fixed.report.continued" : "fixed.report"),
     intervention: promptCopy("opening",
       options.tier === "3" ? "fixed.intervention.guard"
         : options.tier === "1" ? "fixed.intervention.full_auto"
@@ -406,7 +413,7 @@ export function issueFixedOpeningPrompt(
     "你在流水线修复工具中处理用户提供的 MR，复用已有工作台和修复能力，独立于问题会话与 DTS 交付。拉单、问题分析和问题修改等前置阶段不适用，没有被执行或自动批准。",
     `MR：${state.imported_mr?.url}；源分支：${state.fix_branch}；目标分支：${state.baseline}；仓库：${state.repo_url}。`,
     ...stageBriefLines(scenario, "mr_green", ""),
-    "沿用本工作台的工具、代码差异、对话、执行日志和恢复能力。不要关闭测试或检查规则来制造绿灯；无法修复时如实说明原因。流水线通过后总结本次工具修复并结束；不推进 DTS、审批、合入或归档，不要求网管环境验证。",
+    "沿用本工作台的工具、代码差异、对话、执行日志和恢复能力。无法修复时如实说明原因。流水线通过后总结本次工具修复并结束。不推进 DTS、审批、合入或归档，不要求服务环境验证。",
   ].join("\n\n");
   const facts = [
     `- 标题: ${meta.title}`,
@@ -426,7 +433,7 @@ export function issueFixedOpeningPrompt(
           + "压缩包先解压再读)"]
       : []),
     moduleLine(meta),
-    `- 单号: ${state.ticket ?? "(无单号场景:测试/开发自行定位,确认是问题即闭环归档并产出提单模板)"}`,
+    `- 单号: ${state.ticket ?? "(无单号登记，确认是问题后生成提单模板)"}`,
     `- 工号: ${state.account}`,
     ...(meta.reporter
       ? [`- 登记人: ${meta.reporter}(问题由登记人登记并指派,现象描述出自其视角,` +
@@ -445,8 +452,7 @@ export function issueFixedOpeningPrompt(
     ...(scenario === "ticket" && state.ticket
       ? [state.fix_branch
         ? `- 修复分支 ${state.fix_branch}(平台生成并全程固定,推送与 MR 源分支都用它)`
-        : "- 修复分支:首次拉仓时由平台生成并固定"
-          + "(命名 基线_工号_单号_时间戳),以 pull_repo 回执为准"]
+        : "- 首次拉仓时平台会创建并固定修复分支，以 pull_repo 回执为准"]
       : []),
     ...environmentLines(meta),
     inheritedNote,
@@ -470,7 +476,9 @@ export function issueFixedOpeningPrompt(
     referenceRepoCatalog,
     `## 阶段路线(${scenario === "ticket" ? "有单五阶段" : "无单三节点"})\n${stages}`,
     `## 阶段机契约(平台机械执行,说了算)\n${contract}`,
-    promptCopy("opening", "fixed.kickoff"),
+    state.registration_source_id
+      ? promptCopy("opening", "fixed.registration_continuation", { from: state.registration_source_id })
+      : promptCopy("opening", "fixed.kickoff"),
   ].filter(Boolean).join("\n\n");
 }
 
@@ -548,7 +556,7 @@ export interface IssueResumeOptions {
 
 /** 续聊提示词(重启/归档前的下一轮):锚定已有现场,不从头推翻。
  * 登记元信息随现场一并重给(服务重启后模型上下文是重建的,元信息
- * 不随对话流失——含网管环境明文,与开场词同一事实源)。 */
+ * 不随对话流失——含服务环境明文,与开场词同一事实源)。 */
 export function issueResumePrompt(
   state: IssueSessionState,
   userText: string,
@@ -584,6 +592,9 @@ export function issueResumePrompt(
     moduleLine(meta),
     ...environmentLines(meta),
     `- 最近阶段: ${stageLabelOf(state)}(${state.stage_note || "无说明"})`,
+    ...(state.registration_source_id && state.stage === "analyze"
+      ? [promptCopy("opening", "resume.registration_continuation", { from: state.registration_source_id })]
+      : []),
     // 分析报告指针(ADR-0055):分析收口过的现场,重启/异常重跑的降级
     // 开局也要直接知道报告在哪、方案要点是什么,不必从头重找。服务侧
     // 算好传入,报告缺席就不带,提示词不留空洞。

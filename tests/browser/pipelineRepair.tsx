@@ -31,8 +31,8 @@ window.fetch = async (input, init) => {
     if (failImport) { failImport = false; return Response.json({ error: "MR 详情暂时不可用，请重试" }, { status: 503 }); }
     imported = true; return Response.json(detail, { status: 201 });
   }
-  if (url === "/issues") return Response.json({ issues: [oldIssue] });
-  if (url === "/pipeline-repairs") return Response.json({ issues: imported ? [detail] : [] });
+  if (url === "/issues?view=cards") return Response.json({ issues: [oldIssue] });
+  if (url === "/pipeline-repairs?view=cards") return Response.json({ issues: imported ? [detail] : [] });
   if (url === `/pipeline-repairs/${detail.id}`) return Response.json(detail);
   if (url.endsWith("/reviews")) return Response.json({ reviews: [], checks: [], review_active: false });
   if (url.endsWith("/materials")) return Response.json({ pushes: [], mrs: detail.mrs, changes: [], logs: { entries: [], truncated: false } });

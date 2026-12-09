@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
+import { isVisibleIssueMrReview } from "../web/src/issues/mrReviewVisibility.ts";
 
 /** 「MR 检视」签批注面板的处置契约(2026-09-18 走查):
  *  1. 处置词表随实情:远端讨论删不掉,本地软删的动作叫「忽略」,且
@@ -39,4 +40,31 @@ test("MR 检视批注:按归属仓分组,仓取自 scope 前缀,缺席落未知�
   assert.match(panel, /return cut > 0 \? scope\.slice\(0, cut\) : "未知仓"/);
   assert.match(panel, /repoGroups\.map\(\(\[repo, repoItems\]\)/,
     "渲染按仓分组,组头带仓名与条数");
+});
+
+test("#628 已交办的自动报告不进入 MR 检视页签，行级意见保留", () => {
+  const reviews = [
+    { id: "maebaiyan", external_review: { discussion_id: "maebaiyan" },
+      author: "p_maebaiyan", file: "null", line: 0, note: "# 代码检视报告", agent_assigned: true },
+    { id: "lightide", external_review: { discussion_id: "lightide" },
+      author: "p_LightIDE", file: "null", line: 0,
+      note: "# 来自AI检视\n# 代码评审总结报告", agent_assigned: true },
+    { id: "inline", external_review: { discussion_id: "inline" },
+      author: "b00881660", file: "service/FMAEngine_Comm/server/src/CmMgr/FmMgr/CmOmLinkQueryImpl.cpp",
+      line: 109, note: "构造sql抽函数", agent_assigned: true },
+  ];
+  assert.deepEqual(reviews.filter(isVisibleIssueMrReview).map(item => item.id), ["inline"]);
+  assert.match(panel, /setItems\(result\.reviews\.filter\(isVisibleIssueMrReview\)\)/);
+});
+
+test("#628 只有命中已知标题和账号且无代码位置的外部报告会被隐藏", () => {
+  const report = { external_review: { discussion_id: "report" }, author: "p_LightIDE",
+    file: "MR 检视报告", line: 0, note: "# 来自AI检视 \r\n\r\n# 代码评审总结报告\r\n报告正文" };
+  assert.equal(isVisibleIssueMrReview(report), false);
+  assert.equal(isVisibleIssueMrReview({ ...report, file: null, line: undefined }), false);
+  assert.equal(isVisibleIssueMrReview({ ...report, external_review: undefined }), false);
+  assert.equal(isVisibleIssueMrReview({ ...report, file: "src/main.cpp" }), true);
+  assert.equal(isVisibleIssueMrReview({ ...report, file: "null", line: 109 }), true);
+  assert.equal(isVisibleIssueMrReview({ ...report, author: "human-reviewer" }), true);
+  assert.equal(isVisibleIssueMrReview({ ...report, note: "# 来自AI检视\n建议补一次并发验证" }), true);
 });

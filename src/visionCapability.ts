@@ -241,6 +241,7 @@ async function analyzePreparedImages(input: {
   signal?: AbortSignal;
   sessionId: string;
   onTokenUsage?: (sample: ModelTokenUsageSample) => void;
+  onTokenUsageMissing?: (sessionId: string) => void;
 }): Promise<string> {
   const model = input.runtime.getModel(input.choice.provider, input.choice.model);
   if (!model) {
@@ -251,30 +252,37 @@ async function analyzePreparedImages(input: {
   }
   const labels = input.images.map((image, index) =>
     `${index + 1}. ${image.label}（${image.path}）`).join("\n");
-  const response = await input.runtime.completeSimple(model, {
-    systemPrompt: VISION_SYSTEM_PROMPT,
-    messages: [{
-      role: "user",
-      timestamp: Date.now(),
-      content: [
-        { type: "text", text: `待观察图片：\n${labels}\n\n问题：${input.question}` },
-        ...input.images.map((image) => ({
-          type: "image" as const,
-          data: image.data,
-          mimeType: image.mimeType,
-        })),
-      ],
-    }],
-  }, {
-    signal: input.signal,
-    timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-    maxRetries: 0,
-    maxTokens: 2048,
-    reasoning: "off",
-    sessionId: input.sessionId,
-  });
+  let response: Awaited<ReturnType<VisionRuntime["completeSimple"]>>;
+  try {
+    response = await input.runtime.completeSimple(model, {
+      systemPrompt: VISION_SYSTEM_PROMPT,
+      messages: [{
+        role: "user",
+        timestamp: Date.now(),
+        content: [
+          { type: "text", text: `待观察图片：\n${labels}\n\n问题：${input.question}` },
+          ...input.images.map((image) => ({
+            type: "image" as const,
+            data: image.data,
+            mimeType: image.mimeType,
+          })),
+        ],
+      }],
+    }, {
+      signal: input.signal,
+      timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      maxRetries: 0,
+      maxTokens: 2048,
+      reasoning: "off",
+      sessionId: input.sessionId,
+    });
+  } catch (error) {
+    try { input.onTokenUsageMissing?.(input.sessionId); } catch { /* 统计失败不影响会话 */ }
+    throw error;
+  }
   const usage = modelTokenUsageSample(response, input.sessionId);
   if (usage) input.onTokenUsage?.(usage);
+  else input.onTokenUsageMissing?.(input.sessionId);
   if (response?.stopReason === "error" || response?.stopReason === "aborted") {
     throw new Error(response.errorMessage || `图片识别请求${response.stopReason}`);
   }
@@ -290,6 +298,7 @@ export function createInspectImageTool(input: {
   state: VisionToolState;
   sessionId: string;
   onTokenUsage?: (sample: ModelTokenUsageSample) => void;
+  onTokenUsageMissing?: (sessionId: string) => void;
 }) {
   return defineTool({
     name: "inspect_image",
@@ -347,6 +356,7 @@ export function createInspectImageTool(input: {
           signal,
           sessionId: `${input.sessionId}:vision`,
           onTokenUsage: input.onTokenUsage,
+          onTokenUsageMissing: input.onTokenUsageMissing,
         }).then((text) => {
           writeCache(input.config.cacheDir, key, text, input.config.choice);
           return { text, cacheHit: false, key };

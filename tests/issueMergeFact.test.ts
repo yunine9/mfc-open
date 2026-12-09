@@ -4,7 +4,7 @@
  * 建了 MR 未全合=fixed 软闸不堵);归档与 merge-status 现扫带竞态兜底。
  *
  * 范式与 issueMrDiscussions 同款:ScriptedModelServer 剧本 +
- * FakeGitPlatform 假交付平台 + FakeLubanServer 假通知服务,只走公开 API 断言。
+ * FakeGitPlatform 假交付平台 + FakeLubanServer 假小协作平台,只走公开 API 断言。
  */
 
 import { test } from "node:test";
@@ -53,7 +53,7 @@ async function greenFixture() {
   const dataDir = mfcTemp("mfc-issue-merge-");
   const platform = new FakeGitPlatform();
   const sourceDir = join(dataDir, "source");
-  // 问题流当前的内网交付契约缺省目标分支是 master。测试机的
+  // 问题流当前的私有网络交付契约缺省目标分支是 master。测试机的
   // init.defaultBranch 可能是 main；显式建 master，避免假平台拿一条
   // 根本不存在的目标 ref 做合入事实判断。
   execFileSync("git", ["init", "-q", "-b", "master", sourceDir]);
@@ -78,7 +78,7 @@ async function greenFixture() {
     { tool: { name: "complete_stage", input: { note: "修复完成,UT 15/15" } } },
     { tool: { name: "bash", input: { command: commit(`[${TICKET}][fix] 修复登录超时`) } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "MR 已申报", mrs: [origin] } } },
     // 当场验绿收口(#246 绿灯切换):complete_stage 回执自带举卡指引
     // ——AI 同回合经 raise_gate 举出验证卡(平台不再代举)。

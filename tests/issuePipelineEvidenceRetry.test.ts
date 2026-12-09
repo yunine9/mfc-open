@@ -1,11 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IssueFlowService } from "../src/issueFlow/service.ts";
 import type { PipelineRun } from "../src/pipelineClient.ts";
-import type { IssuePipelineWatch } from "../src/issueFlow/state.ts";
+import type { IssuePipelineWatch, IssueSessionState } from "../src/issueFlow/state.ts";
+import { fixedStageIndex, MR_GREEN_ENV_VERIFY_NOTE } from "../src/issueFlow/state.ts";
+import { createIssueTools, type IssueToolContext } from "../src/issueFlow/tools.ts";
 import { seedMrGreenWatch, until } from "./issueFlowFixed.helpers.ts";
 import { mfcTemp } from "./mfcTmp.ts";
 
@@ -18,14 +20,20 @@ const coverage = { name: "codecheck_detail.json", text: JSON.stringify({ defects
 ] }) };
 
 async function fixture(reply: (attempt: number) => { status?: number; files?: typeof coverage[] },
-  budgetMs = 500, watch: Partial<IssuePipelineWatch> = {}) {
+  budgetMs = 500, watch: Partial<IssuePipelineWatch> = {},
+  overrides: Partial<IssueSessionState> = {}, initialRun: PipelineRun = { status: "running" }) {
   const dataDir = mfcTemp("mfc-issue-evidence-retry-");
   seedMrGreenWatch(dataDir, repo, { watching: false, ...watch });
+  const statePath = join(dataDir, "issues", "issue-1", "issue.json");
+  const seed = JSON.parse(readFileSync(statePath, "utf8"));
+  writeFileSync(statePath, JSON.stringify({ ...seed, ...overrides }));
   let attempts = 0;
+  let statusRun = initialRun;
   const requests: string[] = [];
   const server = createServer((request, response) => {
     requests.push(request.url ?? "");
-    const body = request.url?.startsWith("/pipeline/artifacts") ? reply(++attempts) : {};
+    const body = request.url?.startsWith("/pipeline/artifacts") ? reply(++attempts)
+      : request.url?.startsWith("/pipeline/status") ? { runs: [statusRun] } : {};
     response.writeHead("status" in body ? body.status ?? 200 : 200,
       { "content-type": "application/json" });
     response.end(JSON.stringify(body));
@@ -44,12 +52,167 @@ async function fixture(reply: (attempt: number) => { status?: number; files?: ty
   service.start();
   const live = service.live.get("issue-1");
   return { service, live, prompts, requests, attempts: () => attempts,
+    platformUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    setStatus(run: PipelineRun) { statusRun = run; },
     settle: (run = red) => service.settlePipeline(live, repo, sha, run),
     disk: () => JSON.parse(readFileSync(join(live.root, "issue.json"), "utf8")),
     async stop() { await service.shutdown(); server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve())); },
   };
 }
+
+test("#630 重启恢复已记录失败的旧会话，撤下过期验证卡并更新状态", async () => {
+  const f = await fixture(() => ({ files: [coverage] }), 500,
+    { status: "failed", watching: false }, {
+      status: "waiting_user", stage_note: MR_GREEN_ENV_VERIFY_NOTE,
+      gate: { id: "old-gate", kind: "env_verify", state_version: 0,
+        created_at: new Date().toISOString(),
+        question: { questions: [{ question: "验证?", options: [] }] } },
+    }, { status: "failed", sha });
+  try {
+    const state = await until(() => {
+      const current = f.disk();
+      return current.stage_states[fixedStageIndex("ticket", "mr_green")] === "in_progress"
+        ? current : undefined;
+    }, "重启后确认失败并修正过期状态", 2000);
+    assert.equal(state.stage_states[fixedStageIndex("ticket", "mr_green")], "in_progress");
+    assert.match(state.stage_note, /流水线未通过/);
+    assert.equal(state.gate, undefined);
+    assert.equal(state.status, "idle");
+  } finally { await f.stop(); }
+});
+
+test("#630 重启时旧监看记录失败但平台已重新通过，不撤销有效的验证卡", async () => {
+  const f = await fixture(() => ({ files: [coverage] }), 500,
+    { status: "failed", watching: false }, {
+      status: "waiting_user", stage_note: MR_GREEN_ENV_VERIFY_NOTE,
+      gate: { id: "valid-gate", kind: "env_verify", state_version: 0,
+        created_at: new Date().toISOString(),
+        question: { questions: [{ question: "验证?", options: [] }] } },
+    }, { status: "success", sha });
+  try {
+    await f.service.reconcileStaleMrGreen(f.live);
+    assert.equal(f.disk().stage_states[fixedStageIndex("ticket", "mr_green")], "done");
+    assert.equal(f.disk().gate?.id, "valid-gate");
+  } finally { await f.stop(); }
+});
+
+test("#630 重启复查期间切换提交，旧结果不能修改新提交的状态", async () => {
+  const f = await fixture(() => ({ files: [coverage] }), 500,
+    { status: "failed", watching: false }, {
+      status: "waiting_user", stage_note: MR_GREEN_ENV_VERIFY_NOTE,
+      gate: { id: "old-gate", kind: "env_verify", state_version: 0,
+        created_at: new Date().toISOString(),
+        question: { questions: [{ question: "验证?", options: [] }] } },
+    });
+  try {
+    await f.service.reconcileStaleMrGreen(f.live);
+    f.setStatus({ status: "failed", sha });
+    const state = f.live.state;
+    f.service.recheckMrForSettle = async () => {
+      state.pipelines[repo] = { ...state.pipelines[repo], sha: "d".repeat(40), status: "running" };
+      return undefined;
+    };
+    await f.service.reconcileStaleMrGreen(f.live);
+    assert.equal(state.stage_states[fixedStageIndex("ticket", "mr_green")], "done");
+    assert.equal(state.gate?.id, "old-gate");
+  } finally { await f.stop(); }
+});
+
+test("#630 已全绿后新流水线失败，不再显示待环境验证", async () => {
+  const f = await fixture(() => ({ files: [coverage] }));
+  try {
+    const state = f.live.state;
+    const index = fixedStageIndex("ticket", "mr_green");
+    state.stage_states[index] = "done";
+    state.stage_note = MR_GREEN_ENV_VERIFY_NOTE;
+    await f.settle();
+    assert.notEqual(state.stage_note, MR_GREEN_ENV_VERIFY_NOTE, "失败后不能继续显示全绿");
+    assert.notEqual(state.stage_states[index], "done", "失败后不能继续使用旧的全绿结论");
+  } finally { await f.stop(); }
+});
+
+test("#630 已全绿后新流水线失败，不能发起环境验证", async () => {
+  const f = await fixture(() => ({ files: [coverage] }));
+  try {
+    const state = f.live.state;
+    const index = fixedStageIndex("ticket", "mr_green");
+    state.stage_states[index] = "done";
+    state.stage_note = MR_GREEN_ENV_VERIFY_NOTE;
+    await f.settle();
+    const ctx: IssueToolContext = {
+      state, workspace: f.live.root, dataRoot: f.live.root,
+      persist: () => undefined,
+      pullRepo: async () => ({ dir: "repo", cloned: true, head: sha }),
+    };
+    const tool = (createIssueTools(ctx) as Array<{ name: string; execute: (id: string, params: any) => Promise<unknown> }>)
+      .find(item => item.name === "raise_gate")!;
+    await assert.rejects(tool.execute("test", { kind: "env_verify" }));
+    assert.equal(state.gate, undefined);
+  } finally { await f.stop(); }
+});
+
+for (const source of ["external", "push", "rerun"] as const) {
+  test(`#630 ${source === "external" ? "平台外新提交" : source === "push" ? "会话新推送" : "同提交重新验证"}使旧的全绿结论和环境验证卡失效`, async () => {
+    const f = await fixture(() => ({ files: [coverage] }));
+    try {
+      const state = f.live.state;
+      const index = fixedStageIndex("ticket", "mr_green");
+      const nextSha = source === "rerun" ? sha : "d".repeat(40);
+      state.stage_states[index] = "done";
+      state.stage_note = MR_GREEN_ENV_VERIFY_NOTE;
+      state.status = "waiting_user";
+      state.gate = {
+        id: "old-gate", kind: "env_verify", state_version: 0,
+        created_at: new Date().toISOString(),
+        question: { questions: [{ question: "验证?", options: [] }] },
+      };
+      state.pipelines[repo].status = "success";
+      f.service.watchPipeline = async () => undefined;
+      if (source === "external") {
+        f.service.followBranchHead(f.live, repo, state.mrs[0].branch, nextSha);
+      } else {
+        state.pushes[0].sha = nextSha;
+        f.service.armPipelineWatch(f.live, repo);
+      }
+      assert.equal(state.pipelines[repo].sha, nextSha);
+      assert.equal(state.gate, undefined, "旧验证卡必须撤下");
+      assert.equal(state.status, "idle");
+      assert.equal(state.stage_states[index], "in_progress");
+      assert.notEqual(state.stage_note, MR_GREEN_ENV_VERIFY_NOTE);
+    } finally { await f.stop(); }
+  });
+}
+
+test("#630 新提交重新申报、流水线通过后可以再次发起环境验证", async () => {
+  const f = await fixture(() => ({ files: [coverage] }));
+  try {
+    const state = f.live.state;
+    const index = fixedStageIndex("ticket", "mr_green");
+    const nextSha = "d".repeat(40);
+    state.stage_states[index] = "done";
+    state.stage_note = MR_GREEN_ENV_VERIFY_NOTE;
+    state.pipelines[repo].status = "success";
+    state.pushes[0].sha = nextSha;
+    f.service.watchPipeline = async () => undefined;
+    f.service.armPipelineWatch(f.live, repo);
+    const ctx: IssueToolContext = {
+      state, workspace: f.live.root, dataRoot: f.live.root, platformUrl: f.platformUrl,
+      persist: () => undefined,
+      pullRepo: async () => ({ dir: "repo", cloned: true, head: nextSha }),
+    };
+    const tools = createIssueTools(ctx) as Array<{ name: string; execute: (id: string, params: any) => Promise<unknown> }>;
+    await tools.find(item => item.name === "complete_stage")!.execute("test", { note: "已推送", mrs: [repo] });
+    assert.equal(state.stage_states[index], "in_progress");
+    assert.ok(state.mr_gate, "流水线在跑时受理申报");
+    f.setStatus({ status: "success", sha: nextSha });
+    await f.service.settlePipeline(f.live, repo, nextSha, { status: "success", sha: nextSha });
+    assert.equal(state.stage_states[index], "done");
+    assert.equal(state.stage_note, MR_GREEN_ENV_VERIFY_NOTE);
+    await tools.find(item => item.name === "raise_gate")!.execute("test", { kind: "env_verify" });
+    assert.equal(state.gate?.kind, "env_verify");
+  } finally { await f.stop(); }
+});
 
 test("#578 瞬时产物失败后自动重试，取证期间不发回合、不扣轮次", async () => {
   let observedRetry = false;

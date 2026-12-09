@@ -1,4 +1,6 @@
+import { isOverallReviewNote } from "./reviewDecisionContract.ts";
 import type { ExternalReviewSource } from "./externalReviewInbox.ts";
+import type { PipelineEvidenceSource } from "./artifacts.ts";
 /**
  * 检视批注:在材料上圈出问题,攒成模型一次就能落地的清单。
  *
@@ -19,9 +21,11 @@ import type { ExternalReviewSource } from "./externalReviewInbox.ts";
 
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { readAppendOnlyJsonl } from "./jsonlTailRepair.ts";
+import { permitsOwnerReviewClosure } from "./mrReviewFeedback.ts";
 import { pendingReviewAnnotation } from "./annotationPending.ts";
 import { isReviewAssetPath } from "./reviewAssets.ts";
 import { annotationDiffLines } from "./annotationDiffLines.ts";
+import { CONTINUE_CURRENT_WORK } from "./concurrentWorkPrompt.ts";
 
 /**
  * 需求原文来自任务快照，不是 .mae-flow-work 下的真实产物。批注仍需一个
@@ -73,8 +77,9 @@ export interface AnnotationResponse {
   outcome: "fixed" | "not_fixed" | "needs_clarification";
   summary: string;
   evidence: string[];
-  /** 回执对应的本地提交；没有代码仓的纯文档任务可以缺席。 */
+  /** 答复时的本地 HEAD。工作区可能还有未提交修改。 */
   fixed_sha?: string;
+  fixing_native_turn?: { session_id: string; turn_id: number };
   responded_at: string;
 }
 
@@ -86,9 +91,23 @@ export interface AnnotationOwnerReply {
   replied_at: string;
 }
 
+interface AnnotationAttempt {
+  requirement?: string;
+  summary?: string;
+  evidence?: string[];
+}
+
+export function previousAnnotationAttempt(item: Annotation): AnnotationAttempt {
+  return {
+    requirement: item.agent_context?.text || item.previous_attempt?.requirement,
+    summary: item.response?.summary ?? item.owner_reply?.text,
+    evidence: item.response?.evidence,
+  };
+}
+
 export interface AnnotationResolution {
   revision: number;
-  outcome: "fixed" | "not_adopted" | "deferred" | "accepted_risk";
+  outcome: "fixed" | "answered" | "owner_confirmed" | "not_adopted" | "deferred" | "accepted_risk";
   reason: string;
   by: string;
   at: string;
@@ -96,6 +115,8 @@ export interface AnnotationResolution {
 
 export interface Annotation {
   external_review?: ExternalReviewSource;
+  /** 宿主生成补证材料时对应的交付版本。历史批注可能没有此信息。 */
+  pipeline_source?: PipelineEvidenceSource;
   id: string;
   author: string;
   created_at: string;
@@ -139,11 +160,20 @@ export interface Annotation {
   sent_by?: string;
   /** Agent 对当前 rework revision 的逐条回应。 */
   response?: AnnotationResponse;
+  /** 服务端自动匹配该批注在哪一轮（Turn）中完成了文件修改，支持一键跳往该轮查看。 */
+  fixing_turn?: {
+    id: string;
+    turnNumber: number;
+    label: string;
+    title?: string;
+    file?: string;
+  };
   owner_reply?: AnnotationOwnerReply;
   /** 一旦交给 Agent 即保留，重新打开也不能删除已经进入处理流程的意见。 */
   agent_assigned?: boolean;
   /** 转交时责任人的补充说明，与原意见分开保存。 */
   agent_context?: { text: string; by: string; at: string; revision: number };
+  previous_attempt?: AnnotationAttempt;
   verified_at?: string;
   resolution?: AnnotationResolution;
   /** 已提交后修改或撤回表达，仍须责任人逐条处置。 */
@@ -165,7 +195,7 @@ export interface Annotation {
   anchor_was?: string;
   /** Agent 问过什么(needs_clarification 的回执),作者改字重提时留档:
    * 渲染给模型看,免得它把补充说明当新意见、再问一遍同一件事
-   * (内网实锤:两条意见来回问了几轮重复的问题)。
+   * (私有网络实锤:两条意见来回问了几轮重复的问题)。
    * 带 answer 的一条是人在澄清卡上直接答的:回执随之清空,Agent 要按
    * 答复继续并重新写回执;revision 记它属于哪一版正文,用来限次追问。 */
   clarifications?: Array<{
@@ -192,6 +222,7 @@ export interface Annotation {
 
 export interface AnnotationInput {
   external_review?: ExternalReviewSource;
+  pipeline_source?: PipelineEvidenceSource;
   author: string;
   artifact: string;
   file: string;
@@ -223,7 +254,7 @@ type Operation =
   | { op: "drop"; id: string; by?: string }
   | { op: "sent"; ids: string[]; via: SentVia; at: string; by?: string }
   | { op: "respond"; id: string; response: AnnotationResponse }
-  | { op: "agent_context"; id: string; by: string; at: string; text: string }
+  | { op: "agent_context"; id: string; by: string; at: string; text: string; previous_attempt?: AnnotationAttempt }
   | { op: "route_agent"; id: string; by: string; at: string; context?: string }
   /** via 只在责任人直接接住 draft 并答复时出现，使“接收 + 答复”成为
    * 一条原子台账操作；旧记录缺少 via 时仍按原语义回放。 */
@@ -231,7 +262,7 @@ type Operation =
       via?: "owner_pending" }
   | { op: "verify"; id: string; at: string; by?: string }
   | { op: "reopen"; id: string; at: string; by?: string; owner_controlled?: boolean;
-      line?: number; anchor?: string; note?: string }
+      line?: number; anchor?: string; note?: string; clarification_answer?: string; rework_request?: string }
   | { op: "delivery_reset"; id: string; at: string; reason: string }
   /** 人在澄清卡上答了 Agent 的追问:追问留档带答复,回执清空等新回执。 */
   | { op: "clarified"; id: string; answer: string; at: string; by?: string }
@@ -265,7 +296,10 @@ export interface AnchorCheck {
 
 export class AnnotationStore {
   constructor(readonly path: string, private readonly ownerControlled = false,
-    private readonly onChanged?: () => void) {}
+    private readonly onChanged?: () => void,
+    private readonly onResponse?: (item: Annotation, previous: AnnotationResponse | undefined) => void,
+    private readonly onAgentSubmission?: (items: Annotation[]) => void,
+    private readonly onPrepareSubmission?: (items: Annotation[]) => (() => void) | undefined) {}
 
   /** 仅迁移文档位置，不改意见正文、修订号和闭环状态。旧路径保留在追加账中。 */
   relocateTicketArtifacts(oldTicket: string, ticket: string, by: string): void {
@@ -308,7 +342,10 @@ export class AnnotationStore {
       }
       if (operation.op === "agent_context") {
         const found = byId.get(operation.id);
-        if (found) found.agent_context = operation.text ? { text: operation.text, by: operation.by, at: operation.at, revision: found.rework ?? 0 } : undefined;
+        if (found) {
+          found.agent_context = operation.text ? { text: operation.text, by: operation.by, at: operation.at, revision: found.rework ?? 0 } : undefined;
+          if (operation.previous_attempt) found.previous_attempt = operation.previous_attempt;
+        }
         continue;
       }
       if (operation.op === "route_agent") {
@@ -478,14 +515,25 @@ export class AnnotationStore {
         // 新一轮或系统确认未完成的交接，均恢复责任人的编辑/删除能力。
         found.agent_assigned = undefined;
         if (operation.op === "reopen") {
-          found.reopened = { at: operation.at, by: operation.by ?? found.author };
+          if (operation.clarification_answer && found.response?.outcome === "needs_clarification") {
+            found.clarifications = [...(found.clarifications ?? []), {
+              question: found.response.summary, asked_at: found.response.responded_at,
+              answered_at: operation.at, answer: operation.clarification_answer,
+              answered_by: operation.by, revision: found.rework ?? 0,
+            }];
+          } else {
+            found.reopened = { at: operation.at, by: operation.by ?? found.author };
+            found.returned = (found.returned ?? 0) + 1;
+          }
           // 重新处理开启新一轮；上一轮的送达事实留在事件历史，不能锁住新草稿。
-          found.agent_context = undefined;
+          if (operation.rework_request !== undefined) found.previous_attempt = previousAnnotationAttempt(found);
+          else found.previous_attempt = undefined;
+          found.agent_context = operation.rework_request ? { text: operation.rework_request, by: operation.by ?? found.author,
+            at: operation.at, revision: (found.rework ?? 0) + 1 } : undefined;
           if (operation.owner_controlled) found.needs_owner_closure = true;
         }
         found.status = "draft";
         found.rework = (found.rework ?? 0) + 1;
-        if (operation.op === "reopen") found.returned = (found.returned ?? 0) + 1;
         found.sent_at = undefined;
         found.sent_via = undefined;
         found.sent_by = undefined;
@@ -564,6 +612,7 @@ export class AnnotationStore {
       author: String(input.author ?? "").trim() || "未署名",
       created_at: new Date().toISOString(),
       artifact,
+      ...(input.pipeline_source ? { pipeline_source: input.pipeline_source } : {}),
       ...(input.external_review ? { external_review: input.external_review } : {}),
       file: String(input.file ?? "").trim() || artifact,
       line,
@@ -631,9 +680,15 @@ export class AnnotationStore {
     return this.list().find((item) => item.id === id)!;
   }
 
+  prepareSubmission(items: Annotation[]) { return this.onPrepareSubmission?.(items); }
+
   markSent(ids: string[], via: SentVia, by?: string): void {
     if (!ids.length) return;
+    const selected = new Set(ids);
+    const fresh = this.onAgentSubmission && via !== "owner_pending" ? this.list().filter(item =>
+      selected.has(item.id) && !item.resolution && (item.status === "draft" || item.sent_via === "owner_pending")) : [];
     this.append({ op: "sent", ids, via, at: new Date().toISOString(), by });
+    if (fresh.length) this.onAgentSubmission?.(fresh);
   }
 
   /** 异步发送/执行只登记实际处理的那版。期间退回、改字或闭环的意见保留现状。 */
@@ -654,6 +709,15 @@ export class AnnotationStore {
     if (!found || found.status !== "sent"
         || !["requirement_queue", "requirement_review", "overall_story_queue", "overall_story_processing"].includes(found.sent_via ?? "")) return;
     this.append({ op: "delivery_reset", id, at: new Date().toISOString(), reason });
+  }
+
+  /** 推送确认结束后，原本等这张卡的旧意见可以在看板重新交办。 */
+  releaseQueuedDecision(): void {
+    for (const item of this.list()) {
+      if (item.status !== "sent" || item.sent_via !== "queued_decision" || item.response) continue;
+      this.append({ op: "delivery_reset", id: item.id, at: new Date().toISOString(),
+        reason: "推送确认已结束，意见回到待交办" });
+    }
   }
 
   /** 异步交接失败：只释放仍停在原版草稿的预登记，不回滚已排队/已送达记录。 */
@@ -693,6 +757,10 @@ export class AnnotationStore {
     }
     const summary = String(input.summary ?? "").trim();
     if (!summary) throw new AnnotationError("Agent 逐条回应不能为空");
+    const fixingTurn = input.outcome === "fixed"
+      ? (found.response?.outcome === "fixed" && found.response.revision === revision
+        ? found.response.fixing_native_turn ?? input.fixing_native_turn : input.fixing_native_turn)
+      : undefined;
     const response: AnnotationResponse = {
       revision,
       outcome: input.outcome,
@@ -700,16 +768,19 @@ export class AnnotationStore {
       evidence: [...new Set((input.evidence ?? [])
         .map((item) => String(item).trim()).filter(Boolean))].slice(0, 20),
       ...(input.fixed_sha?.trim() ? { fixed_sha: input.fixed_sha.trim() } : {}),
+      ...(fixingTurn ? { fixing_native_turn: fixingTurn } : {}),
       responded_at: input.responded_at ?? new Date().toISOString(),
     };
     this.append({ op: "respond", id, response });
-    return this.list().find((item) => item.id === id)!;
+    const recorded = this.list().find((item) => item.id === id)!;
+    this.onResponse?.(recorded, found.response);
+    return recorded;
   }
 
   /** 人在澄清卡上答复 Agent 的追问。答复不是验收:它只把球踢回 Agent
    * ——追问连同答复留档,当前回执清空,Agent 必须按答复继续并重新写
    * 回执;意见作者仍在最终卡上逐条确认。谁能答由上层(卡的权限)定。 */
-  answerClarification(id: string, answer: string, by?: string): Annotation {
+  answerClarification(id: string, answer: string, by?: string, at = new Date().toISOString()): Annotation {
     const found = this.list().find((item) => item.id === id);
     if (!found) throw new AnnotationError(`批注不存在: ${id}`);
     if (found.status !== "sent"
@@ -719,8 +790,7 @@ export class AnnotationStore {
     }
     const normalized = String(answer ?? "").trim();
     if (!normalized) throw new AnnotationError("答复不能为空");
-    this.append({ op: "clarified", id, answer: normalized,
-      at: new Date().toISOString(), ...(by ? { by } : {}) });
+    this.append({ op: "clarified", id, answer: normalized, at, ...(by ? { by } : {}) });
     return this.list().find((item) => item.id === id)!;
   }
 
@@ -815,25 +885,45 @@ export class AnnotationStore {
           && found.resolution.reason === decision.reason.trim()) return found;
       throw new AnnotationError("这条意见已处置，请刷新查看记录");
     }
-    if (found.status !== "sent" && !(found.status === "draft" && (found.needs_owner_closure || found.external_review))) {
+    const manual = decision.outcome === "owner_confirmed";
+    if (manual && !permitsOwnerReviewClosure(found)) throw new AnnotationError("这条意见需先核对处理答复");
+    if (found.status !== "sent" && !(found.status === "draft" && (found.needs_owner_closure || found.external_review || manual))) {
       throw new AnnotationError("这条意见尚未提交或已经闭环");
     }
-    if (!["fixed", "not_adopted", "deferred", "accepted_risk"].includes(decision.outcome)) {
+    if (!["fixed", "answered", "owner_confirmed", "not_adopted", "deferred", "accepted_risk"].includes(decision.outcome)) {
       throw new AnnotationError("请选择有效的逐条处置结果");
     }
+    const response = found.response?.revision === decision.revision ? found.response : undefined;
+    if (decision.outcome === "fixed" && response?.outcome !== "fixed") {
+      throw new AnnotationError("这条意见没有当前版本的修复答复");
+    }
+    if (decision.outcome === "answered" && response?.outcome !== "not_fixed"
+        && !(found.owner_reply && found.sent_via === "owner_pending")) {
+      throw new AnnotationError("这条意见没有可确认的处理说明");
+    }
     const reason = decision.reason.trim();
-    if (!reason && decision.outcome !== "fixed") {
+    if (!reason && !manual && decision.outcome !== "fixed" && decision.outcome !== "answered") {
       throw new AnnotationError("请填写这条意见的处理依据；不采纳、延期或接受风险必须说明理由");
     }
     this.append({ op: "owner_resolution", id, resolution: { ...decision, reason, by, at: new Date().toISOString() } });
     return this.list().find((item) => item.id === id)!;
   }
 
-  saveAgentContext(id: string, by: string, text: string): Annotation {
+  /** 旧版本只退回了意见。提交前从原有日志恢复退回前的上下文。 */
+  lastReturnedAttempt(item: Annotation): AnnotationAttempt | undefined {
+    if (item.previous_attempt) return item.previous_attempt;
+    const history = this.history();
+    const index = history.findLastIndex(op => op.op === "reopen" && op.id === item.id && !op.clarification_answer);
+    const previous = index < 0 ? undefined : this.replay(history.slice(0, index)).find(row => row.id === item.id);
+    return previous ? previousAnnotationAttempt(previous) : undefined;
+  }
+
+  saveAgentContext(id: string, by: string, text: string, previousAttempt?: AnnotationAttempt): Annotation {
     const found = this.list().find(item => item.id === id);
     if (!found || !pendingReviewAnnotation(found) || found.agent_assigned) throw new AnnotationError("意见已交办或已闭环，请另行补充新意见");
     if (text.trim().length > 4000) throw new AnnotationError("补充说明最多 4000 字");
-    this.append({ op: "agent_context", id, by, at: new Date().toISOString(), text: text.trim() });
+    this.append({ op: "agent_context", id, by, at: new Date().toISOString(), text: text.trim(),
+      ...(previousAttempt ? { previous_attempt: previousAttempt } : {}) });
     return this.list().find(item => item.id === id)!;
   }
 
@@ -881,16 +971,30 @@ export class AnnotationStore {
    */
   reopen(id: string, by: string, update?: {
     line?: number; anchor?: string; note?: string;
+    clarification?: { answer: string; responded_at: string };
+    reworkRequest?: string;
   }, ownerOverride = false): Annotation {
     const current = this.judgeable(id, by, ownerOverride);
     if (!ownerOverride && ["overall_story_queue", "overall_story_processing"].includes(current.sent_via ?? "")) {
       throw new AnnotationError("整体 Story 仍在处理，请停止本轮后再调整意见");
+    }
+    const clarification = update?.clarification;
+    const answer = clarification?.answer.trim();
+    if (clarification) {
+      if (!answer || answer.length > 4000) throw new AnnotationError("请填写 1 至 4000 字的回复");
+      if (current.status !== "sent" || current.response?.outcome !== "needs_clarification"
+          || current.response.revision !== (current.rework ?? 0)
+          || current.response.responded_at !== clarification.responded_at) {
+        throw new AnnotationError("Agent 的追问已变化，请刷新后回复");
+      }
     }
     this.append({
       op: "reopen", id, at: new Date().toISOString(),
       by, ...(ownerOverride ? { owner_controlled: true } : {}),
       line: update?.line, anchor: update?.anchor?.trim() || undefined,
       note: update?.note?.trim() || undefined,
+      ...(answer ? { clarification_answer: answer } : {}),
+      ...(update?.reworkRequest !== undefined ? { rework_request: update.reworkRequest } : {}),
     });
     const replayed = this.list().find((item) => item.id === id)!;
     return replayed;
@@ -916,21 +1020,25 @@ export function orderAnnotations(items: Annotation[]): Annotation[] {
 /**
  * 渲染成给模型的清单。
  *
- * 抬头那四条护栏一字不改地沿用内核 panel/annotate.py 的措辞——它们是
- * 对着弱模型踩出来的,看着像客套话,其实是契约:不许"已知悉"式敷衍、
- * 不许顺手改别处、以原文定位、不同意要说理由。本仓复制了一份,所以
- * annotations.test.ts 里钉死了这四条;要改先去内核改,别在这儿各写各的。
+ * 默认沿用内核 panel/annotate.py 的措辞。需求侧交办已有单独的回执指令，
+ * 可用批量版集中说明如何改，继续复用每条意见的完整材料。
  */
 export function renderAnnotations(
   items: Annotation[],
   ticket: string,
-  options: { allowRelatedChanges?: boolean; headerLine?: string } = {},
+  options: { allowRelatedChanges?: boolean; headerLine?: string; batch?: boolean } = {},
 ): string {
   const ordered = orderAnnotations(items);
   const hasGraphAnnotations = ordered.some((item) =>
     item.artifact === REQUIREMENT_GRAPH_ARTIFACT);
   const files = [...new Set(ordered.map((item) => item.file))];
-  const lines: string[] = [
+  const instructions = options.batch ? [
+    options.headerLine ?? `已交办 ${ticket} 的 ${ordered.length} 条检视意见，涉及 ${files.length} 个文件。`,
+    "集中读取同一文件的相关位置，在当前文件中以原文为准定位，历史行号仅作参考。无法定位或意见冲突时，单列受影响的条目，继续处理其余意见。",
+    "同一处或同一行为的要求合并修改，只动必要的代码、文档和测试。共用相关验证；需要验证行为时实际运行测试，单查常量或配置不足以证明行为生效。",
+    "沿用当前工作和未取消的要求。明确的直接处理，已有实现满足的写明依据；每个意见 ID 各自答复。",
+    CONTINUE_CURRENT_WORK,
+  ] : [
     // 头可覆盖:问题流的 MR 检视意见清单复用本渲染器,但检视人是
     // CodeHub 检视人,"我人工检视"的口吻对它是错的(ADR-0052)。
     options.headerLine
@@ -945,6 +1053,9 @@ export function renderAnnotations(
     "- 行号仅为历史参考。每条修改前读取当前文件，以原文为准定位，结合批注时上下文核对；处理上一条后重新核对后续位置，不沿用旧行号。",
     "- 找不到原文或匹配多处时，先检查当前实现与意见要求；无法确认就说明，不猜位置、不把原文消失当作已修复，可继续处理其他意见。",
     "- 逐条回我改了什么。有哪条你认为不该改,说明理由,别默默跳过。",
+  ];
+  const lines = [
+    ...instructions,
     ...(hasGraphAnnotations ? [
       "- 标为“方案结构”的意见来自模块拆分图。按方案整体、模块 id 或依赖边定位，"
         + "不要拿展示行号去猜 JSON 行号。处理后必须同时更新当前设计文档（新任务 story.md，旧现场 CHAIN）和"
@@ -963,7 +1074,8 @@ export function renderAnnotations(
     // 稳定 id 是逐条回执的连接键。不能再靠“第 1 段大概回答第 1 条”猜，
     // Agent、服务端和页面都必须能精确指回同一条意见。
     const graphAnnotation = item.artifact === REQUIREMENT_GRAPH_ARTIFACT;
-    const span = graphAnnotation ? "方案结构"
+    const whole = isOverallReviewNote(item);
+    const span = whole ? "整体意见" : graphAnnotation ? "方案结构"
       : item.line_end && item.line_end > item.line
         ? `历史第 ${item.line}–${item.line_end} 行` : `历史第 ${item.line} 行`;
     lines.push(`${index}. [${item.id}] ${span}`);
@@ -972,13 +1084,16 @@ export function renderAnnotations(
       // 划选了一块:整块给模型看语境;定位仍以首行原文(anchor)为准。
       lines.push(`   ${label}(选中整块):`);
       for (const quoted of item.quote.split("\n")) lines.push(`   | ${quoted}`);
-    } else {
+    } else if (!whole) {
       lines.push(`   ${label}:${item.anchor}`);
     }
     if (item.context_before) lines.push(`   批注时前文:\n${item.context_before}`);
     if (item.context_after) lines.push(`   批注时后文:\n${item.context_after}`);
     lines.push(`   要求:${item.note}`);
-    if (item.agent_context?.revision === (item.rework ?? 0)) lines.push(`   责任人补充（${item.agent_context.by}）：${item.agent_context.text}`);
+    if (item.previous_attempt?.requirement) lines.push(`   上一轮补充要求：${item.previous_attempt.requirement}`);
+    if (item.previous_attempt?.summary) lines.push(`   上一轮答复：${item.previous_attempt.summary}`);
+    if (item.previous_attempt?.evidence?.length) lines.push(`   上一轮改动依据：${item.previous_attempt.evidence.join("、")}`);
+    if (item.agent_context?.revision === (item.rework ?? 0)) lines.push(`   ${item.previous_attempt ? "本次返工补充" : "责任人补充"}（${item.agent_context.by}）：${item.agent_context.text}`);
     // 附图是意见的一部分:设计稿、期望效果截图。不看图就动手等于没读意见。
     if (item.images?.length) {
       lines.push(`   附图 ${item.images.length} 张,先用 inspect_image 逐张看清再动手(工作区相对路径):`);
@@ -1027,7 +1142,7 @@ export function renderAnnotations(
 /** 比对前的归一化:锚点是渲染时抓的,文件里是源文本——两边必须按同
  * 一把尺子量,否则永远"找不到"。踩过两回:
  * - 只折叠空白那版,带缩进的代码全被误报"已被改动"(代码一字没动);
- * - 2026-08-20 内网实锤:带加粗(星号)、行内代码(反引号)、链接、
+ * - 2026-08-20 私有网络实锤:带加粗(星号)、行内代码(反引号)、链接、
  *   表格竖线、标题井号的行,渲染把语法字符吃掉了,锚点拿"干净文本"
  *   回源文件里搜,批注刚圈上就被判"原文已删除"。
  * 所以:链接取显示文字,markdown 装饰字符与全部空白一律剥掉再比。
@@ -1053,6 +1168,7 @@ export function reanchor(
     return cache.get(artifact);
   };
   return items.map((item): AnchorCheck => {
+    if (isOverallReviewNote(item)) return { id: item.id, state: "hit", location_verified: false };
     const lines = linesOf(item.artifact);
     // 读不到产物不等于靶子没了(可能是权限/路径问题),按 hit 放行——
     // 旁路一律 fail-open,重锚定绝不能挡住人送出意见。

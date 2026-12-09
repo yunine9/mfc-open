@@ -26,6 +26,7 @@ const ISSUE_EVENT_KIND_LABEL: Record<string, string> = {
   session_started: "会话开始",
   user_message: "用户指令",
   assistant_message: "Agent 回复",
+  model_usage: "模型用量",
   tool_requested: "调用工具",
   tool_finished: "工具结果",
   turn_finished: "本轮结束",
@@ -46,6 +47,13 @@ const ISSUE_EVENT_FIELD_LABEL: Record<string, string> = {
   resume: "恢复会话",
   call_id: "调用编号",
   detail: "详情",
+  thinking_level: "思考强度",
+  reasoning_tokens: "思考 Token 数",
+  duration_ms: "耗时（毫秒）",
+  purpose: "请求用途",
+  provider: "模型服务",
+  model: "模型",
+  stop_reason: "结束原因",
 };
 
 function issueEventTone(event: SemanticEvent): string {

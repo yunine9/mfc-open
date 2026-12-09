@@ -10,6 +10,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readDeveloperAssistant, writeDeveloperAssistant } from "../src/developerAssistant.ts";
+import { beginDeveloperAssistantHandoff, captureDeveloperAssistantWorktree, inspectDeveloperAssistantAvailability } from "../src/developerAssistantHandoff.ts";
 import { EventLog } from "../src/semanticEvents.ts";
 import { ScriptedModelServer } from "../src/scriptedModel.ts";
 import { TaskService } from "../src/taskService.ts";
@@ -68,6 +70,97 @@ function coreFixture(root: string): { repo: string; kernel: string } {
   }));
   return { repo, kernel };
 }
+
+test("交回时释放失败可重试，业务任务持久化前后重启均可恢复", async () => {
+  const options = { dataDir: mkdtempSync(join(tmpdir(), "mfc-developer-return-recovery-")),
+    provider: "maeflow", model: "scripted-v1", modelsJson: {}, maxConcurrent: 0 };
+  const seed = new TaskService(options);
+  const { id, workspace } = seed.create("交接恢复");
+  await seed.pause(id, "alice");
+  await seed.shutdown();
+  const checkpoint = { sha: "a".repeat(40), fingerprint: "unchanged", paths: [], path_fingerprints: {} };
+  const handoff = {
+    state: "unchanged" as const, started_at: "2026-10-01T10:00:00Z",
+    finished_at: "2026-10-01T10:01:00Z", initial: checkpoint, current: checkpoint, message: "没有代码变化",
+  };
+  writeDeveloperAssistant(workspace, { state: "returning", messages: [], handoff });
+  const restored = new TaskService(options);
+  try {
+    restored.recover();
+    assert.equal(restored.get(id)?.status, "paused");
+    assert.equal(restored.developerAssistant(id).state, "ready");
+    const state = (restored as unknown as { tasks: Map<string, { container?: { stop(): Promise<void> } }> }).tasks.get(id)!;
+    let stops = 0;
+    const writer = { async stop() { if (++stops === 1) throw new Error("模拟停止失败"); } };
+    state.container = writer;
+    await assert.rejects(restored.returnDeveloperAssistant(id, "alice"), /模拟停止失败/);
+    assert.equal(state.container, writer);
+    assert.equal(restored.get(id)?.status, "paused");
+    assert.throws(() => restored.resume(id, "alice"), /仍占有主现场/);
+    assert.equal((await restored.returnDeveloperAssistant(id, "alice")).status, "queued");
+    assert.equal(stops, 2);
+    assert.equal(readDeveloperAssistant(workspace).state, "idle");
+    assert.equal(readDeveloperAssistant(workspace).handoff?.state, "returned");
+  } finally {
+    await restored.shutdown();
+  }
+  // 任务已恢复，模拟进程恰好没来得及把助手栏标记为已交回。
+  writeDeveloperAssistant(workspace, { state: "ready", messages: [], handoff });
+  const replay = new TaskService(options);
+  try {
+    replay.recover();
+    assert.equal(readDeveloperAssistant(workspace).state, "idle");
+    assert.equal(readDeveloperAssistant(workspace).handoff?.started_at, handoff.started_at);
+    assert.equal(readDeveloperAssistant(workspace).handoff?.state, "returned");
+  } finally {
+    await replay.shutdown();
+  }
+});
+
+test("交回时远端 MR 已合入则保留未发布现场，已关闭则在重开后接着开发", async () => {
+  for (const remoteEnd of ["merged", "closed"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "mfc-takeover-mr-return-"));
+    const { repo, kernel } = coreFixture(root);
+    const service = new TaskService({ dataDir: join(root, "data"), provider: "local", model: "test", modelsJson: {},
+      maxConcurrent: 0, host: { kernelRoot: kernel, repoPath: repo } });
+    try {
+      const { id, workspace } = service.create("接手期间 MR 发生变化");
+      await service.pause(id, "alice");
+      const api = service as any;
+      const task = api.tasks.get(id);
+      task.cwd = repo;
+      const previousSha = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+      task.summary.delivery = { mr_id: 1, mr_url: "https://code.example/mr/1", mr_state: remoteEnd === "merged" ? "已合入" : "已关闭",
+        takeover_remote_end: remoteEnd, sha: previousSha, merged_sha: remoteEnd === "merged" ? previousSha : undefined };
+      writeFileSync(join(repo, ".mae-flow.json"), JSON.stringify({ current: "external_verify", revision: 9 }));
+      const handoff = beginDeveloperAssistantHandoff(undefined, inspectDeveloperAssistantAvailability(repo, kernel), captureDeveloperAssistantWorktree(repo));
+      writeDeveloperAssistant(workspace, { state: "ready", messages: [], handoff });
+      writeFileSync(join(repo, "owner-change.ts"), "这是尚未发布的改动");
+      const returned = await service.returnDeveloperAssistant(id, "alice");
+      assert.equal(returned.status, remoteEnd === "merged" ? "verifying" : "await_merge");
+      assert.equal(readDeveloperAssistant(workspace).handoff?.previous_publication?.sha, previousSha);
+      assert.equal(service.get(id)?.delivery?.sha, undefined);
+      const core = JSON.parse(readFileSync(join(repo, ".mae-flow.json"), "utf8"));
+      if (remoteEnd === "merged") {
+        assert.equal(core.current, "external_verify");
+        assert.equal(core.user_intervention, undefined);
+        await until(() => !!service.get(id)?.delivery?.stalled, "未发布改动维持可恢复的现场");
+        assert.equal(service.get(id)?.status, "verifying");
+      } else {
+        assert.equal(core.current, "build");
+        await until(() => service.get(id)?.delivery?.loop?.state === "halted", "MR 关闭后等待重开");
+        api.options.delivery = { pollIntervalMs: 10 };
+        api.fetchGates = async () => ({ mrState: "opened", gates: [] });
+        void api.watchMerge(task, task.controlEpoch);
+        await until(() => service.get(id)?.status === "queued", "MR 重新打开后恢复同一任务");
+        assert.equal(service.get(id)?.delivery?.takeover_remote_end, undefined);
+      }
+      assert.equal(readFileSync(join(repo, "owner-change.ts"), "utf8"), "这是尚未发布的改动");
+    } finally {
+      await service.shutdown();
+    }
+  }
+});
 
 test("开发助手:安全暂停主任务后执行真实命令，回复/工具结果可见且不推进主状态", async () => {
   const model = new ScriptedModelServer([
@@ -285,8 +378,12 @@ test("开发助手:用户可跨流程位置接管，并把变更/命令结果一
     writeFileSync(join(repo, ".mae-flow.json"), JSON.stringify({
       current: "build", revision: 4,
     }));
-    const resumed = await service.returnDeveloperAssistant(id, "alice");
+    const [resumed, duplicate] = await Promise.all([
+      service.returnDeveloperAssistant(id, "alice"),
+      service.returnDeveloperAssistant(id, "alice"),
+    ]);
     assert.equal(resumed.status, "queued");
+    assert.deepEqual(duplicate, resumed, "重复点击只执行一次交回");
     const saved = JSON.parse(readFileSync(
       join(dataDir, id, "task.json"), "utf-8"));
     assert.match(saved.assistant_handoff, /fixed\.ts/);
@@ -368,10 +465,18 @@ test("开发助手:用户可跨流程位置接管，并把变更/命令结果一
     }).tasks.get(verifyingId)!;
     verifyingTask.cwd = repo;
     verifyingTask.summary.control = { paused_from: "verifying" };
+    const published = {
+      sha: "a".repeat(40), ref: "refs/heads/feature", remote: "origin",
+    };
+    const initialMr = { url: "https://code.example/mr/1", head: published.sha };
+    const foreignCommits = { base_sha: "c".repeat(40), count: 1, absorbed_at: new Date().toISOString(), subjects: ["同事的提交"] };
     verifyingTask.summary.delivery = {
-      sha: "old-pipeline-sha",
-      pipeline: "success",
-      mr_url: "https://code.example/mr/1",
+      git_push: published, sha: published.sha,
+      pipeline: "success", pipeline_run_id: "run-a", attested: `PASS@${published.sha.slice(0, 12)}`,
+      checks: [{ dimension: "UT", status: "success" }],
+      mr_url: initialMr.url, initial_mr: initialMr, foreign_commits: foreignCommits,
+      loop: { state: "green", round: 1, kind: "review", review_source: "workspace",
+        workspace_review_recheck_required: true, workspace_review_annotation_ids: ["note-a"] },
     };
     writeFileSync(join(repo, ".mae-flow.json"), JSON.stringify({
       current: "external_verify", revision: 9,
@@ -385,6 +490,21 @@ test("开发助手:用户可跨流程位置接管，并把变更/命令结果一
     assert.equal(verifyingResumed.status, "queued",
       "用户改过代码后不能继续轮询旧流水线，必须重建主会话");
     assert.equal(verifyingResumed.delivery?.sha, undefined);
+    assert.equal(verifyingResumed.delivery?.attested, undefined);
+    assert.equal(verifyingResumed.delivery?.pipeline_run_id, undefined);
+    assert.equal(verifyingResumed.delivery?.git_push, undefined);
+    assert.deepEqual(verifyingResumed.delivery?.initial_mr, initialMr);
+    assert.deepEqual(verifyingResumed.delivery?.foreign_commits, foreignCommits);
+    assert.equal(verifyingResumed.delivery?.last_push_base_sha, published.sha);
+    assert.equal(verifyingResumed.delivery?.loop?.state, "repairing");
+    assert.equal(verifyingResumed.delivery?.loop?.workspace_review_recheck_required, true);
+    assert.deepEqual(verifyingResumed.delivery?.loop?.workspace_review_annotation_ids, ["note-a"]);
+    const previous = service.developerAssistant(verifyingId).handoff?.previous_publication;
+    assert.deepEqual(previous?.git_push, published);
+    assert.equal(previous?.pipeline, "success");
+    assert.equal(previous?.pipeline_run_id, "run-a");
+    assert.equal(previous?.attested, `PASS@${published.sha.slice(0, 12)}`);
+    assert.deepEqual(previous?.checks, [{ dimension: "UT", status: "success" }]);
     assert.equal(verifyingResumed.delivery?.mr_url, "https://code.example/mr/1",
       "旧流水线事实作废，但现有 MR 身份应保留供后续更新");
     assert.equal(JSON.parse(readFileSync(

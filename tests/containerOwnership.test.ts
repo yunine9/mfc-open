@@ -2,6 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   lstatSync,
   linkSync,
@@ -12,10 +13,12 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DELIVERY_CHAIN, DELIVERY_UNIT, publishDeliveryDocument } from "../src/deliveryUnitDocuments.ts";
 import {
   prepareContainerHostPaths,
   prepareContainerWritableFile,
@@ -24,6 +27,38 @@ import {
   repairContainerMutationOwnership,
   rootContainerOwner,
 } from "../src/containerOwnership.ts";
+
+test("非 root Agent 能在运行中读写首次补发的工作稿，再次发布保持权限和本地编辑", t => {
+  if (!process.getuid || !process.getgid) return t.skip("当前操作系统没有 POSIX 文件属主");
+  const root = mkdtempSync(join(tmpdir(), "mfc-live-doc-owner-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "repo");
+  mkdirSync(cwd);
+  const rootHost = process.platform === "linux" && process.getuid?.() === 0;
+  const owner = rootHost ? { uid: 10001, gid: 10001 } : { uid: process.getuid(), gid: process.getgid() };
+  const existing = join(cwd, DELIVERY_UNIT.working);
+  publishDeliveryDocument(root, DELIVERY_UNIT, "旧版", cwd);
+  writeFileSync(existing, "旧现场已经修改的任务书");
+  utimesSync(existing, 1234567890, 1234567890);
+  if (rootHost) assert.equal(statSync(existing).uid, 0);
+  prepareContainerHostPaths({ workspace: cwd, volumes: [], user: `${owner.uid}:${owner.gid}`, markerRoot: join(root, "markers") });
+  assert.equal(statSync(existing).mtimeMs, 1234567890000);
+  const publish = (text: string) => {
+    for (const document of [DELIVERY_CHAIN, DELIVERY_UNIT]) publishDeliveryDocument(root, document, text, cwd);
+  };
+  publish("r1");
+  const edit = (name: string, expected: string, updated: string) => execFileSync(process.execPath,
+    ["-e", `const fs = require("node:fs"), assert = require("node:assert/strict");
+      const [file, expected, updated] = process.argv.slice(1);
+      assert.equal(fs.readFileSync(file, "utf8"), expected);
+      fs.writeFileSync(file, updated);`, name, expected, updated], { cwd, ...(rootHost ? owner : {}) });
+  edit(DELIVERY_UNIT.working, "旧现场已经修改的任务书", "工作稿");
+  publish("r2");
+  edit(DELIVERY_CHAIN.working, "r2", "已修图");
+  assert.equal(readFileSync(join(cwd, DELIVERY_UNIT.working), "utf8"), "工作稿");
+  const info = statSync(join(cwd, DELIVERY_CHAIN.working));
+  assert.deepEqual([info.uid, info.gid, info.mode & 0o777], [owner.uid, owner.gid, 0o600]);
+});
 
 test("只有 Linux root 宿主需要 chown，且必须给数字非 root uid:gid", () => {
   assert.equal(rootContainerOwner("10001:10001", {
@@ -69,6 +104,10 @@ test("工作区、分仓缓存与共享下载缓存统一交给容器用户，�
   const shared = join(cache, "shared-maven", "remote");
   mkdirSync(shared, { recursive: true });
   volumes.push(`${shared}:/cache/maven/repository/.mfc-remote`);
+  const codecheck = join(cache, "codecheck-cli");
+  mkdirSync(join(codecheck, "logs"), { recursive: true });
+  writeFileSync(join(codecheck, "user.properties"), "image defaults");
+  volumes.push(`${codecheck}:/usr1/codecheck/codecheckcli`);
   const customOutsideCacheRoot = join(root, "custom-cpp-sdk");
   mkdirSync(customOutsideCacheRoot, { recursive: true });
   volumes.push(
@@ -93,7 +132,9 @@ test("工作区、分仓缓存与共享下载缓存统一交给容器用户，�
     runtime: { platform: "linux", effectiveUid: 0 },
   });
   assert.equal(prepared.active, true);
-  assert.equal(prepared.cacheTrees, 6);
+  assert.equal(prepared.cacheTrees, 7);
+  assert.equal(statSync(join(codecheck, "logs")).uid, uid);
+  assert.equal(statSync(join(codecheck, "user.properties")).uid, uid);
   assert.equal(statSync(shared).uid, uid, "共享下载目录也必须允许构建用户写入");
   assert.equal(statSync(customOutsideCacheRoot).uid, currentUid,
     "即使目标同名，自定义 volume 也不能被平台递归 chown");
@@ -381,4 +422,38 @@ test("缓存重建后旧 marker 失效:签名绑定 inode(MFC-013)", () => {
   writeFileSync(marker, stale);
   assert.equal(run().cacheTrees, 1, "重建后 inode 变化,必须重新核对");
   assert.equal(run().cacheTrees, 0, "重新核对落账后恢复跳过");
+});
+
+test("容器属主检查在后台完成，整树校验仍拒绝 Git 对象硬链接", async t => {
+  const { prepareContainerHostPathsAsync } = await import("../src/containerOwnershipBackground.ts");
+  const root = mkdtempSync(join(tmpdir(), "mfc-container-owner-worker-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, "repo");
+  const file = join(workspace, "src", "source.txt");
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, "source");
+  const uid = process.getuid?.() || 12345;
+  const gid = process.getgid?.() || 12345;
+  const input = { workspace, user: `${uid}:${gid}`, markerRoot: join(root, "markers"),
+    volumes: [], runtime: { platform: "linux" as const, effectiveUid: 0 } };
+  let resolved = false;
+  const work = prepareContainerHostPathsAsync(input).then(result => { resolved = true; return result; });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(resolved, false);
+  assert.equal((await work).active, true);
+  assert.equal(statSync(file).uid, uid);
+
+  if (process.platform === "linux" && process.getuid?.() === 0) {
+    const { chownSync } = await import("node:fs");
+    const before = statSync(dirname(file)).mtimeMs;
+    chownSync(file, 0, 0);
+    assert.equal(statSync(dirname(file)).mtimeMs, before);
+    assert.equal((await prepareContainerHostPathsAsync(input)).workspaceEntries, 1);
+    assert.equal(statSync(file).uid, uid);
+  }
+
+  const git = join(workspace, ".git", "objects", "00");
+  mkdirSync(git, { recursive: true });
+  linkSync(file, join(git, "same-object"));
+  await assert.rejects(prepareContainerHostPathsAsync(input), /Git 对象与其他仓库共享硬链接/);
 });

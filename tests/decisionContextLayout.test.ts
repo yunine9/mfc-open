@@ -15,7 +15,8 @@ const stream = readFileSync(
 
 test("失败现场可查看代码、补充要求，入口只聚焦原对话而不自动重试", () => {
   const composer = readFileSync(join(process.cwd(), "web/src/Composer.tsx"), "utf8");
-  assert.match(workspace, /查看代码与未提交文件/);
+  assert.match(taskCard, /查看代码与未提交文件/);
+  assert.match(workspace, /onInspectFiles=\{\(\) => openDiffReader\(\)\}/);
   assert.match(workspace, /setRecoveryRequest\(value => value \+ 1\).*补充处理要求/);
   assert.match(workspace, /recoveryRequest=\{recoveryRequest\}/);
   assert.match(composer, /steerInput\.current\?\.focus\(\)/);
@@ -56,20 +57,15 @@ test("交付材料提供统一全屏入口且 Escape 先退出全屏", () => {
   assert.match(css, /grid-template-columns:\s*minmax\(0, 1fr\)/);
 });
 
-test("待闭环检视通过常驻按钮提示，但不自动接管当前工作面", () => {
-  // 入口卡与筛选条的数字统一走"等我确认"口径(annotationCategory + 反馈
-  // needs_human),不再另算一套"待处理"。
-  // 2026-09-02 二改:抽屉标题栏原来还挂第三份同一个数,它下面 40px 就是
-  // 筛选条的"等我确认 N",打开前入口按钮上也有——同一屏三份,眼睛先去数
-  // 数字。计数只留在能点的地方(入口按钮和筛选条),标题栏只留关闭。
+test("检视常驻入口显示记录总数，但不自动接管当前工作面", () => {
   assert.match(workspace, /className=\{`ws-review-launch/);
-  assert.match(workspace, /reviewCounts\.mine \|\| reviewRecordCount/);
+  assert.match(workspace, /const codeReviewCount = notes\.length \+ mrFeedback\.length/);
   const canvasHeader = workspace.slice(
-    workspace.indexOf('<ResizableReviewPane open={reviewPanelOpen}>'),
-    workspace.indexOf("{reviewWorkspaceContent}"),
+    workspace.indexOf('<div className="review-board-heading">'),
+    workspace.indexOf('{boardCounts.all > 0 && <div role="group"'),
   );
   assert.ok(canvasHeader.length > 0, "检视画布的标题栏要能定位到");
-  assert.doesNotMatch(canvasHeader, /项等我确认|reviewCounts/,
+  assert.doesNotMatch(canvasHeader, /boardCounts|codeReviewCount/,
     "画布标题栏不再重复计数");
   assert.match(workspace, /setReviewRevealRequest\(\(request\) => request \+ 1\)/);
   assert.doesNotMatch(workspace, /openedReviewAttention|previousReviewActionCount/,
@@ -80,7 +76,7 @@ test("批注弹层与 Agent 决定卡互不接管，也绝不自动代选", () =
   // 2026-09-04 起闸门是 decides(责任人,或受邀参与人答非拍板卡)。
   // 普通工作台决定卡钉在流末尾；演示模式可放回原历史位置，
   // 工作台只负责按 decides 造卡;有 waiting 就一直有卡,和检视画布无关。
-  assert.match(workspace, /currentCard=\{waiting \? \(decides \? \(/,
+  assert.match(workspace, /currentCard=\{waiting \? \(reviewFirst \? \(/,
     "Grill、方案确认和 push 确认都必须持续渲染决定卡");
   assert.match(stream, /const pinnedCard = !!waiting && !!currentCard && !inlineDemoCard;/);
   assert.doesNotMatch(workspace, /finalDecisionDeferred|reviewTakesFocus/,
@@ -92,17 +88,12 @@ test("批注弹层与 Agent 决定卡互不接管，也绝不自动代选", () =
     "意见未闭环只能阻止放行，不能替用户默认选择返工或确认推送");
 });
 
-test("检视卡说明先由责任人收口无需修改的意见，剩余项随调整决定批量送达", () => {
-  assert.match(taskCard, /请先删除无效意见，或自行答复无需改动的意见/);
-  assert.match(taskCard, /随本次决定一并送给 Agent/);
-});
-
-test("旧代码锚点消失时在材料侧给出明确反馈", () => {
-  assert.match(workspace, /check\?\.state === "gone"/);
-  assert.match(workspace, /批注定位/);
-  assert.match(workspace, /下面保留批注时原文和意见/);
-  assert.match(workspace, /<AnnotationExcerpt item=\{locationExcerpt\}/);
-  assert.match(css, /\.annotation-location-notice\s*\{/);
+test("点击批注直接打开当前材料，只在能定位时高亮对应行", () => {
+  const locate = workspace.slice(workspace.indexOf("async function locate("), workspace.indexOf("// 定位等待有上限"));
+  assert.match(locate, /setMaterialView\(targetView\)/);
+  assert.match(locate, /const range = resolvedAnnotationRange\(item, check\);\s*if \(!range\) return;/);
+  assert.match(locate, /node\.classList\.add\("annot-flash"\)/);
+  assert.doesNotMatch(workspace, /<AnnotationExcerpt|批注定位<\/strong>/);
 });
 
 test("检视意见是材料区右侧的常驻画布:材料露出可点,定位不必先关窗", () => {
@@ -134,7 +125,7 @@ test("意见卡是三层对话:头一行位置+状态药丸,意见块与回复�
   // 2026-09-06 用户:"他的回复包括我的原文,我需要明确知道哪个是他的回复、哪个
   // 是我的原文,然后现在状态是什么——现在很混乱"。头一行只回答"指着哪儿 +
   // 现在什么状态";谁提的 / 去向 / 时间进"意见"块的说话人行;Agent 的回复自带
-  // 说话人行(Agent 的回复 · 时间 · 结论);圈的原文是意见块的最后一行。
+  // 说话人行(Agent 的回复 · 时间 · 结论)。
   const panel = readFileSync(
     join(process.cwd(), "web/src/AnnotationPanel.tsx"), "utf8");
   const head = panel.slice(panel.indexOf('<div className="annot-item-head">'),
@@ -142,28 +133,28 @@ test("意见卡是三层对话:头一行位置+状态药丸,意见块与回复�
   assert.match(head, /className="annot-where"/);
   assert.match(head, /className=\{`annot-progress \$\{progress\.tone\}`\}/);
   assert.doesNotMatch(head, /annot-route-badge|annot-thread|annot-anchor/,
-    "头部只剩位置与状态;去向进说话人行,看处理记录进页脚,圈的原文进意见块");
+    "头部只显示位置与状态");
   const note = panel.slice(panel.indexOf('<div className="annot-note">'),
-    panel.indexOf("{item.response && ("));
+    panel.indexOf("{!board && item.response && ("));
   assert.match(note, /className="annot-speaker person"[\s\S]*?<b>\{isAuthor \? "你" : personName\(item\.author\)\}<\/b>/,
     "意见块的说话人行:作者本人看到\"你\",别人看到名字");
   assert.match(note, /提的意见 · \{relativeTime\(item\.created_at\)\}/);
   assert.doesNotMatch(note, /annot-route-badge/, "批注不再展示处理去向选择");
-  assert.ok(note.indexOf("<p>{item.note") < note.indexOf("annot-anchor"), "圈的原文跟在意见正文后面");
-  assert.match(note,
-    /className=\{`annot-anchor\$\{item\.quote \? " has-quote" : ""\}`\}\s*\n?\s*title=\{item\.quote \?\? item\.anchor\}/,
-    "截断后整段(或整块)必须还在 title 里,不能丢");
-  assert.match(note, /<span>圈的原文<\/span>/);
-  const response = panel.slice(panel.indexOf("{item.response && ("),
-    panel.indexOf("{item.owner_reply && ("));
+  const original = panel.slice(panel.indexOf("const originalNote ="), panel.indexOf('<div className="annot-item-head">'));
+  assert.match(original, /<ReviewBody/);
+  assert.doesNotMatch(original, /annot-anchor|圈的原文/);
+  assert.match(note, /\{originalNote\}/);
+  assert.match(panel, /<BoardOpinionHistory[\s\S]*?\{originalNote\}<\/BoardOpinionHistory>/);
+  const response = panel.slice(panel.indexOf("{!board && item.response && ("),
+    panel.indexOf("{!board && item.owner_reply && ("));
   assert.match(response, /className="annot-speaker agent"[\s\S]*?<b>Agent<\/b>/);
   assert.match(response, /的回复 · \{relativeTime\(item\.response\.responded_at\)\}/);
   assert.doesNotMatch(response, /Agent：已处理/, "结论不再拼在名字里,单独一枚小标");
-  assert.match(response, /`依据 \$\{item\.response\.evidence\.join\("；"\)\}`/);
-  assert.match(response, /\]\.join\(" · "\)/, "依据与提交并成一行");
+  assert.match(response, /<small>依据 \{item\.response\.evidence\.join\("；"\)\}/);
+  assert.match(response, /<small>答复时的本地版本 /, "本地版本与实际修复依据分别标明");
   const foot = panel.slice(panel.indexOf('<div className="annot-item-foot">'),
     panel.indexOf('className="annot-owner-actions"'));
-  assert.match(foot, /className="annot-thread"[\s\S]*?看处理记录/, "看处理记录在页脚");
+  assert.doesNotMatch(panel, /看处理记录|className="annot-thread"/, "选中意见后直接显示答复和闭环原因");
   assert.doesNotMatch(foot, /批注作者/, "作者与时间已在说话人行,页脚不重复");
 
   const annotate = readFileSync(
@@ -203,9 +194,8 @@ test("拆分方案确认卡:标题点名、事实条代替散文、卡上只填�
 
   assert.match(workspace, /const chainReview = !!waiting && isChainReviewWaiting\(task\);/,
     "判据只有一份");
-  const attachmentStart = workspace.indexOf("attachment={requirementAnalysisConfirmation ? undefined :");
-  // #227 换装:附带批注条改工具类皮,切片终点改钉其文案标记。
-  const attachmentEnd = workspace.indexOf("本次决定将附带你的", attachmentStart);
+  const attachmentStart = workspace.indexOf("attachment={chainReview &&");
+  const attachmentEnd = workspace.indexOf("<TaskWaitingFacts", attachmentStart);
   assert.ok(attachmentStart > 0 && attachmentEnd > attachmentStart);
   assert.doesNotMatch(workspace.slice(attachmentStart, attachmentEnd), /RequirementTeamPicker/,
     "讨论参与人不进确认卡");
@@ -255,13 +245,11 @@ test("工作台打开期间收起提问题浮钮,检视画布自己滚动", () =
 });
 
 test("检视意见顶部有处理归属筛选条,MR 意见自动同步为批注", () => {
-  // (#210)手搓 role=tablist 换 base-ui Tabs 原语;#227 换装后筛选条的
-  // .review-filter 皮肤类退役,胶囊档位改由 TabsList/TabsTrigger 工具类
-  // 承担,筛选语义与档位词表原样。
-  assert.match(workspace, /aria-label="按处理归属筛选"/);
-  assert.match(workspace, /\["mine", "等我确认"\]/);
-  assert.match(workspace, /\["agent", "待处理／核验"\]/);
-  assert.match(workspace, /\["closed", "已完成"\]/);
+  assert.match(workspace, /role="group" aria-label="按状态筛选"/);
+  assert.doesNotMatch(workspace, /review-filter-all|全部意见|反馈来源/);
+  assert.match(workspace, /\["mine", "待我处理"\]/);
+  assert.match(workspace, /\["agent", "处理中"\]/);
+  assert.match(workspace, /\["closed", "已闭环"\]/);
   assert.match(workspace, /filter=\{inline \? "all" : reviewFilter\}/, "批注面板吃同一个筛选档");
   assert.doesNotMatch(workspace, /onConvert=|convertFeedbackToAnnotation/, "已自动同步，不再要求手动转批注");
   const panel = readFileSync(
@@ -272,7 +260,7 @@ test("检视意见顶部有处理归属筛选条,MR 意见自动同步为批注"
   assert.match(panel, /closureOf\(item\)\.bucket === filter/);
   assert.doesNotMatch(panel, /function annotationCategory/,
     "分档不许回到页面里");
-  assert.match(panel, /const visibleItems = filter === "all" \? orderedItems/);
+  assert.match(panel, /const filteredItems = filter === "all" \? orderedItems/);
   // #227:.review-filter/.feedback-convert 皮肤类已随换装退役。
   assert.doesNotMatch(css, /\.review-filter\s*\{/);
   assert.doesNotMatch(css, /\.feedback-convert\s*\{/);
@@ -317,15 +305,13 @@ test("持续检视意见:进度条下不再有摘要条,入口只留角标,正�
   assert.doesNotMatch(workspace, /FeedbackSummary|feedback-summary/);
   assert.doesNotMatch(css, /\.feedback-summary/);
   assert.match(workspace, /className=\{`ws-review-launch/);
-  assert.match(workspace, /<em>\{reviewCounts\.mine \|\| reviewRecordCount\}<\/em>/);
+  assert.match(workspace, /<em>\{codeReviewCount\}<\/em>/);
   assert.doesNotMatch(workspace, /feedbackDigest/,
     "入口不应再堆一行解释性文案");
   assert.match(workspace, /function FeedbackList/);
   assert.match(workspace, /title="CodeHub 代码检视"/);
-  assert.match(workspace, /title="流水线与交付反馈"/);
-  // 三节同一族:检视批注(弹层面板)/ CodeHub 代码检视 / 流水线与交付反馈
-  // (用户实锤:第一节只叫"批注"时读不出它就是 Cloud 平台上的检视意见;
-  // 后两节标题 2026-10-10 #464 改名,断言跟文案走,防再漂移)。
+  assert.doesNotMatch(workspace, /<FeedbackList title="交付记录"/);
+  assert.doesNotMatch(workspace, /title="流水线与交付反馈"/);
   const panelSource = readFileSync(
     join(process.cwd(), "web/src/AnnotationPanel.tsx"), "utf8");
   assert.match(panelSource, /<strong>检视批注<\/strong>/);
@@ -337,7 +323,7 @@ test("持续检视意见:进度条下不再有摘要条,入口只留角标,正�
   assert.match(panelSource, /<ReviewBody text=/, "MR 与工作台原文使用统一正文组件");
   const body = readFileSync(join(process.cwd(), "web/src/ReviewBody.tsx"), "utf8");
   assert.match(body, /<details/);
-  assert.match(body, /max-h-\[480px\].*overflow-auto/);
+  assert.match(css, /\.review-report-body \{ max-height: 480px; overflow: auto; \}/);
   assert.match(body, />\{text\}<\/div>/, "展开保留完整原文，不只存摘要");
   assert.doesNotMatch(css, /\.feedback-list\s*\{/);
   assert.doesNotMatch(css, /\.feedback-body\s*\{/);
@@ -373,12 +359,12 @@ test("仓间依赖图里的负责面路径是块级元素,超宽省略而不是�
   assert.match(css, /\.repo-scope-paths \{\s*display: block; min-width: 0; overflow: hidden;/);
 });
 
-test("需求确认阶段每轮 Agent 修改都能看对比,逐条回执落到意见上", () => {
+test("需求修订保留逐条回执和改动记录，原文页直接显示正文", () => {
   // 文件编辑 Agent 只改隔离副本并留下独立回执；宿主校验、留底之后
   // 才覆盖正本。模型回复不承担整篇正文传输。
   const service = readFileSync(join(process.cwd(), "src/taskService.ts"), "utf8");
   assert.match(service, /requirementReviewMission\(\{/);
-  assert.match(service, /parseDocumentReviewReceipts\(rawReceipts, annotations\)/,
+  assert.match(service, /finishDocumentReview\(driver, outcome, assertCurrent,[\s\S]*?readDocumentReviewDraft\(\{ directory: reviewRoot/,
     "文档编辑 Agent 必须逐条回执");
   assert.doesNotMatch(service, /===END_REQUIREMENT===/,
     "不许恢复让模型在回复里搬运完整需求正文的脆弱协议");
@@ -387,11 +373,8 @@ test("需求确认阶段每轮 Agent 修改都能看对比,逐条回执落到意
   assert.match(service, /store\.respond\(receipt\.annotation_id, \{/);
   const server = readFileSync(join(process.cwd(), "src/server.ts"), "utf8");
   assert.match(server, /parts\[2\] === "requirement-revisions"/);
-  // #227 换装:修订对比条改工具类皮,锚点钉内容与状态语义本身。
-  assert.match(workspace, /Agent 已修改 \{revisions\.length\} 轮/);
-  assert.match(workspace, /<RequirementDiff text=\{revisionDiff\.text\} \/>/,
-    "需求对比直接摊开,不套代码检视的并排画布");
-  assert.match(css, /\.requirement-diff-row\.del \.requirement-diff-text \{ text-decoration: line-through/);
+  assert.doesNotMatch(workspace, /Agent 已修改|看这一轮改了什么/);
+  assert.match(workspace, /<Markdown showLineNumbers text=\{task\.requirement\}/);
 });
 
 test("列表收起卡保留只有节点的阶段轨道——去词签不去进度条", () => {
@@ -449,8 +432,8 @@ test("架构页只展示独立 Archify 图，意见回到 Story；Story PlantUML
     /\.workspace-overlay\.materials-fullscreen \.requirement-source,\n\.workspace-overlay\.materials-fullscreen \.ws-doc > \.requirement-graph,[\s\S]{0,400}?width: min\(1600px, 100%\);/);
   const workspace = readFileSync(new URL("../web/src/TaskWorkspace.tsx", import.meta.url), "utf8");
   assert.match(workspace, /<StoryArchitecture/);
-  assert.match(workspace, /const architectureStory = task\.parent_task_id[\s\S]{0,220}?story\\\.md\$[\s\S]{0,220}?purpose === "overall_story"/,
-    "主任务与子任务都必须有稳定的架构 Story 来源");
+  assert.match(workspace, /task\.parent_task_id \? workingStory : publishedStory \?\? workingStory/,
+    "主任务架构页应定位全局修订，子任务应定位模块 Story");
   assert.match(workspace, /hasRequirementGraph \|\| hasArchitectureStory/,
     "子任务有模块 Story 时也必须显示正式架构图页签");
   assert.match(workspace, /onOpenStory=\{\(\) => \{\s*openMaterial\("doc"\); if \(architectureStoryName\) setActive\(architectureStoryName\)/,
@@ -496,7 +479,7 @@ test("架构页只展示独立 Archify 图，意见回到 Story；Story PlantUML
     "入口不再只在全屏下出现");
   assert.match(workspace, /event\.code !== "KeyR"/, "快捷键按 code 认,Mac 上 ⌥R 的 key 是 ®");
   assert.match(workspace, /isEditableTarget\(event\.target\)\) return;/, "输入框里不抢快捷键");
-  assert.match(workspace, /setReviewPanelOpen\(\(open\) => !open\)/);
+  assert.match(workspace, /event\.preventDefault\(\);\s*toggleReviewPanel\(\);/);
   const studioCss = readFileSync(new URL("../web/src/tailwind.css", import.meta.url), "utf8");
   assert.match(studioCss,
     /\.ws-material-stage \{ display: flex; flex: 1; min-height: 0; min-width: 0; overflow: hidden; \}/,
@@ -519,8 +502,7 @@ test("任务记忆兼容契约:取消批注去向选择，保留历史记忆列�
     join(process.cwd(), "src/feedbackPolicy.ts"), "utf-8");
   assert.match(policy, /annotationRoute\(item\) === "memory"\) \{\s*return \{ tone: "done", text: "已记为记忆"/,
     "记忆条目直接是闭环态,没有送出/回执/确认三站");
-  assert.match(panel, /check\.state !== "hit" && routeOf\(item\) !== "memory"/,
-    "记忆是快照,不参与重锚定提示");
+  assert.doesNotMatch(panel, /原位置内容已经?删除|请确认这条批注是否仍然有效/);
   const footprint = readFileSync(join(process.cwd(), "web/src/KnowledgeFootprint.tsx"), "utf-8");
   // #226 去 legacy:"这单记下的"记忆卡随 knowledge-memories 类退役改为
   // 工具类卡壳;契约锚转向 aria-labelledby(仍是同一块记忆区)。
@@ -544,8 +526,10 @@ test("任务记忆兼容契约:取消批注去向选择，保留历史记忆列�
 
 test("任务记忆第二期契约:sidecar 可选、工具挂主会话与开发助手、首改目录钩子、知识使用记录只读", () => {
   const service = readFileSync(join(process.cwd(), "src/taskService.ts"), "utf-8");
-  assert.equal((service.match(/memoryContext: \(\) => this\.taskMemoryContext\(task\)/g) ?? []).length, 2,
-    "主会话与开发助手通过独立工厂接入每轮记忆");
+  assert.match(service, /memoryContext: \(\) => this\.taskMemoryContext\(task, "on-change"\)/,
+    "主会话只在任务输入变化时后台检索");
+  assert.match(service, /memoryContext: \(\) => this\.taskMemoryContext\(task\)/,
+    "开发助手仍使用原有每轮召回");
   assert.doesNotMatch(service, /maybePushPhaseMemories|onMemoryFileIntent|memoryBriefing/,
     "旧阶段、目录、开局推送路径已收掉");
   const driver = readFileSync(join(process.cwd(), "src/sessionDriver.ts"), "utf-8");
@@ -557,7 +541,8 @@ test("任务记忆第二期契约:sidecar 可选、工具挂主会话与开发�
   assert.match(serve, /flag\("--memsearch"\)/);
   const footprint = readFileSync(join(process.cwd(), "web/src/KnowledgeFootprint.tsx"), "utf-8");
   assert.match(footprint, /知识使用记录/);
-  assert.match(footprint, /listTaskMemoryUsage\(taskId\)/);
+  const inspector = readFileSync(join(process.cwd(), "web/src/TaskInspector.tsx"), "utf-8");
+  assert.match(inspector, /listTaskMemoryUsage\(task.id, signal\)/);
   const server = readFileSync(join(process.cwd(), "src/server.ts"), "utf-8");
   assert.match(server, /parts\[3\] === "usage"/);
 });

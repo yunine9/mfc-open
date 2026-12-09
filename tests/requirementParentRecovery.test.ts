@@ -1,18 +1,18 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TaskService, type RequirementGraph } from "../src/taskService.ts";
 import { collectStoryInput } from "../src/overallStory.ts";
 import { writeRequirementArtifacts, writeStoryArtifacts } from "./requirementGraphFixture.ts";
 
-function fixture(t: TestContext, count = 2, sameRepo = false, story = false) {
+function fixture(t: TestContext, count = 2, sameRepo = false, story = false, kernelRoot?: string) {
   const dir = mkdtempSync(join(tmpdir(), "mfc-parent-recovery-"));
   const options = { autoArchitecture: false, dataDir: dir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
-    host: { kernelRoot: join(dir, "no-kernel") },
+    host: { kernelRoot: kernelRoot ?? join(dir, "no-kernel") },
     // Production enables the projection store: persist -> project -> refresh graph.
-    projection: { upsertTask: async () => {} } as any };
+    projection: { upsertTask: async () => {}, deleteTask: async () => ({ found: false, deleted: false }) } as any };
   const service = new TaskService(options);
   const services = [service];
   t.after(async () => { for (const item of services) await item.shutdown(); rmSync(dir, { recursive: true, force: true }); });
@@ -40,6 +40,36 @@ function fixture(t: TestContext, count = 2, sameRepo = false, story = false) {
   const recover = () => { const restored = new TaskService(options); services.push(restored); restored.recover(); return restored; };
   return { service, internal, parent, state, split, save, recover };
 }
+
+test("协调中的父任务显示当前活跃子任务的阶段，随后随下游切换", t => {
+  const f = fixture(t, 4, false, true, join(process.cwd(), "kernel"));
+  const [completed, inventory, audit, order] = f.split();
+  const setPhase = (child: typeof inventory, status: string, phase: string, step: string) => {
+    child.summary.status = status;
+    child.cwd = child.summary.workspace;
+    const work = join(child.cwd, ".mae-flow-work");
+    mkdirSync(work, { recursive: true });
+    writeFileSync(join(work, "panel-pulse.js"), `window.__panelPulse=${JSON.stringify({ phase, step })};`);
+  };
+  setPhase(completed, "completed", "澄清需求", "grill");
+  setPhase(inventory, "waiting_for_human", "定规格", "open");
+  setPhase(audit, "running", "写设计", "story");
+  order.summary.status = "queued";
+
+  const phase = () => {
+    const progress = f.service.get(f.parent.id)!.progress!;
+    assert.equal(progress.phases[progress.current_index], progress.current_phase);
+    return progress.current_phase;
+  };
+  assert.equal(phase(), "定规格");
+  assert.equal(f.service.get(f.parent.id)!.requirement_graph!.repositories.find(node => node.task_id === inventory.summary.id)?.current_phase, "定规格");
+
+  inventory.summary.status = "completed";
+  assert.equal(phase(), "写设计");
+  audit.summary.status = "completed";
+  setPhase(order, "running", "澄清需求", "grill");
+  assert.equal(phase(), "澄清需求");
+});
 
 test("启用生产投影时拆单不会丢失后续 task_id 和 confirmed，重复调用不重复建单", t => {
   const f = fixture(t, 6);
@@ -100,9 +130,16 @@ for (const [count, story] of [[6, false], [2, true]] as const) {
   });
 }
 
-test("同仓多个模块使用已有任务书匹配，不按同 AR 或完成顺序错配", t => {
+for (const legacy of [false, true])
+test(`同仓多个模块使用${legacy ? "历史任务书" : "开发任务说明"}匹配，不按同 AR 或完成顺序错配`, t => {
   const f = fixture(t, 3, true);
   const children = f.split();
+  for (const child of children) {
+    const path = join(child.summary.workspace, "unit-brief.md");
+    const content = readFileSync(path, "utf8");
+    assert.match(content, /^# 开发任务说明：/);
+    if (legacy) writeFileSync(path, content.replace(/^# 开发任务说明：/, "# 当前单元任务书："));
+  }
   f.state.summary.requirement_graph.stage = "analysis";
   for (const node of f.state.summary.requirement_graph.repositories) delete node.task_id;
   children.forEach(child => { child.summary.status = "completed"; child.summary.ticket = "SAME"; child.summary.title = "已改名"; });
@@ -195,4 +232,34 @@ test("明确取消或失败的主任务不因子任务完成而被自动恢复",
     f.internal.reconcileRequirementParent(f.state, true);
     assert.equal(f.state.summary.status, status);
   }
+});
+
+test("删除最后一个子任务后主任务不再等待，可由原入口删除", async t => {
+  const f = fixture(t);
+  const [first, last] = f.split();
+  first.summary.status = "failed";
+  await f.service.hardDeleteHistory(first.summary.id);
+  assert.equal(f.service.get(f.parent.id)?.status, "coordinating", "仍有子任务待处理");
+  await assert.rejects(f.service.hardDeleteHistory(f.parent.id), /只能彻底删除/);
+
+  last.summary.status = "failed";
+  await f.service.hardDeleteHistory(last.summary.id);
+  assert.equal(f.service.get(f.parent.id)?.status, "failed");
+  assert.match(f.service.get(f.parent.id)?.detail ?? "", /未找到子任务记录/);
+  assert.equal(existsSync(f.parent.workspace), true, "主任务资料仍可查看");
+  assert.equal((await f.service.hardDeleteHistory(f.parent.id)).deleted, true);
+});
+
+test("恢复旧版无子任务却一直显示子任务进行中的主任务", async t => {
+  const f = fixture(t);
+  const children = f.split();
+  // 模拟旧版已经删除子任务的现场，分别保留已清除和未清除的关联。
+  for (const child of children) rmSync(child.summary.workspace, { recursive: true });
+  delete f.state.summary.requirement_graph.repositories[0].task_id;
+  f.save(f.state);
+  const service = f.recover();
+  assert.equal(service.list().length, 1);
+  assert.equal(service.get(f.parent.id)?.status, "failed");
+  assert.match(service.get(f.parent.id)?.detail ?? "", /未找到子任务记录/);
+  assert.equal((await service.hardDeleteHistory(f.parent.id)).deleted, true);
 });

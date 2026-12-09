@@ -23,7 +23,7 @@ test("输出上限截断的问题卡会显式停机，不伪装成继续推进",
   ), undefined);
 });
 
-test("模型额度耗尽只展示恢复时间和可执行动作，不把网关 JSON 糊到任务卡", () => {
+test("模型额度耗尽保留诊断字段，并附恢复时间和操作建议", () => {
   const raw = "429 {\"type\":\"error\",\"error\":{"
     + "\"type\":\"rate_limit_error\",\"code\":\"1308\","
     + "\"message\":\"[已达到 5 小时的使用上限。您的限额将在 "
@@ -31,7 +31,9 @@ test("模型额度耗尽只展示恢复时间和可执行动作，不把网关 J
     + "\"request_id\":\"internal-id\"}";
   const message = userFacingModelFailure(raw);
   assert.match(message, /2026-09-01 03:34:40.*重跑续推.*不会丢失/);
-  assert.doesNotMatch(message, /request_id|rate_limit_error|internal-id/);
+  assert.match(message, /rate_limit_error/);
+  assert.match(message, /1308/);
+  assert.doesNotMatch(message, /request_id|internal-id/);
   assert.equal(userFacingModelFailure("500 upstream exploded"),
     "500 upstream exploded", "未知模型故障仍保留原文供排查");
 });
@@ -124,6 +126,12 @@ test("澄清卡形状:purpose 只认两个值;annotation_ids 只能跟着 clarif
     purpose: "clarification", annotation_ids: ["an-1"],
     questions: [{ question: "空值指入参还是返回值?" }],
   }), undefined, "合规的追问卡放行");
+  const versioned = { purpose: "clarification", annotation_revisions: { "an-3": 1 }, questions: [{ question: "还保留旧接口吗？" }] };
+  assert.equal(validateAskUserQuestionInput(versioned), undefined);
+  for (const invalid of [{}, [], { "an-3": -1 }, { "an-3": "1" }, { "": 1 }]) {
+    assert.match(validateAskUserQuestionInput({ ...versioned, annotation_revisions: invalid }) ?? "", /annotation_revisions/);
+  }
+  assert.match(validateAskUserQuestionInput({ ...versioned, annotation_ids: ["other"] }) ?? "", /annotation_revisions/);
   assert.match(validateAskUserQuestionInput({
     purpose: "approval", questions: [{ question: "请说明" }],
   }) ?? "", /purpose 只能是 confirmation 或 clarification/);

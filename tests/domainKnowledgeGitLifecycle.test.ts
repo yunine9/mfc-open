@@ -113,7 +113,12 @@ test("候选直接提交 MR，修改原任务复用原 MR，不写正式库；�
     assert.equal(manager.get(job.id).production?.status_label, "MR 待合入");
     await manager.createArchive(job.id, { issue_no: "REQ-12", expected_revisions: preview.expected_revisions }, "alice");
     assert.equal(calls.length, 2, "重复请求不能重建 MR");
+    assert.deepEqual(manager.publicationRecords(), [], "未确认合入的 MR 不算个人发布成果");
     remoteState = "merged"; await manager.refreshPublicationStatus();
+    const published = manager.publicationRecords();
+    assert.equal(published.length, 1, "同一个 MR 的文稿修改不重复计为多次发布");
+    assert.equal(published[0].account, "alice"); assert.equal(published[0].module_id, "orders");
+    assert.equal(published[0].at, manager.get(job.id).archive_batches![0].created_at);
     assert.equal(manager.get(job.id).production?.review.readonly, true);
     assert.equal(manager.get(job.id).publications[0].documents[0].content, "# 继续修改的候选", "查询同一 MR 的历史回执不能覆盖最新提交正文");
     assert.throws(() => manager.edit(job.id, { document: { ...doc, content: "覆盖" }, base_revision: 2 }, "alice"), /已合入/);

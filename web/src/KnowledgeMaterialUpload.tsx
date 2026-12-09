@@ -36,13 +36,22 @@ export function KnowledgeMaterialUpload({ materials, onChange, onBusy, purpose =
       }
     } catch (e) { if (!controller.signal.aborted) setError((e as Error).message); } finally { uploading.current = false; if (!controller.signal.aborted) { setBusy(false); onBusy?.(false); } }
   }
-  return <section className="space-y-3 rounded-lg border border-line p-4" aria-label={requirement ? "需求资料上传" : "业务资料上传"}
+  return <section className={requirement ? "space-y-2 px-4 py-3" : "space-y-3 rounded-lg border border-line p-4"} aria-label={requirement ? "需求资料上传" : "业务资料上传"}
     onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; }}
     onDrop={event => { event.preventDefault(); if (event.dataTransfer.files.length) void upload(Array.from(event.dataTransfer.files)); }}>
-    <strong>{requirement ? "需求资料" : "补充资料"}</strong>
-    <p className="text-sm text-muted-foreground">支持 MD、TXT、DOCX、PDF、XLSX、PPTX，可多选或拖入文件，也可上传包含这些文档及图片的 ZIP。单份最多 20 MiB；ZIP 解压后最多 100 MiB、1000 个条目，单个文件最多 10 MiB。{requirement ? "所有文档共同构成需求，保留原文件，不需要指定主文档。" : "资料自动用于本次萃取，原文件保留。"} PDF 扫描件请先识别为文字。</p>
+    {requirement ? <div className="flex flex-wrap items-center justify-between gap-2">
+      <Button type="button" variant="outline" size="sm" disabled={busy || disabled}
+        onClick={() => fileInput.current?.click()}>{busy ? "上传中…" : "上传需求资料"}</Button>
+      <details className="min-w-0 text-xs text-muted-foreground">
+        <summary className="cursor-pointer whitespace-nowrap">支持格式与大小</summary>
+        <p className="mt-2 max-w-[540px] leading-normal">支持 MD、TXT、DOCX、PDF、XLSX、PPTX 和 ZIP，可多选或拖入。单份最多 20 MiB；ZIP 解压后最多 100 MiB、1000 个条目，单个文件最多 10 MiB。PDF 扫描件请先识别为文字。</p>
+      </details>
+    </div> : <>
+      <strong>补充资料</strong>
+      <p className="text-sm text-muted-foreground">支持 MD、TXT、DOCX、PDF、XLSX、PPTX，可多选或拖入文件，也可上传包含这些文档及图片的 ZIP。单份最多 20 MiB；ZIP 解压后最多 100 MiB、1000 个条目，单个文件最多 10 MiB。资料自动用于本次萃取，原文件保留。 PDF 扫描件请先识别为文字。</p>
+    </>}
     {!requirement && <details className="text-sm"><summary className="cursor-pointer text-muted-foreground">填写资料版本（可选）</summary><label className="mt-2 grid gap-1">资料版本<Input aria-label="资料版本（可选）" value={version} onChange={e => setVersion(e.target.value)} placeholder="如 v2.1 或文档发布日期；不知道可留空" disabled={busy || disabled} /><span className="text-muted-foreground">用于区分不同版本的业务规则，无固定格式；仅应用于接下来上传的文件。系统自动记录上传时间和文件指纹。</span></label></details>}
-    <div className="flex items-center gap-3"><Button type="button" variant="outline" disabled={busy || disabled} onClick={() => fileInput.current?.click()}>{busy ? "上传中…" : "选择文件"}</Button><span className="text-sm text-muted-foreground">可多选文档或 ZIP，选择后自动上传</span></div>
+    {!requirement && <div className="flex items-center gap-3"><Button type="button" variant="outline" disabled={busy || disabled} onClick={() => fileInput.current?.click()}>{busy ? "上传中…" : "选择文件"}</Button><span className="text-sm text-muted-foreground">可多选文档或 ZIP，选择后自动上传</span></div>}
     <input ref={fileInput} hidden aria-label={label} type="file" multiple disabled={busy || disabled} accept=".md,.txt,.docx,.pdf,.xlsx,.pptx,.zip" onChange={e => { const files = Array.from(e.target.files ?? []); if (files.length) void upload(files); e.target.value = ""; }} />
     {busy && <p role="status">正在上传并解析资料…</p>}{error && <p role="alert" className="text-danger">{error}</p>}
     {materials.some(material => material.state === "failed") && <p role="alert" className="text-sm text-danger">有资料上传或解析失败，请移除后重新上传；其他已上传资料仍保留。</p>}

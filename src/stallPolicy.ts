@@ -18,6 +18,8 @@ export type StallClass =
   | "contract"
   | "safety";
 
+export const AMBIGUOUS_TASK_MR = "找到多个同分支 MR，请选择本任务对应的 MR";
+
 export interface StallPolicy {
   /** 通知与页面上的短标签。 */
   label: string;

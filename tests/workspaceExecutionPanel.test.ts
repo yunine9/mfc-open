@@ -11,14 +11,17 @@ const composer = readFileSync(resolve("web/src/Composer.tsx"), "utf-8");
 const stream = readFileSync(resolve("web/src/ConversationStream.tsx"), "utf-8");
 const historyBoard = readFileSync(resolve("web/src/HistoryBoard.tsx"), "utf-8");
 
-test("任务进展只展示过程，日志在用户主动打开时加载", () => {
+test("打开工作过程即加载执行日志，耗时分析仍按需打开", () => {
   const activity = workspace.slice(workspace.indexOf('<div className="ws-primary-scroll ws-execution-view">'),
     workspace.indexOf('          ) : <>', workspace.indexOf('<div className="ws-primary-scroll ws-execution-view">')));
   assert.match(activity, /<TaskJourney task=\{task\}/);
   assert.doesNotMatch(activity, /<ExecutionPanel|<TaskTimeline|<TokenUsage|<KnowledgeFootprint|<WarmupPanel/);
   assert.match(workspace, /taskInspector && <TaskInspector/);
   const inspector = readFileSync(resolve("web/src/TaskInspector.tsx"), "utf8");
-  assert.match(inspector, /kind === "logs" && <ExecutionPanel task=\{task\} defaultOpen/);
+  assert.doesNotMatch(inspector, /<ExecutionPanel/);
+  const journey = readFileSync(resolve("web/src/TaskJourney.tsx"), "utf8");
+  assert.match(journey, /<EventTail[^>]*defaultFilter="all"/);
+  assert.doesNotMatch(journey, /listTimeline|过程记录/);
 });
 
 test("批注检视停靠工作区，材料保持可见，决定栏不承载意见", () => {
@@ -37,7 +40,7 @@ test("批注检视停靠工作区，材料保持可见，决定栏不承载意�
 });
 
 test("低频资料集中在任务详情，暂停成功不重复占据通栏", () => {
-  const identity = workspace.slice(workspace.indexOf('<div className="ws-identity">'), workspace.indexOf('<div className={`ws-progress'));
+  const identity = workspace.slice(workspace.indexOf('<div className="ws-task-heading">'), workspace.indexOf('<div className={`ws-progress'));
   assert.match(identity, /aria-haspopup="dialog"[\s\S]*?setTaskInspector\("details"\)/);
   assert.doesNotMatch(workspace, /ws-task-facts/);
   const inspector = readFileSync(resolve("web/src/TaskInspector.tsx"), "utf8");
@@ -45,9 +48,9 @@ test("低频资料集中在任务详情，暂停成功不重复占据通栏", ()
   assert.match(workspace, /preparation=\{!demo && <WarmupBadge task=\{task\}/,
     "正常工作台保留准备信息，演示模式收起次要控件");
   assert.doesNotMatch(inspector, /WarmupPanel|环境与执行配置/);
-  for (const fact of ["luban_account", "<TaskMergeRequests", "pipeline", "milestone", "workspace_reclaimed_at"]) assert.ok(inspector.includes(fact));
-  assert.match(workspace, /selectWorkspaceView\("knowledge"\)/);
-  assert.match(workspace, /className="ws-primary-scroll ws-knowledge-view"/);
+  for (const fact of ["<TaskOwner", "<TaskMergeRequests", "pipeline", "milestone", "workspace_reclaimed_at"]) assert.ok(inspector.includes(fact));
+  assert.doesNotMatch(workspace, /<TabsTrigger value="knowledge"/);
+  assert.match(inspector, /hasKnowledge && <Button[\s\S]*?onInspect\("knowledge"\)/);
   assert.doesNotMatch(workspace, /ws-task-resources|已安全暂停/);
   const body = workspace.indexOf('<div className="ws-body"');
   assert.ok(workspace.indexOf('className="task-control-feedback"') > body);
@@ -61,9 +64,9 @@ test("右栏是一条会话流加一个输入框:卡在流里、提交区在输�
   assert.ok(side.indexOf("<ConversationStream") < side.indexOf("<Composer"),
     "流在上、输入框在下");
   assert.doesNotMatch(side, /ws-focus-collaboration|<SteerBox|ws-decision|ws-idle/);
-  assert.match(side, /currentCard=\{waiting \? \(decides \? \(\s*<WaitingCard/,
+  assert.match(side, /currentCard=\{waiting \? \(reviewFirst \? \([^]*: decides \? \(\s*<WaitingCard/,
     "当前决定卡渲在流里");
-  assert.match(side, /footerTarget=\{chainReview \? undefined : decisionFooterTarget\}/,
+  assert.match(side, /footerTarget=\{inlineDecision \? undefined : decisionFooterTarget\}/,
     "决定卡的提交区经 portal 挂到输入框(链式检视留在卡内由卡自己收口)");
   assert.match(composer, /className="ws-reply-dock" ref=\{dockRef\}/,
     "决定卡的提交区经 portal 挂到输入框");
@@ -77,7 +80,7 @@ test("右栏是一条会话流加一个输入框:卡在流里、提交区在输�
   assert.doesNotMatch(side, /ws-collaboration-head|ws-focus-hero|ws-focus-status/,
     "工作台不再自己摞栏头与状态行");
   assert.match(side, /className="ws-side-resizer" role="separator"/);
-  assert.match(side, /statusText=\{waiting && !decides \? "等待负责人决定" : statusText\(task\)\}/);
+  assert.match(side, /statusText=\{revisingRequirement \? "正在修改需求"\s*: waiting && !decides \? "等待负责人决定" : statusText\(task\)\}/);
   assert.match(workspace, /localStorage\.setItem\(SIDE_WIDTH_KEY, String\(current\)\)/);
   assert.match(workspace, /\["--ws-side-w" as string\]: `\$\{sideWidth\}px`/,
     "拖过的宽度以内联变量覆盖样式表默认档");
@@ -93,14 +96,10 @@ test("右栏是一条会话流加一个输入框:卡在流里、提交区在输�
   assert.match(composer, /hidden=\{!decisionDock \|\| takeoverActive\}/,
     "决定卡提交区只在接管时让位;通知档经 showSync 走自己的渲染分支");
   // 定位靠 id 双向跳:抽屉 → 流线程,流 → 材料原位 + 抽屉那条卡。
-  assert.match(workspace, /onShowThread=\{showThread\}/);
-  assert.match(stream, /onThreadChange\(id\)/);
+  assert.match(workspace, /onShowThread=\{\(id\) => \{ setMaterialsFullscreen\(false\); showThread\(id\); \}\}/);
+  assert.match(stream, /onLocateAnnotation\(entry\.id\)/);
   assert.match(stream, /data-annotation-ids=/);
   assert.match(workspace, /#thread=\$\{encodeURIComponent\(id\)\}/, "深链带批注 id");
-  // 工作过程只留步骤:Agent 的话、卡与决定不再重复出现。
-  const journey = readFileSync(resolve("web/src/TaskJourney.tsx"), "utf8");
-  assert.match(journey, /!\["ask", "decision"\]\.includes\(entry\.kind\)/);
-  assert.doesNotMatch(journey, /tailEvents/);
 });
 
 test("任何状态都稳定落在当前视图，由内容而不是自动跳页表达变化", () => {
@@ -143,7 +142,7 @@ test("责任人可从验证、等待合入和失败现场继续 Agent，协作�
   assert.match(composer,
     /const resumesMainTask = isOwner\s*&& \["verifying", "await_merge", "failed"\]\.includes\(task\.status\)/);
   assert.match(composer,
-    /const canSteer = \(task\.status === "running" \|\| resumesMainTask\)/,
+    /const canSteer = \(task\.status === "queued" \|\| task\.status === "running" \|\| resumesMainTask\)/,
     "前端可用范围须与服务端 ownerMayResume 对齐");
   assert.match(composer, /发送后恢复当前任务，Agent 按新要求继续修改；仍使用原分支和 MR/);
   assert.match(composer, /setMode\(!canSteer && assistant\.availability\.available/,
@@ -182,18 +181,10 @@ test("任务摘要卡仍按需展开，避免多张卡同时建立实时连接",
   assert.doesNotMatch(utilities, /<ExecutionPanel task=\{task\} defaultOpen \/>/);
 });
 
-test("push 检视先给这次修改入口，同时保留完整交付阅读", () => {
-  assert.match(taskCard, />\s*看这次改的\s*</);
-  assert.match(taskCard, />\s*看全部改动\s*</);
-  assert.match(taskCard, /activeDeliveryScope === "full"[^]*正在看全部改动/,
-    "已经摆在左侧的完整交付必须是状态，不得保留成点击无反馈的假按钮");
-  assert.match(workspace, /activeDeliveryScope=\{isPushConfirmation\(task\.waiting\)[^]*diffScope/,
-    "决策卡必须知道左侧当前显示的范围，不能只拿到一个盲跳回调");
-  assert.match(workspace,
-    /readPushReviewDiff\(task\.id, diffScope, signal\)/,
-    "跳转后必须读取服务端固化的比较锚，不能在浏览器猜 Git revision");
-  assert.doesNotMatch(workspace, /selectable=|initialSelectedPaths=|onSelectionChange=\{setDeliverySelection/);
-
+test("工作区按文件读取累计差异，归档轮次独立浏览", () => {
+  assert.match(workspace, /readArtifactFileDiff\(task.id, requestedDiffPath, signal\)/);
+  assert.match(workspace, /<ArchivedDiff/);
+  assert.doesNotMatch(workspace, /代码检视范围|readPushReviewDiff|setDiffScope/);
 });
 
 test("Agent 长说明与提交记录默认折叠，避免挤满窄决策栏", () => {
@@ -208,7 +199,7 @@ test("推送检视不再包含文件选择、草稿或按清单重编入口", ()
   assert.doesNotMatch(taskCard, /deliverySelection|deliveryReady|showDeliveryCompileActions|选文件|全部纳入|不再编译，直接提交/);
   assert.doesNotMatch(workspace, /deliverySelection|initialSelectedPaths|selectable=/);
   assert.doesNotMatch(gitDiff, /toggleDelivery|replaceDelivery|selectable|deliveryPaths/);
-  assert.match(workspace, /focusRequest=\{diffReviewRequest\}/);
+  assert.match(workspace, /onLocateDelivery=\{isPushConfirmation\(task.waiting\).*openDiffReader\(\)/);
 });
 
 test("工作台打开后列表卡只保留待办信号，不重复渲染整张决定表单", () => {
@@ -222,7 +213,7 @@ test("工作区未提交改动与已提交改动同树展示，以标记区分�
   const tree = readFileSync(resolve("web/src/ChangeFileTree.tsx"), "utf8");
   assert.match(gitDiff, /<ChangeFileTree files=\{treeFiles\}/);
   assert.match(tree,
-    /!\["committed", "committed_working"\]\.includes\(data\.file\.stage\) && <span className="change-local-dot"/);
+    /!\["committed", "committed_working", "snapshot"\]\.includes\(data\.file\.stage\) && <span className="change-local-dot"/);
   assert.doesNotMatch(gitDiff, /localGroupOpen|工作区其他改动 · 默认仅留本地/);
 });
 
@@ -247,7 +238,7 @@ test("已完成任务的进度展示收口到末段，不沿用合入前最后�
 });
 
 test("诊断包导出给出生成、成功与失败反馈，不再静默下载", () => {
-  assert.match(workspace, /正在生成诊断包/);
+  assert.match(workspace, /state === "loading" \? "正在生成…" : "导出诊断包"/);
   assert.match(workspace, /已开始下载/);
   assert.match(workspace, /生成失败，请重试/);
   assert.match(workspace, /response\.blob\(\)/,
@@ -279,23 +270,11 @@ test("需求确认复用标准决定卡，并收成一个明确的通过按钮",
   assert.match(taskCard,
     /requirementAnalysisConfirmation[^]*<section className=\{\`decision-card/,
     "需求确认应沿用现有决定卡，不另造一套布局");
-  assert.match(taskCard, /需求已确认，进入需求分析/);
-  assert.match(taskCard,
-    /requirementAnalysisConfirmation[^]*attachmentCount === 0[^]*requirement_revision\?\.state !== "running"/,
-    "Agent 修改中或检视意见未闭环时不能放行");
-  assert.match(workspace,
-    /requirementAnalysisConfirmation \? undefined : draftIds/,
-    "确认按钮不应再次夹带批注，批注要先独立交给文档 Agent 闭环");
+  assert.match(taskCard, /确认并开始分析/);
+  assert.match(workspace, /stageReview && \(checkingReview \|\| openNotes.length > 0\)/);
+  assert.match(taskCard, /!requirementAnalysisConfirmation \|\| task.requirement_revision\?\.state !== "running"/);
   assert.doesNotMatch(workspace, /编辑需求原文|保存修改/,
     "人工只提检视意见，不与 Agent 同时编辑需求正本");
-});
-
-
-test("增量浏览独立于审批卡，完整浏览保留按文件加载", () => {
-  assert.match(workspace, /readDiffReview\(task\.id, signal\)/);
-  assert.match(workspace, /const pushReview = \(browsingReview.*\?\? approvalReview/);
-  assert.match(workspace, /manifest=\{!scopedDiff/);
-  assert.doesNotMatch(workspace, /selectable=|deliverySelection/);
 });
 
 
@@ -310,10 +289,10 @@ test("任务详情及子页使用居中弹窗，跳转入口保留按钮外观",
   assert.match(mergeRequests, /render=\{<a href=\{final.url\}/);
 });
 
-test("带文字返回按钮占独立网格，窄窗口材料工具允许换行", () => {
+test("标题上方保留返回入口，窄窗口材料工具允许换行", () => {
   const css = readFileSync(resolve("web/src/tailwind.css"), "utf8");
   assert.match(workspace, /className="ws-back-button /);
-  assert.match(css, /:is\(\.ws-back, \.ws-back-button\) \{ grid-area: back/);
+  assert.match(workspace, /className="ws-task-meta">\s*<button[^>]*className="ws-back-button /);
   assert.doesNotMatch(css, /grid-template-columns: (?:30|36)px minmax/);
   assert.match(css, /\.ws-material-toolbar \{[^}]*flex-wrap: wrap/);
   assert.match(workspace, /ws-source-switch h-auto justify-start/);

@@ -277,6 +277,9 @@ test("现场面板路由:没有面板时说人话,有面板时原样呈现", asy
   try {
     const created = service.create("演练:面板路由");
     await new Promise((r) => setTimeout(r, 500));
+    for (const path of ["repo-tree", "repo-file?path=README.md"]) {
+      assert.equal((await fetch(`${base}/api/tasks/${created.id}/${path}`)).status, 404);
+    }
     const missing = await fetch(`${base}/tasks/${created.id}/panel`);
     assert.equal(missing.status, 404);
     assert.match((await readJson(missing)).error, /还没有现场面板/);

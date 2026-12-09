@@ -8,7 +8,7 @@
  * - 已配环境的会话可覆盖:给新 IP 即换环境,转移账留痕;
  * - 无命中:回执如实说明并引导走环境管理,不猜测、不手造环境;
  * - 密码与环境密码不出现在工具回执、事件账、模型可见请求(定向断言);
- *   (网管口令经 get_issue_meta 明文进上下文是 ADR-0003 的既定例外,
+ *   (服务口令经 get_issue_meta 明文进上下文是 ADR-0003 的既定例外,
  *   本测试钉的是 select_environment 这条路不携带密码。)
  * - 工具参数只有 ip:环境形态取台账人填值,AI 不传入形态参数;
  * - 终态会话:工具如实拒绝(与 attachEnvironment 的 C-H3 同口径);
@@ -151,7 +151,7 @@ test("唯一命中直接挂载:服务端解密快照进 vault,元信息可查;�
     await until(() =>
       service.get(created.id).status === "idle" ? 1 : undefined, "首回合收口");
     // 用户在聊天框里给出环境 IP(对话明确给出,不是 AI 自己巡游台账)。
-    service.reply(created.id, "网管环境用 192.0.2.8 这台");
+    service.reply(created.id, "服务环境用 192.0.2.8 这台");
     await until(() =>
       service.get(created.id).status === "idle" ? 1 : undefined, "挂载回合收口");
 
@@ -231,7 +231,7 @@ test("已配环境的会话可覆盖:给新 IP 即换环境,转移账留痕,形�
     });
     await until(() =>
       service.get(created.id).status === "idle" ? 1 : undefined, "首回合收口");
-    service.reply(created.id, "登记时选错了,网管环境是 192.0.2.8");
+    service.reply(created.id, "登记时选错了,服务环境是 192.0.2.8");
     await until(() =>
       service.get(created.id).status === "idle" ? 1 : undefined, "覆盖回合收口");
 
@@ -250,7 +250,7 @@ test("已配环境的会话可覆盖:给新 IP 即换环境,转移账留痕,形�
     assert.match(String(receipt.result), /覆盖/, "回执报告覆盖了原环境");
     const onDisk = readStateFile(dataDir, created.id);
     assert.ok((onDisk.transitions ?? []).some((row) =>
-      /网管环境已配置.*192\.0\.2\.8/.test(row.note ?? "")),
+      /服务环境已配置.*192\.0\.2\.8/.test(row.note ?? "")),
       "转移账留痕(既有 attachEnvironment 同款记账)");
   } finally {
     await service.shutdown().catch(() => undefined);
@@ -281,7 +281,7 @@ test("env_needed 卡挂着时挂载:卡清除、不再定格等人、平台通�
   const service = new IssueFlowService(baseOptions(dataDir, model));
   try {
     service.addReview(created.id, {
-      line: 1, anchor: "旧结论", note: "网管环境用 192.0.2.8,配好后重试拉日志",
+      line: 1, anchor: "旧结论", note: "服务环境用 192.0.2.8,配好后重试拉日志",
     });
     service.submitReviews(created.id);
     await until(() => {
@@ -301,7 +301,7 @@ test("env_needed 卡挂着时挂载:卡清除、不再定格等人、平台通�
     const receipt = receiptsOf(dataDir, created.id, "select_environment")[0];
     assert.equal(receipt.is_error, false);
     assert.match(String(receipt.result), /配置卡.*解除/, "回执报告清卡");
-    assert.match(JSON.stringify(model.requests), /网管环境已配置/,
+    assert.match(JSON.stringify(model.requests), /服务环境已配置/,
       "env.configured 通知递到模型(通知 AI 重试刚才的操作)");
   } finally {
     await service.shutdown().catch(() => undefined);
@@ -358,7 +358,7 @@ test("无命中:回执如实说明并引导走环境管理,不举卡、不手造
   const created = seedIssue(dataDir);
   const service = new IssueFlowService(baseOptions(dataDir, model));
   try {
-    service.reply(created.id, "网管环境用 192.0.2.9");
+    service.reply(created.id, "服务环境用 192.0.2.9");
     await until(() =>
       service.get(created.id).status === "idle" ? 1 : undefined, "回合收口");
     const receipt = receiptsOf(dataDir, created.id, "select_environment")[0];

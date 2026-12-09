@@ -1,3 +1,4 @@
+import { addDataIntegrityNotice, reportDataIntegrity } from "./dataIntegrity.ts";
 /**
  * 业务模块与模块知识资产库。
  *
@@ -395,8 +396,8 @@ function readStoredBusinessModule(dataDir: string, value: string): BusinessModul
   try {
     return parseModule(JSON.parse(readFileSync(file, "utf-8")));
   } catch (error) {
-    if (error instanceof BusinessModuleError) throw error;
-    throw new BusinessModuleError(`业务模块 ${id} 元数据损坏`);
+    reportDataIntegrity(dataDir, file, error, { area: "business-modules", operation: "读取业务模块", module_id: id });
+    throw new BusinessModuleError("业务模块暂时无法读取", { cause: error });
   }
 }
 
@@ -470,7 +471,10 @@ export function listBusinessModules(dataDir: string): BusinessModuleCatalog {
     try {
       if (resolveBusinessModuleId(dataDir, entry.name) === entry.name) modules.push(readBusinessModule(dataDir, entry.name));
     } catch (error) {
-      warnings.push(`${entry.name}: ${error instanceof Error ? error.message : String(error)}`);
+      if (!(error instanceof BusinessModuleError && error.cause)) {
+        reportDataIntegrity(dataDir, moduleFile(dataDir, entry.name), error, { area: "business-modules", module_id: entry.name });
+      }
+      addDataIntegrityNotice(warnings);
     }
   }
   modules.sort((left, right) => left.name.localeCompare(right.name));
@@ -482,7 +486,7 @@ export function canManageBusinessModule(
   username: string | undefined,
   admin = false,
 ): boolean {
-  // 保留 Owner 元数据兼容历史记录；它不再是团队配置/知识的权限边界。
+  // Owner 记录整体业务负责人，不作为团队配置和知识的权限边界。
   return admin || !!username;
 }
 

@@ -14,6 +14,13 @@ from memory_embedding import onnx_options
 
 
 class LimitTests(unittest.TestCase):
+    def test_work_window_over_sixty_seconds_is_explicitly_rejected(self):
+        guard = ResourceGuard(lambda _: None, sample=lambda: 0)
+        with self.assertRaisesRegex(ValueError, '60'):
+            with guard.active(600):
+                pass
+        self.assertEqual(guard.deadlines, [])
+
     def test_memory_and_active_deadline_exit_without_logging_content(self):
         events, exits = [], []
         guard = ResourceGuard(events.append, sample=lambda: 101, terminate=exits.append, rss_limit=100, grace_seconds=0)
@@ -56,6 +63,34 @@ with g.active(.02):
         with patch('memory_limits.sys.platform', 'linux'), patch('memory_limits.resource.getrlimit', return_value=(12345, resource.RLIM_INFINITY)), patch('memory_limits.resource.setrlimit') as set_limit:
             limit_address_space()
         set_limit.assert_called_once_with(resource.RLIMIT_AS, (12345, 12345))
+
+    def test_linux_address_budget_allows_mapped_vectors_but_stays_bounded(self):
+        import resource
+        with patch('memory_limits.sys.platform', 'linux'), patch('memory_limits.resource.getrlimit', return_value=(resource.RLIM_INFINITY, resource.RLIM_INFINITY)), patch('memory_limits.resource.setrlimit') as set_limit:
+            limit_address_space()
+        set_limit.assert_called_once_with(resource.RLIMIT_AS, (32 * 1024**3, 32 * 1024**3))
+
+    @unittest.skipUnless(sys.platform == 'linux', '真实 RLIMIT_AS 验证需要 Linux')
+    def test_large_virtual_reservation_keeps_rss_guard_and_hard_limit(self):
+        env = {**os.environ, 'PYTHONPATH': str(Path(__file__).parents[1] / 'harness')}
+        result = subprocess.run([sys.executable, '-c', '''
+import mmap, resource
+from memory_limits import ResourceGuard, limit_address_space, resident_bytes, MAX_RSS_BYTES
+limit_address_space()
+virtual = mmap.mmap(-1, 9 * 1024**3, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=0)
+vectors = bytearray(46868 * 1024 * 4)
+assert resident_bytes() < MAX_RSS_BYTES
+ResourceGuard(print).check()
+assert resource.getrlimit(resource.RLIMIT_AS) == (32 * 1024**3, 32 * 1024**3)
+try:
+    excess = mmap.mmap(-1, 33 * 1024**3, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=0)
+except (OSError, OverflowError):
+    pass
+else:
+    raise AssertionError('虚拟地址硬上限未生效')
+print('bounded virtual allocation and RSS guard verified')
+'''], env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_real_watchdog_ends_memory_growth(self):
         env = {**os.environ, 'PYTHONPATH': str(Path(__file__).parents[1] / 'harness')}

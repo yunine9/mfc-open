@@ -30,7 +30,7 @@ import {
 /** 探测账号恒为 operator(ADR-0020:root 密码不参与探测)。 */
 export const PROBE_USERNAME = "operator";
 
-/** 连接超时:认证不回音/网络黑洞时的兜底上限(~5 秒,可容内网抖动)。 */
+/** 连接超时:认证不回音/网络黑洞时的兜底上限(~5 秒,可容私有网络抖动)。 */
 export const PROBE_CONNECT_TIMEOUT_MS = 5_000;
 
 /** 轮询间隔缺省:约 10 分钟一轮全量(#151)。 */

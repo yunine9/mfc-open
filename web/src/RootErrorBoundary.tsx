@@ -82,7 +82,7 @@ export class RootErrorBoundary extends Component<
             刷新页面
           </button>
           <button type="button" className="cursor-pointer rounded-lg border border-line bg-surface-2 px-4 py-2 text-[13px] text-text-strong transition-colors hover:border-primary" onClick={() => {
-            // 内网 http 下 clipboard API 可能不可用;失败就让用户手选,
+            // 私有网络 http 下 clipboard API 可能不可用;失败就让用户手选,
             // 不弹错误盖住正文。
             void navigator.clipboard?.writeText(this.report()).catch(
               () => undefined);

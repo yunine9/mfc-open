@@ -37,7 +37,7 @@ function detail(overrides: Partial<IssueDetail> = {}): IssueDetail {
     account: "zhou",
     created_at: "2026-09-10T02:00:00.000Z",
     updated_at: "2026-09-10T03:00:00.000Z",
-    title: "网管侧告警未消除",
+    title: "服务侧告警未消除",
     description: "告警从周一持续至今,重启未恢复。",
     source: "manual",
     status: "running",
@@ -50,7 +50,7 @@ function detail(overrides: Partial<IssueDetail> = {}): IssueDetail {
     module_id: "mod-1",
     environment: {
       credential_ref: "vault-ref-do-not-render",
-      name: "省网网管",
+      name: "省网服务",
       hosts: ["192.0.2.8"],
       port: 8443,
       env_type: "k8s",
@@ -72,10 +72,10 @@ function render(overrides: Partial<IssueDetail> = {}, canOperate = true): string
 test("无单会话元信息平铺陈列(无登记信息壳),凭据引用零出现", () => {
   const html = render();
   assert.ok(!html.includes("登记信息"), "「登记信息」壳已随 ADR-0026 退役");
-  assert.match(html, /网管侧告警未消除/);
+  assert.match(html, /服务侧告警未消除/);
   assert.match(html, /告警从周一持续至今,重启未恢复。/);
   assert.match(html, /传送网模块/);
-  assert.match(html, /省网网管/);
+  assert.match(html, /省网服务/);
   assert.match(html, /10\.10\.0\.8/);
   assert.match(html, /端口 8443/);
   assert.match(html, /容器化/, "env_type=k8s 出中文形态(虚拟化/容器化口径)");
@@ -87,12 +87,12 @@ test("无单会话元信息平铺陈列(无登记信息壳),凭据引用零出�
 
 test("有单会话不渲染标题/问题描述(单据页签唯一出处),模块/环境照常", () => {
   const html = render({ source: "dts", ticket: "DTS2026090100001" });
-  assert.ok(!html.includes("网管侧告警未消除"),
+  assert.ok(!html.includes("服务侧告警未消除"),
     "标题不得在 DTS 会话元信息出现(发起时它只是单据标题的抄本)");
   assert.ok(!html.includes("告警从周一持续至今"),
     "描述不得在 DTS 会话元信息出现");
   assert.match(html, /传送网模块/, "业务模块两场景都显");
-  assert.match(html, /省网网管/, "网管环境两场景都显");
+  assert.match(html, /省网服务/, "服务环境两场景都显");
 });
 
 test("关联仓清单:仓名+完整 URL;SSR 降级无绑定标;回收标注与空态如实", () => {
@@ -176,7 +176,7 @@ test("空值如实降级,终态会话(canceled/archived)照常陈列且零编辑
     "环境空态从简(ADR-0026 翻案:拉取钮由环境门把守,文案不再兼职引导)");
   for (const status of ["canceled", "archived"] as const) {
     const html = render({ status });
-    assert.match(html, /网管侧告警未消除/, "终态会话信息面照常可读");
+    assert.match(html, /服务侧告警未消除/, "终态会话信息面照常可读");
     assert.match(html, /关联仓清单/);
     assert.ok(!/<button|<input|<textarea/i.test(html),
       `${status} 会话不渲染任何编辑入口`);
@@ -203,9 +203,9 @@ test("#241 编辑骨架:非终态在场且关态可辨,终态零编辑入口", (
   }
 });
 
-test("已有 MR 元信息复用原面板，固定源仓库且无需网管环境", () => {
+test("已有 MR 元信息复用原面板，固定源仓库且无需服务环境", () => {
   const html = render({ scenario: "mr_repair", environment: undefined });
   assert.match(html, /关联仓清单/);
-  assert.match(html, /本次只修复 MR 流水线，无需网管环境/);
+  assert.match(html, /本次只修复 MR 流水线，无需服务环境/);
   assert.doesNotMatch(html, /调整关联仓|新增代码仓地址|>移除</);
 });

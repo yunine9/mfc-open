@@ -66,7 +66,7 @@ async function inlineImages(html: string): Promise<string> {
   return document.body.innerHTML;
 }
 
-/** 降级路径(内网 http 下 async Clipboard 常不可用):把渲染稿选进
+/** 降级路径(私有网络 http 下 async Clipboard 常不可用):把渲染稿选进
  * 离屏容器走 execCommand——浏览器会同时给出 text/html 与 text/plain
  * 两路格式,与手选复制等价。 */
 function legacyCopy(html: string): boolean {

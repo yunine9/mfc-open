@@ -7,8 +7,7 @@
  * 按名字去内核方案词表里找,自然找不到、退底版告警。宪法说"连阶段→步骤
  * 的映射都不许在 TS 侧再抄一份",那就连阶段名也不抄:读内核的那份文件。
  *
- * 这里只读名字、顺序和占位角色;步骤归属由内核在脉冲里算好(pulse.phase),
- * 本仓永远不做 step→phase 的判断,也不写任何阶段字面量。
+ * 这里只读名字、顺序和占位角色;步骤归属随内核定义读取，进度条使用脉冲中的阶段。
  */
 
 import { readFileSync } from "node:fs";
@@ -26,6 +25,7 @@ export interface KernelPhaseVocabulary {
   };
 }
 
+const stepPhases = new Map<string, Map<string, string>>();
 const cache = new Map<string, KernelPhaseVocabulary | undefined>();
 
 /** 读一次即缓存:词表随内核版本走,进程内不会变。读不到或不成形返回
@@ -50,6 +50,12 @@ export function kernelPhases(
       };
       const last = names.length - 1;
       if (names.length >= 2 && new Set(names).size === names.length) {
+        const mapping = new Map<string, string>();
+        for (const entry of document.phases) {
+          if (!entry?.name || !Array.isArray(entry.steps)) continue;
+          for (const step of entry.steps) mapping.set(step, entry.name);
+        }
+        stepPhases.set(kernelRoot, mapping);
         vocabulary = {
           names,
           placeholders: {
@@ -68,7 +74,14 @@ export function kernelPhases(
   return vocabulary;
 }
 
+/** 工具交接时直接按当前内核步骤定位阶段，进度条的最近一次刷新可能滞后。 */
+export function kernelPhaseForStep(root: string, step: string) {
+  kernelPhases(root);
+  return stepPhases.get(root)?.get(step);
+}
+
 /** 测试用:换内核快照后清缓存。 */
 export function resetKernelPhasesCache(): void {
   cache.clear();
+  stepPhases.clear();
 }

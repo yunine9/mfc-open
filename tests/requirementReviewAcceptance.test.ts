@@ -1,11 +1,66 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TASK_REQUIREMENT_ARTIFACT } from "../src/annotations.ts";
 import { ScriptedModelServer } from "../src/scriptedModel.ts";
 import { TaskService } from "../src/taskService.ts";
+import { EventLog } from "../src/semanticEvents.ts";
+
+for (const scenario of ["成功才采用候选稿", "无进展时保留原文", "确认事项变化时保留原文"]) {
+  test(`需求原文回执缺失后在原会话补正，${scenario}`, async () => {
+    const repaired = scenario !== "无进展时保留原文";
+    const stale = scenario === "确认事项变化时保留原文";
+    const original = "原文没有给出返回值约定。", updated = "返回值包含错误码和说明。";
+    let changeWaiting = () => {};
+    const model = new ScriptedModelServer([
+      { tool: { name: "edit", input: { path: "requirement.md", edits: [{ oldText: original, newText: updated }] } } },
+      { tool: { name: "write", input: { path: "receipts.json", content: "[]" } } },
+      { text: "已修改正文。" },
+      ...(repaired ? [{ tool: { name: "write", input: { path: "receipts.json", content: "" } } }] : []),
+      { text: "完成核对。" },
+    ], "scripted-v1", { linear: true, beforeScene: ({ index }) => {
+      if (stale && index === 3) changeWaiting();
+    } });
+    const dataDir = mkdtempSync(join(tmpdir(), "mfc-doc-repair-"));
+    await model.start();
+    const service = new TaskService({ dataDir, provider: "maeflow", model: "scripted-v1",
+      modelsJson: model.modelsJson(), maxConcurrent: 0 });
+    try {
+      const task = service.create(original, { account: "owner", requirementAnalysisConfirmation: true });
+      const note = service.addAnnotation(task.id, { author: "owner", artifact: TASK_REQUIREMENT_ARTIFACT,
+        file: "需求原文", line: 1, anchor: original, note: "写明返回值约定", kind: "doc" });
+      changeWaiting = () => { (service as any).tasks.get(task.id).summary.waiting.state_version++; };
+      if (repaired) {
+        model.script[3].tool!.input.content = JSON.stringify({ receipts: [{
+          annotation_id: note.id, outcome: "fixed", summary: "已明确返回值中的错误码和说明", evidence: ["requirement.md:1"],
+        }] });
+      }
+      if (repaired && !stale) {
+        await service.sendAnnotations(task.id, [note.id], "owner");
+        assert.equal(service.get(task.id)?.requirement, updated);
+        assert.equal(service.get(task.id)?.waiting?.waiting_id, task.waiting?.waiting_id);
+        assert.equal(service.listAnnotations(task.id).items[0].response?.outcome, "fixed");
+        assert.equal(model.requests.length, 5);
+      } else {
+        await assert.rejects(service.sendAnnotations(task.id, [note.id], "owner"),
+          stale ? /确认事项已变化/ : /逐条回执不完整/);
+        assert.equal(service.get(task.id)?.requirement, original);
+        assert.equal(service.listAnnotations(task.id).items[0].status, "draft");
+        assert.equal(model.requests.length, stale ? 5 : 4, "相同失败不能反复唤醒");
+      }
+      assert.ok(JSON.stringify(model.requests[3]).includes(`缺少 ${note.id}`));
+      assert.match(JSON.stringify(model.requests[3]), /保留 requirement\.md 中已完成的修改/);
+      const events = new EventLog(service.eventLogPath(task.id)).replay();
+      assert.equal(new Set(events.filter(event => event.kind === "tool_requested").map(event => event.sessionId)).size, 1);
+    } finally {
+      await service.shutdown();
+      await model.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("需求意见可连带修改三个未圈选表格，保留全部 diff 与回执并等待人工检视", async () => {
   const tables = ["user_id", "account_id", "owner_id"].map((name) =>

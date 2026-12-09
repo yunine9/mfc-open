@@ -10,7 +10,7 @@
  * 停摆不喊人。决策不摆成表就没人能一次看全。行为零变更:每个函数对应
  * 原方法里的一段,原有集成测试照旧;决策表见 tests/deliveryRecovery.test.ts。
  */
-import { classifyDeliveryFailure } from "./deliveryFailure.ts";
+import { classifyDeliveryFailure, ownerDecisionConflict } from "./deliveryFailure.ts";
 import { KernelDeliveryError, KernelUnavailableError } from "./kernelDelivery.ts";
 import { STALL_POLICY, type StallClass } from "./stallPolicy.ts";
 
@@ -122,6 +122,7 @@ export function stallClassForError(
   error: unknown,
   declared: StallClass,
 ): StallClass {
+  if (ownerDecisionConflict(error)) return "safety";
   if (error instanceof KernelUnavailableError) return "infrastructure";
   if (error instanceof KernelDeliveryError) return declared;
   const text = error instanceof Error ? error.message : String(error);
@@ -163,10 +164,11 @@ export function recoveryStillNeeded(guard: RecoveryGuard): boolean {
     && !guard.repairEvidenceRetryActive;
 }
 
-/** 因"内核暂时不可用"挂起、补登记回执又失败时的三条出路。 */
+/** 内核恢复后补登记回执失败时的出路。 */
 export type ReceiptRecoveryRoute =
   | { kind: "hold" }
   | { kind: "dispatch" }
+  | { kind: "repair" }
   | { kind: "stall"; stall_class: StallClass };
 
 /** 预算是 retry 的硬边界:烧完仍 fail-closed 停下喊人,不无限等;"这批还
@@ -180,6 +182,7 @@ export function routeReceiptFailure(
   const verdict = classifyDeliveryFailure(failure, "receipt");
   if (verdict.disposition === "retry" && now < deadline()) return { kind: "hold" };
   if (verdict.disposition === "dispatch") return { kind: "dispatch" };
+  if (verdict.disposition === "repair") return { kind: "repair" };
   return { kind: "stall", stall_class: verdict.stall_class };
 }
 

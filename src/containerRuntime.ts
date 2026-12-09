@@ -6,11 +6,11 @@
  * 确认时一律拒绝执行，绝不偷偷回退宿主。
  */
 
-import { MAE_CONTAINER_BOOTSTRAP, MAE_EXEC_ENVIRONMENT } from "./maeBuildSupport.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { CODECHECK_CLI_DESTINATION } from "./buildCacheMounts.ts";
 import { CONTAINER_USER_BOOTSTRAP, containerUserEnvironment, withOptionalCompilerCache } from "./containerBuildEnvironment.ts";
 
 export const TASK_CONTAINER_HOME = "/home/mae-flow";
@@ -52,6 +52,7 @@ const SECRET_ENV = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|API
 
 export interface DockerCommandOptions {
   timeoutMs?: number;
+  killSignal?: NodeJS.Signals;
   includeStderr?: boolean;
 }
 
@@ -78,6 +79,7 @@ export class DockerCommandError extends Error {
     readonly args: readonly string[],
     readonly stderr: string,
     readonly exitCode?: number | string | null,
+    readonly timedOut = false,
   ) {
     super(stderr || `docker ${args.join(" ")} 执行失败`);
     this.name = "DockerCommandError";
@@ -121,15 +123,26 @@ export class DockerCliRunner implements DockerRunner {
     args: readonly string[],
     options: DockerCommandOptions = {},
   ): Promise<string> {
+    const killSignal = options.killSignal ?? "SIGTERM";
     return new Promise((resolveResult, reject) => {
       execFile("docker", [...args], {
         encoding: "utf-8",
         timeout: options.timeoutMs,
+        killSignal,
         maxBuffer: 10 * 1024 * 1024,
       }, (error, stdout, stderr) => {
         if (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          reject(new DockerCommandError(args, stderr.trim() || String(error), code));
+          const failure = error as Error & {
+            code?: number | string | null;
+            killed?: boolean;
+            signal?: NodeJS.Signals | null;
+          };
+          const timedOut = Boolean(options.timeoutMs && failure.killed
+            && failure.signal === killSignal && failure.code == null);
+          const detail = stderr.trim() || String(error);
+          reject(new DockerCommandError(args,
+            timedOut ? `执行超时(${options.timeoutMs}ms): ${detail}` : detail,
+            failure.code, timedOut));
           return;
         }
         resolveResult((options.includeStderr ? `${stdout}\n${stderr}` : stdout).trim());
@@ -163,6 +176,11 @@ export class DockerCliRunner implements DockerRunner {
 
 const DEFAULT_RUNNER = new DockerCliRunner();
 
+export function taskContainerHostGatewayArgs(network: string, enabled = false, platform = process.platform): string[] {
+  return enabled && platform === "linux" && network === "bridge"
+    ? ["--add-host=host.docker.internal:host-gateway"] : [];
+}
+
 export interface TaskContainerLimits {
   memory?: string;
   cpus?: string;
@@ -180,12 +198,16 @@ export interface TaskContainerOptions {
   tmpfsTmp?: string | false;
   /** 缺省 bridge；host/container:* 会破坏隔离，始终拒绝。 */
   network?: string;
+  /** 需要连接宿主 ACP 服务的任务显式开启。 */
+  allowHostGateway?: boolean;
   /** 部署明确下发的非敏感构建环境。值会出现在容器 inspect 中。 */
   environment?: NodeJS.ProcessEnv;
   /** 每次 Bash 调用允许从 Pi 环境透传的键；默认仅 PI 元数据/locale。 */
   forwardEnvironment?: readonly string[];
   stopGraceSeconds?: number;
   managementTimeoutMs?: number;
+  /** docker run 单独设置超时；超时强制结束客户端，不影响其他管理命令。 */
+  runTimeoutMs?: number;
   runner?: DockerRunner;
 }
 
@@ -265,6 +287,7 @@ function parseFirst<T>(raw: string, what: string): T {
 
 function isMissingContainer(error: unknown): boolean {
   if (!(error instanceof DockerCommandError)) return false;
+  if (error.timedOut) return false;
   return /no such container|no such object/i.test(error.stderr);
 }
 
@@ -571,7 +594,7 @@ export class TaskContainer {
   private readonly forwardedEnvironment: Set<string>;
   private readonly activeProcesses = new Set<DockerStreamProcess>();
   private pendingExecutions = 0;
-  private startupDiagnostic: { containerId?: string; phase: string } = { phase: "not-started" };
+  private startupDiagnostic: { containerId?: string; phase: string; crossRepoSearch?: string } = { phase: "not-started" };
   get diagnostics() { return { ...this.startupDiagnostic }; }
 
   /** 当前生命周期状态(供宿主检查容器是否还在场)。 */
@@ -665,9 +688,14 @@ export class TaskContainer {
     try {
       // 仅清理这个精确名字的上次残留；不存在是正常事实，daemon 不可查不是。
       await this.destroyReference(this.name);
+      this.startupDiagnostic.phase = "codecheck-cache";
+      await this.seedCodecheckCache();
       runAttempted = true;
       this.startupDiagnostic.phase = "docker-run";
-      const id = await this.command(this.runArgs());
+      const id = await this.runner.command(this.runArgs(), {
+        timeoutMs: this.runtime.runTimeoutMs ?? this.runtime.managementTimeoutMs,
+        ...(this.runtime.runTimeoutMs === undefined ? {} : { killSignal: "SIGKILL" }),
+      });
       if (!/^[a-f0-9]{12,64}$/i.test(id)) {
         throw new Error(`docker run 未返回有效容器 ID: ${id || "<空>"}`);
       }
@@ -675,13 +703,14 @@ export class TaskContainer {
       this.startupDiagnostic = { phase: "startup-inspect", containerId: id };
       const metadata = await this.readAndValidateMetadata(id);
       this.startupDiagnostic.phase = "user-environment";
-      await this.command(["exec", id, "sh", "-lc", CONTAINER_USER_BOOTSTRAP
-        + "\n" + MAE_CONTAINER_BOOTSTRAP]);
-      if (this.baseEnvironment.MFC_MAE_BUILD_ROOT) await this.command(["exec", id, "sh", "-c",
-        'printf "%s" "$1" > "$HOME/.mae-build-image"', "sh", metadata.immutableImageReference]);
+      await this.command(["exec", id, "sh", "-lc", CONTAINER_USER_BOOTSTRAP]);
+      const role = metadata.labels["com.mae-flow-cloud.role"] ?? "unknown";
+      if (["coding", "issue", "system-check"].includes(role)) {
+        this.startupDiagnostic.crossRepoSearch = await this.probeCrossRepoSearch(id);
+        this.log?.(`容器 ${this.name}：${this.startupDiagnostic.crossRepoSearch}`);
+      }
       this.metadataValue = metadata;
       this.lifecycle = "running";
-      const role = metadata.labels["com.mae-flow-cloud.role"] ?? "unknown";
       this.log?.(`容器生命周期 phase=running role=${role} name=${this.name}`
         + ` id=${metadata.containerId.slice(0, 12)}`
         + ` image=${metadata.immutableImageReference}`);
@@ -708,6 +737,50 @@ export class TaskContainer {
         );
       }
       throw error;
+    }
+  }
+
+  /** 挂载会遮住镜像自带配置，首次使用时从同一镜像补齐；沿用隔离与回收规则。 */
+  private async seedCodecheckCache(): Promise<void> {
+    const volume = this.volumes.find(value => value.split(":")[1] === CODECHECK_CLI_DESTINATION);
+    if (!volume) return;
+    const source = volume.split(":")[0];
+    const marker = ".mae-flow-codecheck-seeded";
+    if (existsSync(join(source, marker))) return;
+    const destination = "/cache/codecheck-seed";
+    const seed = new TaskContainer(this.image, this.workspace, `${this.name}-codecheck-seed`, this.log,
+      this.volumes.map(value => value === volume ? `${source}:${destination}:rw` : value),
+      this.limits, { ...this.runtime, labels: this.expectedLabels });
+    try {
+      await seed.start();
+      let output = "";
+      const result = await seed.exec([
+        "set -eu",
+        // 逐文件原子安装：兼容 BusyBox，保留已有配置，并发初始化也不会覆盖。
+        "seed_files() (",
+        '  temporary=""; trap \'test -z "$temporary" || rm -rf "$temporary"\' EXIT',
+        '  for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do',
+        '    test -e "$entry" || continue',
+        '    target="$2/${entry##*/}"',
+        '    if test -d "$entry"; then',
+        '      mkdir -p "$target"; seed_files "$entry" "$target"',
+        '    elif ! test -e "$target"; then',
+        '      temporary=$(mktemp -d "$2/.mfc-seed-XXXXXX")',
+        '      cp "$entry" "$temporary/content"',
+        '      chmod u+w "$temporary/content"',
+        '      ln "$temporary/content" "$target" 2>/dev/null || test -f "$target"',
+        '      rm -rf "$temporary"; temporary=""',
+        "    fi",
+        "  done",
+        ")",
+        `if test -d ${CODECHECK_CLI_DESTINATION}; then seed_files ${CODECHECK_CLI_DESTINATION} ${destination}; fi`,
+        `mkdir -p ${destination}/logs`,
+        `test -w ${destination} && test -w ${destination}/logs`,
+        `touch ${destination}/${marker}`,
+      ].join("\n"), this.workspace, { timeout: 30, onData: data => { output = (output + data.toString()).slice(-2000); } });
+      if (result.exitCode !== 0) throw new Error(`CodeCheck 缓存初始化失败: ${output}`);
+    } finally {
+      await seed.stop();
     }
   }
 
@@ -828,7 +901,7 @@ export class TaskContainer {
       "-w", exactCwd,
       ...envEntries(execEnvironment).flatMap(([key, value]) => ["-e", `${key}=${value}`]),
       this.containerId,
-      "sh", "-lc", withOptionalCompilerCache(MAE_EXEC_ENVIRONMENT + "\n" + command),
+      "sh", "-lc", withOptionalCompilerCache(command),
     ];
 
     let process: DockerStreamProcess;
@@ -953,6 +1026,10 @@ export class TaskContainer {
         || this.runtime.managementTimeoutMs <= 0) {
       throw new Error("managementTimeoutMs 必须是正数");
     }
+    if (this.runtime.runTimeoutMs !== undefined
+        && (!Number.isFinite(this.runtime.runTimeoutMs) || this.runtime.runTimeoutMs <= 0)) {
+      throw new Error("runTimeoutMs 必须是正数");
+    }
     for (const [key, value] of Object.entries(this.expectedLabels)) {
       if (!key.trim() || value.includes("\0")) {
         throw new Error(`容器 label 不合法: ${key}`);
@@ -979,6 +1056,7 @@ export class TaskContainer {
       "--security-opt", "no-new-privileges:true",
       "--pids-limit", String(this.pidsLimit()),
       "--network", this.runtime.network,
+      ...taskContainerHostGatewayArgs(this.runtime.network, this.runtime.allowHostGateway === true),
       ...(this.runtime.tmpfsHome === false ? [] : [
         "--tmpfs",
         `${this.baseEnvironment.HOME}:${this.runtime.tmpfsHome || DEFAULT_HOME_TMPFS}`,
@@ -1009,6 +1087,18 @@ export class TaskContainer {
       throw new Error(`Invalid timeout: maximum is ${MAX_BASH_TIMEOUT_SECONDS} seconds`);
     }
     return timeout * 1000;
+  }
+
+  private async probeCrossRepoSearch(id: string): Promise<string> {
+    const probe = "command -v ec >/dev/null || exit 42\n"
+      + "no_proxy='*' timeout -k 1 4 ec kw 'README count:1' >/dev/null";
+    try {
+      await this.runner.command(["exec", id, "sh", "-lc", probe], { timeoutMs: 7_000 });
+      return "ec 跨仓检索自检成功";
+    } catch (error) {
+      if (error instanceof DockerCommandError && error.exitCode === 42) return "ec 跨仓检索不可用（未找到命令）";
+      return "ec 跨仓检索自检未成功（查询失败或超时）";
+    }
   }
 
   private async command(args: readonly string[]): Promise<string> {

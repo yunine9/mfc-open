@@ -130,7 +130,7 @@ test("登记指派:带责任人创建——归属=责任人、登记人=登录�
       viewer: TESTER,
       payload: {
         title: "下单超时", assignee: "dev", module_id: "pay-core", product_version: "V100R027C10B005",
-        environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+        environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
       },
     });
     assert.equal(created.status, 201);
@@ -170,7 +170,7 @@ test("登记指派:手工登记缺责任人 409 人话;DTS 发起不带=自登�
       viewer: TESTER,
       payload: {
         title: "下单超时", module_id: "pay-core", product_version: "V100R027C10B005",
-        environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+        environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
       },
     });
     assert.equal(missing.status, 409);
@@ -183,7 +183,7 @@ test("登记指派:手工登记缺责任人 409 人话;DTS 发起不带=自登�
       payload: {
         title: "下单超时", source: "dts", ticket: "DTS20260901001",
         module_id: "pay-core", product_version: "V100R027C10B005",
-        environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+        environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
       },
     });
     assert.equal(dtsLaunch.status, 201);
@@ -216,7 +216,7 @@ test("登记指派:管理员/不存在的账号不能当责任人", async () => 
       viewer: TESTER,
       payload: {
         title: "下单超时", assignee: "boss", module_id: "pay-core", product_version: "V100R027C10B005",
-        environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+        environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
       },
     });
     assert.equal(admin.status, 409);
@@ -227,7 +227,7 @@ test("登记指派:管理员/不存在的账号不能当责任人", async () => 
       viewer: TESTER,
       payload: {
         title: "下单超时", assignee: "ghost", module_id: "pay-core", product_version: "V100R027C10B005",
-        environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+        environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
       },
     });
     assert.equal(ghost.status, 409);
@@ -260,7 +260,7 @@ test("登记指派:Git 凭据门查责任人并点名,自登记文案维持「�
       viewer: TESTER,
       payload: {
         title: "下单超时", assignee: "dev2", module_id: "pay-core", product_version: "V100R027C10B005",
-        environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+        environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
       },
     });
     assert.equal(noEmail.status, 409);
@@ -274,7 +274,7 @@ test("登记指派:Git 凭据门查责任人并点名,自登记文案维持「�
       viewer: OWNER_VIEWER,
       payload: {
         title: "下单超时", assignee: "dev", module_id: "pay-core", product_version: "V100R027C10B005",
-        environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+        environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
       },
     });
     assert.equal(self.status, 409);
@@ -286,7 +286,7 @@ test("登记指派:Git 凭据门查责任人并点名,自登记文案维持「�
   }
 });
 
-test("登记指派:通知服务通知发给责任人;自登记不发、登记人不收", async () => {
+test("登记指派:小协作平台通知发给责任人;自登记不发、登记人不收", async () => {
   const luban = new FakeLubanServer();
   await luban.start();
   const dataDir = mfcTemp("mfc-issue-assign-notify-");
@@ -306,7 +306,7 @@ test("登记指派:通知服务通知发给责任人;自登记不发、登记人
       viewer: TESTER,
       payload: {
         title: "下单超时", assignee: "dev", module_id: "pay-core", product_version: "V100R027C10B005",
-        environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+        environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
       },
     });
     assert.equal(created.status, 201);
@@ -326,7 +326,7 @@ test("登记指派:通知服务通知发给责任人;自登记不发、登记人
       viewer: OWNER_VIEWER,
       payload: {
         title: "自登记的问题", assignee: "dev", module_id: "pay-core", product_version: "V100R027C10B005",
-        environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+        environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
       },
     });
     await new Promise((resolve) => setTimeout(resolve, 200));
@@ -354,14 +354,14 @@ test("登记指派:--public-url 缺席时从请求 Host 学通知入口,回环�
     // (与需求侧 TaskService.observeLinkBase 对齐,2026-09)。
   });
   try {
-    // 有个用户从内网地址登录过,服务学到这个入口。
-    service.observeLinkBase("http://192.0.2.5:8080");
+    // 有个用户从私有网络地址登录过,服务学到这个入口。
+    service.observeLinkBase("http://10.30.1.5:8080");
     const first = await callIssueRoute("POST", ["issues"], {
       service,
       viewer: TESTER,
       payload: {
         title: "下单超时", assignee: "dev", module_id: "pay-core", product_version: "V100R027C10B005",
-        environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+        environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
       },
     });
     assert.equal(first.status, 201);
@@ -371,7 +371,7 @@ test("登记指派:--public-url 缺席时从请求 Host 学通知入口,回环�
         { account: string; text: string; link: string } | undefined,
       "责任人收到指派通知");
     assert.equal(assigned.link,
-      `http://192.0.2.5:8080/issues/${first.body.id}`,
+      `http://10.30.1.5:8080/issues/${first.body.id}`,
       "没配 --public-url 也有完整深链,不再只剩 /issues/<id> 后缀");
     // 服务器本机或 SSH 隧道的回环访问不得冲掉学过的可用地址。
     service.observeLinkBase("http://127.0.0.1:9999");
@@ -380,7 +380,7 @@ test("登记指派:--public-url 缺席时从请求 Host 学通知入口,回环�
       viewer: TESTER,
       payload: {
         title: "导出失败", assignee: "dev", module_id: "pay-core", product_version: "V100R027C10B005",
-        environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+        environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
       },
     });
     assert.equal(second.status, 201);
@@ -391,7 +391,7 @@ test("登记指派:--public-url 缺席时从请求 Host 学通知入口,回环�
         { account: string; text: string; link: string } | undefined,
       "第二个问题的指派通知");
     assert.equal(secondAssigned.link,
-      `http://192.0.2.5:8080/issues/${second.body.id}`,
+      `http://10.30.1.5:8080/issues/${second.body.id}`,
       "回环访问不覆盖学过的入口");
   } finally {
     await service.shutdown().catch(() => undefined);
@@ -481,5 +481,49 @@ test("登记指派:单一列表——存量回填与挂起转正都认登记人"
     }
   } finally {
     await service.shutdown().catch(() => undefined);
+  }
+});
+
+test("轻量问题列表和角标沿用可见范围并跳过详情数据", async () => {
+  const dataDir = mfcTemp("mfc-issue-cards-");
+  const base = {
+    title: "播放器偶发黑屏",
+    description: "详情正文".repeat(10_000),
+    source: "manual",
+    created_at: "2026-09-01T00:00:00Z",
+    updated_at: "2026-09-01T01:00:00Z",
+    stage_at: "2026-09-01T01:00:00Z",
+    stage: "analyze",
+    scenario: "no_ticket",
+  };
+  writeSession(dataDir, { ...base, id: "issue-1", account: "dev", reporter: "tester", status: "idle" });
+  writeSession(dataDir, { ...base, id: "issue-2", account: "dev", status: "failed" });
+  writeSession(dataDir, { ...base, id: "issue-3", account: "another", status: "waiting_user" });
+  writeSession(dataDir, { ...base, id: "issue-4", account: "tester", status: "canceled" });
+  const feedback = join(dataDir, "issues", "issue-3", "feedback");
+  mkdirSync(feedback, { recursive: true });
+  writeFileSync(join(feedback, "index.jsonl"), "invalid\n");
+  const service = makeService(dataDir);
+  try {
+    const get = (query: string, viewer: IssueViewer = TESTER) =>
+      callIssueRoute("GET", ["issues"], { service, viewer, query });
+    const [legacy, cards, team, devCounts, adminCounts] = await Promise.all([
+      get(""),
+      get("?view=cards"),
+      get("?view=cards&scope=all"),
+      get("?view=counts"),
+      get("?view=counts", { username: "boss", role: "admin" }),
+    ]);
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.body.issues[0].description, base.description);
+    assert.deepEqual(cards.body.issues.map((row: { id: string }) => row.id).sort(), ["issue-1", "issue-4"]);
+    assert.deepEqual(team.body.issues.map((row: { id: string }) => row.id).sort(), ["issue-1", "issue-2", "issue-3", "issue-4"]);
+    assert.equal(cards.body.issues[0].description, undefined);
+    assert.equal(cards.body.issues[0].feedback, undefined);
+    assert.ok(Buffer.byteLength(JSON.stringify(cards.body)) < Buffer.byteLength(JSON.stringify(legacy.body)) / 10);
+    assert.deepEqual(devCounts.body.counts, { team_waiting: 2, my_active: 1 });
+    assert.deepEqual(adminCounts.body.counts, { team_waiting: 2, my_active: 0 });
+  } finally {
+    await service.shutdown();
   }
 });

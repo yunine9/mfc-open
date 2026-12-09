@@ -19,6 +19,22 @@ from mae_flow_core.quality.role_tasks import role_allowed  # noqa: E402
 
 
 class RoleTaskCliTests(unittest.TestCase):
+    def test_story_generation_reads_existing_draft_and_keeps_review(self):
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        with tempfile.TemporaryDirectory() as root:
+            os.chdir(root)
+            state = {"config": {"单号": "REQ-1"}, "current": "story"}
+            package, paths = role_task_cli._story_context(state, "story-generate")
+            self.assertNotIn(package.story, paths)
+            with open(package.story, "w", encoding="utf-8") as stream:
+                stream.write("<!-- mae-flow-plan-revision: r1 -->\n已确认设计\n")
+            _, paths = role_task_cli._story_context(state, "story-generate")
+            self.assertIn(package.story, paths)
+            _, review_paths = role_task_cli._story_context(state, "story-review")
+            self.assertIn(package.story, review_paths)
+            self.assertTrue(role_allowed("story-review", "story"))
+
     def test_only_story_and_grill_roles_exist(self):
         for role in ("story-generate", "story-review"):
             self.assertEqual(role, parse_args(["role-task", role]).role)

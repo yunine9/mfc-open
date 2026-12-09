@@ -3,13 +3,13 @@ import { PlatformQueryCache, codeHubRateLimited, type QueryResult } from "./plat
 /**
  * CodeHub 适配层——把内部 CLI(codehubcli)翻译成宿主消费的三端点契约。
  *
- * 定位:进内网当天要填的只有配置文件里的命令行,本文件零改动。
+ * 定位:进私有网络当天要填的只有配置文件里的命令行,本文件零改动。
  * 内部平台是 CodeHub(类比 GitHub):CLI 配一个平台 token 即可做
  * MR 等操作;宿主每个请求带任务归属人的令牌头,MR 发起人=本人,
  * 没带时回落适配层自己配的服务账号 token。
  *
  * 契约(与 docs/deploy-intranet.md 一字对应):
- *   POST /mr               {repo, source_branch, target_branch, title} → {url}
+ *   POST /mr               {repo, source_branch, target_branch, title, description?} → {url, description?}
  *   POST /pipeline/trigger {repo, sha} → {status, log?, checks?}
  *   GET  /pipeline/status?sha=&repo=&mr=<iid>
  *        → {runs: [{status, log?, checks?}]}
@@ -102,12 +102,14 @@ type Extract = { json?: string; regex?: string; const?: string };
 
 interface CommandSpec {
   command: string[];
+  /** 请求包含描述时追加参数和值；未配置时拒绝新建，已有 MR 仍可复用。 */
+  description_flag?: string;
   /** 创建 MR 时把非空名单作为 flag 与逗号分隔账号两个 argv 追加。
    * 平台参数由部署配置提供；未映射的角色不冒充设置成功。 */
   participant_flags?: Partial<Record<keyof MrParticipants, string>>;
   timeout_s?: number;
   /** 命令输出**就是宿主契约 JSON**(pipeline_status: {runs:[...]})——
-   * 仓内自带的编排脚本(deploy/adapter-tools/)用这个形态,免去逐字段
+   * 配置的适配脚本用这个形态,免去逐字段
    * 抽取配置;status 仍逐 run 核验契约词,不放松诚实纪律。 */
   contract?: boolean;
   status?: Extract;
@@ -230,6 +232,8 @@ interface AdapterConfig {
   mr_gates?: ListSpec;
   mr_discussions?: ListSpec;
   discussion_reply?: CommandSpec;
+  /** 平台按评论版本有条件地回复，可同时标为已解决。命令回报匹配及动作结果。 */
+  discussion_reply_versioned?: CommandSpec;
   /** 标记讨论"已解决"的第二条命令(可选):CodeHub 回复与 resolve
    * 是两个调用(报告 D3)。宿主请求带 resolve:true 且配了它才执行;
    * 宿主默认不代 resolve(那是检视人的职责),所以多数部署不用配。 */
@@ -378,7 +382,7 @@ function parseValidity(raw: unknown): boolean {
   return !["false", "0", "no"].includes(String(raw ?? "").toLowerCase());
 }
 
-/** 把适配器的多条流水线统一成旧→新。现网外置配置曾长期请求
+/** 把适配器的多条流水线统一成旧→新。运行环境外置配置曾长期请求
  * sort=desc；宿主升级为 runs.at(-1) 后若继续原样透传，会把最老 run
  * 当成当前事实。pipeline_id 是唯一可靠顺序键：完整时机械升序；只有
  * 明确 is_valid=false 的过期结果允许缺 id 并被放到最前。其余多 run 无法
@@ -499,10 +503,14 @@ export class PlatformAdapter {
         { encoding: "utf-8", timeout: timeoutMs, maxBuffer },
         (error, stdout, stderr) => {
           if (error) {
+            const output = redact(stderr).trim();
+            const split = output.lastIndexOf("\n");
+            // 调用方只展示错误开头；先给出异常末行，再保留前面的诊断上下文。
+            const cause = output ? `stderr: ${output.slice(split + 1, split + 1 + 1000)}`
+              : redact(error.message).slice(0, 200);
+            const context = split > 0 ? "\n" + output.slice(0, Math.min(split, 700)) : "";
             reject(new AdapterError(
-              `CLI 失败: ${executable} 退出异常(`
-              + `${redact(error.message).slice(0, 200)})`
-              + `\nstderr: ${redact(stderr).slice(0, 1000)}`));
+              `CLI 失败: ${redact(executable)} 退出异常(${error.signal ?? error.code}) ${cause}${context}`));
           } else {
             // Windows CLI(WSL 互操作调 .exe / 适配层直跑 Windows)输出
             // 是 \r\n,\r 会咬正则抽取一口——统一归一化,JSON 不受影响。
@@ -552,6 +560,7 @@ export class PlatformAdapter {
       source_branch: String(body.source_branch ?? ""),
       target_branch: String(body.target_branch ?? ""),
       title: String(body.title ?? ""),
+      description: String(body.description ?? ""),
       // E2E 单号(REQ/DTS 都可能):mr_create 模板拿它填 --e2e-issues,
       // MR 与单号在平台侧可追踪。取值表是白名单不是任意透传——body 里
       // 没带而模板引用了 {dts_no},render 会诚实报"没有值",别猜。
@@ -562,6 +571,7 @@ export class PlatformAdapter {
       body: String(body.body ?? ""),
       resolve: String(body.resolve ?? ""),
       idempotency_key: idempotencyKey,
+      expected_revision: String(body.expected_revision ?? ""),
       token: personal || this.serviceToken,
       git_username: decode(headers["x-mfc-git-user"]),
     };
@@ -847,13 +857,27 @@ export class PlatformAdapter {
       // 先查后建:同分支对已有开着的 MR 就复用,不去撞平台的幂等
       // 语义(CLI 报 stderr / REST 静默 200 空 body,形状不统一)。
       const found = await this.lookupMr(values);
-      const reused = (mr: { url: string; id?: string }) => ({ status: 201, payload: { ...mr,
+      const reused = (mr: { url: string; id?: string }, afterAttempt = false) => ({ status: 201, payload: { ...mr,
+        ...(body.description !== undefined ? { description: { status: afterAttempt ? "unknown" : "skipped" } } : {}),
         ...(hasMrParticipants(requested) ? { participants: { status: "skipped", requested,
           message: "已有 MR 保留原人员设置；如需调整，请在 CodeHub 中维护" } satisfies MrParticipantsResult } : {}) } });
       if (found) return reused(found);
       const spec = body.purpose === "knowledge" ? this.config.mr_create_knowledge ?? this.config.mr_create : this.config.mr_create;
       if (body.purpose === "knowledge" && !spec.command.some(arg => arg.includes("{dts_no}"))) throw new AdapterError("知识归档命令未配置单号关联，请在 mr_create_knowledge 中配置 {dts_no}");
       const command = [...spec.command];
+      if (body.description !== undefined) {
+        if (typeof body.description !== "string" || !body.description.trim()) {
+          throw new AdapterError("MR 描述必须是非空文本");
+        }
+        const flag = spec.description_flag;
+        if (typeof flag !== "string" || !/^--?[A-Za-z][A-Za-z0-9-]*$/.test(flag)) {
+          throw new AdapterError("MR 描述参数未配置，请在创建命令中配置有效的 description_flag");
+        }
+        if (command.some(arg => /^(?:--description|--body|--body-file|-b|-F)(?:=|$)/.test(arg))) {
+          throw new AdapterError("MR 描述参数与创建命令已有的正文参数冲突，请检查配置");
+        }
+        command.push(flag, "{description}");
+      }
       let participants: MrParticipantsResult | undefined;
       if (hasMrParticipants(requested)) {
         const messages: string[] = [];
@@ -887,13 +911,14 @@ export class PlatformAdapter {
         return { status: 201, payload: {
           url,
           ...(id !== undefined ? { id: String(id) } : {}),
+          ...(body.description !== undefined ? { description: { status: "sent" } } : {}),
           ...(participants ? { participants } : {}),
         } };
       } catch (error) {
         // 退出异常或输出不完整也可能已经创建成功，只查询恢复链接。
         // 不去掉人员参数重新创建，避免同一请求造成重复 MR。
         const retried = await this.lookupMr(values);
-        if (retried) return reused(retried);
+        if (retried) return reused(retried, true);
         throw error;
       }
     }
@@ -930,8 +955,10 @@ export class PlatformAdapter {
       const failures: string[] = [];
       for (const spec of candidatesOf(this.config.pipeline_status)) {
         try {
-          return { status: 200,
-                   payload: { runs: await this.statusRuns(spec, values) } };
+          return { status: 200, payload: {
+            runs: await this.statusRuns(spec, values),
+            ...(this.config.pipeline_trigger.observe_only === true ? { observe_only: true } : {}),
+          } };
         } catch (error) {
           if (codeHubRateLimited(error)) throw error;
           const reason = String((error as Error).message ?? error);
@@ -1059,6 +1086,7 @@ export class PlatformAdapter {
             ...(row.revision !== undefined
               && Number.isSafeInteger(Number(row.revision))
               ? { revision: Number(row.revision) } : {}),
+            ...(typeof row.resolved === "boolean" ? { resolved: row.resolved } : {}),
             ...(row.updated_at !== undefined
               ? { updated_at: String(row.updated_at) } : {}),
             ...(row.file !== undefined ? { file: String(row.file) } : {}),
@@ -1072,6 +1100,29 @@ export class PlatformAdapter {
       } };
     }
     {
+      const versioned = path.match(/^\/mr\/discussions\/([^/]+)\/reply-versioned$/);
+      if (method === "POST" && versioned) {
+        const spec = this.config.discussion_reply_versioned;
+        if (!spec || !["id", "mr", "repo", "expected_revision", "body", "resolve", "idempotency_key"].every(key =>
+          spec.command.some(part => part.includes(`{${key}}`)))) {
+          return { status: 501, payload: { error: "平台未配置按评论版本发布回复，请在 MR 上核对并处理" } };
+        }
+        if (!Number.isSafeInteger(body.expected_revision) || Number(body.expected_revision) < 0 || typeof body.resolve !== "boolean") {
+          return { status: 400, payload: { error: "需要评论版本和完整的发布要求" } };
+        }
+        const values = this.values({ ...body, id: decodeURIComponent(versioned[1]) }, headers);
+        if (![values.id, values.mr, values.repo, values.body, values.idempotency_key].every(value => value.trim())) {
+          return { status: 400, payload: { error: "缺少仓库、MR、讨论、回复正文或操作编号" } };
+        }
+        const output = await this.run(spec, values);
+        let result: { matched?: boolean; replied?: boolean; resolved?: boolean } | undefined;
+        try { result = JSON.parse(output); } catch { /* 命令完成，但无法确认平台写入结果。 */ }
+        if (result?.matched === false) return { status: 409, payload: { error: "MR 讨论已更新，旧回复已停止发送" } };
+        if (result?.matched !== true || result.replied !== true) {
+          return { status: 422, payload: { error: "平台没有确认本次版本和发布结果，请在 MR 上核对" } };
+        }
+        return { status: 200, payload: { replied: true, resolved: result.resolved === true } };
+      }
       const replyMatch = path.match(/^\/mr\/discussions\/([^/]+)\/reply$/);
       if (method === "POST" && replyMatch) {
         const spec = this.config.discussion_reply;
@@ -1175,7 +1226,7 @@ export class PlatformAdapter {
     return { status: 404, payload: { error: "未知路径" } };
   }
 
-  /** 自检(--selftest):把"内网那边的形状"打印出来带回给外网看——
+  /** 自检(--selftest):把"私有网络那边的形状"打印出来带回给通用环境看——
    * 每个端点的解析后命令(令牌打码)、只读端点的一次真实调用与契约
    * 字段核对。变更类端点(mr_create/trigger/reply)只印命令不执行。 */
   async selftest(sample: Record<string, string>): Promise<string> {
@@ -1212,6 +1263,7 @@ export class PlatformAdapter {
       : "[配置] mr_create_knowledge: 未配置，复用 mr_create");
     for (const [name, spec] of [["mr_create", this.config.mr_create],
       ["mr_create_knowledge", knowledgeCreate ?? this.config.mr_create]] as const) {
+      lines.push(`[配置] ${name}.description_flag: ${JSON.stringify(spec.description_flag ?? null)}`);
       lines.push(`[配置] ${name}.participant_flags: ${JSON.stringify(spec.participant_flags ?? {})}`);
     }
     if (this.config.discussion_reply
@@ -1222,7 +1274,7 @@ export class PlatformAdapter {
         + "真实回复会 fail-closed 保持 outbox pending；请在平台支持的"
         + "幂等参数或请求头位置补上该占位符");
     }
-    // 降级链端点逐候选打印——内网对拍时一眼看清有几路、各是什么。
+    // 降级链端点逐候选打印——私有网络对拍时一眼看清有几路、各是什么。
     for (const [name, degradable] of [
       ["pipeline_status", this.config.pipeline_status],
       ["pipeline_artifacts", this.config.pipeline_artifacts],
@@ -1279,7 +1331,7 @@ export class PlatformAdapter {
           + String((error as Error).message).slice(0, 500));
       }
     }
-    lines.push("把以上输出原样带回外网,契约对不上的在外网改,内网不打补丁。");
+    lines.push("把以上输出原样带回通用环境,契约对不上的在通用环境改,私有网络不打补丁。");
     return lines.join("\n");
   }
 
@@ -1317,7 +1369,7 @@ export class PlatformAdapter {
     return new Promise((resolve) => {
       const listenPort = port ?? this.config.port ?? 8790;
       // 默认只听回环:适配层拿着服务令牌执行 CLI,敞给全网卡等于
-      // 内网任何人都能借服务账号建 MR。宿主在本机时不需要暴露;
+      // 私有网络任何人都能借服务账号建 MR。宿主在本机时不需要暴露;
       // 适配层跑在 Windows 侧、宿主在 WSL 里隔墙喊话时,配置里
       // 显式给 host(如 0.0.0.0),自担边界。
       const listenHost = this.config.host ?? "127.0.0.1";
@@ -1355,8 +1407,8 @@ if (process.argv[1]?.endsWith("platformAdapter.ts")) {
   try {
     const adapter = new PlatformAdapter(configPath);
     if (process.argv.includes("--selftest")) {
-      // 自检形态:打印形状与只读试跑结果后退出——输出誊回外网,
-      // 等于外网看到了内网的真实返回(防分叉纪律的口子)。
+      // 自检形态:打印形状与只读试跑结果后退出——输出誊回通用环境,
+      // 等于通用环境看到了私有网络的真实返回(防分叉纪律的口子)。
       void adapter.selftest({
         repo: argValue("--repo"),
         source_branch: argValue("--source-branch"),

@@ -1,3 +1,4 @@
+import { addDataIntegrityNotice, reportDataIntegrity } from "./dataIntegrity.ts";
 import type { ComponentPolicy } from "./componentKnowledgeTypes.ts";
 import { componentDigest, readComponentPolicies, effectiveComponentPolicy } from "./componentKnowledgePolicy.ts";
 import { createHash } from "node:crypto";
@@ -23,7 +24,11 @@ export function componentKnowledgeCatalog(dataDir: string, context: KnowledgeCon
   const repositories = new Map(componentRepositories(dataDir).map(r => [r.id, r.repository]));
   const paradigms: PublishedComponentParadigm[] = [], warnings: string[] = [];
   let policies: ReturnType<typeof readComponentPolicies>["items"] = {};
-  try { policies = readComponentPolicies(dataDir).items; } catch (error) { warnings.push(String(error)); }
+  try { policies = readComponentPolicies(dataDir).items; }
+  catch (error) {
+    reportDataIntegrity(dataDir, "component-governance/rule-policy.json", error, { area: "component-governance", operation: "读取组件策略" });
+    addDataIntegrityNotice(warnings);
+  }
   for (const asset of catalog.assets) {
     if (!["document", "rule", "example"].includes(asset.kind)) continue;
     try {
@@ -41,7 +46,10 @@ export function componentKnowledgeCatalog(dataDir: string, context: KnowledgeCon
         p.policy = effectiveComponentPolicy(undefined, p.source_digest);
         paradigms.push(p);
       }
-    } catch (error) { warnings.push(`${asset.title}：${String(error instanceof Error ? error.message : error)}`); }
+    } catch (error) {
+      reportDataIntegrity(dataDir, asset.path ?? asset.id, error, { area: "component-governance", operation: "读取组件知识" });
+      addDataIntegrityNotice(warnings);
+    }
   }
   paradigms.sort((a, b) => `${a.document_id}/${a.id}`.localeCompare(`${b.document_id}/${b.id}`));
   const rules: ComponentKnowledgeCatalog["rules"] = [];

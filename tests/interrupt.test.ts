@@ -59,6 +59,44 @@ test("失败现场可以补充处理要求，保留原分支和 MR，不把新�
   } finally { await service.shutdown(); }
 });
 
+test("流水线绿灯不能接管仍有主会话的工作区，插话继续交给正在工作的会话", async () => {
+  const service = new TaskService({ dataDir: mkdtempSync(join(tmpdir(), "mfc-await-merge-steer-")),
+    provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
+  const id = service.create("等待合入时补充要求", { account: "owner", deferQueue: true }).id;
+  const task = (service as any).tasks.get(id);
+  try {
+    task.summary.status = "verifying";
+    task.summary.delivery = { sha: "head" };
+    let stops = 0;
+    const container = { stop: async () => { stops++; } };
+    task.container = container;
+    let disposed = false;
+    task.driver = { isIdle: true, takeUndeliveredSteers: () => [], dispose: () => { disposed = true; } };
+    (service as any).recordPipelineEvidence = async () => ({ verdict: "PASS" });
+    await (service as any).pipelineVerdict(task, "head", "success", "", undefined, task.controlEpoch);
+    assert.equal(task.summary.status, "verifying");
+    assert.equal(stops, 0);
+    assert.equal(task.container, container);
+    assert.equal(disposed, false);
+
+    const queued: string[] = [];
+    task.container = container;
+    task.driver = { isIdle: false, steer: async (text: string) => queued.push(text) };
+    const epoch = task.controlEpoch;
+    await service.interrupt(id, "补上边界处理", "owner");
+    assert.equal(task.controlEpoch, epoch);
+    assert.equal(queued.length, 1); assert.match(queued[0], /补上边界处理/);
+    assert.equal(stops, 0);
+    task.assistantActive = Promise.resolve();
+    task.assistantStartedAt = Date.now() - 122_000;
+    await assert.rejects(service.interrupt(id, "等交回", "owner"), /开发助手.*2 分钟.*交回/);
+    assert.equal(queued.length, 1);
+  } finally {
+    task.driver = undefined; task.assistantActive = undefined;
+    await service.shutdown();
+  }
+});
+
 async function until(
   probe: () => boolean,
   what: string,
@@ -167,10 +205,8 @@ test("插话与接管边界:暂停不得伪造已读，恢复后必须补送", a
     const saved = JSON.parse(readFileSync(
       join(dataDir, id, "task.json"), "utf-8"));
     assert.equal(saved.pending_main_steers.length, 1);
-    // 恢复补送的正文以责任人指令开头,后接新交办工作指引
-    // (concurrentWorkPrompt 随插话捎带,指引插话不含该块时补上)。
-    assert.match(saved.pending_main_steers[0], /^\[责任人指令编号 [^\]]+\]\n这条补充必须在交还后继续处理/);
-    assert.match(saved.pending_main_steers[0], /^\[处理新交办与当前工作\]$/m);
+    // 工作方法由会话统一提供；待送消息只包含来源和用户原话。
+    assert.match(saved.pending_main_steers[0].text, /^\[责任人指令编号 [^\]]+\]\n这条补充必须在交还后继续处理$/);
 
     await service.shutdown();
     const recovered = new TaskService({
@@ -215,6 +251,7 @@ test("插话:发送即打断,话一定送到模型", async () => {
 
     await until(() => service.get(id)?.status === "completed", "任务收口");
     assert.match(userTexts(model), /掩码要保留后四位/);
+    assert.match(userTexts(model), /接着做当前阶段原本未完成的下一项/);
   } finally {
     await service.shutdown();
     await model.stop();

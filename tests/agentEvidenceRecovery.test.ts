@@ -76,6 +76,66 @@ test("Critic 完成登记失败时后续 Bash 被阻止，留下未确认事件�
   } finally { await f.close(); }
 });
 
+test("UT 子 Agent 返回但命令无法匹配时，实际会话收到结果并继续运行", async () => {
+  const command = "python3 -m unittest discover -s tests -v";
+  const f = await fixture([
+    { tool: { name: "Task", input: {
+      subagent_type: "ut-generator-agent", description: "运行单元测试", prompt: "运行测试",
+    } } },
+    { tool: { name: "bash", input: { command } } },
+    { text: "UT-RESULT-FIXTURE" },
+    { tool: { name: "bash", input: { command: "pwd" } } },
+    { text: "继续处理需求" },
+  ], {
+    preTool: event => host.preTool(event),
+    postTool: event => host.postTool(event),
+  });
+  const logs: string[] = [];
+  const host = new KernelHost({
+    kernelRoot: process.env.MFC_AGENT_TEST_KERNEL_ROOT ?? join(process.cwd(), "kernel"),
+    workspace: f.root, transcriptPath: join(f.root, "transcript.jsonl"), taskId: "T-evidence",
+    log: message => logs.push(message),
+  });
+  try {
+    execFileSync("git", ["init", "--quiet", f.root]);
+    mkdirSync(join(f.root, "tests"));
+    writeFileSync(join(f.root, "tests", "test_sample.py"), [
+      "import unittest",
+      "class SampleTest(unittest.TestCase):",
+      "    def test_addition(self):",
+      "        self.assertEqual(2 + 2, 4)",
+      "",
+    ].join("\n"));
+    writeFileSync(join(f.root, ".mae-flow.json"), JSON.stringify({
+      current: "verify_ut", config: { 单号: "REQ-UT", UT运行命令: "npm test" },
+      choices: { workflow: "full" }, history: [],
+    }));
+    assert.equal((await f.session.start("开始")).status, "turn_finished");
+
+    const events = f.log.replay();
+    const finished = events.find(event => event.kind === "agent_finished");
+    assert.match(String(finished?.payload.final_text), /UT-RESULT-FIXTURE/);
+    assert.ok(events.some(event => event.kind === "agent_observed"
+      && event.payload.source_event_id === finished?.eventId));
+    const unitTest = events.find(event => event.kind === "tool_finished"
+      && event.sessionId !== "main" && event.payload.name === "Bash");
+    assert.match(String(unitTest?.payload.result), /Ran 1 test[\s\S]*\bOK\b/);
+    assert.equal(unitTest?.payload.is_error, false);
+    assert.ok(events.some(event => event.kind === "tool_finished" && event.sessionId === "main"
+      && String(event.payload.result).includes(f.root) && !event.payload.is_error));
+    assert.ok(f.model.requests.slice(3).some(request =>
+      JSON.stringify(request.messages).includes("UT-RESULT-FIXTURE")));
+
+    const ledger = join(f.root, ".mae-flow.json.quality-executions");
+    const { executions } = JSON.parse(readFileSync(ledger, "utf8"));
+    assert.equal(executions.length, 1);
+    assert.equal(executions[0].invocation_id, finished?.payload.call_id);
+    assert.equal(executions[0].evidence_status, "unresolved");
+    assert.equal(executions[0].succeeded, false);
+    assert.deepEqual(logs, []);
+  } finally { await f.close(); }
+});
+
 function crashedCompletion(): SemanticEvent[] {
   const base = { taskId: "T-evidence", sessionId: "main", ts: "2026-09-08T02:00:00Z" };
   return [

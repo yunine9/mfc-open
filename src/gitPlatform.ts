@@ -1,5 +1,5 @@
 /**
- * Git 平台与权威流水线——内网能力的可替换模拟(主 spec §7.3/§10/§14.5)。
+ * Git 平台与权威流水线——私有网络能力的可替换模拟(主 spec §7.3/§10/§14.5)。
  *
  * 真假件共同遵守的语义:
  * - 服务端仓库是唯一远端真相:任务从它克隆,分支推回它;
@@ -10,7 +10,7 @@
  *
  * 假件形态:本地裸仓(git init --bare,从源仓灌历史)+ 环回 HTTP
  * (POST /mr、GET /mr、POST /pipeline/trigger、GET /pipeline/status)。
- * 内网真件(公司 GitLab/流水线)就绪时换 baseUrl 与鉴权,语义不变。
+ * 私有网络真件(公司 GitLab/流水线)就绪时换 baseUrl 与鉴权,语义不变。
  */
 
 import { createServer, type Server } from "node:http";
@@ -18,6 +18,7 @@ import type { AddressInfo } from "node:net";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, existsSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { discussionRevision } from "./mrDiscussions.ts";
 import type { PipelineCheck } from "./pipelineContract.ts";
 
 export interface MergeRequest {
@@ -65,7 +66,7 @@ export interface PipelineRun {
    * execution_contract 已声明覆盖范围，整体 success 可聚合核销。 */
   checks?: PipelineCheck[];
   /** 失败详情(平台原文)。修复 agent 的口粮:没有它,修就是瞎修。
-   * 内网真件从"拉日志"CLI 映射到这个字段,契约同形。 */
+   * 私有网络真件从"拉日志"CLI 映射到这个字段,契约同形。 */
   log?: string;
 }
 
@@ -194,7 +195,7 @@ export class FakeGitPlatform {
         };
         try {
           const replyMatch = url.pathname.match(
-            /^\/mr\/discussions\/([^/]+)\/reply$/);
+            /^\/mr\/discussions\/([^/]+)\/reply(-versioned)?$/);
           // 浏览器可达的 MR 页面与合入按钮(MFC-005):任务卡上的 mr_url
           // 点开曾是 404,整链 E2E 没法在浏览器里收口。页面只做最小
           // 事实展示+合入表单;合入真实推进目标 ref,不是翻状态字段。
@@ -244,6 +245,7 @@ export class FakeGitPlatform {
           } else if (request.method === "POST" && url.pathname === "/mr") {
             reply(201, this.createMergeRequest(body));
           } else if (request.method === "GET" && url.pathname === "/mr") {
+            this.mergeRequests.forEach(mr => this.refreshOpenMr(mr));
             reply(200, this.mergeRequests);
           } else if (request.method === "POST"
               && url.pathname === "/pipeline/trigger") {
@@ -278,16 +280,22 @@ export class FakeGitPlatform {
                 .map(({ replies: _r, resolved: _s, ...rest }) => rest) });
             }
           } else if (request.method === "POST" && replyMatch) {
-            const hold = this.discussionReplyHolds.get(replyMatch[1]);
+            const id = replyMatch[1];
+            const perform = () => {
+              const discussion = this.discussions.find(item => item.id === id);
+              const versioned = Boolean(replyMatch[2]);
+              const repeated = this.discussionReplyIdempotency.has(String(body.idempotency_key ?? ""));
+              if (versioned && !repeated && (!discussion || discussion.resolved || discussionRevision(discussion) !== body.expected_revision)) {
+                return reply(409, { error: "MR 讨论已更新" });
+              }
+              const result = this.replyDiscussion(id, body);
+              reply(200, versioned ? { replied: result.ok, resolved: discussion?.resolved === true } : result);
+            };
+            const hold = this.discussionReplyHolds.get(id);
             if (hold) {
-              // 只扣住一次：放行后同讨论的后续回复照常即时应答。
-              this.discussionReplyHolds.delete(replyMatch[1]);
-              const id = replyMatch[1];
-              void hold.then(() => {
-                try { reply(200, this.replyDiscussion(id, body)); }
-                catch (error) { reply(400, { error: String(error) }); }
-              });
-            } else reply(200, this.replyDiscussion(replyMatch[1], body));
+              this.discussionReplyHolds.delete(id);
+              void hold.then(perform).catch(error => reply(400, { error: String(error) }));
+            } else perform();
           } else if (request.method === "POST"
               && /^\/mr\/discussions\/([^/]+)\/resolve$/.test(url.pathname)) {
             // 仅标已解决、不跟帖(问题流「忽略」,2026-09-18)。
@@ -370,6 +378,7 @@ export class FakeGitPlatform {
         && (item.repo ?? this.barePath) === repo
         && (!requestedMr || String(item.id) === requestedMr || item.url === requestedMr));
     if (!mr) throw new Error(`MR(${source}->${target}) 不存在`);
+    this.refreshOpenMr(mr);
     const unresolved = this.discussions.filter((item) => !item.resolved);
     const lastRun = this.pipelines.findLast((run) => run.sha === mr.sha
       && (run.repo ?? this.barePath) === repo);
@@ -530,8 +539,20 @@ export class FakeGitPlatform {
   /** 测试裁定:平台侧把 MR 合入/关闭(审批人点了按钮)。 */
   settleMr(source: string, state: "merged" | "closed"): void {
     for (const mr of this.mergeRequests) {
-      if (mr.source_branch === source) mr.merge_state = state;
+      if (mr.source_branch !== source) continue;
+      this.refreshOpenMr(mr);
+      mr.merge_state = state;
     }
+  }
+
+  private refreshOpenMr(mr: MergeRequest): void {
+    if (mr.merge_state !== "opened") return;
+    const repo = this.repositoryPath(mr.repo);
+    const head = git(repo, "branch", "--list", "--format=%(objectname)", "--", mr.source_branch);
+    if (!head || head === mr.sha) return;
+    mr.sha = head;
+    const run = this.pipelines.findLast(item => item.sha === head && (item.repo ?? this.barePath) === repo);
+    mr.state = run?.status === "success" ? "等待合入" : "验证中";
   }
 
   private triggerPipeline(sha: string, requestedRepo?: string): PipelineRun {

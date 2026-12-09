@@ -11,7 +11,7 @@
  */
 
 import type { IssueCancelReason, IssueConclusionKind, IssueStatus } from "./state.ts";
-import { ISSUE_NEGATIVE_CANCEL_REASONS } from "./state.ts";
+import { isIssueDeliveryCompleted, isNegativeIssueCancellation } from "./state.ts";
 import { sentReviewOperations } from "./ledgerFacts.ts";
 import {
   ISSUE_METRICS_SCHEMA_VERSION,
@@ -183,15 +183,13 @@ export function issueOnceRates(
       // 无法判轴(两轴口径不动),整条不进定位/验证轴,明细行不带
       // 工作机器事实(缺席,不硬编码假值),只带终止原因供第三方
       // 区分(#540 复审)。resolved 与无原因取消(缺席)维持排除。
-      if (row.cancel_reason
-        && ISSUE_NEGATIVE_CANCEL_REASONS.includes(row.cancel_reason)) {
+      if (isNegativeIssueCancellation(row.cancel_reason)) {
         terminated += 1;
         per_session.push({ id: row.id, cancel_reason: row.cancel_reason });
       }
       continue;
     }
-    if (row.status !== "archived") continue;
-    if (row.conclusion_kind !== "delivered") continue;
+    if (!isIssueDeliveryCompleted(row.status, row.conclusion_kind)) continue;
     delivered += 1;
     // 两轴各测一个裁决点:定位=报告一版过(版本账);修复=环境验证
     // 一次过(验证卡零 fail;自动归档未答卡=验证通过,不进失败计数)。

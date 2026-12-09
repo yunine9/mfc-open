@@ -106,7 +106,7 @@ class HookBranchReachabilityTests(unittest.TestCase):
     """铺桥的代码必须住在"全新仓真会走到"的那个分支上。
 
     今天的 bug 正是这个形状:铺桥被放进 corrupt(状态文件损坏)分支,而全新仓
-    (INACTIVE)的 userprompt 走的是 inject——那条路上代码根本不存在,于是内网
+    (INACTIVE)的 userprompt 走的是 inject——那条路上代码根本不存在,于是私有网络
     首战完全没生效。路由表是客观的,直接拿它断言,不靠人记得住。
     """
 

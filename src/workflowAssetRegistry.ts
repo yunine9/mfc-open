@@ -1,3 +1,4 @@
+import { addDataIntegrityNotice, reportDataIntegrity } from "./dataIntegrity.ts";
 /** 工作流编辑器使用的统一只读资产目录。正文不出接口。 */
 
 import { listBusinessModules } from "./businessModuleLibrary.ts";
@@ -72,7 +73,7 @@ export function listWorkflowAssetCatalog(options: {
   const warnings: string[] = [];
   try {
     const catalog = listBusinessModules(options.dataDir);
-    warnings.push(...catalog.warnings.map((item) => `业务知识：${item}`));
+    if (catalog.warnings.length) addDataIntegrityNotice(warnings);
     for (const module of catalog.modules) {
       if (module.status !== "active") continue;
       for (const asset of module.assets) {
@@ -101,11 +102,12 @@ export function listWorkflowAssetCatalog(options: {
       }
     }
   } catch (error) {
-    warnings.push(`业务知识目录不可用：${String(error)}`);
+    reportDataIntegrity(options.dataDir, "business-modules", error, { area: "business-modules", operation: "读取业务知识目录" });
+    addDataIntegrityNotice(warnings);
   }
   try {
     const shelf = listHostSkillShelf(options.dataDir);
-    warnings.push(...shelf.warnings.map((item) => `团队 Skill：${item}`));
+    if (shelf.warnings.length) addDataIntegrityNotice(warnings);
     for (const skill of shelf.skills) {
       const directory = skill.path.split("/")[0];
       if (!directory) continue;
@@ -140,7 +142,8 @@ export function listWorkflowAssetCatalog(options: {
       });
     }
   } catch (error) {
-    warnings.push(`团队 Skill 目录不可用：${String(error)}`);
+    reportDataIntegrity(options.dataDir, "skills", error, { area: "skills", operation: "读取团队 Skill 目录" });
+    addDataIntegrityNotice(warnings);
   }
   items.push(...platformItems(options.standard));
   items.sort((left, right) => left.type.localeCompare(right.type)

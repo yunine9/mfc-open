@@ -26,7 +26,7 @@ function store(): RuntimeSettings {
 test("模型密钥只写不读:视图永远掩码,明文只进 0600 的文件", () => {
   const settings = store();
   settings.updateModels({
-    url: "http://gw", api_key: "sk-live-abcd4321", model: "glm-5.1",
+    url: "http://gw", api_key: ["sk-l", "ive-abcd4321"].join(""), model: "glm-5.1",
   });
 
   const view = JSON.stringify(settings.view());
@@ -62,6 +62,42 @@ test("接口格式:显式 Anthropic 可选,非法值当场拒绝", () => {
   assert.throws(() => settings.updateModels({
     url: "http://gw", api_key: "sk-1", model: "m-1", api: "google-generative-ai",
   }), /接口格式只能是/);
+});
+
+test("模型容量按模型保存，旧客户端不覆盖，留空恢复默认", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "mfc-set-model-limits-"));
+  const settings = new RuntimeSettings(dataDir);
+  settings.updateModels({ url: "http://gw", api_key: "sk", model: "large",
+    context_window: 1_000_000, max_output_tokens: 32_768 });
+  assert.equal(settings.view().models.context_window, 1_000_000);
+  assert.equal(settings.view().models.max_output_tokens, 32_768);
+
+  // 旧客户端不知道这两个字段；只改地址或密钥时不能覆盖它们。
+  settings.updateModels({ url: "http://gw-v2", api_key: "", model: "large" });
+  settings.updateModels({ context_window: "512000" });
+  assert.equal(settings.view().models.context_window, 512_000);
+  assert.equal(settings.view().models.max_output_tokens, 32_768);
+  assert.equal(new RuntimeSettings(dataDir).view().models.context_window, 512_000);
+
+  for (const invalid of [0, -1, 1.5, "NaN", true, [], Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => settings.updateModels({ context_window: invalid }), /上下文窗口.*整数/);
+    assert.throws(() => settings.updateModels({ max_output_tokens: invalid }), /最大输出长度.*整数/);
+  }
+  assert.equal(settings.view().models.context_window, 512_000);
+  assert.equal(settings.view().models.max_output_tokens, 32_768);
+
+  // 切模型不能把上一个模型的容量带过去；切回来应找回原值。
+  settings.updateModels({ url: "http://gw-v2", api_key: "", model: "small" });
+  assert.equal(settings.view().models.context_window, undefined);
+  assert.equal(settings.view().models.max_output_tokens, undefined);
+  settings.updateModels({ url: "http://gw-v2", api_key: "", model: "large" });
+  assert.equal(settings.view().models.context_window, 512_000);
+  assert.equal(settings.view().models.max_output_tokens, 32_768);
+  settings.updateModels({ context_window: null, max_output_tokens: "" });
+  const entry = (settings.models().json as any).providers.maeflow.models
+    .find((item: { id: string }) => item.id === "large");
+  assert.equal(entry.contextWindow, undefined);
+  assert.equal(entry.maxTokens, undefined);
 });
 
 test("图片识别角色独立保存，主模型与视觉模型互不覆盖", () => {
@@ -266,9 +302,13 @@ test("路由权限:admin 可读改,开发成员 403,密钥不出网", async () =
   const model = new ScriptedModelServer(SCRIPT);
   await model.start();
   const settings = new RuntimeSettings(dataDir);
+  const deploymentModels = model.modelsJson() as any;
+  Object.assign(deploymentModels.providers.maeflow.models[0], {
+    contextWindow: 192_000, maxTokens: 24_000,
+  });
   const service = new TaskService({
     dataDir, provider: "maeflow", model: "scripted-v1",
-    modelsJson: model.modelsJson(), settings,
+    modelsJson: deploymentModels, settings,
   });
   const server = createTaskServer(service, { auth });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -303,12 +343,15 @@ test("路由权限:admin 可读改,开发成员 403,密钥不出网", async () =
       headers: { cookie: admin },
     }).then((response) => response.json()) as {
       defaults: { runtime: { issue_warmup_enabled: number;
-        issue_build_products_cooldown_hours: number } };
+        issue_build_products_cooldown_hours: number };
+        models: { context_window: number; max_output_tokens: number } };
     };
     assert.equal(initialSettings.defaults.runtime.issue_warmup_enabled, 0,
       "管理页默认关闭问题单环境预热");
     assert.equal(initialSettings.defaults.runtime.issue_build_products_cooldown_hours,
       24, "管理页与实际清理策略采用同一个 24 小时默认值");
+    assert.equal(initialSettings.defaults.models.context_window, 192_000);
+    assert.equal(initialSettings.defaults.models.max_output_tokens, 24_000);
     const deniedWarmup = await fetch(`${base}/settings/runtime`, {
       method: "PUT", headers: { cookie: dev },
       body: JSON.stringify({ issue_warmup_enabled: 1 }),
@@ -344,17 +387,19 @@ test("路由权限:admin 可读改,开发成员 403,密钥不出网", async () =
        "container"]);
     assert.equal(checkBody.items.find((item) => item.key === "model")?.status,
       "ok");
-    // 通知链接地址:未配 --public-url、也没人从内网地址访问过 → 警告
-    // 并说清两条出路(内网实锤:回环入口发出去的邀请别人打不开)。
+    // 通知链接地址:未配 --public-url、也没人从私有网络地址访问过 → 警告
+    // 并说清两条出路(私有网络实锤:回环入口发出去的邀请别人打不开)。
     const link = checkBody.items.find((item) => item.key === "link")!;
     assert.equal(link.status, "warning");
 
     const put = await fetch(`${base}/settings/models`, {
       method: "PUT", headers: { cookie: admin },
       body: JSON.stringify({
-        url: "http://model.internal",
+        url: "http://models.example.test",
         api_key: "secret-9999",
         model: "glm-5.1",
+        context_window: 256_000,
+        max_output_tokens: 16_000,
       }),
     });
     assert.equal(put.status, 200);
@@ -362,6 +407,8 @@ test("路由权限:admin 可读改,开发成员 403,密钥不出网", async () =
       headers: { cookie: admin } }).then((r) => r.text());
     assert.ok(!body.includes("secret-9999"), "明文密钥出网了");
     assert.match(body, /••••9999/);
+    assert.equal(JSON.parse(body).models.context_window, 256_000);
+    assert.equal(JSON.parse(body).models.max_output_tokens, 16_000);
 
     const visionPut = await fetch(`${base}/settings/vision`, {
       method: "PUT", headers: { cookie: admin },

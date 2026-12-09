@@ -86,6 +86,8 @@ test("阶段轨迹/审批卡与决定/台账成败:读成人话且按时间正�
         { kind: "UT", step: "build", succeeded: false,
           command: "mvn -pl notify-service -am test",
           at: "2026-08-15 10:30:00" },
+        { kind: "UT", step: "build", succeeded: false, command: "",
+          evidence_status: "unresolved", at: "2026-08-15 10:31:00" },
       ],
     },
   });
@@ -115,6 +117,7 @@ test("阶段轨迹/审批卡与决定/台账成败:读成人话且按时间正�
   assert.match(String(compile?.detail), /mvn -pl notify-service/);
   assert.equal(find(entries, "单元测试执行")?.tone, "danger");
   assert.match(String(find(entries, "单元测试执行")?.title), /失败/);
+  assert.equal(find(entries, "单元测试缺少执行证据")?.tone, "attention");
 
   assert.equal(find(entries, "开始执行")?.tone, "info");
 });

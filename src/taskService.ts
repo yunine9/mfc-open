@@ -1,9 +1,64 @@
-import { parseRequirementProjectionSources, validateRequirementProjection, RequirementGraphContractError,
+import { createTaskContainerTools, taskReadOnlyContainerMounts } from "./taskContainerTools.ts";
+import { trackTaskHostToolWrite } from "./taskServiceHelpers.ts";
+import { resolveICodeModelBinding } from "./icodeModelBinding.ts";
+import {
+  availableUtGenerationMethod, DEFAULT_BUILD_CACHE_MAX_GB, DEFAULT_BUILD_CACHE_RETENTION_DAYS,
+  DEFAULT_REPAIR_ROUNDS, DEFAULT_WORKSPACE_RETENTION_DAYS, discussionKeyFromParts, latestBuildMilestone, personalTaskLink, removeTaskTree,
+  reviewTaskLink, taskHostSkillsDir, taskTitle, undeliveredInterrupts, userFacingDeliveryFailure, waitingTaskDetail,
+} from "./taskServiceHelpers.ts";
+export {
+  availableUtGenerationMethod, DEFAULT_BUILD_CACHE_MAX_GB, DEFAULT_BUILD_CACHE_RETENTION_DAYS,
+  DEFAULT_REPAIR_ROUNDS, DEFAULT_WORKSPACE_RETENTION_DAYS, userFacingDeliveryFailure,
+} from "./taskServiceHelpers.ts";
+import { deliveryUnitBrief } from "./deliveryUnitBrief.ts";
+import { dataIntegrityNotices } from "./dataIntegrity.ts";
+import type {
+  TaskServiceOptions, TaskCommandContainer, TaskContainerFactoryInput, SystemCheckResult,
+} from "./taskHostOptions.ts";
+export type {
+  TaskServiceOptions, TaskCommandContainer, TaskContainerFactoryInput, TaskContainerFactory,
+  SystemCheckStatus, SystemCheckItem, SystemCheckResult,
+} from "./taskHostOptions.ts";
+import type {
+  TaskState, PrePushBuildWaiter, PipelineAttestation, UserInterventionReconciliation, GitPushReceipt,
+} from "./taskRuntimeState.ts";
+export type { TaskState } from "./taskRuntimeState.ts";
+import { normalizeDecisionSubmission, type DecisionSubmission } from "./taskDecisionSubmission.ts";
+import { finishOwnerMessages, markOwnerFeedbackForUnreviewedHead, ownerFeedbackSource, ownerMessagesForRecovery, rememberOwnerMessage, removeLegacyOwnerMessage, restorePendingMainSteers, savePendingMainSteers } from "./taskOwnerMessages.ts";
+export type { DeliveryCompileAction, DecisionSubmission } from "./taskDecisionSubmission.ts";
+import { REPAIR_CROSS_REPO_SEARCH } from "./repairCrossRepoSearch.ts";
+import { PRESERVE_PIPELINE_REPAIR_BEHAVIOR } from "./pipelineRepairGuidance.ts";
+import { fixedDocumentReceipt, taskDiagramTool, verifyDiagramReceipts } from "./taskDiagramCheck.ts";
+import { kernelReviewWork } from "./reviewWorkScope.ts";
+import { summarizeReviewRound } from "./reviewRoundTitle.ts";
+import { ReviewRoundChanges, reviewArchiveDirectory } from "./reviewRoundChanges.ts";
+import { createICodeMutationsInput, listICodeChangePeriods,
+  annotationForDisplay, matchAnnotationFixingTurn, type ICodeMutationsInput } from "./icodeMutationsAdapter.ts";
+import { TaskChangeHistory, nativeRoundId } from "./taskChangeHistory.ts";
+import { ICodeCloudSession } from "./icodeSessionDriver.ts";
+import { defaultTaskAgentEngine, restoreTaskAgentEngine, savedTaskAgentEngine } from "./taskSessionEngine.ts";
+import { draftTextFromAnnotations } from "./unifiedIntervention.ts";
+import type {
+  QueuedInterventionItem, SteerKnowledgeReference, UnifiedInterventionRequest, UnifiedInterventionResult,
+} from "./unifiedIntervention.ts";
+import {
+  assertAnnotationsNotQueued, cancelQueuedIntervention, consumeQueuedInterventions, hasSendableIntervention, listInterventionQueue, pendingInterruptRowsFromQueue, reconcileQueuedInterventions, saveICodeInterventionAttempts, promoteQueuedIntervention, runTaskIntervention,
+  type TaskInterventionHost,
+} from "./taskInterventionRuntime.ts";
+import { parseRequirementProjectionSources, validateRequirementProjection,
   REQUIREMENT_ASSESSMENT_EXAMPLE, REQUIREMENT_UNIT_EXAMPLE,
-  type RequirementProjectionRepository, type RequirementRepositoryAssessment, type RequirementDependency,
 } from "./requirementProjection.ts";
 export type { RequirementRepositoryAssessment, RequirementDependency } from "./requirementProjection.ts";
-import { runCodecheckPrepush, type CodecheckRunner } from "./codecheckPrepush.ts";
+import type {
+  CrossRepositoryUpdate, PrePushRuntimeState, PushReviewPresentation, RequirementGraph,
+  RequirementRepository, SplitEscalation, TaskDeletionResult, TaskProgress, TaskStatus, TaskSummary,
+} from "./taskSummary.ts";
+export type {
+  CrossRepositoryUpdate, PrePushRuntimeState, PushReviewPresentation, RequirementGraph,
+  RequirementRepository, SplitEscalation, TaskDeletionResult, TaskProgress, TaskStatus, TaskSummary,
+};
+import { runCodecheckPrepush } from "./codecheckPrepush.ts";
+import { resolveThinkingLevel, type ThinkingLevel } from "./agentThinking.ts";
 import { isReviewTaskEnded } from "./reviewParticipation.ts";
 import { runCodecheckSkillSession } from "./codecheckSkillSession.ts";
 import { createContainerBashOperations } from "./issueFlow/containerBash.ts";
@@ -18,59 +73,68 @@ import { KnowledgeAnswers, KnowledgeAnswerError } from "./knowledgeAnswers.ts";
 import { syncModuleKnowledge, readModuleKnowledgeSync } from "./knowledgeRepositorySync.ts";
 import { readModuleKnowledgeContentRevision } from "./knowledgeRepositorySnapshots.ts";
 import { createKnowledgeAnswerRunner } from "./knowledgeAnswerRunner.ts";
-import { COMMIT_CONTENT_GUIDANCE } from "./ownerDecisionContext.ts";
-import { deliveryFileList, pendingPushFiles, type PushFileList } from "./deliveryFileList.ts";
+import { COMMIT_CONTENT_GUIDANCE, OWNER_MESSAGE_GUIDANCE } from "./ownerDecisionContext.ts";
+import { pendingPushFiles, type PushFileList } from "./deliveryFileList.ts";
 import { humanFeedbackReason, resolvedWorkspaceFeedback, resumeRecordedFeedback } from "./feedbackCompletion.ts";
 import { gitNullPaths, recoverQuotedGitPaths } from "./gitPaths.ts";
-import { correctKernelTicket } from "./kernelDelivery.ts";
+import { closeKernelWorkspaceFeedback, correctKernelTicket } from "./kernelDelivery.ts";
 import { closeMergeRequest } from "./mrClient.ts";
-import { ticketCorrectionBlocks, prepareTicketRewrite, applyTicketRewrite, correctionJournal, validateCorrectionTicket, writeCorrectionJson, mapCorrectionReferences, migrateTicketArtifacts, type TicketCorrection, type TicketRewrite } from "./ticketCorrection.ts";
+import { recoverCorrectedMr, ticketCorrectionBlocks, prepareTicketRewrite, applyTicketRewrite, correctionJournal, validateCorrectionTicket, validateTicketCorrectionArtifacts, writeCorrectionJson, mapCorrectionReferences, migrateTicketArtifacts, type TicketCorrection, type TicketCorrectionJournal } from "./ticketCorrection.ts";
 import { annotationSubmissionView, type AnnotationSubmissionView } from "./annotationSubmissionView.ts";
-import { assertRepositoryCloneAddress } from "./repositoryAddress.ts";
+import { queuedDecisionAnnotation, unclosedReviewAnnotation } from "./annotationPending.ts";
+import { validateRepositoryAddress } from "./repositoryAddress.ts";
 import { applyGitCommitIdentity, gitCommitIdentityConfigs } from "./gitCommitIdentity.ts";
 import { DeliveryExperiences } from "./deliveryExperience.ts";
-import { DeliverySummaries, deliveryReportView, type DeliveryReportView } from "./deliverySummary.ts";
+import { DeliverySummaries, deliveryReportView } from "./deliverySummary.ts";
 import { DeliveryImprovements, initializeImprovementPolicy, readImprovementPolicy, updateImprovementPolicy } from "./deliveryImprovement.ts";
 import { memoryFeedbackEvidence } from "./memoryFeedback.ts";
 import { progressAdvanced, taskProgressTimestamp } from "./taskProgressTime.ts";
 import type { ComponentRepository } from "./componentRepositories.ts";
-import { importExternalReviews, importStoredExternalReviews, notifyExternalReviews } from "./externalReviewInbox.ts";
+import { distinctReviewNotes, importStoredExternalReviews, mrFeedbackNote, notifyExternalReviews, unmatchedMrFeedback } from "./externalReviewInbox.ts";
 import { awaitTaskDeliveryAnalytics, buildDeliveryAnalysis, observeDeliveryCode, recordDeliveryPublication } from "./deliveryAnalytics.ts";
-import { concurrentWorkPrompt } from "./concurrentWorkPrompt.ts";
 import { resolveProductBranch } from "./configurationCenter.ts";
-import { createMemoryContext } from "./memoryContext.ts";
+import { createMemoryContext, type MemoryContextMode } from "./memoryContext.ts";
 import { repositoryIdentity } from "./knowledgeAssetModel.ts";
-import { applyEarlyStart, previewEarlyStart, refreshDependencyQueue, concurrentTicketConflict, scheduledGraphDependencies, runnableQueueIndex, dependencyScheduleContext, type DependencyAdjustment, type EarlyStartInput } from "./dependencyScheduling.ts";
+import { applyEarlyStart, previewEarlyStart, refreshDependencyQueue, createTicketConflictLookup, scheduledGraphDependencies, runnableQueuePositions, dependencyScheduleContext, type EarlyStartInput } from "./dependencyScheduling.ts";
 import { resumePrePushVerification } from "./prepushRecovery.ts";
 import { fetchMrDiscussions, observeMrDiscussions, discussionRevision, discussionKey, type DiscussionItem, type DiscussionFetch } from "./mrDiscussions.ts";
-import { postMrDiscussionReply } from "./mrDiscussionReply.ts";
+import { MrReplyNeedsReview, postMrDiscussionReply } from "./mrDiscussionReply.ts";
 import { reconcileRemoteDelivery, remoteDeliveryAllowsProceed, observePublishedBranch, mergedIncludesLocalHead, needsRemoteRecovery, type RemoteReconcileHost } from "./remoteDeliveryReconcile.ts";
-import { requirementDecisionContract, confirmsRequirementGraph, REQUIREMENT_GRAPH_APPROVE, isMainTaskDelivery } from "./requirementDecisionContract.ts";
-import { recoverTaskCwd } from "./taskWorkspaceRecovery.ts";
+import { confirmsRequirementGraph, REQUIREMENT_GRAPH_APPROVE, isMainTaskDelivery, isRequirementGraphConfirmation } from "./requirementDecisionContract.ts";
+import { analysisRepositories, prepareTaskRepository, readCheckoutGit, taskRepositoryPath, type AuxiliaryRepository } from "./taskRepositories.ts";
+import { recoverTaskCwd, resolveTaskArtifactRoot } from "./taskWorkspaceRecovery.ts";
 import { retireKernelReviewRequest } from "./kernelReviewRequest.ts";
-import { CI_MISSION_END, shouldVerifyCiPush } from "./ciMission.ts";
-import { scopePipelineArtifacts } from "./pipelineArtifactScope.ts";
-import { annotationReviewAnswer, submitAnnotationReviewDecision, explicitlyRequestsReviewFeedback, isReviewAdjustmentAnswer, reviewDecisionContract, pendingReviewAnnotation } from "./reviewDecisionContract.ts";
+import { currentPipelineArtifactScope, scopePipelineArtifacts } from "./pipelineArtifactScope.ts";
+import { hasCurrentReviewReport, isFinalCodeReview, REQUIREMENT_OVERALL_ANCHOR, STAGE_REVIEW_PREFIX, type StageReviewReply, annotationReviewAnswer, submitAnnotationReviewDecision, explicitlyRequestsReviewFeedback, simpleApprovalOption, reviewDecisionContract, pendingReviewAnnotation } from "./reviewDecisionContract.ts";
 import { recordMemoryUsage, readMemoryUsage, type MemoryUsageEvent } from "./memoryUsage.ts";
 import { resumedWarmupBaselineMatches } from "./baselineWarmup.ts";
-import { historicalPipelineFeedback, observedPipelineRun, projectPipelineRun, enterRepairVerification, projectPushReceipt, confirmedPipelineRun, validPushReceipt } from "./pipelineHandoff.ts";
+import { historicalPipelineFeedback, readTaskPipelineRun, recordedPipelineRun, pipelineObservation, projectPipelineRun, enterRepairVerification, projectPushReceipt, validPushReceipt, unchangedPipelineFacts, type PipelineObservation } from "./pipelineHandoff.ts";
+import { deliveryMrIid } from "./mrImportTypes.ts";
+import { verificationIsObservationOnly, verificationOwner } from "./taskVerificationControl.ts";
+import { taskTestHandoff } from "./taskTestGuidance.ts";
+import { previousPublicationRunId, publicationScope, receiptTargetsRepository, reconcilePublicationRun, sameBranchCommit, samePublication } from "./taskPublicationScope.ts";
 import { watchTaskPipeline } from "./taskPipelineWatch.ts";
-import { getPipelineStatus, triggerPipeline, type PipelineRun } from "./pipelineClient.ts";
+import { deliveryQueryRetryNotice, nextDeliveryQueryRetry } from "./deliveryQueryRetry.ts";
+import { requestPublishedPipeline, StaleTaskPublicationError } from "./taskPipelinePublication.ts";
+import { type PipelineRun } from "./pipelineClient.ts";
 import { readResourceBlocks } from "./repositoryResourcePolicy.ts";
 import { orderedRecord, decisionRequestDigest } from "./decisionRequestDigest.ts";
-import { confirmHostPush, PUSH_SCOPE_GUIDANCE, HOST_PUSH_CHOICE_EFFECTS, HOST_PUSH_CONFIRM_STEP } from "./taskPushConfirmation.ts";
-import { readAnalysisArchitecture, STORY_ARCHITECTURE_GUIDANCE } from "./storyArchitecture.ts";
-import { readAnalysisSemanticArchitecture, SEMANTIC_ARCHITECTURE_GUIDANCE } from "./semanticArchitecture.ts";
-import { feedbackReceiptInstructions } from "./feedbackReceiptInstructions.ts";
+import { HOST_PUSH_CHOICE_EFFECTS, HOST_PUSH_CONFIRM_STEP, LEGACY_HOST_PUSH_REPAIR, legacyPushAdjustmentSelected, legacyPushAdjustmentText } from "./taskPushConfirmation.ts";
+import { analysisRepositoryNames, requirementAnalysisPrompt } from "./requirementAnalysisPrompt.ts";
+import { readAnalysisArchitectureInput } from "./storyArchitectureValidation.ts";
+import { confirmMrReplyResolutions, knownMrDiscussionVersions, matchesMrReply, matchesOutboxMr, publishedMrReply, publishedMrReplies, reviewReplyKey, reusePublishedMrReply, updateMrReplyWait, mrReplySources, projectTsFeedbackReply, resolveTsFeedbackReply, staleOutboxMrReply } from "./taskTsFeedbackReply.ts";
+import { feedbackReceiptInstructions, missingFeedbackResults, readTaskFeedbackReceipt,
+  type ActiveFeedbackReceipt } from "./taskFeedbackReceipt.ts";
 import type { AnnotationResolution } from "./annotations.ts";
 import { readRequirementPlan, currentRequirementPlan } from "./requirementPlan.ts";
+import { assertRequirementReviewVersion, openCompletedRequirementReview, prepareAnalysisPlanSubmission } from "./requirementPlanSubmission.ts";
 import { requirementDiff } from "./documentDiff.ts";
 import { withLiveReviewReceipts } from "./liveReviewReceipts.ts";
 import { recordTaskCreationAudit } from "./taskCreationAudit.ts";
-import { parseDocumentReviewReceipts } from "./documentReviewReceipts.ts";
+import { finishDocumentReview, readDocumentReviewDraft } from "./documentReviewReceipts.ts";
 import { OverallStoryCoordinator } from "./overallStory.ts";
-import { OVERALL_STORY_ARTIFACT, currentStoryFile, readStoryState } from "./overallStoryStore.ts";
-import { runOverallStorySession } from "./overallStoryAgent.ts";
+import { OVERALL_STORY_ARTIFACT, currentStoryFile, readCurrentStory, readStoryState, syncPublishedStoryCopy } from "./overallStoryStore.ts";
+import { readStoryOutput, runOverallStorySession } from "./overallStoryAgent.ts";
 import { auxiliarySessionEpoch, hasAuxiliarySessions, trackAuxiliarySession, untrackAuxiliarySession, abortAuxiliarySessions, interruptWarmupReceipt } from "./auxiliarySessions.ts";
 /**
  * 任务编排(主 spec §5.2 的任务 API + 流程编排两个模块的骨架)。
@@ -86,7 +150,6 @@ import { auxiliarySessionEpoch, hasAuxiliarySessions, trackAuxiliarySession, unt
 import { taskAgentMaterialInstructions, prepareReviewReplyFile, repairTaskAgentFileOwnership } from "./taskAgentFiles.ts";
 import { createRequirementAnalysisGateContract } from "./requirementAnalysisGate.ts";
 export { createRequirementAnalysisGateContract } from "./requirementAnalysisGate.ts";
-import { prepareMaeBuildSupport, isMaeRepository, maeBuildRoot, maeBuildVolumes, MAE_BUILD_ASSETS, MAE_BUILD_MOUNT } from "./maeBuildSupport.ts";
 import {
   accessSync,
   appendFileSync,
@@ -103,23 +166,27 @@ import {
   rmSync,
   writeFileSync,
   openSync, fsyncSync, closeSync,} from "node:fs";
+import { rm as removeDirectory } from "node:fs/promises";
 import { readAppendOnlyJsonl } from "./jsonlTailRepair.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
+import { listTaskSkills, type TaskSkillsResult } from "./taskSkills.ts";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { hostSkillNames } from "./hostSkillRuntime.ts";
 import { launchRepositoryOptions } from "./launchRepositoryOptions.ts";
-import { annotationSubmissionReceipt, resumeQueuedAnnotationSubmission, assertAnnotationOwnerAccess, annotationSubmissionPlan, pickAnnotationSubmission, requirementSubmissionReceipt, submitAnnotationWithReceipts } from "./annotationSubmission.ts";
+import { annotationSubmissionReceipt, resumeQueuedAnnotationSubmission, assertAnnotationOwnerAccess, annotationSubmissionPlan, pickAnnotationSubmission, requirementSubmissionReceipt, submitAnnotationSnapshot, submitAnnotationWithReceipts } from "./annotationSubmission.ts";
 import { resetQueuedRequirementReviews, submitRequirementReview, interruptRequirementReviews } from "./requirementReviewQueue.ts";
 import {
   AnnotationPermissionError,
   AnnotationStore,
   REQUIREMENT_GRAPH_ARTIFACT,
   TASK_REQUIREMENT_ARTIFACT,
+  previousAnnotationAttempt,
   reanchor,
   renderAnnotations,
   type Annotation,
+  type AnnotationResponse,
   type AnnotationOperation,
   type AnchorCheck,
   type AnnotationInput,
@@ -141,21 +208,21 @@ import {
 import { MemorySidecar, DEFAULT_MEMORY_BUDGETS, type MemorySearchHit } from "./memorySidecar.ts";
 import { createMemoryTools, memoryContextQuery, resolveMemoryHits } from "./memoryTools.ts";
 import { KnowledgeSearch, resolveKnowledgeModules, type KnowledgeContext } from "./knowledgeSearch.ts";
+import { withKnowledgeIndexHealth } from "./knowledgeIndexHealth.ts";
 import { createKnowledgeTool } from "./knowledgeTools.ts";
 import { ComponentKnowledgeConsumption } from "./componentKnowledgeConsumption.ts";
 import { ComponentPlan } from "./componentPlan.ts";
 import type { TaskDeliverySummary } from "./taskDeliverySummary.ts";
-import { DELIVERY_SPLIT_GUIDANCE } from "./deliverySplitGuidance.ts";
 import { createSplitProposalTool, type SplitProposalInput } from "./splitProposalTool.ts";
-import { projectKernelFeedback } from "./feedbackProjection.ts";
+import { kernelFeedbackBatches, projectKernelFeedback } from "./feedbackProjection.ts";
 import { readTaskHostDocument } from "./taskHostDocuments.ts";
-import { collectAgentDiagnostics } from "./taskHostDiagnostics.ts";
-import { TaskHostLedger, hostResumeMission, createTaskHostTools, finishTaskHostOperation, recordTaskHostInstruction, refreshOwnerInputProjection, taskDeferredFeedback, deferredAnnotationIds, deferredPipeline, taskHostGoal, relatedHostTask, settleVerificationStop, recoverHostPushProjection, type TaskHostRuntime } from "./taskHostTools.ts";
+import { assertTaskReadRoot, collectAgentDiagnostics } from "./taskHostDiagnostics.ts";
+import { TaskHostLedger, goalAfterHostOperation, createTaskHostTools, finishTaskHostOperation, recordTaskConversationInput, recordTaskHostInstruction, refreshOwnerInputProjection, taskDeferredFeedback, deferredAnnotationIds, deferredPipeline, taskHostGoal, relatedHostTask, settleVerificationStop, recoverHostPushProjection, type TaskHostRuntime } from "./taskHostTools.ts";
 import { prepareHostPush } from "./hostPushPreparation.ts";
 import { deliveryCommitTree } from "./deliveryCommitTree.ts";
-import { canHandoffReview, handoffReview } from "./reviewHandoff.ts";
 import { prepareMainTaskDelivery, mainTaskDeliveryContext } from "./requirementSingleDelivery.ts";
-import { materializeAnalysisDecisions } from "./analysisDecisionContext.ts";
+import { ANALYSIS_REPOSITORY_CHOICES, ANALYSIS_REPOSITORY_STEP, analysisRepositoryDecision, analysisRepositoryName,
+  appendAnalysisRepositories, createAnalysisRepositoryTool, pendingAnalysisRepositories, prepareAnalysisRepositories } from "./requirementAnalysisRepositories.ts";
 import {
   dirname as pathDirname,
   isAbsolute as pathIsAbsolute,
@@ -163,6 +230,7 @@ import {
   sep as pathSep,
 } from "node:path";
 import {
+  annotationClosure,
   annotationClosures,
   answeredClarificationReceipt,
   blockingAnnotations,
@@ -181,9 +249,7 @@ import {
   type WorkspaceReviewReceipt,
 } from "./feedbackPolicy.ts";
 import {
-  type PushReviewPolicy, describeDirtyPaths, listedPaths,
-  normalizedDeliveryPaths, pushReviewCallId, pushReviewPolicyFor, hasPushApproval, latestPushDecision,
-  pushWaitingDetail, samePaths,
+  describeDirtyPaths, listedPaths, normalizedDeliveryPaths, samePaths,
 } from "./pushReviewPolicy.ts";
 import {
   DeliveryOutbox,
@@ -195,13 +261,29 @@ import {
   deliveryChangeSnapshot,
   frozenTaskBaseline,
   DIFF_NAME,
+  PIPELINE_EVIDENCE_GAP_ARTIFACT,
   PIPELINE_EVIDENCE_GAP_FILE,
+  pipelineEvidenceMaterial,
+  type PipelineEvidenceSource,
   readArtifact,
   readArtifactAsync,
-  resolveArtifactRoot,
+  readArtifactFileDiffAsync,
+  reviewDocumentFiles,
   type DeliveryRevisionComparison,
 } from "./artifacts.ts";
 import { KernelHost } from "./kernelHost.ts";
+import {
+  bootstrapTsRequirementFlow,
+  createRequirementFlowTools, checkTsStageConfirmation, prepareTsStageQuestion, projectTsRequirementProgress, requirementQuestionForDisplay,
+  tsStageChoiceEffects, tsStageConfirmationContext, tsStageDecision, TS_REQUIREMENT_PHASE_NAMES,
+  isTsRequirementFlowEnabled,
+  assertSafeTicketSegment, createTsAnalysisOutputTool, inferTaskFlowEngine, initializeNextTsDelivery, tsBranchCheckoutArgs, tsContinuationHasStarted,
+  tsWorkspaceReviewBatches,
+  readTsFlowState,
+  recordTsPipelineEvidence,
+  renderStageGuidance,
+  TS_REQUIREMENT_STAGES,
+} from "./requirementFlowEngine.ts";
 import {
   collectTaskDiagnostics,
   writeTaskDiagnostics,
@@ -211,6 +293,7 @@ import {
   matchesStepChoice,
   stepChoiceEffects,
   stepReviewSurface,
+  preselectedWorkflow,
   workflowChoices,
   workflowLabel,
   type StepChoiceEffect,
@@ -222,7 +305,6 @@ import {
   readCurrentExecutionPlanReadingAsync,
   type ExecutionPlanReading,
   readExecutionPlaybookOptions,
-  type ExecutionPlan,
   type ExecutionPlaybookOption,
 } from "./executionPlan.ts";
 import {
@@ -253,40 +335,11 @@ import {
   probeDeliveryPlatform,
   type DeliveryPlatformCheck,
 } from "./deliveryPlatformProbe.ts";
-import type { DeploymentRuntimeCheck } from "./deploymentPreflight.ts";
 
-/**
- * 任务快照会把知识与 Skill 包设成只读；直接 rm -r 时，macOS 会因为
- * 只读子目录无法摘除目录项而报 ENOTEMPTY。清理前只在已校验的任务树
- * 内恢复目录权限，遇到软链接只删除链接本身，绝不跟随到任务外。
- */
-function removeTaskTree(path: string): void {
-  const makeRemovable = (current: string): void => {
-    if (!existsSync(current)) return;
-    const stat = lstatSync(current);
-    if (stat.isSymbolicLink()) return;
-    if (!stat.isDirectory()) {
-      chmodSync(current, 0o600);
-      return;
-    }
-    chmodSync(current, 0o700);
-    for (const entry of readdirSync(current)) {
-      makeRemovable(join(current, entry));
-    }
-  };
-  makeRemovable(path);
-  rmSync(path, {
-    recursive: true,
-    force: true,
-    maxRetries: 5,
-    retryDelay: 50,
-  });
-}
 import {
   AGENT_REQUIREMENT_DOCUMENT,
   MAX_REQUIREMENT_DOCUMENT_BYTES,
   STORED_REQUIREMENT_DOCUMENT,
-  materializeDeliveryDocument,
   materializeRequirementDocument,
   requirementContext,
   requirementDocumentMeta,
@@ -295,6 +348,7 @@ import {
   readRequirementRevision,
   storeRequirementRevision,
 } from "./requirementDocument.ts";
+import { DELIVERY_CHAIN, DELIVERY_DOCUMENTS, DELIVERY_UNIT, hasDeliverySeed, prepareDeliveryDocument, publishDeliveryDocument, readDeliverySeed } from "./deliveryUnitDocuments.ts";
 import {
   loadRequirementAssets,
   materializeRequirementAssets,
@@ -310,13 +364,13 @@ import {
   type RequirementSource,
 } from "./requirementMaterials.ts";
 import { readJson } from "./jsonBody.ts";
+import { withRemoteReadTimeout } from "./remoteReadTimeout.ts";
 import { fetchMrGates } from "./mrGateClient.ts";
 import {
   isBlindPipelineInput,
   mirrorPipelineArtifacts as mirrorPipelineArtifactsShared,
 } from "./pipelineMirror.ts";
 import type {
-  Notifier,
   NotifyQuestion,
   NotifyRecord,
 } from "./notifier.ts";
@@ -328,7 +382,7 @@ import {
 } from "./activity.ts";
 import { buildConversation, type ConversationView } from "./conversation.ts";
 import { TranscriptStore } from "./transcriptStore.ts";
-import { GateService, type GateContract } from "./gateService.ts";
+import { GateService } from "./gateService.ts";
 import {
   HumanGate,
   StateConflictError,
@@ -337,7 +391,7 @@ import {
 } from "./humanGate.ts";
 import { humanizeRepositoryIds } from "./repositoryNames.ts";
 import { CloudSession, type Outcome } from "./sessionDriver.ts";
-import { continueRetainedSession, discardRetainedSession, retainIdleSession, handoffSession, hostActionStopsContainer } from "./hostSessionContinuity.ts";
+import { continueRetainedSession, discardRetainedSession, retainIdleSession, handoffSession } from "./hostSessionContinuity.ts";
 import {
   probeVisionCapability,
   type VisionModelChoice,
@@ -349,38 +403,34 @@ import {
   TaskContainerUnavailableError,
   sweepManagedTaskContainers,
   taskContainerInstance,
-  type DockerRunner,
-  type TaskContainerLimits,
-  type TaskContainerMetadata,
-  type TaskContainerOptions,
 } from "./containerRuntime.ts";
 import {
-  prepareContainerHostPaths,
-  prepareContainerWritableFile,
+  repairContainerCloneOwnership,
+  repairContainerGitWorktreeOwnership,
   repairContainerKernelOwnership,
   repairContainerMutationOwnership,
+  repairContainerTaskGitOwnership,
 } from "./containerOwnership.ts";
-import type { ExternalAction, PgProjection } from "./projection.ts";
-import { SystemCheckTrace } from "./runtimeDiagnostics.ts";
+import { prepareContainerHostPathsAsync } from "./containerOwnershipBackground.ts";
+import type { ExternalAction } from "./projection.ts";
+import { knowledgeIndexHasForegroundRequests, SystemCheckTrace } from "./runtimeDiagnostics.ts";
 import { runDeploymentCheck } from "./deploymentSystemCheck.ts";
-import type { ModelsSettings, RuntimeSettings } from "./settings.ts";
 import { personalLaneChoice, resolveModelConfig, type ResolvedModelConfig } from "./modelResolution.ts";
 import { ReviewStore, assertReviewCanComplete, type ReviewRequest } from "./reviews.ts";
 import {
   onlyUnfixableToolFailures,
-  parsePipelineChecks,
-  selectTerminalRun,
   summarizeFailedChecks,
   type PipelineCheck,
 } from "./pipelineContract.ts";
 import {
   assessPipelineRepairEvidence,
+  hasActionablePipelineSummary,
   PIPELINE_DIMENSION_TEXT,
   type PipelineArtifactText,
   type PipelineEvidenceAssessment,
 } from "./pipelineEvidence.ts";
 import {
-  inspectKernelPosition, inspectKernelDeliveryReady, stalledKernelStep,
+  inspectKernelPosition, inspectKernelDeliveryReady,
   inspectKernelTaskCompletion,
   type KernelCompletionAttestation,
 } from "./terminalAttestation.ts";
@@ -405,6 +455,7 @@ import {
 } from "./continuousReviewMigration.ts";
 import {
   FeedbackStore,
+  endedMrFeedback,
   FeedbackStoreCorruptionError,
   type FeedbackRecord,
   type FeedbackSource,
@@ -435,15 +486,14 @@ import {
   type LaunchKnowledgePreviewInput,
 } from "./launchKnowledgePreview.ts";
 import {
-  discoverRepositorySkills,
-  type RepositorySkillCatalog,
-  type RepositorySkillDescriptor,
-} from "./repositorySkills.ts";
+  TaskRepositoryLaunch, type RepositoryProbeInput, type RepositoryProbeResponse,
+  type RepositorySkillCatalogInput, type RepositorySkillCatalogResponse,
+} from "./taskRepositoryLaunch.ts";
+export type { RepositoryProbeResponse, RepositoryProbeResult, RepositorySkillCatalogResponse } from "./taskRepositoryLaunch.ts";
 import {
   KnowledgeTrace,
   knowledgeUsageSnapshot,
   type KnowledgeResourceRef,
-  type TaskKnowledgeUsage,
 } from "./knowledgeTrace.ts";
 import {
   buildHostSkillEffects,
@@ -470,7 +520,6 @@ import {
 } from "./knowledgeExtraction.ts";
 import {
   REQUIREMENT_REVIEW_DOCUMENT,
-  REQUIREMENT_REVIEW_RECEIPTS,
   REQUIREMENT_REVIEW_SESSION_POLICY,
   createRequirementReviewGateContract,
   prepareRequirementReviewWorkspace,
@@ -498,7 +547,6 @@ import {
   type PrePushAgentReport,
   type PrePushRunRequest,
   type PrePushRunResult,
-  type PrePushRunner,
   prePushEvidenceFacts,
 } from "./prepushAgent.ts";
 import {
@@ -506,7 +554,6 @@ import {
   warmupMission,
   type WarmupRunRequest,
   type WarmupRunResult,
-  type WarmupRunner,
 } from "./warmupAgent.ts";
 import {
   detectPrePushBuildProfile,
@@ -544,26 +591,27 @@ import {
   CommitMessagePolicyError,
   DEFAULT_COMMIT_CONVENTION,
   cloudCommitSubject,
-  commitHookRejection,
-  rejectedCommitSha,
-  repairedPlatformCommitSubject,
   validTaskCommitSubject,
   type CommitSubjectRecord,
 } from "./commitPolicy.ts";
 import { continuationTarget, finalMrContinuationBlock } from "./finalMrContinuationPolicy.ts";
 import { applyFinalMrLink, refreshLinkedFinalMr } from "./taskFinalMrTracking.ts";
 import { captureOriginalMr, type FinalDeliveryMr } from "./taskFinalMr.ts";
-import { FinalMrSamples, type MrSamplingState } from "./finalMrSamples.ts";
+import { FinalMrSamples } from "./finalMrSamples.ts";
 import { readFinalDeliveryMr, normalizeRepairMrUrl } from "./mrImport.ts";
 import { HostGitSandbox, runGitProcess } from "./hostGitSandbox.ts";
+import { cleanRemoteUrl, hardenAgentGitBoundary, registerAgentPlatformLocalExcludes } from "./taskGitBoundary.ts";
 import { preserveGitAiNotes, publishGitAiNotes } from "./gitAiNotes.ts";
-import { archiveContinuationRuntime, continuationInstructions, continuationPending, resetContinuationBranch, snapshotContinuation, type TaskContinuation, type TaskDeliveryHistory } from "./taskContinuation.ts";
+import { archiveContinuationRuntime, continuationInstructions, continuationPending, resetContinuationBranch, snapshotContinuation, restoreContinuationReview, type TaskContinuation } from "./taskContinuation.ts";
+import { rewriteTaskCommitGraph } from "./taskCommitRewrite.ts";
 import { TaskBranchSync, type BranchSyncRequest } from "./taskBranchSync.ts";
 import {
   classifyDeliveryFailure,
   deliveryFailureMessage,
+  FEEDBACK_RESULT_INVALID,
   FEEDBACK_RESULT_MISSING,
   heldForKernelUnavailable,
+  ownerDecisionConflict,
 } from "./deliveryFailure.ts";
 import {
   evidenceRetryStillValid, recoveryDelayMs, recoveryStillNeeded as stillNeedsRecovery,
@@ -571,10 +619,10 @@ import {
   stallNotice, stallReasonOf, stallWrite, verificationBudgetMs,
 } from "./deliveryRecovery.ts";
 import {
-  CLOSED_MR_WRITE, REOPENED_MR_WRITE, autoRepairDisabledText, classifyGates,
+  CLOSED_MR_WRITE, REOPENED_MR_WRITE, autoRepairDisabledText, classifyGates, gateRepairFacts, openMrDriftReason, sourceShaDrift,
   mergedCompletionDetail, mergedPendingAttestationWrite,
   nextWatchStep, stopFailures, waitingWrite,
-  type GateView,
+  type GateRepair, type GateView,
 } from "./mergeWatch.ts";
 import { crossRepositoryUpdateContext, syncCrossRepositoryGroup } from "./crossRepositoryUpdates.ts";
 import { materializeReviewAssets, readReviewAsset, storeReviewAsset } from "./reviewAssets.ts";
@@ -585,18 +633,13 @@ import {
   restoreTokenUsageState,
   tokenUsageSnapshot,
   type ModelTokenUsageSample,
-  type TaskTokenUsage,
-  type TokenUsageState,
 } from "./tokenUsage.ts";
 import {
   createSafeGitView,
   runSafeWorktreeGit,
   runSafeWorktreeGitAsync,
-  safeGitEnvironment,
-  type SafeGitCommitIdentity,
 } from "./safeGit.ts";
 import {
-  AGENT_PLATFORM_LOCAL_EXCLUDES, removeLegacyDeliveryExcludes,
   AGENT_PLATFORM_ROOTS,
   FLOW_RUNTIME_LOCAL_EXCLUDES,
   AGENT_PLATFORM_PATHSPECS,
@@ -623,16 +666,16 @@ import {
   type IssueEnvironmentRef,
 } from "./issueEnvironment.ts";
 import {
-  deliveryStopped, projectRepairStopped, projectStatusLabel, projectTaskFocus, type TaskFocus,
+  deliveryStopped, projectRepairStopped, projectStatusLabel, projectTaskFocus,
 } from "./taskFocus.ts";
-import { NotFoundError, TaskControlError } from "./errors.ts";
+import { MergeWorktreeBlockedError, NotFoundError, TaskControlError } from "./errors.ts";
 import { createMergeRequest } from "./mrClient.ts";
 import { resolveModuleMrParticipants } from "./moduleMrParticipants.ts";
-import type { MrParticipantsResult } from "./mrParticipants.ts";
 import { MR_DESCRIPTION_STEP, askMrDescription, savedMrDescription } from "./mrDescription.ts";
 import {
   DEVELOPER_ASSISTANT_SESSION,
   appendDeveloperAssistantMessage,
+  beginDeveloperAssistantWork,
   developerAssistantConversation,
   developerAssistantGateContract,
   developerAssistantHandoffPrompt,
@@ -646,6 +689,8 @@ import {
 import {
   beginDeveloperAssistantHandoff,
   captureDeveloperAssistantWorktree,
+  deliveryAfterWorkspaceChange,
+  publicationAtHandoff,
   finishDeveloperAssistantHandoff,
   inspectDeveloperAssistantAvailability,
   markDeveloperAssistantReturned,
@@ -654,108 +699,11 @@ import {
   type DeveloperAssistantHandoff,
 } from "./developerAssistantHandoff.ts";
 
-/** 现场保留期默认两周(用户 2026-08-22 拍板)。 */
-export const DEFAULT_WORKSPACE_RETENTION_DAYS = 14;
-/** 构建缓存比任务现场更值得复用，但也必须有自动止涨边界。 */
-export const DEFAULT_BUILD_CACHE_RETENTION_DAYS = 30;
-export const DEFAULT_BUILD_CACHE_MAX_GB = 100;
 const FINAL_MR_ASSISTANT_READ_ONLY = "已关联最终 MR，请在本地修改代码。任务完成后可按任务详情中的提示开始下一轮修改。";
-const DELIVERY_CHAIN_SOURCE = "chain-plan.md";
-const DELIVERY_UNIT_SOURCE = "unit-brief.md";
-const AGENT_DELIVERY_CHAIN = ".mae-flow-chain.md";
-const AGENT_DELIVERY_UNIT = ".mae-flow-unit.md";
-
-/** 交付失败在页面上的人话。原始异常仍进服务日志/诊断包；任务摘要只
- * 保留用户能据此行动的结论，避免 TypeError 和宿主绝对路径外泄。 */
-export function userFacingDeliveryFailure(error: unknown): string {
-  const raw = String(error).replace(/^(Error:\s*)+/, "").trim();
-  if (commitHookRejection(raw)) {
-    const sha = rejectedCommitSha(raw);
-    return `推送被仓库拒绝：提交${sha ? ` ${sha.slice(0, 12)}` : ""}`
-      + "的说明不符合仓库规范。远端没有接收这次更新，请修正提交说明后重新尝试交付";
-  }
-  if (/\bfetch failed\b/i.test(raw)) {
-    return "交付平台暂时连接不上，请检查平台地址或网络";
-  }
-  if (/平台返回里没有 MR 链接/i.test(raw)) {
-    return "交付平台响应不完整，未返回 MR 链接";
-  }
-  if (/remote unpack failed:\s*unable to create temporary object directory/i
-    .test(raw)) {
-    return "宿主推送失败：远端代码仓暂时无法写入，请检查仓库服务或存储权限";
-  }
-  // 非快进拒收 = 探测与推送之间有人往分支上推了东西。它不是坏契约,
-  // 重试有意义:下一轮 tryDeliver 开头会把外来提交接上再推。这句话
-  // 因此必须留在自愈通道里,别落进 deterministicDeliveryFailure。
-  if (/non-fast-forward|fetch first|\[rejected\]/i.test(raw)) {
-    return "远端分支已被他人更新，系统会把新提交接上后重试推送";
-  }
-  return raw.replace(
-    /failed to push some refs to\s+(['"])[^'"]+\1/gi,
-    "未能更新远端分支",
-  );
-}
-
-export type TaskStatus =
-  | "queued"
-  | "running"
-  | "pausing"
-  | "paused"
-  | "waiting_for_human"
-  | "coordinating"   // 跨仓主任务已拆单，等待子任务完成或取消
-  | "completed"
-  | "verifying"      // MR 已建,权威流水线未过(主 spec §10:不能标完成)
-  | "await_merge"    // 流水线通过,等待人工合入;系统不自动合并
-  | "canceled"
-  | "failed";
-
-/** prepush 领域台账之外的进程活性投影。它只回答当前 serve 是否真的
- * 持有执行权，不写进 task.json，也不能被当作验证结论。 */
-export type PrePushRuntimeState =
-  | "running"
-  | "recovering"
-  | "interrupted"
-  | "stopped"
-  | "idle";
 
 const HARD_DELETE_STATUSES: readonly TaskStatus[] = [
   "completed", "failed", "canceled",
 ];
-
-export interface TaskDeletionResult {
-  id: string;
-  deleted: true;
-  local_task: boolean;
-  projection_task: boolean;
-  reviews_removed: number;
-  notifications_removed: number;
-}
-
-export interface TaskProgress {
-  /** 与内核现场看板同源的展示阶段；这里只镜像，不参与流程判定。 */
-  phases: string[];
-  current_index: number;
-  current_phase: string;
-  /** 内核步骤稳定 ID，仅供宿主读取 flow.json 契约；step 是给人看的标题，
-   * 两者不可混用（标题可本地化，也可能随文案迭代变化）。 */
-  step_id?: string;
-  step?: string;
-  revision?: number;
-  /** build 内的非门禁观察事件；不改变阶段、不参与完成判定。 */
-  milestone?: {
-    task_id: string;
-    title: string;
-    event: "started" | "completed" | "blocked";
-    reason?: string;
-  };
-}
-
-/** 数据契约由 requirementProjection 定义；子任务实时状态由宿主补充。 */
-export interface RequirementRepository extends RequirementProjectionRepository {
-  /** 父任务读侧投影的子任务实时状态；不写回 Chain 产物。 */
-  task_status?: TaskStatus;
-  current_phase?: string;
-}
 
 /** Cloud 的质量动作分工是部署事实，不由用户或每单参数选择。 */
 const CLOUD_EXECUTION_CONTRACT = {
@@ -768,940 +716,7 @@ const CLOUD_EXECUTION_CONTRACT = {
   git_push: "host",
 } as const;
 
-function taskHostSkillsDir(dataDir: string, summary: TaskSummary): string {
-  return summary.host_skills_pinned
-    ? join(summary.workspace, "host-skill-snapshot")
-    : join(dataDir, "skills");
-}
-
-export function availableUtGenerationMethod(
-  loadedSkillNames: string[] = [],
-): string {
-  const unique = [...new Set(loadedSkillNames.filter((name) =>
-    /(?:^|[-_])(?:java[-_])?(?:auto)?ut(?:$|[-_])/i.test(name)
-      || /ut[-_]generator/i.test(name)))];
-  const rank = (name: string): number => {
-    const normalized = name.toLowerCase();
-    if (normalized === "java-autout") return 0;
-    if (normalized === "autout") return 1;
-    return 2;
-  };
-  unique.sort((left, right) => rank(left) - rank(right)
-    || left.localeCompare(right));
-  return unique[0] ?? "仓内既有写法";
-}
-
-function validateRepositoryAddress(candidate: string): void {
-  if (/\s/.test(candidate)) {
-    throw new Error("代码仓地址不能含空白字符");
-  }
-  if (!candidate || candidate.startsWith("-") || /[\0\r\n]/.test(candidate)) {
-    throw new Error("代码仓地址不能含控制字符或以 - 开头");
-  }
-  if (/^(?:ssh:\/\/|git\+ssh:\/\/|[\w.-]+@[\w.-]+:)/i.test(candidate)) {
-    throw new Error(
-      `代码仓请填 HTTPS 地址(收到 SSH 形式: ${candidate})。`
-      + `宿主推送与 MR 用个人令牌走 HTTPS,SSH 没有可用凭据,`
-      + `会在交付推送时 Permission denied`);
-  }
-  if (/^https?:\/\//i.test(candidate)) {
-    const parsed = new URL(candidate);
-    if (parsed.username || parsed.password) {
-      throw new Error("代码仓 URL 不许携带账号密码——鉴权使用个人 CodeHub Token");
-    }
-    assertRepositoryCloneAddress(candidate);
-  }
-}
-
-/** 分析中的初始仓库节点只是候选占位。只有 projection_state=ready 才是
- * Agent 根据代码事实生成、可以拿来拆任务的模块依赖图。 */
-export interface RequirementGraph {
-  stage: "analysis" | "confirmed";
-  projection_state?: "pending" | "ready" | "invalid";
-  projection_error?: string;
-  /** Story（旧版 CHAIN）与机读图共同携带的修订号；二者不一致时禁止拆单。 */
-  plan_revision?: string;
-  /** 新建分析任务必须使用强同步契约；存量任务缺席时先兼容展示，
-   * 一旦产物发生返工就要求升级。 */
-  sync_required?: boolean;
-  /** Agent 在图文件里声明的设计文档原文摘要，由宿主按真实字节复核。 */
-  chain_sha256?: string;
-  /** 新分析用 Story；缺席为历史 CHAIN。摘要沿用旧字段以兼容已保存快照。 */
-  source_document?: "story.md" | "chain";
-  /** 宿主对 requirement-graph.json 原文计算的摘要，用来阻止同 revision
-   * 偷换任一份产物；这是当前草稿的投影账，不要求 Agent 写入图文件。
-   * 是否已经送审不能由这个字段判断：页面轮询也会刷新草稿投影。 */
-  projection_sha256?: string;
-  /** 真正展示给人检视时封存的版本。Agent 运行中可以在同一 revision
-   * 内反复完善草稿；一旦举出最终方案确认卡，这份快照就不可改写。 */
-  review_snapshot?: {
-    waiting_id: string;
-    plan_revision: string;
-    chain_sha256: string;
-    projection_sha256: string;
-    sealed_at: string;
-  };
-  /** 已经送审过的修订号。打回后必须使用新号，不能回收旧号冒充新稿。 */
-  reviewed_plan_revisions?: string[];
-  repository_assessments?: RequirementRepositoryAssessment[];
-  repositories: RequirementRepository[];
-  dependencies: RequirementDependency[];
-}
-
-export interface CrossRepositoryUpdate {
-  id: string;
-  parent_task_id: string;
-  source_task_id: string;
-  source_repository?: string;
-  author: string;
-  text: string;
-  target_task_ids: string[];
-  created_at: string;
-}
-
-/** push 前检视的阅读导航。展示本次实际改动，不把历史文件选择变成后续修复边界。 */
-export interface PushReviewPresentation {
-  kind: "delivery" | "feedback" | "pipeline" | "conflict" | "rework";
-  title: string;
-  description: string;
-  base_sha: string;
-  baseline_sha: string;
-  head_sha: string;
-  has_focused_changes: boolean;
-  file_count: number;
-  additions: number;
-  deletions: number;
-  /** 逐行统计不可得的原因(如提交历史与对比基点不连续)。设置时
-   * additions/deletions 是占位 0,界面必须显示这句话而不是 +0/−0
-   * ——文件数有值、行数假零的混合结果比没有更误导(MFC-040)。 */
-  stats_unavailable_reason?: string;
-  commits: Array<{ sha: string; subject: string }>;
-  /** 完整工作区变化供阅读；committed_paths 是当前已提交的 MR 文件变化。 */
-  all_paths: string[];
-  committed_paths: string[];
-  agent_note?: string;
-  verification?: string;
-}
-
-/** Agent 在开发中提议拆分(propose_split)留下的事实:为什么、建议怎么切、
- * 在哪个阶段。有它就说明这单是从直接开发转成分析拆分的。 */
-export interface SplitEscalation {
-  at: string;
-  reason: string;
-  suggested_units?: string[];
-  /** 提议时所处阶段(来自进度镜像,可能没有)。 */
-  phase?: string;
-  /** pending=卡上等人;split=人选了拆,已转身;declined=人否决,按一个任务干完。 */
-  decision: "pending" | "split" | "declined";
-  decided_by?: string;
-  decided_at?: string;
-}
-
-export interface TaskSummary {
-  id: string;
-  delivery_report?: DeliveryReportView;
-  continuation?: TaskContinuation;
-  delivery_history?: TaskDeliveryHistory[];
-  delivery_generation?: string;
-  delivery_started_at?: string;
-  /** 仅供本地 UI 场景库冻结状态；必须同时显式开启
-   * MAE_FLOW_UI_FIXTURE_MODE，正式任务永远不会写入。 */
-  ui_fixture?: true;
-  /** 扫读标题:需求原文仍完整保留在 requirement。旧任务缺席时由读侧
-   * 从需求首行生成,不要求迁移现场文件。 */
-  title?: string;
-  requirement: string;
-  /** 新下单是否必须经人工确认才进入需求分析。旧任务缺席时不补卡，
-   * 避免升级后把已在途任务突然挂起。 */
-  requirement_analysis_confirmation_required?: boolean;
-  /** 人工明确点击“进入需求分析”的时刻；从这一刻起需求正本锁定。 */
-  requirement_analysis_confirmed_at?: string;
-  /** 本单落下的记忆条数(含已撤回)。只是个数,让人一眼看到"这单记了
-   * 东西";明细走 /tasks/:id/memories。 */
-  memories_recorded?: number;
-  /** 需求确认阶段由 Agent 串行落实检视意见。人始终只读文档，因此
-   * 不需要编辑锁/版本合并；running 时整体确认按钮必须禁用。 */
-  requirement_revision?: {
-    id: string;
-    state: "running" | "failed";
-    annotation_ids: string[];
-    started_at: string;
-    finished_at?: string;
-    error?: string;
-  };
-  /** 已完成的每一轮需求修改:改前全文和 diff 落在工作区
-   * requirement-history/,这里只放账目,页面按 id 取对比。 */
-  requirement_revisions?: Array<{
-    id: string;
-    at: string;
-    annotation_ids: string[];
-    additions: number;
-    deletions: number;
-  }>;
-  /** 用户上传或因过长而转为按段读取的 Markdown 原文。requirement 仍
-   * 完整保留用于界面查看；这个字段决定 Agent 是否直接内联全文。 */
-  requirement_document?: RequirementDocumentMeta;
-  status: TaskStatus;
-  /** 执行队列位次(1 起,读侧投影,不落盘):排队的单必须能回答
-   * "排到哪了",否则陈旧 detail 会让它看起来像在推进。 */
-  queue_position?: number;
-  /** 读侧统一投影：只解释当前事实，不参与流程迁移或门禁。 */
-  focus?: TaskFocus;
-  /** 状态短文案(taskFocus.projectStatusLabel);前端不再按 loop/prepush 自己拼。 */
-  status_label?: string;
-  /** 机器停了该人上(taskFocus.projectRepairStopped);与 retry 准入同源。 */
-  repair_stopped?: boolean;
-  waiting?: WaitingRecord & {
-    /** 推荐先看的证据面，由内核 approval_subject 或 Cloud 原生分析类型投影。 */
-    recommended_view?: "source" | "doc" | "chain" | "diff";
-    /** 只读投影：选项会关闭检视，还是进入/留在意见处理步骤。前端据此
-     * 提示未闭环意见，不能在 TS 里手写内核步骤分支表。 */
-    choice_effects?: Array<{
-      key: string;
-      answers: string[];
-      allows_source_edit: boolean;
-      handles_feedback: boolean;
-      closes_feedback: boolean;
-    }>;
-  };
-  detail?: string;
-  created_at: string;
-  /** 任务运营时间:updated_at 是任意任务事实最近变更,last_progress_at
-   * 只在状态/阶段推进时变化,领导据此识别“长时间没有有效进展”。 */
-  updated_at?: string;
-  last_progress_at?: string;
-  completed_at?: string;
-  /** 模型提供方真实上报的任务级累计与最近一分钟吞吐。主/子/prepush
-   * Agent 统一计入；缺席表示网关没有可靠 usage，绝不按字符数估算。 */
-  token_usage?: TaskTokenUsage;
-  /** 环境预热编译(观测旁路,fail-open):现场就绪后专职会话在编码
-   * 容器里编译基线——验环境+焐缓存+沉淀构建入口。收据绑起跑 SHA,
-   * 基线红=环境/上游的锅;结果绝不构成交付证据(核销在 prepush+
-   * 流水线)。 */
-  baseline_build?: {
-    status: "running" | "passed" | "failed" | "infrastructure_failure";
-    sha: string;
-    detail?: string;
-    build_command?: string;
-    started_at: string;
-    finished_at?: string;
-  };
-  /** 下单事实里的「UT生成方式」镜像。实锤(2026-08-27 内网):这个值
-   * 原来只活在工作区 .mae-flow.json,内网按 task.json 排查 UT skill
-   * 为什么没被消费,四个人对着空气找。等于"仓内既有写法"= 没指向
-   * 任何团队 Skill(货架为空或命名没命中 UT 模式),skill 不被读是
-   * 正确行为不是 bug——这句话必须能在界面上看到。 */
-  ut_generation_method?: string;
-  workspace: string;
-  /** 现场被回收的时刻(ISO)。有值 = 克隆等重货已删,台账还在。
-   * 它还是一道闸:恢复时**不许再拿内核状态重新裁决这单**——原件已经
-   * 不在了,再量一遍只会把收好口的老单翻成"验证中"甚至重新推分支
-   * (同一个坑 settledBeforeContract 已经踩过一次)。 */
-  workspace_reclaimed_at?: string;
-  /** 通知服务通知账号(任务创建时填写,主 spec §5.1)。 */
-  luban_account?: string;
-  /** 待办来源域(通知服务手机审批展示用):需求任务缺省 requirement;
-   * 问题会话等待卡的投影标 issue(卡面称呼「问题 单号 · 会话」)。 */
-  origin?: "requirement" | "issue";
-  /** 跨仓主任务的共同开发者。主责任人仍由 luban_account 唯一确定；
-   * 协作者可参与分析讨论与送出批注，但不能提交最终决定或控制任务。 */
-  collaborators?: string[];
-  /** 单任务审批方式。缺席=继承个人设置；manual 可压过全局月光模式，
-   * moonlight 仅放行本任务。 */
-  approval_mode?: "inherit" | "manual" | "moonlight";
-  /** 下单时填的交付代码仓;缺席=部署仓(--repo)。记在任务上:
-   * 重启续跑同仓不漂移,MR/流水线请求也带它给平台适配层。 */
-  repo_url?: string;
-  /** 需求影响的全部仓库。repo_url 保留为单仓交付兼容字段。 */
-  repositories?: string[];
-  /** 首次人工确认的仓库技术画像在下单时固定，后续修改只影响新任务。 */
-  repository_profiles?: RepositoryProfile[];
-  /** Git 仓库原生 Skill 的固定快照。字段缺席表示尚未进入代码现场；
-   * 首次 clone 后只发现 Git 已跟踪内容并立即固化，平台不提供发布、
-   * 编辑或知识入库。空数组表示该 commit 没有可用仓内 Skill。 */
-  repository_skills?: SelectedRepositorySkill[];
-  /** 本任务从团队知识货架固定的 Skill 形态资产；正文位于任务快照，
-   * 页面只展示元数据，Agent 仍通过 Skill 索引按需读取。 */
-  team_skills?: HostSkillShelfEntry[];
-  /** 用户下单时明确选择的业务模块及不可变知识快照。只把标题、摘要、
-   * 适用场景和任务内路径目录交给 Agent，正文必须按需读取；模块后来
-   * 更新不会改写运行中或历史任务。 */
-  business_modules?: SelectedBusinessModule[];
-  /** Single requirement ownership for reporting; children read their root parent. */
-  business_module?: { id: string; name: string };
-  business_module_history?: Array<{ at: string; by: string; from?: { id: string; name: string }; to?: { id: string; name: string } }>;
-  /** 任务详情读侧投影：提供/加载/阅读的宿主事实，不参与任务落盘。 */
-  knowledge_usage?: TaskKnowledgeUsage;
-  /** 持续检视轻量索引；原始事实仍由各来源账本负责。 */
-  feedback?: FeedbackRecord[];
-  /** 单任务反馈索引不可读时的显式诊断；不得拖垮整个任务列表。 */
-  feedback_error?: string;
-  /** 多仓时由 Chain 产物投影；单仓时是一个节点的退化图。 */
-  requirement_graph?: RequirementGraph;
-  /** 单仓先分析拆分。2026-09-03 起下单不再有开关(仓数与勾选都不该决定
-   * 拆不拆):它只由 Agent 在开发中 propose_split 置上,或原位重跑沿用。
-   * 落盘,重启后 isRequirementAnalysis 判定不变。 */
-  requirement_analysis_requested?: boolean;
-  split_escalation?: SplitEscalation;
-  /** 本任务作为交付单元的负责文件面(仓内相对路径前缀)。交付门禁
-   * 据此校验越界;缺席 = 整仓无边界(普通任务/旧现场)。 */
-  delivery_scope?: { name: string; paths: string[] };
-  /** 主责任人放行过的越界文件(逐文件豁免,落盘)。 */
-  delivery_scope_exemptions?: string[];
-  /** 确认 Chain 方案后生成的普通仓库交付任务关系。 */
-  parent_task_id?: string;
-  /** 子任务头部使用的父任务摘要；读侧投影，不复制父任务整份数据。 */
-  parent_task?: {
-    id: string;
-    title?: string;
-    ticket?: string;
-    status: TaskStatus;
-  };
-  blocked_by?: string[];
-  dependency_adjustments?: DependencyAdjustment[];
-  /** 分工后的接口/契约变化回流主任务，并复制给直接相关上下游子任务。 */
-  cross_repository_updates?: CrossRepositoryUpdate[];
-  /** 交付方式(用户拍板:下单就选好,不让 agent 来问)。取值是**内核
-   * flow.json 里 workflow_select 的选项原文**(完整开发/已定位问题修复/
-   * 局部修改/处理评审意见),不是宿主自造的词——自造过一次,结果是
-   * 卡来了永远对不上、用户在流程里被重复问一遍(2026-08-18 内网实测)。
-   * 内核仍会举卡(流程规则是内核的,宿主不删它的问题),对得上就自动
-   * 交卷(预答,不是代判)。 */
-  lane?: string;
-  /** 需求/问题单号(REQ/DTS)。下单就给(用户 2026-08-19 拍板),
-   * 开场当事实喂给模型——配置确认不再为它开口问。 */
-  ticket?: string;
-  ticket_correction?: TicketCorrection;
-  /** 基线分支,默认 master(同一次拍板)。 */
-  baseline?: string;
-  product_version?: string;
-  /** 下单时选的模型;缺席=跟随服务当前默认(设置层/部署层)。
-   * 记在任务上是为了两件事:重启续跑不漂移、页面能说清"谁跑的"。 */
-  model_choice?: { provider: string; model: string };
-  /** 最近一次主会话启动解析到的网关通道(ADR-0039/0068):platform=
-   *  平台网关,personal=归属人的个人网关;beta 是 Beta 网关时期的
-   *  历史事实(ADR-0068 退役),读取侧照常兼容。fail-open 回落不回改
-   *  本标记;精确消耗看 token_usage 与网关侧账。 */
-  model_lane?: "platform" | "personal" | "beta";
-  /** 下单时的修复轮预算;缺席=跟随服务当前默认。0=本单关掉修复环。 */
-  repair_rounds?: number;
-  /** 代码仓执行约定已完成首次解析并固定进 workflow_profile.supplements;
-   * 即使仓内没有配置或配置损坏,也要固定这次结果——恢复/重跑不能从
-   * 后来变化的仓库文件偷偷换方案。(v1 execution_profile 三字段已随
-   * v1 退役删除,2026-08-29 无存量窗口统一。) */
-  repository_supplement_resolved?: boolean;
-  /** 专业用户选定/定制的结构化工作流。base 与 final 都在下单时固定，
-   * 任务只执行 final_snapshot；恢复、修复和历史查看不追随目录升级。 */
-  workflow_profile?: WorkflowExecutionProfileV2;
-  /** 标准目录暂不可读等非阻断降级；不能静默假装定制已生效。 */
-  workflow_profile_warning?: string;
-  /** 活方案对拍告警(详情投影时算):内核 stderr 的 ⚠、执行方案里的
-   * profile_invalid 诊断、以及"任务定了格但活方案没吃到定格"的失配。
-   * 曾经整条链路静默——界面展示创建时定格副本,Agent 实际跑平台默认,
-   * 无人被通知(2026-08-30 审计 P0-1)。有值必须标红呈现。 */
-  execution_plan_alerts?: string[];
-  /** 新任务在创建时固定团队 Skill；旧任务缺席时才兼容读取实时货架。 */
-  host_skills_pinned?: boolean;
-  host_skill_snapshot_warnings?: string[];
-  /** 最近一张待办的通知发送事实(失败标红的依据,不影响流程)。 */
-  notify?: Pick<
-    NotifyRecord,
-    "delivered" | "settled" | "attempts" | "last_error"
-  >;
-  /** Git 交付事实(§10):MR 链接/状态、流水线结果、或没交付的原因。
-   * sha = 流水线绑定的代码版本,也是重启后续轮的锚。 */
-  delivery?: TaskDeliverySummary;
-  /** 旧版文件选择记录，仅供历史兼容和清理旧 ignore，不再新增或控制提交。 */
-  delivery_selection?: {
-    paths: string[];
-    observed_paths: string[];
-    excluded_paths: string[];
-    status: "requested" | "confirmed";
-    waiting_id: string;
-    head: string;
-    baseline?: string;
-    confirmation_mode?: "human" | "policy";
-    confirmation_reason?: string;
-    updated_at: string;
-  };
-  /** push 前人工确认(任务级显式开关;缺省由个人设置决定)。
-   * 确认后沿用决定；明确返工则修改后重新确认，不涉及文件勾选。 */
-  push_confirmation?: boolean;
-  /** 从现场看板的 panel-pulse.js/panel.html 读取的进度摘要。 */
-  progress?: TaskProgress;
-  /** 内核对当前阶段默认做法的只读解释；不参与状态迁移或完成裁决。 */
-  execution_plan?: ExecutionPlan;
-  /** 人工控制台账。paused_from 是恢复时的扳道锚点：等待决定、流水线
-   * 验证和普通执行的恢复方式不同，不能靠前端猜。 */
-  control?: {
-    last_action: "pause" | "resume" | "cancel";
-    actor: string;
-    at: string;
-    paused_from?: TaskStatus;
-  };
-}
-
-export interface TaskServiceOptions {
-  /** 测试和固定剧本可关闭分析发布后的自动补图，生产默认开启。 */
-  autoArchitecture?: boolean;
-  dataDir: string;
-  provider: string;
-  model: string;
-  /** 每个任务 agent 目录的 models.json 内容(生产=GLM 网关,演练=剧本假模型)。 */
-  modelsJson: Record<string, unknown>;
-  /** serve 启动时采集的 Linux/容器信号事实；直接构造的测试形态可缺席。 */
-  deploymentRuntime?: DeploymentRuntimeCheck;
-  /** 问题流专用部署(--issue-only):需求流程整体停用——内核/交付
-   * 平台/prepush 不加载,create() 直接拒绝,launchOptions 摆出明面
-   * 的 blocker。历史任务台账仍可读(管理/兜底不受影响)。 */
-  requirementDisabled?: boolean;
-  /** 可选语义索引；未配置时记忆仍能写入、展开和按索引推送。 */
-  memory?: {
-    python: string;
-    script: string;
-    milvusPath: string;
-    provider?: string;
-    model?: string;
-    env?: NodeJS.ProcessEnv;
-  };
-  /** @deprecated 兼容旧调用方；经验整理始终使用任务主模型，此配置不再生效。 */
-  memoryDraftModel?: { provider: string; model: string };
-  /** @deprecated 兼容旧调用方；过程中不再进行单条模型提炼。 */
-  memoryDrafter?: (prompt: { system: string; user: string }) => Promise<string>;
-  /** 可选的专用视觉模型角色。模型定义位于同一份 models.json，主 Agent
-   * 仅通过 InspectImage Tool 调用它，不切换主会话模型。 */
-  vision?: VisionModelChoice;
-  maxConcurrent?: number;
-  /** 现场保留期(天)。终态任务过期后回收克隆等重货,台账原样留下;
-   * 0 = 永不回收。部署值,可被管理页运行时设置压过。默认见 serve.ts。 */
-  workspaceRetentionDays?: number;
-  /** 仓库级构建缓存连续未使用多少天后回收；0 = 不按时间回收。 */
-  buildCacheRetentionDays?: number;
-  /** 构建缓存总容量上限(GB)，超出后按最久未用优先回收；0 = 不限。 */
-  buildCacheMaxGb?: number;
-  contract?: GateContract;
-  /** 内核模式(阶段 1 纵向闭环):任务=克隆 repoPath → 内核 bootstrap
-   * (sessionstart+userprompt 捕获需求、铺转发壳)→ 深层门禁与证据
-   * 全部经 kernelHost 走内核 dispatch。不配则为纯会话模式(演练)。 */
-  /** repoPath 仅用于 --repo 钉死单仓的演示/测试形态；正式下单逐单填仓。 */
-  host?: {
-    kernelRoot: string;
-    repoPath?: string;
-    python?: string;
-    /** 仅 serve 启动握手确认能力后置真。缺席保持旧契约，绝不假装
-     * 新内核可用；这也是测试桩与历史直接构造调用的显式分流。 */
-    continuousReview?: boolean;
-    /** serve 部署以 --repo 钉死单仓时置真:逐单 repo 被拒、表单不再
-     * 收仓库地址(MFC-024)。直接构造 TaskService 的测试/试跑 harness
-     * 不置,repoPath 仍只是缺省克隆源。 */
-    repoPinned?: boolean;
-  };
-  /** Cloud 工作流资产使用的只读目录根；不会开启代码仓、内核执行或交付。
-   * 演示形态也可据此创建、发布并真实编译工作流方案。 */
-  workflowCatalogRoot?: string;
-  /** 通知服务通知(内网能力,外部用 FakeLubanServer 模拟)。 */
-  notifier?: Notifier;
-  /** Git 交付(§10):平台 API 地址(外部=FakeGitPlatform)。
-   * 配了它,任务收轮后由服务账号建 MR + 触发权威流水线。
-   * 真实流水线是异步的:触发后 running,由带预算的轮询收敛
-   * (poll* 两个旋钮给测试和内网调参;预算耗尽留痕请人工,不卡死)。 */
-  delivery?: {
-    platformUrl: string;
-    pollIntervalMs?: number;
-    pollTimeoutMs?: number;
-    /** 红灯详细证据暂不可得时的跨请求重试间隔。不与状态轮询
-     * 共用：采集 artifacts 较重，默认每 3 分钟重试一次。 */
-    evidenceRetryMs?: number;
-    /** 流水线红灯的修复轮预算(默认 20;0 = 关掉修复环,红灯即留痕请人工)。
-     * 每轮 = 一次专职修复会话 + 一次新流水线;耗尽如实停在 verifying。 */
-    repairRounds?: number;
-    /** 发布检视回复时顺手标"已解决"。默认关——内网既有框架的实证
-     * (报告 D3):平台文化是"回复归作者,resolve 归检视人",代点
-     * 是越权。平台/团队明确允许代点的部署再打开。 */
-    resolveDiscussions?: boolean;
-    /** 不可自动修复的质量工具名单(toolkit 的 UNFIXABLE_TOOLS 对齐,
-     * 如 ["SuperChecker"]):CODECHECK 红灯全部来自这些工具时不派发修复
-     * 会话,直接如实等人——派了也是白烧一轮(2026-08-28 对比报告)。
-     * 判定要有 tool 证据且全体命中才生效,拿不准照常派发修复。 */
-    unfixableTools?: string[];
-  };
-  /** 环境预热编译专员(观测旁路)。**缺席即不启用**——serve/pilot 在
-   * 隔离模式下显式开启;隐式默认开曾把 prepushIntegration 的 linear
-   * 剧本搅乱(预热会话偷吃场景),测试形态必须零意外会话。runner 是
-   * 测试注入口,生产走编码容器里的独立 Pi 会话。 */
-  warmup?: {
-    enabled?: boolean;
-    runner?: WarmupRunner;
-    /** 专员会话墙钟预算,超时如实记 infrastructure_failure(默认 25 分钟)。 */
-    attemptTimeoutMs?: number;
-  };
-  /** 上传 Skill 的固定调用；runner 仅用于执行器替换和定向测试。 */
-  codecheck?: { runner?: CodecheckRunner };
-  /** 按需调用的 Cloud-native 编译/UT Agent；enabled 仅表示能力可用，
-   * 不在交付前自动执行。Agent/责任人主动请求时使用独立 Pi 会话；
-   * 基线预热由 warmup 独立启用，二者结果不互相替代。 */
-  prepush?: {
-    enabled?: boolean;
-    runner?: PrePushRunner;
-    /** 编译属于重资源动作，和普通 Agent 并发分开计数。默认只放行一单，
-     * 避免同一台内网宿主被多个 Maven/C++ 进程瞬间打满。 */
-    buildSlots?: number;
-    /** 单次 prepush Agent 的墙钟预算。命令各自有 timeout 仍不够：模型可
-     * 在多个失败命令之间无限换策略。普通仓默认 30 分钟，含 C++ 的仓库
-     * 默认 60 分钟；超时明确收口并销毁 attempt 容器。 */
-    attemptTimeoutMs?: number;
-    /** Maven/CMake/Make 等重型构建的单命令预算。模型给出的更短 timeout
-     * 会被提升到这里，避免已知慢仓被随手填的 600 秒截断。普通仓默认
-     * 20 分钟，含 C++ 的仓库默认 45 分钟。 */
-    buildCommandTimeoutMs?: number;
-  };
-  /** DTS 日志/换库/回滚的部署适配器。缺席时问题单仍可按手填材料完成
-   * 诊断和代码交付，绝不能因为尚未接内部环境系统而卡死。 */
-  /** 审批链接的前缀(通知里带的 URL),如 http://host:port。 */
-  linkBase?: string;
-  /** PostgreSQL 投影(主 spec §11):看板/审计/恢复引导的读侧。
-   * 纯旁路——写失败不改流程,不配则一切照旧(文件即真相)。 */
-  projection?: PgProjection;
-  /** @deprecated 上下文由 CloudSession 按容量主动管理；保留旧调用参数兼容。 */
-  compactEveryEvents?: number;
-  /** 容器隔离(设计文档):bash 命令进任务专属容器执行,镜像按
-   * 试点仓选。容器起不来任务如实 failed,不静默降级回宿主。
-   * volumes = 额外挂载,"宿主:容器" 形状;
-   * memory/cpus/user = 资源限额与身份映射,不配即不限。 */
-  isolation?: {
-    image: string;
-    volumes?: string[];
-    /** 构建缓存宿主根目录。平台按仓库 URL 的哈希自动分区，绝不让
-     * Maven/npm/ccache 在无关业务仓之间共享同一份可写缓存。 */
-    cacheRoot?: string;
-    memory?: string;
-    cpus?: string;
-    user?: string;
-    pidsLimit?: number;
-    labels?: Record<string, string>;
-    readOnlyRoot?: boolean;
-    tmpfsHome?: string | false;
-    tmpfsTmp?: string | false;
-    network?: string;
-    environment?: NodeJS.ProcessEnv;
-    forwardEnvironment?: readonly string[];
-    stopGraceSeconds?: number;
-    managementTimeoutMs?: number;
-    /** Docker CLI 注入口，仅供无 daemon 单测和受控运行时适配。 */
-    runner?: DockerRunner;
-    /** 窄测试/运行时适配注入口。生产不配置时始终使用 TaskContainer；
-     * 结构化接口让测试能证明普通会话与 prepush 都没有宿主 Bash 回退。 */
-    containerFactory?: TaskContainerFactory;
-  };
-  /** 提交信息规范(部署级一句话,进每个会话的开场)。
-   *
-   * **业务提交的格式权威在内核**(`[<单号>][feat|fix]描述`,内核门禁
-   * 直接 block),平台 pre-receive 钩子的正则是它的超集,天然兼容
-   * ——这个旗子不是用来改写内核规则的,配成别的格式只会让 agent 写出
-   * 内核当场拒收的信息(反例见部署手册)。
-   *
-   * 它存在是为了内核管不到的那部分:合并提交(冲突修复产生、由宿主
-   * 直接推送)、revert、或某些仓额外要求的前缀——平台钩子照样会按
-   * 正则拒收 push,而那时代码早写完了,重来一遍纯浪费。 */
-  commitConvention?: string;
-  /** 运行时设置覆盖(管理页):并发/修复轮/轮询/通知/模型网关。
-   * 部署配置是底,这层是热改;各消费点即时读,生效边界见 settings.ts。 */
-  settings?: RuntimeSettings;
-  /** System credential fallback for read-only component source fetches only. */
-  platformGitCredential?: () => { username: string; password: string } | undefined;
-  /** 按任务归属人取个人 Git 凭据(serve 接 LocalAuth.gitCredential)。
-   * 有凭据→只在宿主 clone/push 的短生命周期 helper 中使用；Agent
-   * 目录与仓库配置永远不落 token/helper。没有→维持部署级访问方式
-   * (服务账号/开放内网)。 */
-  gitCredential?: (
-    account?: string,
-  ) => { username: string; password: string; email?: string } | undefined;
-  /** 个人模型网关查询口(ADR-0068,serve 接 LocalAuth.personalModels):
-   *  按任务归属人现取其自配的模型接入,配齐则名下任务的主模型调用
-   *  整体走它;缺席/未配=undefined,走平台网关。 */
-  personalModels?: (account?: string) => ModelsSettings | undefined;
-  /** 月光模式(免审批)查询口:按任务归属人现读现判(serve 接
-   * LocalAuth.moonlightEnabled)。开着时该用户任务的人工节点由
-   * 系统代答放行,答复里写明预授权与复盘要求;随时可开可关。 */
-  moonlight?: (account?: string) => boolean;
-  /** push 前人工确认(交付清单过目)查询口:与 moonlight 同纪律,
-   * 按任务归属人现读现判(serve 接 LocalAuth.pushConfirmationEnabled,
-   * 真人缺省即开)。任务级显式设置(setPushConfirmation)优先于它。 */
-  pushConfirmation?: (account?: string) => boolean;
-  /** 跨仓委派的服务端就绪校验。生产接 LocalAuth 的窄视图；测试/纯
-   * 会话形态可缺席，保持既有 TaskService 单元测试不依赖账号库。 */
-  collaborationAssigneeReadiness?: (
-    account: string,
-  ) => { ready: boolean; missing: string[] };
-  log?: (message: string) => void;
-  /** 服务日志环形缓冲的读口(serve 注入)。诊断包用它切最近日志;
-   * 缺席时诊断包只是少一节,采集本身照常。 */
-  recentLog?: () => string[];
-}
-
-export interface TaskCommandContainer {
-  /** 真 Docker 后端在 start 后提供；测试/私有执行器可不实现。 */
-  readonly metadata?: TaskContainerMetadata;
-  readonly diagnostics?: { containerId?: string; phase: string };
-  start(): Promise<void>;
-  exec(
-    command: string,
-    cwd: string,
-    options: {
-      onData: (data: Buffer) => void;
-      signal?: AbortSignal;
-      timeout?: number;
-      env?: NodeJS.ProcessEnv;
-    },
-  ): Promise<{ exitCode: number | null }>;
-  stop(): Promise<void>;
-}
-
-export interface TaskContainerFactoryInput {
-  image: string;
-  workspace: string;
-  name: string;
-  log?: (message: string) => void;
-  volumes: string[];
-  limits: TaskContainerLimits;
-  options: TaskContainerOptions;
-}
-
-export type TaskContainerFactory = (
-  input: TaskContainerFactoryInput,
-) => TaskCommandContainer;
-
-/** 最后兜底预算；同 SHA/同反馈版本无进展仍会更早停下。 */
-export const DEFAULT_REPAIR_ROUNDS = 20;
-function discussionKeyFromParts(id: string, revision?: number): string {
-  return `${id}:r${revision ?? 0}`;
-}
-
-function discussionIdFromKey(key: string): string {
-  return key.replace(/:r\d+$/, "");
-}
-
-function discussionRevisionFromKey(key: string): number {
-  const matched = key.match(/:r(\d+)$/);
-  return matched ? Number(matched[1]) : 0;
-}
-
-/** 通知服务链接必须落到前端任务工作台，而不是 /tasks/:id 的 JSON API。
- * 身份只认登录会话，URL 只承载任务定位；每个任务因此也有可复制、
- * 可刷新、可从通知直接进入的稳定页面地址。 */
-function personalTaskLink(
-  linkBase: string | undefined,
-  _account: string,
-  taskId: string,
-): string {
-  const root = (linkBase ?? "").replace(/\/+$/, "");
-  return `${root}/work/${encodeURIComponent(taskId)}`;
-}
-
-function reviewTaskLink(
-  linkBase: string | undefined,
-  taskId: string,
-  reviewId: string,
-): string {
-  const root = (linkBase ?? "").replace(/\/+$/, "");
-  return `${root}/work/${encodeURIComponent(taskId)}`
-    + `/review/${encodeURIComponent(reviewId)}`;
-}
-
-export type SystemCheckStatus = "ok" | "warning" | "error";
-export interface SystemCheckItem {
-  key: string;
-  label: string;
-  status: SystemCheckStatus;
-  detail: string;
-  suggestion?: string;
-}
-export interface SystemCheckResult {
-  checked_at: string;
-  overall: SystemCheckStatus;
-  items: SystemCheckItem[];
-}
-
-/** 自由需求原文 → 可扫读标题。它只是展示摘要,不改需求输入；按首个非空
- * 行截断,避免把一整段需求塞进团队列表。 */
-function taskTitle(requirement: string): string {
-  const first = requirement.split(/\r?\n/)
-    .map((line) => line.trim()).find(Boolean) ?? "未命名任务";
-  return first.length > 80 ? `${first.slice(0, 79)}…` : first;
-}
-
-/** task.status 与 detail 必须描述同一个当下。AskUserQuestion 的完整结构
- * 已经在 waiting 中，这里只提取一行可扫读摘要；不能继续沿用启动、恢复
- * 或上一张卡的旧文案，否则页面会把活任务显示成仍在等待续跑。 */
-function waitingTaskDetail(waiting: WaitingRecord | undefined): string {
-  const raw = waiting?.question?.questions;
-  const questions = Array.isArray(raw) ? raw : [];
-  // 澄清卡是 Agent 处理检视意见时缺信息在问人,与"要不要通过"的确认卡
-  // 是两回事,一行摘要就得分开说。
-  const clarifying = waiting?.question?.purpose === "clarification";
-  const first = questions.length && questions[0]
-    && typeof questions[0] === "object"
-    ? String((questions[0] as Record<string, unknown>).question ?? "")
-      .replace(/\s+/g, " ").trim()
-    : "";
-  if (!first) {
-    return clarifying ? "Agent 处理检视意见时缺少信息,等待你补充" : "Agent 正在等待你的决定";
-  }
-  const clipped = first.length > 120 ? `${first.slice(0, 119)}…` : first;
-  return `${clarifying ? "Agent 需要补充信息" : "等待你回答"}：${clipped}`
-    + (questions.length > 1 ? `（共 ${questions.length} 个问题）` : "");
-}
-
-/** 重启前发出、但很可能没送到模型的插话。
- *
- * 插话走 pi 的 steer,消息压在**进程内存**队列里,进程一死就没了;事件
- * 日志是唯一跨进程活下来的账。判据很朴素:最后一次 turn_finished 之后
- * 出现的插话,还没有任何一个回合消化过它。
- *
- * 取舍写在明处:回合跑到一半被杀时,已经送进上下文的那条也会被算成
- * "没送到",于是重建会话里出现两遍。**宁可重复也不能吞掉**——重复顶多
- * 让模型多确认一句,吞掉则是人说过的话凭空消失。
- *
- * 读不动就当没有(旁路一律 fail-open,绝不能挡住任务重建)。
- */
-function undeliveredInterrupts(workspace: string): string[] {
-  try {
-    const events = new EventLog(join(workspace, "events.jsonl")).replay();
-    let since = -1;
-    events.forEach((event, at) => {
-      if (event.kind === "turn_finished" || event.payload?.via === "continue_delivery") since = at;
-    });
-    return events.slice(since + 1)
-      .filter((event) => event.kind === "user_message"
-        && event.payload?.via === "interrupt")
-      .map((event) => String(event.payload?.text ?? ""))
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
-/** 读取内核定义的 append-only build 观察事件。坏文件只影响这一行进度，
- * 不能拖住任务列表，更不能被 Cloud 当成第二套流程状态。 */
-function latestBuildMilestone(text: string): TaskProgress["milestone"] {
-  if (!text) return undefined;
-  try {
-    const rows = JSON.parse(text)?.events;
-    if (!Array.isArray(rows)) return undefined;
-    const row = [...rows].reverse().find((item) => item
-      && typeof item === "object"
-      && ["started", "completed", "blocked"].includes(String(item.event))
-      && String(item.task_id ?? "").trim()
-      && String(item.task_title ?? "").trim());
-    if (!row) return undefined;
-    return {
-      task_id: String(row.task_id),
-      title: String(row.task_title),
-      event: String(row.event) as "started" | "completed" | "blocked",
-      ...(String(row.reason ?? "").trim()
-        ? { reason: String(row.reason).trim() } : {}),
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-export interface TaskState extends MrSamplingState {
-  summary: TaskSummary;
-  /** 持久化在 task.json 的内部台账；不属于流程状态，也不更新推进时间。 */
-  tokenUsage: TokenUsageState;
-  driver?: CloudSession;
-  humanGate: HumanGate;
-  /** 任务代码工作区(host 模式=仓库克隆目录),交付模块读内核状态用。 */
-  cwd?: string;
-  /** 活的通知记录:后台退避重试会原地更新,查询时投影最新事实。 */
-  notifyRecord?: NotifyRecord;
-  /** 催办账本:上次催办时内核停在哪一步 + 累计次数。
-   * 同一步催过没动弹就不再催(催办只对"忘了继续"有效,
-   * 对"推不动"无效);累计上限防对话式空转。 */
-  nudgedStep?: string;
-  nudgeCount?: number;
-  /** 回合收口时检视意见还没处理完的催办账(内存态):同一批意见最多让原
-   * 会话接着处理两次,催不动就按原路收口,由推送卡那道兜底再派一次。 */
-  reviewProcessingNudge?: { key: string; count: number };
-  /** 任务专属容器(隔离模式):随任务起,随收口停。人工等待期间保持
-   * 原实例不动，保证 Agent 的 HOME、/tmp 与执行环境连续。 */
-  container?: TaskCommandContainer;
-  /** 容器该挂哪个目录。需求理解单挂 repositories/,普通单挂仓根。 */
-  containerWorkspace?: string;
-  /** 防御性重建的防重入:一个回合里并发的多条 Bash 只开一个容器。 */
-  containerReopen?: Promise<TaskCommandContainer>;
-  /** 合入监控环的防重入锁(内存态):一任务只挂一环。 */
-  mergeWatchActive?: boolean;
-  /** 同一次平台冲突只补充一次指令；门禁恢复后允许通知下一次冲突。 */
-  conflictNotice?: string;
-  deliveryActive?: boolean;
-  /** 交付检查和后台监听可能同时看到合入，只允许一次停止 writer / close。 */
-  mergeSettlement?: Promise<void>;
-  transportActive?: Promise<NonNullable<NonNullable<TaskSummary["delivery"]>["git_push"]>>;
-  hostActionActive?: Promise<boolean>;
-  /** 宿主操作期间暂停的原会话；不拥有工作区写权限，不持久化。 */
-  retainedSession?: { driver: CloudSession; epoch: number; message?: string };
-  mrCreateActive?: ReturnType<typeof createMergeRequest>;
-  /** 人工关联最终 MR 时等已启动的内核初始化结束，再登记合入。 */
-  kernelBootstrap?: Promise<string>;
-  /** 流水线轮询按 SHA 防重入；新 SHA 可以立刻接棒，旧轮醒来后自退。 */
-  pipelinePollSha?: string;
-  pipelinePollEpoch?: number;
-  /** 流水线证据核销重试的防重入锁。纯宿主 timer，不占 Agent 会话。 */
-  evidenceRetryActive?: boolean;
-  /** 红灯具体报错采集的防重入锁；与绿灯核销证据不是同一条链。 */
-  repairEvidenceRetryActive?: boolean;
-  deliveryRecoveryActive?: boolean;
-  deliveryRecoveryDeadlineTimer?: ReturnType<typeof setTimeout>;
-  /** 检视回复账本发送的单飞锁；恢复、交付与合入 watcher 共用。 */
-  reviewOutboxFlush?: Promise<boolean>;
-  /** 环境预热的防重入锁(内存态):一任务只跑一个预热专员。 */
-  warmupActive?: boolean;
-  /** 所有 push 入口共享同一个异步准备动作；避免恢复轮询与会话收口
-   * 同时撞进来，为同一 HEAD 启两个编译 Agent。 */
-  prepushActive?: Promise<boolean>;
-  /** 启动恢复的防重锁。它覆盖 tryDeliver 进入 prepushActive 之前的异步
-   * 对账窗口，避免两条恢复旁路同时看到“还没有在跑”而各起一轮。 */
-  prepushRecoveryActive?: boolean;
-  /** prepush 回合的宿主中断信号。Pi 的 abort 偶尔只回到 idle、没有让
-   * 已返回给调用方的 turn Promise 收口；这条信号用于结束宿主等待，
-   * 容器销毁仍是进程树终止的安全边界。 */
-  prepushAbort?: AbortController;
-  /** 已自动采集过诊断包的事故键(内存态)。同一事故只落一份,
-   * 重复 persist 不刷屏;文件名里的 hash 负责跨重启去重。 */
-  lastDiagnosticsKey?: string;
-  /** 恢复标记:launch 走重建会话路径(不重克隆、内核 current 续跑)。 */
-  resume?: boolean;
-  /** 恢复期收到的人工决定:重建会话就绪后由 driver 补登记再续跑。 */
-  pendingResume?: WaitingRecord;
-  /** 已由内核接纳且严格写入 task.json 的用户介入 id；只供崩溃重放。 */
-  appliedDeveloperInterventionId?: string;
-  /** task.json 先隐藏、waiting.json 后作废的那一张旧卡。 */
-  obsoleteDeveloperWaiting?: {
-    waitingId: string;
-    stateVersion: number;
-  };
-  /** 专项使命(修复环):下次会话的压轴指令,消费即清。
-   * 要随 task.json 落盘——修复会话跑一半被重启,使命不能丢。 */
-  mission?: string;
-  /** 会话收口时的最后发言(内存态):修复会话不提交时它就是诊断,
-   * halted 裁决把它带给人。不落盘——窗口极窄,时间线里也有原文。 */
-  lastReply?: string;
-  /** 避免列表轮询反复解析未变化的现场面板。 */
-  progressPulse?: string;
-  progressCache?: TaskProgress;
-  /** 老任务旧词表脉冲只让内核重写一次;成不成都不再重试,避免每次
-   * 轮询都拉一个内核子进程。 */
-  pulseRefreshAttempted?: boolean;
-  /** persist 用来识别真正的状态推进,避免普通元数据更新冒充进展。 */
-  lastPersistedStatus?: TaskStatus;
-  /** 每次取消/暂停/恢复都会换代。异步回调只允许修改启动时那一代，
-   * 防止“取消后又被旧回调写成完成”。进程重启后旧 Promise 已不存在。 */
-  controlEpoch: number;
-  /** 用户主动召唤的旁路开发助手。它只在主任务 paused 时运行，不参与
-   * 内核状态迁移；Promise 只代表当前一轮，ready 时会话和容器继续保留。 */
-  assistantActive?: Promise<void>;
-  /** 开发助手回合换代号。停止当前动作只终止旁路回合，不改主任务 epoch。 */
-  assistantEpoch?: number;
-  /** 暂停边界从 Pi 内存队列取回的主任务补充。恢复主会话前一直保留，
-   * listInterrupts 也据此如实维持“待读取”。 */
-  pendingMainSteers?: string[];
-  /** 开发助手交还给重建主会话的一次性现场摘要。它不是内核证据；
-   * 必须持久化，避免服务死在 resume→launch 之间把用户改动上下文丢掉。 */
-  pendingAssistantHandoff?: string;
-  /** 等人决定期间通过 @ 引用注入的知识正文(版本已在发送时固定)。
-   * 随下一次决定的 notes 一并送达 Agent;必须持久化,否则重启会把
-   * 人已经"说过"的引用悄悄吞掉。 */
-  pendingDecisionKnowledge?: string[];
-  /** 交付失败日志聚合:同一指纹只全文记一次,其后按计数聚合
-   * (MFC-020:同文 MR-400 曾刷 86 条)。进程内即可,不持久化。 */
-  deliveryFailureLog?: { fingerprint: string; count: number };
-}
-
-interface PrePushBuildWaiter {
-  task: TaskState;
-  epoch: number;
-  resolve: (release: (() => void) | undefined) => void;
-}
-
-interface PipelineAttestation {
-  verdict: string;
-  sha?: string;
-  reason?: string;
-  checks?: Record<string, unknown>;
-}
-
-interface UserInterventionReconciliation {
-  id: string;
-  changed: boolean;
-  from: string;
-  target: string;
-}
-
-interface GitPushReceipt {
-  sha: string;
-  ref: string;
-  remote: string;
-  url?: string;
-}
-
-interface RepositorySkillCatalogTicket {
-  account?: string;
-  repositories: string[];
-  baseline?: string;
-  expiresAt: number;
-  catalogs: RepositorySkillCatalog[];
-}
-
-export interface RepositorySkillCatalogResponse {
-  catalog_token: string;
-  repositories: RepositorySkillCatalog[];
-}
-
-export interface RepositoryProbeResult {
-  repository: string;
-  reachable: boolean;
-  message: string;
-}
-
-export interface RepositoryProbeResponse {
-  repositories: RepositoryProbeResult[];
-}
-
-/** 所有审批入口共用的决定契约。
- *
- * selected_options 只承载内核选项原文；free_responses 承载开放题答案或
- * 选择题的补充说明，永远不参与流程分支匹配。decision/answers/notes 仅
- * 保留给旧调用方兼容，进入 HumanGate 前仍会执行同样的菜单校验。 */
-export type DeliveryCompileAction = "rerun" | "skip";
-
-export interface DecisionSubmission {
-  /** 页面看到的待办身份。只靠 state_version=1 无法区分两张先后生成的
-   * 卡，也无法在任务概要已推进后识别同一次网络重试。 */
-  waiting_id?: string;
-  state_version: number;
-  selected_options?: Record<string, string>;
-  free_responses?: Record<string, string>;
-  comment?: string;
-  decision?: string;
-  answers?: Record<string, string>;
-  notes?: string;
-  annotation_ids?: string[];
-  repository_skill_catalog_token?: string;
-  selected_repository_skill_ids?: string[];
-  /** Chain 确认与逐仓委派同一次乐观锁提交，键是需求图 repository.id。 */
-  repository_assignees?: Record<string, string>;
-  /** Chain 拆单时逐仓固定的 AR/REQ 单号；默认值由页面带入父任务单号。 */
-  repository_tickets?: Record<string, string>;
-  /** 兼容旧客户端请求去重；不再按路径选择修改提交。 */
-  delivery_paths?: string[];
-  /** 兼容旧客户端请求去重；不再根据文件选择发起编译。 */
-  delivery_compile_action?: DeliveryCompileAction;
-  /** 操作人(HTTP 层从登录会话注入,自动交卷不填)。只入审计账,
-   * 不参与请求指纹——同内容的网络重试无论谁发都幂等。 */
-  actor?: string;
-}
+const MERGE_CONTAINER_IDLE_MS = 5 * 60_000;
 
 /** push 前确认卡的云端原生步骤名与选项原文。步骤不在内核流程里,
  * stepReviewSurface 对未知步骤默认给 "diff"，只读展示实际改动。 */
@@ -1713,12 +728,13 @@ const PUSH_CONFIRM_REWORK = "需要调整代码";
  * 确认后才入队。 */
 const CLOUD_REQUIREMENT_ANALYSIS_CONFIRM_STEP =
   "cloud_requirement_analysis_confirm";
+const CLOUD_REQUIREMENT_PLAN_REVIEW_STEP = "cloud_requirement_plan_review";
 /** Agent 提议拆分的决定卡:Cloud 自己的步骤,不在内核流程里。人有最后一票
  * ——选「不拆」编码会话原地继续,零成本;选拆才转身成分析单。 */
 const CLOUD_SPLIT_PROPOSAL_STEP = "cloud_split_proposal";
 /** "这批还没人处理"与"回执不合格"是两回事。批次刚登记就被重启/异常打断
  * 时 Agent 一次都没跑过,回执文件当然不存在——那不该报"Agent 没有留下
- * 回执"再停摆等人(内网 task-38 实锤:12:29 建 build_fix 批次、12:48 部署
+ * 回执"再停摆等人(私有网络 task-38 实锤:12:29 建 build_fix 批次、12:48 部署
  * 重启,Agent 从没被拉起来,恢复时直接判停摆)。带这个前缀的原因表示
  * "尚未处理",恢复路径据此重新派单;Agent 刚跑完一轮却没写的那条路径
  * 不看前缀,照旧自动补交一次。 */
@@ -1741,10 +757,9 @@ export class TaskService {
   async listInterruptsAsync(id: string) { return this.listInterrupts(id, await this.readDisplayEvents(id)); }
   async developerAssistantAsync(id: string) { return this.developerAssistant(id, await this.readDisplayEvents(id)); }
   /** 没有部署级 public URL 时，记住最近一次已登录用户实际访问的地址。
-   * 通知由该次请求触发时即可带上同事能访问的内网 Host，而不是回环地址。 */
+   * 通知由该次请求触发时即可带上同事能访问的私有网络 Host，而不是回环地址。 */
   private observedLinkBase?: string;
   private tasks = new Map<string, TaskState>();
-  private requirementGraphCorrections = new Map<string, { count: number; fingerprints: Set<string> }>();
   private runningCount = 0;
   private queue: string[] = [];
   private counter = 0;
@@ -1752,6 +767,7 @@ export class TaskService {
    * 仍保留在任务现场里，可暂停/取消，不靠不可见的 Promise 排队。 */
   private activePrePushBuilds = 0;
   private prePushBuildQueue: PrePushBuildWaiter[] = [];
+  private mainContainerWorkspaces = new WeakMap<TaskCommandContainer, string>();
   /** 所有已创建且尚未确认删除的容器。任务字段只指向“当前”一个，
    * 这个集合还能覆盖 system-check 与正在 finally 清理的旧 attempt。 */
   private activeContainers = new Set<TaskCommandContainer>();
@@ -1765,8 +781,7 @@ export class TaskService {
   private shuttingDown = false;
   private shutdownPromise?: Promise<void>;
   private reviews: ReviewStore;
-  private repositorySkillCatalogs =
-    new Map<string, RepositorySkillCatalogTicket>();
+  private readonly repositoryLaunch: TaskRepositoryLaunch;
   /** 逐任务决定锁：处理决定含异步操作，两次点击可能在真正落锁前
    * 同时越过校验。相同请求共享结果，不同请求仍由先到决定语义拒绝。 */
   private activeDecisions = new Map<string, {
@@ -1798,7 +813,7 @@ export class TaskService {
   private readonly deliveryExperiences = new DeliveryExperiences<TaskState>(task => ({
     store: this.memories(), repo: this.memoryRepo(task),
     module: (task.summary.business_module ?? this.tasks.get(task.summary.parent_task_id ?? "")?.summary.business_module)?.id,
-    model: this.sessionModels(task), onTokenUsage: sample => this.recordTaskTokenUsage(task, sample), log: this.options.log, onPublished: () => { task.summary.memories_recorded = this.memories().list({ task: task.summary.id }).length; this.persist(task); },
+    agentEngine: this.taskAgentEngine(task), model: this.sessionModels(task), onTokenUsage: sample => this.recordTaskTokenUsage(task, sample), log: this.options.log, onPublished: () => { task.summary.memories_recorded = this.memories().list({ task: task.summary.id }).length; this.persist(task); },
     evidence: () => [
       ...this.annotations(task).list().map(row => ({ ...row, id: `annotation:${row.id}` })),
       ...new FeedbackStore(join(task.summary.workspace, "feedback/index.jsonl")).list().map(row => ({ ...row, id: `feedback:${row.id}` })),
@@ -1812,11 +827,11 @@ export class TaskService {
   }));
   private readonly deliverySummaries = new DeliverySummaries<TaskState>(task => ({
     notifier: this.options.notifier, taskLink: personalTaskLink(this.notificationLinkBase(), task.summary.luban_account ?? "", task.summary.id),
-    model: this.sessionModels(task), onTokenUsage: sample => this.recordTaskTokenUsage(task, sample), log: this.options.log, onPublished: () => this.persist(task),
+    agentEngine: this.taskAgentEngine(task), model: this.sessionModels(task), onTokenUsage: sample => this.recordTaskTokenUsage(task, sample), log: this.options.log, onPublished: () => this.persist(task),
   }));
   private readonly deliveryImprovements = new DeliveryImprovements<TaskState>(task => ({
     dataDir: this.options.dataDir, kernelRoot: this.options.host?.kernelRoot,
-    model: this.sessionModels(task), onTokenUsage: sample => this.recordTaskTokenUsage(task, sample), log: this.options.log,
+    agentEngine: this.taskAgentEngine(task), model: this.sessionModels(task), onTokenUsage: sample => this.recordTaskTokenUsage(task, sample), log: this.options.log,
     vision: this.taskVision(task), knowledgeHistory: () => memoryFeedbackEvidence(task.summary.workspace, this.memories()),
     platformContext: () => ({ runtime_overrides: this.options.settings?.runtime(), execution_policy: this.options.settings?.executionPolicy(),
       warmup_enabled: this.options.warmup?.enabled === true, prepush_enabled: this.options.prepush?.enabled === true,
@@ -1831,11 +846,14 @@ export class TaskService {
   readonly overallStories: OverallStoryCoordinator<TaskState>;
 
   constructor(readonly options: TaskServiceOptions) {
+    this.repositoryLaunch = new TaskRepositoryLaunch(options);
     this.overallStories = new OverallStoryCoordinator<TaskState>({
       autoArchitecture: this.options.autoArchitecture,
       task: (id) => this.tasks.get(id),
+      annotations: (task) => this.annotations(task),
       log: (message) => this.options.log?.(message),
       artifactRoot: (id) => this.artifactRoot(id),
+      beforePublishReviews: (task, items) => this.bypass(task, "保存 Story 处理起点", this.reviewRoundArchive(task).begin(items, items, "整体 Story")),
       published: (task, content, revision) => this.syncPublishedStory(task, content, revision),
       ready: () => {
         if (!this.options.host?.kernelRoot || !this.activeModelChoice()) {
@@ -1847,7 +865,7 @@ export class TaskService {
         return runOverallStorySession(task, job, {
           taskId: task.summary.id, workspace: task.summary.workspace,
           kernelRoot: this.options.host!.kernelRoot, requirementDocument: task.summary.requirement_document,
-          model: modelBundle.choice!, models: modelBundle.json,
+          model: modelBundle.choice!, models: modelBundle.json, agentEngine: this.taskAgentEngine(task),
           vision: this.taskVision(task), onTokenUsage: (sample) => this.recordTaskTokenUsage(task, sample),
           log: this.options.log,
         });
@@ -1858,23 +876,7 @@ export class TaskService {
     this.knowledgeTaskCapacity.register(() => this.extractionRunning.size, () => this.pumpSkillExtraction());
     this.reviews = new ReviewStore(join(options.dataDir, "reviews.jsonl"),
       (id) => isReviewTaskEnded(this.tasks.get(id)?.summary.status));
-    if (options.memory) {
-      // 旁路:起不来只记日志,任务照跑;首次真用时再等 ready。
-      this.memorySidecar = new MemorySidecar({
-        python: options.memory.python,
-        script: options.memory.script,
-        corpusDir: join(options.dataDir, "corpus"),
-        milvusPath: options.memory.milvusPath,
-        provider: options.memory.provider,
-        model: options.memory.model,
-        env: options.memory.env,
-        log: options.log,
-      });
-      void this.memorySidecar.start().then((ok) => {
-        options.log?.(ok ? "任务记忆检索旁路已就绪" : "任务记忆检索旁路未就绪,开局推送退回索引级");
-        if (ok) this.prepareKnowledgeIndex();
-      });
-    }
+    this.refreshKnowledgeIndexSetting();
     // 沉底扫描(§6):起服务后稍等一会儿做一次,之后每天一次。旁路,
     // 失败只记日志;只碰一年以上从未用过、或失锚半年以上的记录。
     this.memorySweepTimer = setTimeout(() => {
@@ -1903,7 +905,7 @@ export class TaskService {
     // 服务启动即接续研究与平台发布，不等待用户首次打开知识页面。
     this.getDomainKnowledgeExtraction();
     this.getComponentResearch().recoverPublications();
-    this.bypass(undefined, "Skill 审核恢复", recoverSkillSubmissions(options.dataDir, this.skillRecoveryWarnings));
+    this.bypass(undefined, "Skill 审核恢复", recoverSkillSubmissions(options.dataDir));
     this.knowledgeRepositoryTimer = setTimeout(() => {
       this.refreshKnowledgeRepositories();
       this.knowledgeRepositoryTimer = setInterval(() => this.refreshKnowledgeRepositories(), 60_000);
@@ -1924,7 +926,7 @@ export class TaskService {
 
   observeLinkBase(base: string | undefined): void {
     if (this.options.linkBase || !base) return;
-    // 回环地址永不入账:它只对本机成立,发给别人就是死链(内网实锤:
+    // 回环地址永不入账:它只对本机成立,发给别人就是死链(私有网络实锤:
     // 邀请检视的链接是 127.0.0.1)。管理员在服务器本机或经 SSH 隧道
     // (Host 就是 127.0.0.1)登录一次,不该把全体人的通知地址带沟里——
     // 学过的可用地址也不许被回环访问冲掉。
@@ -1975,7 +977,12 @@ export class TaskService {
       );
     const service = this;
     let startPromise: Promise<void> | undefined;
+    let commandsInFlight = 0;
+    let lastCommandAt = Date.now();
     const tracked: TaskCommandContainer = {
+      get isAlive() { return created.isAlive; },
+      get hasActiveProcesses() { return commandsInFlight > 0 || !!created.hasActiveProcesses; },
+      get lastCommandAt() { return lastCommandAt; },
       get metadata() { return created.metadata; },
       get diagnostics() { return created.diagnostics; },
       start: async () => {
@@ -1986,12 +993,12 @@ export class TaskService {
           throw new Error("服务正在关闭，拒绝启动新的任务容器");
         }
         if (!startPromise) {
-          const attempt = Promise.resolve().then(() => {
+          const attempt = Promise.resolve().then(async () => {
             // Root 守护进程 + 非 root 容器时，clone、内核 bootstrap 和
             // 宿主文件工具留下的是 root 属主。必须在真正 docker run 前
             // 统一交给容器用户；只在 clone 后做一次会漏掉随后生成的
             // .mae-flow 状态，靠 umask 0000 又会把现场开放给所有用户。
-            const prepared = prepareContainerHostPaths({
+            const prepared = await prepareContainerHostPathsAsync({
               log: message => service.options.log?.(`${message} container=${ownedInput.name}`),
               workspace: ownedInput.workspace,
               volumes: ownedInput.volumes,
@@ -2009,6 +1016,7 @@ export class TaskService {
                 + `owner=${prepared.owner!.uid}:${prepared.owner!.gid}`,
               );
             }
+            if (service.shuttingDown) throw new Error("服务正在关闭，拒绝启动新的任务容器");
             return created.start();
           });
           startPromise = attempt.then(async () => {
@@ -2024,12 +1032,11 @@ export class TaskService {
         }
         return startPromise;
       },
-      exec: (command, cwd, options) => {
-        if (service.shuttingDown) {
-          return Promise.reject(new Error(
-            "服务正在关闭，拒绝向任务容器下发新的命令"));
-        }
-        return created.exec(command, cwd, options);
+      exec: async (command, cwd, options) => {
+        if (service.shuttingDown) throw new Error("服务正在关闭，拒绝向任务容器下发新的命令");
+        commandsInFlight++;
+        try { return await created.exec(command, cwd, options); }
+        finally { commandsInFlight--; lastCommandAt = Date.now(); }
       },
       stop: async () => {
         // 不与 docker run/inspect 对冲；让启动动作先取得明确结果，再按
@@ -2105,15 +1112,6 @@ export class TaskService {
             ? [`${effectiveRepo}:${effectiveRepo}:ro`] : []),
         ]
       : [];
-    // 需求分析只读候选仓。即便模型忽略提示词或通过 Bash 绕过文件工具，
-    // 也不能在候选仓里 init、改业务代码或生成内核状态；内核目录本身
-    // 也不会挂进这类容器。
-    const analysisRepositoryMounts = analysisOnly
-      ? (task.summary.repositories ?? []).map((repository, index) => join(cwd,
-          `${index + 1}-${basename(repository).replace(/\.git$/, "") || "repo"}`))
-        .filter((path) => existsSync(path))
-        .map((path) => `${path}:${path}:ro`)
-      : [];
     const gitPath = join(cwd, ".git");
     const pipelineArtifacts = resolve(task.summary.workspace, "pipeline");
     const mountPipelineArtifacts = safety.pipelineArtifacts ?? true;
@@ -2130,7 +1128,7 @@ export class TaskService {
       mkdirSync(reviewMaterials, { recursive: true });
       // Linux root 守护进程会把代码仓交给非 root 容器用户；reviews 是
       // 独立 bind，不能漏掉同一份属主交接，否则 rw 挂载仍会 EACCES。
-      const prepared = prepareContainerHostPaths({
+      const prepared = await prepareContainerHostPathsAsync({
         workspace: reviewMaterials,
         volumes: [],
         user,
@@ -2143,17 +1141,11 @@ export class TaskService {
           + `${prepared.owner!.gid}`);
       }
     }
-    // feedback/ 同时保存宿主可信索引，绝不能像 reviews 一样整目录
-    // 交给 Agent。当前活跃批次若需要机器回执，只预建、交接并挂载那
-    // 一枚 result 文件；旧任务 mission 中的 ../feedback/result-* 路径
-    // 因此也能在升级后原样续跑。
-    const reviewReplies = mountReviewMaterials
+    const reviewReplies = mountReviewMaterials && !this.isTsTaskFlow(task)
       ? prepareReviewReplyFile(task.summary.workspace, user) : undefined;
-    const feedbackResult = this.activeFeedbackResult(task);
-    if (feedbackResult) this.prepareFeedbackResultFile(task, feedbackResult.path);
     const mounts = await this.taskContainerMounts(task, [
       ...hostMounts,
-      ...analysisRepositoryMounts,
+      ...taskReadOnlyContainerMounts(task.summary, cwd, analysisOnly),
       ...(volumes ?? []),
       ...(mountPipelineArtifacts
         ? [`${pipelineArtifacts}:${pipelineArtifacts}:ro`,
@@ -2165,8 +1157,6 @@ export class TaskService {
         ? [`${reviewMaterials}:${reviewMaterials}:rw`] : []),
       ...(reviewReplies && resolve(cwd) !== resolve(task.summary.workspace)
         ? [`${reviewReplies}:${reviewReplies}:rw`] : []),
-      ...(feedbackResult
-        ? [`${feedbackResult.path}:${feedbackResult.path}:rw`] : []),
       ...(safety.gitReadOnly && existsSync(gitPath)
         ? [`${gitPath}:${gitPath}:ro`] : []),
     ]);
@@ -2186,7 +1176,8 @@ export class TaskService {
         readOnlyRoot,
         tmpfsHome,
         tmpfsTmp,
-        network,
+        network, allowHostGateway: this.taskAgentEngine(task) === "icode"
+          && resolveICodeModelBinding({ ...this.sessionModels(task).choice, agentDir: join(task.summary.workspace, "pi-agent") }).compatible,
         environment: mounts.environment,
         forwardEnvironment,
         stopGraceSeconds,
@@ -2194,6 +1185,7 @@ export class TaskService {
       },
     });
     await container.start();
+    if (!safety.gitReadOnly) this.mainContainerWorkspaces.set(container, cwd);
     return container;
   }
 
@@ -2207,15 +1199,31 @@ export class TaskService {
   private async activeTaskContainer(
     task: TaskState,
   ): Promise<TaskCommandContainer> {
-    if (this.shuttingDown || task.summary.delivery?.final_mr || ["canceled", "paused", "pausing"].includes(task.summary.status))
-      throw new TaskControlError("任务已停止，不再启动或使用执行容器");
-    if (task.container) return task.container;
     const epoch = task.controlEpoch;
+    if (task.mergeContainerStop) {
+      const failure = await task.mergeContainerStop;
+      if (failure) throw new TaskControlError(failure);
+    }
+    task.mergeIdle = undefined;
+    if (!this.current(task, epoch) || task.summary.delivery?.final_mr || ["canceled", "paused", "pausing"].includes(task.summary.status))
+      throw new TaskControlError("任务已停止，不再启动或使用执行容器");
+    if (task.container && task.container.isAlive !== false) return task.container;
+    if (task.summary.waiting?.step === ANALYSIS_REPOSITORY_STEP) throw new TaskControlError("补充代码仓确认后再执行分析命令");
     if (!task.containerReopen) {
       // 重开是异步的,期间用户完全可能按下暂停/取消——那条路径刚
       // 停完容器就把 task.container 置空,我们再挂一个上去就是无主
       // 泄漏。拿 epoch 当凭证:换了就地自毁,不往任务上挂。
-      task.containerReopen = this.startCodingContainer(task)
+      const previous = task.container;
+      const start = async () => {
+        if (previous) {
+          // 仅恢复执行器已确认停止的实例。上一条命令可能已经产生副作用，不能重放。
+          await previous.stop();
+          if (task.container === previous) task.container = undefined;
+          if (!this.current(task, epoch)) throw new TaskControlError("任务已停止，不再重建容器");
+        }
+        return this.startCodingContainer(task);
+      };
+      task.containerReopen = start()
         .then(async (container) => {
           if (!this.current(task, epoch)) {
             await container.stop().catch(() => undefined);
@@ -2258,11 +1266,16 @@ export class TaskService {
   async shutdown(): Promise<void> {
     clearTimeout(this.knowledgePrepareTimer);
     clearTimeout(this.knowledgeRepositoryTimer);
+    this.knowledgeSearch?.stop();
     this.memorySidecar?.stop();
     if (this.memorySweepTimer) clearTimeout(this.memorySweepTimer);
     if (this.shutdownPromise) return this.shutdownPromise;
     this.shuttingDown = true;
-    for (const task of this.tasks.values()) clearTimeout(task.deliveryRecoveryDeadlineTimer);
+    for (const task of this.tasks.values()) {
+      clearTimeout(task.deliveryRecoveryDeadlineTimer);
+      clearTimeout(task.evidenceRetryActive?.timer);
+      clearTimeout(task.repairEvidenceRetryActive?.timer);
+    }
     for (const sync of this.knowledgeRepositorySyncs.values()) sync.abort.abort(new Error("服务正在停止，知识同步可在重启后接续"));
     this.shutdownPromise = (async () => {
       this.queue = [];
@@ -2284,6 +1297,7 @@ export class TaskService {
         if (task.finalMrAnalysis?.running) backgroundWork.push({ taskId: task.summary.id, role: "最终 MR 代码对比", work: task.finalMrAnalysis.work });
         // 旧回调即使稍后返回，也不能在关机窗口改写业务状态。
         task.controlEpoch += 1;
+        task.connectingDriverCancel?.();
         task.assistantEpoch = (task.assistantEpoch ?? 0) + 1;
         task.prepushAbort?.abort();
         backgroundWork.push({ taskId: task.summary.id, role: "auxiliary", work: abortAuxiliarySessions(task) });
@@ -2374,21 +1388,7 @@ export class TaskService {
       ?? this.effectiveDefaultRepo()
       ?? task.cwd
       ?? task.summary.id;
-    const root = dirname(resolve(task.cwd ?? task.summary.workspace));
-    const environment: NodeJS.ProcessEnv = {};
-    if (isMaeRepository(repository) && !this.isRequirementAnalysis(task)) {
-      environment.MFC_MAE_BUILD_ROOT = root;
-      environment.MFC_MAE_BASELINE = task.summary.baseline ?? "";
-      const sandbox = this.prepareHostGitSandbox(this.options.gitCredential?.(task.summary.luban_account));
-      try {
-        await prepareMaeBuildSupport({ root, workspace: task.cwd, dataDir: this.options.dataDir, repositories: [repository], log: this.options.log, user: this.options.isolation?.user,
-          clone: async (url, target, ref) => { await this.cloneRepo(dirname(target), sandbox, undefined, url, ref, basename(target), true, true); } });
-        volumes = [...volumes, ...maeBuildVolumes(root, task.cwd)];
-      } catch (error) { environment.MFC_MAE_BUILD_ERROR = String(error); this.options.log?.(`[mae-build] ${task.summary.id} 构建资源未就绪: ${String(error)}`); }
-      finally { this.cleanupHostGitCredential(sandbox); }
-    }
-    const mounted = this.containerMountsForRepository(repository, [...volumes, `${MAE_BUILD_ASSETS}:${MAE_BUILD_MOUNT}:ro`], task.cwd);
-    return { ...mounted, environment: { ...mounted.environment, ...environment } };
+    return this.containerMountsForRepository(repository, volumes, task.cwd);
   }
 
   private containerMountsForRepository(
@@ -2399,6 +1399,8 @@ export class TaskService {
     const isolation = this.options.isolation;
     return perRepoBuildCacheMounts({
       cacheRoot: isolation?.cacheRoot,
+      toolMounts: this.options.settings?.containerToolMounts(),
+      log: this.options.log,
       cacheKeySource: repository,
       volumes,
       seedEnvironment: isolation?.environment,
@@ -2511,9 +1513,25 @@ export class TaskService {
   }
 
   list(): TaskSummary[] {
+    const positions = runnableQueuePositions(this.dependencyHost(true), this.queue);
     return [...this.tasks.values()]
-      .map((task) => this.project(task))
+      .map(task => this.project(task, false, undefined, false, positions))
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }
+
+  listCards(): TaskSummary[] {
+    const positions = runnableQueuePositions(this.dependencyHost(true), this.queue);
+    return [...this.tasks.values()]
+      .map(task => this.project(task, false, undefined, true, positions))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }
+
+  searchRequirementIds(query: string): string[] {
+    const needle = query.trim().toLocaleLowerCase();
+    if (!needle) return [];
+    return [...this.tasks.values()]
+      .filter(({ summary }) => summary.requirement.toLocaleLowerCase().includes(needle))
+      .map(({ summary }) => summary.id);
   }
 
   private requireBusinessModule(id: string): { id: string; name: string } {
@@ -2538,7 +1556,20 @@ export class TaskService {
     return this.get(id)!;
   }
 
-  generateDeliveryReport(id: string): TaskSummary {
+  setOwner(id: string, account: string, actor: string): TaskSummary {
+    const task = this.tasks.get(id);
+    if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
+    if (!/^[A-Za-z0-9._-]{2,48}$/.test(account)) throw new TaskControlError("请选择有效的责任人");
+    if (task.summary.luban_account === account) return this.get(id)!;
+    const previous = task.summary.luban_account;
+    task.summary.luban_account = account; task.notifyRecord = undefined;
+    this.persist(task);
+    if (previous) this.options.notifier?.cancelTaskRecipient(id, previous);
+    this.options.log?.(`任务 ${id} 责任人由 ${previous ?? "未指定"} 变更为 ${account}，操作人 ${actor}`);
+    if (task.summary.status === "waiting_for_human" && task.summary.waiting?.status === "waiting") this.notifyWaiting(task);
+    return this.get(id)!;
+  }
+  async generateDeliveryReport(id: string): Promise<TaskSummary> {
     const task = this.tasks.get(id);
     if (!task) throw new TaskControlError("任务不存在");
     if (task.summary.delivery?.final_mr) throw new TaskControlError("已关联最终 MR，请在交付分析中查看最终代码差异");
@@ -2546,10 +1577,22 @@ export class TaskService {
       throw new TaskControlError("代码现场已回收或不可用，无法补全实际改动报告");
     if (task.summary.status === "canceled" || continuationPending(task.summary))
       throw new TaskControlError("任务已取消或正在准备继续修改，暂时不能生成报告");
+    if (task.summary.status === "waiting_for_human" && isFinalCodeReview(task.summary.waiting)) {
+      await this.preparePendingReviewReport(task, true);
+      return this.project(task);
+    }
     if (!task.summary.delivery?.git_push?.sha || !task.summary.delivery.mr_url || !task.summary.delivery.target_branch)
       throw new TaskControlError("请在代码已推送且 MR 创建成功后生成报告");
     this.deliverySummaries.start(task, false, true);
     return this.project(task);
+  }
+
+  private async preparePendingReviewReport(task: TaskState, force = false): Promise<void> {
+    const waiting = task.summary.waiting!;
+    const epoch = task.controlEpoch;
+    const current = () => this.current(task, epoch) && task.summary.waiting?.waiting_id === waiting.waiting_id;
+    await this.deliverySummaries.prepareForReview(task, waiting.waiting_id, current, force);
+    if (current() && !task.notifyRecord) this.notifyWaiting(task);
   }
 
   deliveryAnalysis(retry = false): ReturnType<typeof buildDeliveryAnalysis> {
@@ -2600,8 +1643,29 @@ export class TaskService {
     return this.deliveryImprovements.evidence(this.improvementOwner(id, deliveryId).summary, reference);
   }
 
+  /**
+   * 决定合入后是否自动拉起高开销后台分析会话（4 路改进分析 + 经验复盘）。
+   * - `MFC_POST_MERGE_ANALYSIS=all`：始终自动跑（旧模式默认）
+   * - `MFC_POST_MERGE_ANALYSIS=off`：仅手动点击触发
+   * - `MFC_POST_MERGE_ANALYSIS=rework`（TS/iCode 模式默认）：仅在出现过 CI 修复、MR 检视返工或续改返工时自动跑，
+   *   零返工的一次过任务不再自动多烧 5 个独立会话，仍保留「交付报告」自动生成及前端手动触发能力。
+   */
+  private shouldAutoRunPostMergeAnalysis(task: TaskState): boolean {
+    const mode = String(process.env.MFC_POST_MERGE_ANALYSIS ?? "").trim().toLowerCase()
+      || (this.isTsTaskFlow(task) ? "rework" : "all");
+    if (mode === "off" || mode === "0" || mode === "false") return false;
+    if (mode === "all" || mode === "1" || mode === "true") return true;
+    const delivery = task.summary.delivery;
+    const hadCiRepair = (delivery?.loop?.round ?? 0) > 0;
+    const hadReviewLoop = Boolean(delivery?.loop?.review_source);
+    const hadHistory = (task.summary.delivery_history?.length ?? 0) > 0;
+    const hadContinuation = Boolean(task.summary.continuation);
+    return hadCiRepair || hadReviewLoop || hadHistory || hadContinuation;
+  }
+
   private considerDeliveryImprovement(task: TaskState) {
     if (task.finalMrAnalysis?.running || !readImprovementPolicy(this.options.dataDir).enabled) return;
+    if (!this.shouldAutoRunPostMergeAnalysis(task)) return;
     try { this.deliveryImprovements.consider(task); }
     catch (error) { this.options.log?.(`交付改进分析未启动：${String(error)}`); }
   }
@@ -2611,8 +1675,9 @@ export class TaskService {
   knowledgeInsights(): TeamKnowledgeInsights & { host_skills: HostSkillShelf } {
     // 货架(部署态资产)与足迹(消费聚合)同口径一次给全:足迹只看得见
     // 被任务带过的资源,放坏了的 skill 在足迹里隐形,货架把它照出来。
+    const positions = runnableQueuePositions(this.dependencyHost(true), this.queue);
     const projected = [...this.tasks.values()]
-      .map((task) => this.project(task, true));
+      .map(task => this.project(task, true, undefined, false, positions));
     return {
       ...buildTeamKnowledgeInsights(projected),
       host_skills: this.decorateHostSkillShelf(projected),
@@ -2623,8 +1688,9 @@ export class TaskService {
    * 对照,低消费/高摩擦亮修订信号。/skills 管理接口与知识效能页共用
    * 这一份,数字口径不许有两套。 */
   hostSkillShelf(): DecoratedHostSkillShelf {
+    const positions = runnableQueuePositions(this.dependencyHost(true), this.queue);
     return this.decorateHostSkillShelf([...this.tasks.values()]
-      .map((task) => this.project(task, true)));
+      .map(task => this.project(task, true, undefined, false, positions)));
   }
 
   private decorateHostSkillShelf(
@@ -2727,7 +1793,7 @@ export class TaskService {
     const live = this.extractionJobs.get(id);
     if (live) return { ...live };
     if (!/^[a-z0-9-]{1,64}$/.test(id)) return undefined;
-    const stored = readExtractionJob(this.extractionRoot(id));
+    const stored = readExtractionJob(this.extractionRoot(id), this.options.dataDir, id);
     if (stored && ["queued", "running"].includes(stored.status)) {
       // 服务重启把跑一半的 job 带走了:如实报中断,不装完成不装原因。
       return {
@@ -2801,7 +1867,7 @@ export class TaskService {
             },
           },
         );
-        prepareContainerHostPaths({
+        await prepareContainerHostPathsAsync({
           workspace: root,
           volumes: isolation.volumes ?? [],
           user: isolation.user,
@@ -2921,6 +1987,11 @@ export class TaskService {
   get(id: string): TaskSummary | undefined {
     const task = this.tasks.get(id);
     return task ? this.project(task, true) : undefined;
+  }
+
+  getWorkspaceTask(id: string): TaskSummary | undefined {
+    const task = this.tasks.get(id);
+    return task ? this.project(task) : undefined;
   }
 
   async getAsync(id: string): Promise<TaskSummary | undefined> {
@@ -3048,6 +2119,8 @@ export class TaskService {
         || waiting?.step !== CLOUD_REQUIREMENT_ANALYSIS_CONFIRM_STEP) {
       throw new TaskControlError("当前已经不在需求确认阶段");
     }
+    const { waiting_id: waitingId, state_version: waitingVersion } = waiting;
+    const before = task.summary.requirement;
     const modelBundle = this.sessionModels(task, "auto");
     const model = modelBundle.choice;
     if (!model) throw new TaskControlError("模型网关未配置，Agent 暂时无法修改需求文档");
@@ -3063,12 +2136,11 @@ export class TaskService {
     const reviewRoot = join(
       task.summary.workspace, "requirement-review", revisionId);
     const documentPath = join(reviewRoot, REQUIREMENT_REVIEW_DOCUMENT);
-    const receiptsPath = join(reviewRoot, REQUIREMENT_REVIEW_RECEIPTS);
     let driver: CloudSession | undefined;
     let succeeded = false;
     try {
       prepareRequirementReviewWorkspace(task.summary.workspace, reviewRoot,
-        task.summary.requirement, task.summary.requirement_document);
+        before, task.summary.requirement_document);
 
       const agentDir = join(
         task.summary.workspace, "requirement-review-agent");
@@ -3078,7 +2150,9 @@ export class TaskService {
         JSON.stringify(modelBundle.json), { mode: 0o600 });
       driver = await CloudSession.create({
         taskId: task.summary.id,
+        thinkingLevel: () => this.taskThinkingLevel(task),
         workspace: reviewRoot,
+        agentEngine: this.taskAgentEngine(task), sessionRole: "requirement-review", failClosedShell: true,
         agentDir,
         repositoryResourceBlocks: () =>
           readResourceBlocks(this.options.dataDir),
@@ -3097,6 +2171,8 @@ export class TaskService {
         }),
         humanGate: new HumanGate(join(reviewRoot, "waiting.json")),
         ...REQUIREMENT_REVIEW_SESSION_POLICY,
+        extraTools: [taskDiagramTool(name => name === REQUIREMENT_REVIEW_DOCUMENT
+          ? readStoryOutput(documentPath) : undefined, join(this.options.dataDir, "diagram-cache"))],
         sessionId: `requirement-review:${revisionId}`,
         vision: this.taskVision(task),
         currentStep: () => "落实需求检视意见",
@@ -3109,59 +2185,24 @@ export class TaskService {
       const outcome = await driver.start(requirementReviewMission({
         annotations,
         ticket: this.ticketOf(task),
-      }, task.summary.requirement));
-      if (outcome.status === "session_ended" && outcome.reason === "failed") {
-        throw new TaskControlError(
-          `需求文档修改 Agent 未完成：${outcome.detail ?? "模型调用失败"}`);
-      }
-      const current = task.summary.requirement_revision;
-      if (this.shuttingDown || auxiliarySessionEpoch(task) !== sessionEpoch || current?.id !== revisionId
-          || task.summary.status !== "waiting_for_human"
-          || task.summary.waiting?.waiting_id !== waiting.waiting_id) {
-        throw new StateConflictError("Agent 修改完成前任务状态已经变化，本轮结果未写入");
-      }
-      if (!existsSync(receiptsPath)) {
-        const last = driver.finalReply().trim().slice(0, 240);
-        throw new TaskControlError(
-          "Agent 没有留下逐条检视回执，本轮拒收，原文未变"
-          + (last ? `；Agent 最后说明：${last}` : ""));
-      }
-      const receiptStat = lstatSync(receiptsPath);
-      if (!receiptStat.isFile() || receiptStat.isSymbolicLink()) {
-        throw new TaskControlError("Agent 的逐条回执不是普通文件，本轮拒收，原文未变");
-      }
-      if (receiptStat.size > MAX_REQUIREMENT_RECEIPTS_BYTES) {
-        throw new TaskControlError("Agent 的逐条回执异常过大，本轮拒收，原文未变");
-      }
-      let rawReceipts: string;
-      let after: string;
-      try {
-        rawReceipts = new TextDecoder("utf-8", { fatal: true })
-          .decode(readFileSync(receiptsPath));
-        after = new TextDecoder("utf-8", { fatal: true })
-          .decode(readFileSync(documentPath));
-      } catch {
-        throw new TaskControlError(
-          "Agent 写下的需求文档或逐条回执不是有效 UTF-8 文本，本轮拒收，原文未变");
-      }
-      // 回执和 MR 检视一样按 id 逐条对拍,少一条、多一条、说不清都不收。
-      // 区别只在传输方式:它是一个小型 JSON 文件，不再与完整正文揉进回复。
-      const receipts = parseDocumentReviewReceipts(rawReceipts, annotations);
-      const before = task.summary.requirement;
-      const reportsFixed = receipts.some((item) => item.outcome === "fixed");
-      if (reportsFixed && after === before) {
-        throw new TaskControlError(
-          "Agent 回执说已经修改，但需求原文没有变化；本轮拒收，检视意见仍可重提");
-      }
-      if (!reportsFixed && after !== before) {
-        throw new TaskControlError(
-          "Agent 修改了需求原文，但逐条回执没有说明哪条已落实；本轮拒收，原文未变");
-      }
+      }, before));
+      const assertCurrent = () => {
+        if (this.shuttingDown || auxiliarySessionEpoch(task) !== sessionEpoch
+            || task.summary.requirement_revision?.id !== revisionId || task.summary.status !== "waiting_for_human"
+            || task.summary.waiting?.waiting_id !== waitingId || task.summary.waiting.state_version !== waitingVersion
+            || task.summary.requirement !== before) {
+          throw new StateConflictError("修改期间确认事项已变化，本轮结果未写入");
+        }
+      };
+      const { after, receipts } = await finishDocumentReview(driver, outcome, assertCurrent,
+        () => readDocumentReviewDraft({ directory: reviewRoot, document: REQUIREMENT_REVIEW_DOCUMENT,
+          annotations, original: before, receiptLimit: MAX_REQUIREMENT_RECEIPTS_BYTES }), REQUIREMENT_REVIEW_DOCUMENT);
       // 批注是修改意图，不是段落白名单。连带修改由完整 diff 和人工复检确认。
       // 改前全文和 diff 先落盘再覆盖正文:页面靠它给人看"这一轮改了什么",
       // 没有它,人只能把整篇重读一遍。
       const diff = requirementDiff(before, after);
       storeRequirementRevision(task.summary.workspace, revisionId, before, diff.text);
+      this.bypass(task, "保存需求文档处理起点", this.reviewRoundArchive(task).begin(annotations, annotations, "需求原文"));
       this.applyRequirementContent(task, after);
       task.summary.requirement_revisions = [
         ...(task.summary.requirement_revisions ?? []),
@@ -3470,6 +2511,7 @@ export class TaskService {
         + "C/C++ 完成编译执行，Maven/npm/ccache/XDG 缓存均可写；"
         + "Node 18+/npm 9+、Git、Python 工具及 profile/CA/可选平台 CLI"
         + `${kernelRoot ? "、Mae-Flow 内核挂载" : ""}权限通过`;
+      if (container.diagnostics?.crossRepoSearch) detail += `；${container.diagnostics.crossRepoSearch}`;
       if (output.includes("__MFC_CCACHE_OPTIONAL_MISSING__")) detail += "；ccache 未安装，使用原生编译器（不影响编译）";
       if (kernelRoot) {
         detail += "；容器内托管任务 init/current 与配置阶段源码写入拦截通过";
@@ -3508,7 +2550,8 @@ export class TaskService {
     // 部署脚本与管理页同时自检时共用正在执行的检查，避免重复启动容器。
     if (this.activeSystemCheck) return this.activeSystemCheck;
     const trace = this.systemCheckTrace = new SystemCheckTrace(this.options.log);
-    this.activeSystemCheck = Promise.resolve().then(() => this.runSystemCheck(trace)).then(result => {
+    this.activeSystemCheck = Promise.resolve().then(() => this.runSystemCheck(trace)).then(check => {
+      const result = withKnowledgeIndexHealth(check, this.getKnowledgeSearch().indexHealth(), this.memorySidecar);
       trace.finish({ overall: result.overall, checks: result.items.map(item => ({ key: item.key, status: item.status })) });
       return result;
     }, error => { trace.finish({ error: true }); throw error; }).finally(() => {
@@ -3525,25 +2568,22 @@ export class TaskService {
       probeContainer: () => this.probeTaskContainerToolchain(trace) });
   }
 
-  private project(task: TaskState, includeKnowledgeUsage = false, preparedPlan?: ExecutionPlanReading): TaskSummary {
-    this.refreshRequirementGraph(task);
+  private project(task: TaskState, includeKnowledgeUsage = false, preparedPlan?: ExecutionPlanReading,
+    cardsOnly = false, queuePositions?: ReadonlyMap<string, number>): TaskSummary {
     const record = task.notifyRecord;
     const summary = this.moduleOwnership(task.summary);
     let feedback: FeedbackRecord[] = [];
     let feedbackError: string | undefined;
-    try {
-      feedback = new FeedbackStore(
-        join(task.summary.workspace, "feedback", "index.jsonl"),
-      ).list();
-    } catch (error) {
-      feedbackError = `这张任务的持续检视索引损坏，已隔离该任务并等待从内核恢复：${
-        String(error).slice(0, 500)}`;
+    if (!cardsOnly) {
+      try {
+        feedback = new FeedbackStore(
+          join(task.summary.workspace, "feedback", "index.jsonl"),
+        ).list();
+      } catch (error) {
+        feedbackError = `这张任务的持续检视索引损坏，已隔离该任务并等待从内核恢复：${
+          String(error).slice(0, 500)}`;
+      }
     }
-    // 进度条只有一套词表(内核 flow/phases.json)。有内核脉冲就照它;没有
-    // (还没开工、分析主任务不跑内核、老任务旧词表)才按任务状态占一段。
-    // 原来这里在进入持续检视后强行换成本仓自己写的五段——和内核看板、
-    // 前端兜底各说各话,老任务停在哪套显示哪套,点阶段名去内核方案词表里
-    // 按名字找也必然落空(用户实锤:黄字"不匹配")。
     const rawProgress = this.taskProgress(task);
     const progress: TaskProgress | undefined = rawProgress?.phases.length
       ? rawProgress
@@ -3595,7 +2635,6 @@ export class TaskService {
           + "——通常为投影缺失而非执行偏离;若需确认,请核对任务详情中的方案指纹。");
       }
     }
-    const contractStep = this.reviewContractStep(task, summary.waiting);
     // cloud_push_confirm 是 Cloud 自己生成的卡，不在内核 flow.json 里。
     // 云端原生卡隔离内核脉冲，不继承当前内核步骤的检视与选项语义。
     // 在同一处把关闭/返工语义投影出去，历史待办读取时也能立即恢复。
@@ -3620,7 +2659,7 @@ export class TaskService {
             answers: [PUSH_CONFIRM_ACCEPT, "确认按清单推送", "确认推送并进入检视"],
             allowsSourceEdit: false,
             handlesFeedback: false,
-            closesFeedback: true,
+            closesFeedback: false,
           }, {
             key: "rework",
             answers: [PUSH_CONFIRM_REWORK, "需要调整代码（按清单返工）"],
@@ -3628,11 +2667,10 @@ export class TaskService {
             handlesFeedback: true,
             closesFeedback: false,
           }]
-        : stepChoiceEffects(
-            this.options.host?.kernelRoot,
-            contractStep,
-          );
-    const reviewContract = summary.waiting ? reviewDecisionContract(requirementDecisionContract(summary.waiting.question, this.isRequirementAnalysis(task)), choiceEffects) : undefined;
+        : cardsOnly ? [] : this.reviewChoiceEffects(task, summary.waiting?.question, summary.waiting);
+    const reviewContract = summary.waiting && !cardsOnly
+      ? this.taskReviewContract(task, summary.waiting.question, choiceEffects)
+      : undefined;
     const recommendedView: "source" | "doc" | "chain" | "diff" | undefined =
       summary.waiting?.step === HOST_PUSH_CONFIRM_STEP ? "diff"
       : summary.waiting?.step === CLOUD_REQUIREMENT_ANALYSIS_CONFIRM_STEP
@@ -3644,13 +2682,12 @@ export class TaskService {
       // 云端原生步骤的检视面由云端自己钉死,不搭内核映射的兜底便车。
       : summary.waiting?.step === CLOUD_PUSH_CONFIRM_STEP
         ? "diff"
-        : stepReviewSurface(
-            this.options.host?.kernelRoot,
-            contractStep,
-          );
+        : this.isTsTaskFlow(task) ? (summary.waiting && tsStageConfirmationContext(summary.waiting.question) ? "doc" : undefined)
+          : stepReviewSurface(this.options.host?.kernelRoot, cardsOnly ? undefined : this.reviewContractStep(task, summary.waiting));
     // 排队位次投影:status=queued 时人第一想知道的是"排到哪了"。
     const queueIndex = summary.status === "queued"
-      ? runnableQueueIndex(this.dependencyHost(true), this.queue, summary.id) : -1;
+      ? (queuePositions ?? runnableQueuePositions(this.dependencyHost(true), this.queue)).get(summary.id) ?? -1
+      : -1;
     const projectedDelivery = summary.delivery
       ? {
           ...summary.delivery,
@@ -3659,8 +2696,17 @@ export class TaskService {
           } : {}),
         }
       : undefined;
+    const recoveryRetry = task.recoveryGateRetry?.epoch === task.controlEpoch ? task.recoveryGateRetry : undefined;
+    const deadline = Date.parse(summary.delivery?.verify_deadline ?? "");
+    const retryNotice = !summary.delivery?.stalled && ["verifying", "await_merge"].includes(summary.status)
+      ? deliveryQueryRetryNotice("门禁查询", recoveryRetry, deadline)
+        ?? deliveryQueryRetryNotice("门禁查询", task.mergeGateRetry)
+        ?? (task.pipelinePoll && samePublication(task.pipelinePoll.scope, publicationScope(summary))
+          ? deliveryQueryRetryNotice("流水线查询", task.pipelineQueryRetry, deadline) : undefined)
+      : undefined;
     const projected = {
       ...summary,
+      ...(retryNotice ? { detail: retryNotice } : {}),
       requirement_graph: requirementGraph,
       parent_task: parent ? {
         id: parent.summary.id,
@@ -3668,8 +2714,11 @@ export class TaskService {
         ticket: parent.summary.ticket,
         status: parent.summary.status,
       } : undefined,
-      delivery: projectedDelivery,
-      delivery_report: deliveryReportView(summary.workspace),
+      delivery: retryNotice && projectedDelivery ? {
+        ...projectedDelivery,
+        waiting_on: [retryNotice, projectedDelivery.waiting_on].filter(Boolean).join("；"),
+      } : projectedDelivery,
+      delivery_report: cardsOnly ? undefined : deliveryReportView(summary.workspace),
       // 开发助手占场时,"从当前现场恢复"是条死路(resume 会 409 让人
       // 去交还)——focus 必须知道占场事实才能指对路(MFC-029)。
       ...(task.assistantActive ? { assistant_engaged: true } : {}),
@@ -3690,13 +2739,13 @@ export class TaskService {
       ...(planAlerts.length ? { execution_plan_alerts: planAlerts } : {}),
       token_usage: tokenUsageSnapshot(task.tokenUsage),
       model_lane: summary.model_lane,
-      waiting: summary.waiting
+      waiting: summary.waiting && reviewContract
         ? {
             ...summary.waiting,
-            question: reviewContract!.question,
+            question: requirementQuestionForDisplay(reviewContract.question),
             ...(recommendedView ? { recommended_view: recommendedView } : {}),
-            ...(choiceEffects.length ? {
-              choice_effects: reviewContract!.effects.map((effect) => ({
+            ...(reviewContract.effects.length ? {
+              choice_effects: reviewContract.effects.map((effect) => ({
                 key: effect.key,
                 answers: effect.answers,
                 allows_source_edit: effect.allowsSourceEdit,
@@ -3705,7 +2754,7 @@ export class TaskService {
               })),
             } : {}),
           }
-        : undefined,
+        : summary.waiting && { ...summary.waiting, question: requirementQuestionForDisplay(summary.waiting.question) },
       knowledge_usage: includeKnowledgeUsage
         ? knowledgeUsageSnapshot({
             workspace: task.summary.workspace,
@@ -3716,8 +2765,27 @@ export class TaskService {
       ...(feedback.length ? { feedback } : {}),
       ...(feedbackError ? { feedback_error: feedbackError } : {}),
     };
-    return { ...projected, focus: projectTaskFocus(projected),
-      status_label: projectStatusLabel(projected), repair_stopped: projectRepairStopped(projected) };
+    const focus = projectTaskFocus(projected);
+    const status_label = projectStatusLabel(projected);
+    const repair_stopped = projectRepairStopped(projected);
+    if (cardsOnly) {
+      const { id, workspace, title, detail, status, created_at, updated_at, last_progress_at,
+        completed_at, luban_account, collaborators, parent_task_id, parent_task, ticket, repo_url,
+        repositories, waiting, requirement_revision, token_usage, progress, delivery } = projected;
+      return {
+        id, workspace, title, requirement: title, detail, status, created_at, updated_at,
+        last_progress_at, completed_at, luban_account, collaborators, parent_task_id, parent_task,
+        ticket, repo_url, repositories, waiting, requirement_revision, token_usage, progress,
+        requirement_graph: requirementGraph,
+        focus, status_label, repair_stopped,
+        delivery: delivery && {
+          mr_url: delivery.mr_url, final_mr: delivery.final_mr, mr_state: delivery.mr_state,
+          pipeline: delivery.pipeline,
+          loop: delivery.loop && { round: delivery.loop.round, state: delivery.loop.state },
+        },
+      };
+    }
+    return { ...projected, focus, status_label, repair_stopped };
   }
 
   /** 知识足迹是 Cloud 观测旁路：阶段只读内核投影，写失败不影响任务。 */
@@ -3732,9 +2800,8 @@ export class TaskService {
   }
 
   private isRequirementAnalysis(task: TaskState): boolean {
-    // 多仓天然先分析;单仓在下单时显式勾选"大需求先拆分"也走同一条
-    // 分析→确认→拆单链路(单仓拆分,docs/delivery-unit-split-design.md)。
-    return ((task.summary.repositories?.length ?? 0) > 1
+    // 正式下单先分析，历史多仓任务也沿用同一链路。
+    return (analysisRepositories(task.summary).length > 1
         || task.summary.requirement_analysis_requested === true)
       && !task.summary.parent_task_id;
   }
@@ -3743,14 +2810,9 @@ export class TaskService {
    * 页面轮询和文件保存都不能把半成品封版。 */
   private isRequirementGraphReviewWaiting(
     task: TaskState,
-    waiting: WaitingRecord | undefined = task.summary.waiting,
+    waiting: Pick<WaitingRecord, "question"> | undefined = task.summary.waiting,
   ): boolean {
-    if (!waiting || !this.isRequirementAnalysis(task)) return false;
-    const questions = (requirementDecisionContract(waiting.question, true).questions ?? []) as Array<{
-      options?: string[];
-    }>;
-    return questions.some((question) => (question.options ?? [])
-      .some((option) => confirmsRequirementGraph(String(option))));
+    return this.isRequirementAnalysis(task) && isRequirementGraphConfirmation(waiting?.question);
   }
 
   /** 新下单先停在工作台的需求原文检视：人只提批注，专用 Agent
@@ -3802,8 +2864,10 @@ export class TaskService {
     return this.readProgress(task);
   }
 
-  private currentStepLabel(task: TaskState): string {
-    return this.taskProgress(task)?.step ?? "";
+  private currentStepLabel(task: TaskState, expectedStep?: string): string {
+    const progress = this.taskProgress(task);
+    if (expectedStep && progress?.step_id !== expectedStep) return "";
+    return progress?.step ?? "";
   }
 
   /** WaitingRecord.step 是通知与页面共用的人话标题；流程契约必须读 pulse
@@ -3822,15 +2886,44 @@ export class TaskService {
     task: TaskState,
     raw?: TaskProgress,
   ): TaskProgress | undefined {
-    const vocabulary = this.phaseVocabulary();
+    const ts = this.isTsTaskFlow(task);
+    const vocabulary = ts ? { names: [...TS_REQUIREMENT_PHASE_NAMES], placeholders: {
+      queued: TS_REQUIREMENT_PHASE_NAMES[1], analysis: TS_REQUIREMENT_PHASE_NAMES[0],
+      delivering: TS_REQUIREMENT_PHASE_NAMES[4], terminal: TS_REQUIREMENT_PHASE_NAMES[6],
+    } } : this.phaseVocabulary();
     if (!vocabulary) return undefined;
     const { names: phases, placeholders } = vocabulary;
     const summary = task.summary;
     const analysis = this.isRequirementAnalysis(task);
-    const phase = summary.status === "completed" ? placeholders.terminal
+    const activeChildPhase = (() => {
+      if (!analysis || summary.requirement_graph?.stage === "analysis" || summary.status === "completed") {
+        return undefined;
+      }
+      const childIds = (summary.requirement_graph?.repositories ?? [])
+        .map((repo) => repo.task_id)
+        .filter((id): id is string => Boolean(id));
+      let earliestIndex = Number.POSITIVE_INFINITY;
+      let earliestPhase: string | undefined;
+      for (const childId of childIds) {
+        const child = this.tasks.get(childId);
+        if (!child || child.summary.parent_task_id !== summary.id
+          || ["completed", "canceled"].includes(child.summary.status)) continue;
+        // 优先展示正在运行、等待人工确认或验证中的子任务真实阶段；排队等待前置的子任务兜底。
+        const cp = this.taskProgress(child)?.current_phase ?? placeholders.queued;
+        const idx = phases.indexOf(cp);
+        if (idx < 0) continue;
+        const weight = child.summary.status === "queued" ? idx + phases.length : idx;
+        if (weight < earliestIndex) {
+          earliestIndex = weight;
+          earliestPhase = cp;
+        }
+      }
+      return earliestPhase;
+    })();
+    const phase = summary.status === "completed" ? (ts && analysis ? (activeChildPhase ?? placeholders.analysis) : placeholders.terminal)
       : analysis
         ? (summary.requirement_graph?.stage === "analysis"
-          ? placeholders.analysis : placeholders.delivering)
+          ? placeholders.analysis : (activeChildPhase ?? placeholders.delivering))
         : placeholders.queued;
     const index = phases.indexOf(phase);
     return {
@@ -3851,16 +2944,11 @@ export class TaskService {
    * 一节点的数据只用于展示候选仓，绝不能在这里“读取失败就沿用”——那会
    * 把候选仓直接建成子任务。分析期任何缺失/坏产物都显式标成未就绪。 */
   private refreshRequirementGraph(task: TaskState): void {
-    if (!this.isRequirementAnalysis(task)
-        || ["canceled", "completed", "failed"].includes(task.summary.status)) {
-      this.requirementGraphCorrections.delete(task.summary.id);
-    }
     if (!this.isRequirementAnalysis(task) || !task.cwd) return;
     const previous = task.summary.requirement_graph;
     // 已确认的图已经成为任务编排事实，不再让工作区文件反向改写它。
     if (previous?.stage === "confirmed"
         || task.summary.status === "coordinating") {
-      this.requirementGraphCorrections.delete(task.summary.id);
       return;
     }
     const ticket = task.summary.ticket ?? task.summary.id;
@@ -3876,58 +2964,21 @@ export class TaskService {
       task.summary.requirement_graph.projection_error = message;
     };
     if (!existsSync(path)) {
-      markUnavailable("pending");
+      markUnavailable("pending", "尚未生成 requirement-graph.json，请从当前分析补齐仓库结论和交付单元。");
       return;
     }
-    let graphSource = "";
     try {
       if (!plan?.content.trim() || plan.truncated) {
         throw new Error("缺少完整全局 Story（旧任务可用 CHAIN），无法核对机读图来自哪一版设计");
       }
-      graphSource = readFileSync(path, "utf-8");
+      const graphSource = readFileSync(path, "utf-8");
       const source = parseRequirementProjectionSources(
         graphSource, plan.content, plan.source_document);
       const { planRevision, actualChainSha, projectionSha, declaresSyncContract } = source;
-      if (!declaresSyncContract) {
-        // 上线前已经生成并等待用户检视的存量图没有修订字段。先照常展示，
-        // 并记住此刻两份原文的摘要；一旦任一份变化，必须升级契约，不能
-        // 借“兼容旧单”永久绕过同步校验。新任务从创建时就带 strict 标记。
-        if (previous?.sync_required) {
-          throw new Error("机读依赖图仍是旧格式；请让 Agent 同步更新方案文档和依赖图后再确认");
-        }
-        if ((previous?.chain_sha256 && previous.chain_sha256 !== actualChainSha)
-            || (previous?.projection_sha256
-              && previous.projection_sha256 !== projectionSha)) {
-          throw new Error("存量方案已经发生修改；请让 Agent 同步更新两份产物并补充 plan_revision");
-        }
-      } else {
-        const sealed = previous?.review_snapshot;
-        const activeSealedReview = sealed
-          && task.summary.status === "waiting_for_human"
-          && task.summary.waiting?.waiting_id === sealed.waiting_id
-          && this.isRequirementGraphReviewWaiting(task);
-        if (activeSealedReview
-            && (sealed.plan_revision !== planRevision
-              || sealed.chain_sha256 !== actualChainSha
-              || sealed.projection_sha256 !== projectionSha)) {
-          throw new Error(
-            `送审中的版本 ${sealed.plan_revision} 已发生变化；请先选择“需要修改”，`
-            + "完成返工并生成新版本后再送审",
-          );
-        }
-        if (sealed?.plan_revision === planRevision
-            && (sealed.chain_sha256 !== actualChainSha
-              || sealed.projection_sha256 !== projectionSha)) {
-          throw new Error(`版本 ${planRevision} 已经送审，产物内容不能原地改写；请同时更新两份产物并换用新的 plan_revision`);
-        }
-        if ((previous?.reviewed_plan_revisions ?? []).includes(planRevision)
-            && sealed?.plan_revision !== planRevision) {
-          throw new Error(`版本号 ${planRevision} 已经送审过，不能重复使用；请换用新的 plan_revision`);
-        }
-      }
+      assertRequirementReviewVersion(previous, task.summary.status === "waiting_for_human"
+        && this.isRequirementGraphReviewWaiting(task) ? task.summary.waiting : undefined, source);
       const { assessments, repositories, dependencies } = validateRequirementProjection(
         source, task.summary.repositories ?? [], previous);
-      this.requirementGraphCorrections.delete(task.summary.id);
       task.summary.requirement_graph = {
         stage: task.summary.requirement_graph?.stage ?? "analysis",
         projection_state: "ready",
@@ -3947,38 +2998,10 @@ export class TaskService {
         dependencies,
       };
     } catch (error) {
-      let message = error instanceof Error ? error.message : String(error);
-      if (error instanceof RequirementGraphContractError) {
-        this.correctRequirementGraph(task, graphSource, error);
-        const attempts = this.requirementGraphCorrections.get(task.summary.id)?.count ?? 0;
-        if (attempts >= 2) message += `（已自动提示 Agent 修正 ${attempts} 轮，仍未通过）`;
-      }
+      const message = error instanceof Error ? error.message : String(error);
+      const changed = previous?.projection_state !== "invalid" || previous.projection_error !== message;
       markUnavailable("invalid", message);
-      this.options.log?.(`任务 ${task.summary.id} 模块依赖图不可用: ${message}`);
-    }
-  }
-
-  private correctRequirementGraph(
-    task: TaskState, source: string, error: RequirementGraphContractError,
-  ): void {
-    if (!this.isRequirementAnalysis(task) || task.summary.status !== "running"
-        || !task.driver || task.assistantActive || this.isRequirementGraphReviewWaiting(task)) return;
-    const correction = this.requirementGraphCorrections.get(task.summary.id)
-      ?? { count: 0, fingerprints: new Set<string>() };
-    if (correction.count >= 2) return;
-    const fingerprint = createHash("sha256").update(source).update("\0").update(error.message).digest("hex");
-    if (correction.fingerprints.has(fingerprint)) return;
-    correction.count++;
-    correction.fingerprints.add(fingerprint);
-    this.requirementGraphCorrections.set(task.summary.id, correction);
-    const message = "requirement-graph.json 不符合契约：\n"
-      + error.problems.map(problem => `- ${problem}`).join("\n")
-      + "\n请只修正该文件，不要改 story.md 正文；补齐后结束本轮。";
-    // 仍用原会话插话；回合间隙未送达的消息由 settleTurn 原有续跑路径消费。
-    try {
-      this.bypass(task, "反馈依赖图契约错误", task.driver.steer(message));
-    } catch (failure) {
-      this.options.log?.(`任务 ${task.summary.id} 依赖图修正提示未送达: ${String(failure)}`);
+      if (changed) this.options.log?.(`任务 ${task.summary.id} 模块依赖图不可用: ${message}`);
     }
   }
 
@@ -4021,6 +3044,8 @@ export class TaskService {
       sealed_at: new Date().toISOString(),
     };
     graph.reviewed_plan_revisions = [...reviewed];
+    if (graph.source_document === "story.md") this.overallStories.prepareAnalysisArchitecture(task.summary.id,
+      readAnalysisArchitectureInput(task.cwd, task.summary.ticket ?? task.summary.id));
     return true;
   }
 
@@ -4031,17 +3056,17 @@ export class TaskService {
       ?? discoverKernelRoot(resolve(process.cwd())));
   }
 
-  /** 列表里的阶段轨道必须与现场看板同源，不能在 Web 复刻状态机。
-   * pulse 给当前阶段/步骤(内核按 flow/phases.json 算好),阶段顺序读同一份
-   * phases.json;pulse 未变化就复用缓存。
-   *
-   * 2026-09-02 起不再解析 panel.html 拿阶段顺序:panel.html 只在 Agent 的
-   * Hook 事件里重生成,宿主推进的阶段(登记 PASS、合入收口)它跟不上;
-   * 而且老任务的 panel.html 还是旧词表。脉冲里的阶段名不在当前词表里
-   * (老任务、旧内核)就当没有内核进度,交给占位进度按状态给一段,
-   * 绝不把旧词表原样端出来——那正是"每个任务进度条都不一样"的来源。 */
+  /** 需求流程读取当前阶段，旧流程继续读取内核面板脉冲。 */
   private readProgress(task: TaskState): TaskProgress | undefined {
     if (!task.cwd) return undefined;
+    const tsState = this.isTsTaskFlow(task) ? readTsFlowState(task.cwd) : undefined;
+    const milestonePath = join(task.cwd, ".mae-flow.json.build-milestones");
+    if (tsState) {
+      let milestone: TaskProgress["milestone"];
+      try { if (tsState.current === "build") milestone = latestBuildMilestone(readFileSync(milestonePath, "utf8")); }
+      catch { /* 里程碑是可选的进度说明。 */ }
+      return projectTsRequirementProgress(tsState, milestone);
+    }
     const pulsePath = join(task.cwd, ".mae-flow-work", "panel-pulse.js");
     if (!existsSync(pulsePath)) return undefined;
     // 词表缺失或脉冲里的阶段名不在词表里(老任务、旧内核、测试夹具的
@@ -4050,7 +3075,6 @@ export class TaskService {
     const phases = this.phaseVocabulary()?.names ?? [];
     try {
       const pulseText = readFileSync(pulsePath, "utf-8");
-      const milestonePath = join(task.cwd, ".mae-flow.json.build-milestones");
       const milestoneText = existsSync(milestonePath)
         ? readFileSync(milestonePath, "utf-8") : "";
       const progressSource = `${phases.join("\0")}\0${pulseText}\0${milestoneText}`;
@@ -4068,7 +3092,7 @@ export class TaskService {
         task.pulseRefreshAttempted = true;
         const cwd = task.cwd;
         this.bypass(task, "按当前阶段词表重写内核脉冲",
-          refreshKernelPanel({ host: this.options.host, cwd })
+          refreshKernelPanel({ host: { ...this.options.host, flowEngine: task.summary.flow_engine }, cwd })
             .then(() => { task.progressPulse = undefined; }));
       }
       const milestone = String(pulse.step ?? "") === "build"
@@ -4238,9 +3262,9 @@ export class TaskService {
   ): Promise<WarmupRunResult> {
     if (this.shuttingDown || auxiliarySessionEpoch(task) !== sessionEpoch) throw new TaskControlError("预热已停止");
     if (!task.cwd) throw new Error("环境预热缺少代码工作区");
-    const agentDir = join(task.summary.workspace, "pi-agent");
+    const agentDir = join(task.summary.workspace, "warmup-agent");
     mkdirSync(agentDir, { recursive: true });
-    this.hardenAgentGitBoundary(agentDir, task.cwd);
+    this.hardenAgentGitBoundary(agentDir, task.cwd, task);
     // 同 prepush:build-notes 目录宿主预建,Agent 只写放行的那个文件。
     mkdirSync(join(task.cwd, ".mae-flow-work"), { recursive: true });
     const modelBundle = this.sessionModels(task);
@@ -4252,10 +3276,12 @@ export class TaskService {
     const transcript = new TranscriptStore(
       join(runRoot, "transcript.jsonl"), "main");
     const attemptTimeoutMs =
-      this.options.warmup?.attemptTimeoutMs ?? (maeBuildRoot(task.cwd) ? 90 : 25) * 60_000;
+      this.options.warmup?.attemptTimeoutMs ?? 25 * 60_000;
     let timedOut = false;
     const driver = await CloudSession.create({
       taskId: `${task.summary.id}:warmup`,
+      agentEngine: this.taskAgentEngine(task),
+      thinkingLevel: () => this.taskThinkingLevel(task),
       workspace: task.cwd,
       agentDir,
       repositoryResourceBlocks: () =>
@@ -4286,7 +3312,7 @@ export class TaskService {
       humanGate: task.humanGate,
       allowHumanQuestions: false,
       streamBashOutput: true,
-      sessionId: "warmup",
+      sessionId: "warmup", failClosedShell: true,
       currentStep: () => "环境预热编译",
       compactAnchor: () =>
         `环境预热编译任务(基线 ${request.sha.slice(0, 12)})`,
@@ -4425,23 +3451,10 @@ export class TaskService {
     return existsSync(file) ? file : undefined;
   }
 
-  /** 检视产物的根:与 /artifacts 路由同一口径——批注重锚定回头读的
-   * 必须是人当初圈的那份材料,两处口径分家就会出现"页面上有、重锚定
-   * 说没有"。 */
+  /** 与产物路由、批注重锚定共用同一份任务现场。 */
   artifactRoot(id: string): string | undefined {
     const task = this.tasks.get(id);
-    if (!task) return undefined;
-    // 某些演练/旧任务把 task.cwd 指向任务目录，而该目录也可能因团队
-    // 知识投影含 `.mae-flow-work`；它不是 Git 代码现场，不能抢在真正
-    // 的 `<workspace>/<repo>` 前面。全局分析现场是 repositories 容器目录，
-    // 自身没有 .git；转拆分后必须优先它，不能又读到留下来的旧编码仓。
-    const cwd = task.cwd && (
-      existsSync(join(task.cwd, ".git"))
-      || existsSync(join(task.cwd, ".mae-flow.json"))
-      || (this.isRequirementAnalysis(task)
-        && resolve(task.cwd) === resolve(task.summary.workspace, "repositories")))
-      ? task.cwd : undefined;
-    return resolveArtifactRoot(task.summary.workspace, cwd);
+    return task && resolveTaskArtifactRoot(task.summary, task.cwd, () => this.isRequirementAnalysis(task));
   }
 
   /** 代码浏览独立于审批：只读计算比较基点，不创建待办或写入授权。 */
@@ -4486,30 +3499,100 @@ export class TaskService {
     catch (error) { this.options.log?.(`用户输入已落账，阅读副本更新失败：${String(error)}`); }
   }
 
+  private readonly changeArchives = new WeakMap<TaskState, ReviewRoundChanges>();
+
+  private reviewRoundArchive(task: TaskState) {
+    const existing = this.changeArchives.get(task);
+    if (existing) return existing;
+    const currentWork = kernelReviewWork(this.options.host?.kernelRoot);
+    const archive = new ReviewRoundChanges(reviewArchiveDirectory(this.options.dataDir, task.summary.id), () => {
+      const root = this.artifactRoot(task.summary.id);
+      return { root, workspace: task.summary.workspace,
+        documents: onIncomplete => reviewDocumentFiles(root, this.annotationDocumentSources(task), onIncomplete),
+        texts: () => {
+          const texts = [{ name: TASK_REQUIREMENT_ARTIFACT, label: "需求原文", content: task.summary.requirement }];
+          const graph = this.requirementGraphAnnotationContent(task);
+          if (graph) texts.push({ name: REQUIREMENT_GRAPH_ARTIFACT, label: "需求设计", content: graph });
+          return texts;
+        },
+      };
+    }, startsSession => currentWork(task.cwd, Boolean(startsSession && task.mission && task.summary.delivery?.loop?.state === "repairing")), async evidence => {
+      const { choice, json } = this.sessionModels(task);
+      if (this.shuttingDown || !choice || !json) return;
+      try {
+        return await summarizeReviewRound({ ...choice, modelsJson: json }, evidence,
+          await this.readDisplayEvents(task.summary.id), this.annotations(task).history());
+      } catch (error) {
+        this.options.log?.(`任务 ${task.summary.id} 轮次标题生成失败：${String(error)}`);
+      }
+    });
+    this.changeArchives.set(task, archive);
+    return archive;
+  }
+
+  private icodeMutationsInput(task: TaskState): ICodeMutationsInput {
+    return createICodeMutationsInput(task.summary.workspace, this.artifactRoot(task.summary.id));
+  }
+
+  private taskChangeHistory(task: TaskState) {
+    return new TaskChangeHistory(this.icodeMutationsInput(task), this.reviewRoundArchive(task));
+  }
+
+  async listChangePeriods(id: string) {
+    const task = this.requireTask(id, "任务不存在");
+    return this.taskChangeHistory(task).periods(this.annotations(task).list());
+  }
+
+  async readRoundTitle(id: string, turn: string) {
+    return this.taskChangeHistory(this.requireTask(id, "任务不存在")).title(turn);
+  }
+
+  async readAgentRound(id: string, turn: string, selection?: { path: string; kind: string }) {
+    return this.taskChangeHistory(this.requireTask(id, "任务不存在")).read(turn, selection);
+  }
+
+  readReviewRound(id: string, annotationId: string, at: string, selection?: { path: string; kind: string }) {
+    const task = this.requireTask(id, "任务不存在");
+    return this.taskChangeHistory(task).review(this.annotations(task).list(), annotationId, at, selection);
+  }
+
   private annotations(task: TaskState): AnnotationStore {
+    if (!this.options.isolation && (task.summary.main_agent_engine ?? this.taskAgentEngine(task)) === "icode") {
+      return new AnnotationStore(
+        join(task.summary.workspace, "annotations.jsonl"),
+        true,
+        () => this.refreshOwnerInputs(task),
+        (item, previous) => {
+          this.bypass(task, "检视结果提醒", this.notifyReviewResult(task, item, previous));
+        },
+      );
+    }
+    const archive = this.reviewRoundArchive(task);
     return new AnnotationStore(
-      join(task.summary.workspace, "annotations.jsonl"), true, () => this.refreshOwnerInputs(task));
+      join(task.summary.workspace, "annotations.jsonl"), true, () => this.refreshOwnerInputs(task),
+      (item, previous) => {
+        this.bypass(task, "保存检视轮次改动", archive.finish(item));
+        this.bypass(task, "检视结果提醒", this.notifyReviewResult(task, item, previous));
+      }, items => {
+        this.bypass(task, "保存交办起点", archive.submitted(items));
+      }, items => {
+        try { return archive.prepare(items); }
+        catch (error) { this.options.log?.(`交办起点未能保存：${String(error)}`); }
+      });
   }
 
   /* ---------------------------------------------------------------- *
    * 检视意见的"处理完成"闸(用户 2026-09-05 拍板):
-   * 中途提交的意见 Agent 要及时处理;最终"是否通过 / 确认推送"卡出现之前,
-   * 所有已提交意见必须处理完成——只认当前版本的 fixed 回执,"收到了""回了
-   * 一句"、旧版本回执、not_fixed、needs_clarification 都不算。确实缺信息
-   * 可以单独追问(澄清卡),答了继续处理。处理完成 ≠ 验收:任务责任人仍逐条处置。
-   * 三道检查共用下面这组方法:举卡前(beforeReviewQuestion,拦下让原会话
-   * 继续)、回合收口(settleTurn,催原会话接着处理)、推送卡前(
-   * pushConfirmationSatisfied,重新派单)。原来只在人点"通过"时拦,卡已经
-   * 举出来了,人只剩"需要调整"可点——举卡时机太早。
+   * Agent 对已交办的意见提供修复依据、未修改理由或具体问题。
+   * 内核的内容确认与看板逐条处置各有自己的判据；推送单独按用户设置执行。
    * ---------------------------------------------------------------- */
 
-  /** 逐条回执文件:普通插话、决定卡随批、MR 修复共用同一份。 */
+  /** 旧会话已写入的逐条回执仍可导入。 */
   private reviewReceiptsPath(task: TaskState): string {
     return resolve(task.summary.workspace, "reviews", "local-receipts.json");
   }
 
-  /** 送意见给 Agent 之前把 reviews 目录建好:使命里说"不要创建上级目录",
-   * 目录就得由平台准备。建不出来只记日志——它不该拦住意见送达。 */
+  /** 预留检视材料目录，兼容仍沿用文件回执的旧会话。 */
   private ensureReviewsDir(task: TaskState): void {
     try {
       mkdirSync(join(task.summary.workspace, "reviews"), { recursive: true });
@@ -4522,12 +3605,12 @@ export class TaskService {
   /** 回执地址由消费者确定，文件工具或 Bash 切换目录都不能改变它。 */
   private reviewReceiptInstructionsFor(task: TaskState, items: Annotation[]): string {
     if (items.length) this.ensureReviewsDir(task);
-    return workspaceReviewReceiptInstructions(items, this.reviewReceiptsPath(task));
+    return workspaceReviewReceiptInstructions(items);
   }
 
   /** 读盘上的逐条回执并登记进批注账。与 MR 修复轮的
    * consumeWorkspaceReviewReceipts 不同:这里不是"这轮必须齐",而是"此刻
-   * 盘上有什么就记什么"——举卡前、回合收口、推送卡前都会读,允许 Agent
+   * 盘上有什么就记什么"——举卡前和回合结束时会读,允许 Agent
    * 分批落盘。畸形/重复/未知 id 是错误(要 Agent 修文件,返回原因);旧版本
    * 回执、人已答过的追问、已闭环意见的残留是历史,直接忽略。 */
   private async consumeReviewProcessingReceipts(
@@ -4577,7 +3660,7 @@ export class TaskService {
       return !(Number.isInteger(revision) && revision < (target.rework ?? 0));
     });
     const parsed = parseWorkspaceReviewReceipts(live, submitted);
-    const error = parsed.errors.length || parsed.unexpected_ids.length
+    let error = parsed.errors.length || parsed.unexpected_ids.length
       ? `逐条检视回执未通过核对:${[
         ...parsed.errors,
         ...parsed.unexpected_ids.map((id) => `未知意见 ${id}`),
@@ -4597,6 +3680,10 @@ export class TaskService {
         // 没有 git 现场(演练/测试)就不绑提交;读不到不是回执的错。
         try { sha = task.cwd ? (await this.prePushRevision(task)).sha : ""; }
         catch { sha = ""; }
+      }
+      if (fixedDocumentReceipt(target, receipt)) {
+        try { await this.verifyReviewDiagrams(task, [target], [receipt]); }
+        catch (failure) { error = String(failure); continue; }
       }
       if (!this.current(task, epoch)) return undefined;
       const current = store.list().find((item) => item.id === receipt.annotation_id);
@@ -4638,16 +3725,12 @@ export class TaskService {
   ): string {
     return [
       `还有 ${pending.length} 条已提交的检视意见没有处理完成:不能举起整体确认卡、`
-        + "不能交付,也不要就此结束本轮。",
-      error ? `另外,回执文件有问题:${error}` : "",
+        + "请先处理相关意见，缺信息时提出具体问题。",
+      error ? `旧回执文件有问题：${error}` : "",
       "逐条现状:\n" + pending.map((item) =>
         `- ${describeReviewProcessingGap(item)}`).join("\n"),
-      renderAnnotations(pending, this.ticketOf(task)),
+      this.renderWorkspaceAnnotations(task, pending),
       this.reviewReceiptInstructionsFor(task, pending),
-      "先把要求明确的意见改完并逐条登记 fixed 回执;确实缺信息的才单独追问"
-        + "(purpose=clarification,只问缺的信息),人答复后按答复继续并更新回执。"
-        + "全部处理完再举确认卡。处理完成不等于验收:任务责任人会逐条"
-        + "确认,你不能替他们点通过。",
     ].filter(Boolean).join("\n\n");
   }
 
@@ -4657,24 +3740,49 @@ export class TaskService {
   private async beforeReviewQuestion(
     task: TaskState,
     input: Record<string, unknown>,
+    callId: string,
   ): Promise<string | undefined> {
+    if (this.isTsTaskFlow(task)) {
+      if (!this.isRequirementGraphReviewWaiting(task, { question: input })) return undefined;
+      try {
+        this.requirementPlanForReview(task);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return `方案确认卡未发送：${detail}\n请只修正上述问题，修好后再发起方案确认。`;
+      }
+      return undefined;
+    }
     const { pending, error } = await this.reviewProcessingGap(task);
-    if (!pending.length) return undefined;
     if (input.purpose === "clarification") {
       const rejected = this.clarificationCardRejection(task, pending, input);
-      if (!rejected) return undefined;
-      this.options.log?.(`任务 ${task.summary.id} 澄清卡不合规被拦:${rejected}`);
+      if (!rejected || !pending.length) return rejected;
       return [rejected, this.reviewProcessingPrompt(task, pending, error)].join("\n\n");
     }
-    this.options.log?.(`任务 ${task.summary.id} 举卡被拦:${pending.length} 条检视意见`
-      + `未处理完成(${reviewProcessingKey(pending)})`);
-    return this.reviewProcessingPrompt(task, pending, error);
+    if (pending.length) {
+      this.options.log?.(`任务 ${task.summary.id} 举卡被拦:${pending.length} 条检视意见`
+        + `未处理完成(${reviewProcessingKey(pending)})`);
+      return this.reviewProcessingPrompt(task, pending, error);
+    }
+    if (isFinalCodeReview({ step: this.reviewContractStep(task, undefined), question: input })) {
+      const epoch = task.controlEpoch;
+      try {
+        await this.deliverySummaries.prepareForReview(task, `${task.summary.id}:${callId}`, () => this.current(task, epoch));
+      } catch (error) {
+        return `交付报告未就绪，本次检视未发送。请处理后再发起检视：${String(error)}`;
+      }
+      const latest = await this.reviewProcessingGap(task);
+      if (latest.pending.length) return this.reviewProcessingPrompt(task, latest.pending, latest.error);
+      if (!this.current(task, epoch)) return "任务状态已变化，本次检视未发送。";
+    }
+    if (!this.isRequirementGraphReviewWaiting(task, { question: input })) return undefined;
+    try {
+      this.requirementPlanForReview(task);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return `方案确认卡未发送：${detail}\n请只修正上述问题，修好后再发起方案确认。`;
+    }
   }
 
-  /** 澄清卡合规三条:①annotation_ids 都是当前正 needs_clarification 的意见
-   * (先把疑问写进回执,再问人——回执是账,卡只是问);②同一版正文的追问
-   * 次数没用完;③选项里没有通过/推送/验收类字样,也没有内核当前步骤的关闭
-   * 选项——追问不能顺带把验收夹带过去。不合规返回原因。 */
   private clarificationCardRejection(
     task: TaskState,
     pending: Annotation[],
@@ -4682,16 +3790,15 @@ export class TaskService {
   ): string | undefined {
     const ids = Array.isArray(input.annotation_ids)
       ? input.annotation_ids.map(String) : [];
-    if (!ids.length) return "补充信息卡必须用 annotation_ids 指明追问的是哪几条意见。";
     const byId = new Map(pending.map((item) => [item.id, item]));
+    const revisions = input.annotation_revisions as Record<string, number> | undefined;
+    const summary = this.clarificationText(input);
     for (const id of ids) {
       const item = byId.get(id);
       if (!item) return `意见 ${id} 不在待处理清单里,不能为它追问。`;
-      const current = item.response?.revision === (item.rework ?? 0)
-        ? item.response : undefined;
-      if (current?.outcome !== "needs_clarification") {
-        return `意见 ${id} 还没有当前版本的 needs_clarification 回执;先把具体疑问`
-          + "写进回执,再追问。";
+      if ((revisions?.[id] ?? 0) !== (item.rework ?? 0)) return `意见 ${id} 已更新，请核对最新正文；仍需追问时用 annotation_revisions 指明所读版本。`;
+      if (answeredClarificationReceipt(item, { outcome: "needs_clarification", revision: item.rework ?? 0, summary })) {
+        return `意见 ${id} 的同一问题已经答复，请使用已有答复继续处理。`;
       }
       if (clarificationRoundsLeft(item) <= 0) {
         return `意见 ${id} 的追问已达 ${MAX_CLARIFICATION_ROUNDS} 次上限,不能再问;`
@@ -4706,88 +3813,72 @@ export class TaskService {
       this.reviewContractStep(task, undefined)).filter((effect) => effect.closesFeedback);
     const approval = options.find((option) =>
       closing.some((effect) => matchesStepChoice(effect, option))
-      || /确认.*(?:通过|推送|验收|合入)|全部通过|按清单推送|approve/i.test(option));
+      || /^(?:确认(?:按清单)?推送(?:并进入检视)?|确认(?:通过|验收|合入)|全部通过|按清单推送|approve)$/i.test(option.trim()));
     if (approval) {
       return `补充信息卡只能问缺少的信息,不能带「${approval}」这类通过/推送/验收选项。`;
     }
     return undefined;
   }
 
-  /** 澄清卡答复落账:追问连同答复留档、当前回执清空、盘上那条旧追问回执
-   * 剪掉——Agent 按答复继续并重新写回执,不能拿"问过了"当处理完成,也
-   * 不能再问同一件事。答复原文随决定(renderDecision)回注给会话。 */
-  private recordClarificationAnswers(
-    task: TaskState,
-    waiting: WaitingRecord,
-    resolved: WaitingRecord,
-    actor?: string,
-  ): void {
-    const question = (waiting.question ?? {}) as Record<string, unknown>;
-    if (question.purpose !== "clarification") return;
-    const ids = Array.isArray(question.annotation_ids)
-      ? question.annotation_ids.map(String) : [];
-    if (!ids.length) return;
-    const answer = renderDecision(resolved).trim();
-    if (!answer) return;
-    const store = this.annotations(task);
-    const answered: string[] = [];
-    for (const id of ids) {
-      try {
-        store.answerClarification(id, answer, actor);
-        answered.push(id);
-      } catch (error) {
-        // 作者已改字重提、或 Agent 已另写回执:这份答复只是迟到的历史。
-        this.options.log?.(
-          `任务 ${task.summary.id} 追问答复未落到 ${id}: ${String(error)}`);
-      }
-    }
-    if (answered.length) this.pruneReviewReceipts(task, answered);
+  private clarificationText(question: Record<string, unknown>): string {
+    return (Array.isArray(question.questions) ? question.questions : [])
+      .map(item => String(item?.question ?? "").trim()).filter(Boolean).join("\n");
   }
 
-  /** 从回执文件里剪掉这些意见的条目:人答完追问后,盘上那条
-   * needs_clarification 不能再被读成"还在等人"。文件是仓外派生物,剪不动
-   * 只记日志(读侧还有 answeredClarificationReceipt 兜着)。 */
+  /** 问题和答复取自同一张持久化卡。旧卡没有版本，只沿用发卡时已有的追问。 */
+  private projectReviewClarification(task: TaskState, waiting: WaitingRecord): void {
+    const question = waiting.question;
+    if (question.purpose !== "clarification" || !Array.isArray(question.annotation_ids)) return;
+    const versions = question.annotation_revisions as Record<string, number> | undefined;
+    const recorded = waiting.continuation?.clarification_answer;
+    const answer = waiting.status === "resolved"
+      ? (typeof recorded === "string" ? recorded : renderDecision(waiting).trim()) : undefined;
+    if (!versions && !answer) return;
+    const ids = new Set(question.annotation_ids);
+    const summary = this.clarificationText(question);
+    const store = this.annotations(task);
+    const answered: Annotation[] = [];
+    for (const item of pendingReviewProcessing(store.list())) {
+      const revision = item.rework ?? 0;
+      if (!ids.has(item.id) || (versions && versions[item.id] !== revision)
+          || (item.response && item.response.responded_at > waiting.created_at)
+          || item.clarifications?.some(row => row.revision === revision
+            && (row.answered_at > waiting.created_at || (row.question === summary && row.answer !== undefined)))) continue;
+      try {
+        if (versions && (item.response?.revision !== revision || item.response.summary !== summary)) {
+          store.respond(item.id, { revision, outcome: "needs_clarification", summary, evidence: [], responded_at: waiting.created_at });
+        }
+        if (answer && (versions || (item.response?.revision === revision && item.response.outcome === "needs_clarification"))) {
+          answered.push(store.answerClarification(item.id, answer, waiting.decided_by, waiting.resolved_at));
+        }
+      } catch (error) {
+        this.options.log?.(`任务 ${task.summary.id} 追问暂未更新到意见 ${item.id}：${String(error)}`);
+      }
+    }
+    if (answered.length) {
+      this.bypass(task, "保存检视追问的答复起点", this.reviewRoundArchive(task).submitted(answered));
+      this.pruneReviewReceipts(task, answered.map(item => item.id));
+    }
+  }
+
+  /** 移除已被工具答复或人工澄清替换的旧文件条目。 */
   private pruneReviewReceipts(task: TaskState, ids: string[]): void {
     const path = this.reviewReceiptsPath(task);
     if (!existsSync(path)) return;
     try {
       const raw = JSON.parse(readFileSync(path, "utf-8"));
+      const rows: unknown = Array.isArray(raw) ? raw : raw?.receipts;
+      if (!Array.isArray(rows)) return;
       const drop = new Set(ids);
-      const keep = (rows: unknown[]) => rows.filter((row) => !drop.has(
+      const remaining = rows.filter((row) => !drop.has(
         String((row as Record<string, unknown> | null)?.annotation_id ?? "")));
-      const next = Array.isArray(raw) ? keep(raw)
-        : raw && typeof raw === "object" && Array.isArray(raw.receipts)
-          ? { ...raw, receipts: keep(raw.receipts) } : raw;
+      if (remaining.length === rows.length) return;
+      const next = Array.isArray(raw) ? remaining : { ...raw, receipts: remaining };
       writeFileSync(path, JSON.stringify(next, null, 2));
     } catch (error) {
       this.options.log?.(
-        `任务 ${task.summary.id} 剪除已答复追问的回执失败(读侧另有兜底): ${String(error)}`);
+        `任务 ${task.summary.id} 移除已答复意见的旧文件回执失败：${String(error)}`);
     }
-  }
-
-  /** 推送卡前的兜底:意见还没处理完就不举最终卡,按既有续跑机制把任务重新
-   * 排队让 Agent 接着处理(此时原会话已收口,不会有第二个 Agent 并发)。
-   * 同一批意见只派一次:派过一轮回来还没完成,就不再空转,让卡如实出现,
-   * 人在卡上看到"未处理"只能选返工。 */
-  private dispatchReviewProcessing(
-    task: TaskState,
-    pending: Annotation[],
-  ): "dispatched" | "busy" | "exhausted" {
-    const key = reviewProcessingKey(pending);
-    const delivery = task.summary.delivery ?? (task.summary.delivery = {});
-    if (delivery.review_processing_dispatched_for === key) {
-      this.options.log?.(`任务 ${task.summary.id} 检视意见 ${key} 派过一轮仍未处理完成,`
-        + "不再重派,按现状举卡");
-      return "exhausted";
-    }
-    // 有会话在跑/在排队就不另起——这条路是"回合收口后才发现"的兜底。
-    if (task.driver || ["running", "queued"].includes(task.summary.status)) return "busy";
-    delivery.review_processing_dispatched_for = key;
-    this.enqueueRepair(task, this.reviewProcessingPrompt(task, pending),
-      `还有 ${pending.length} 条检视意见未处理完成,已让 Agent 继续处理`);
-    this.options.log?.(
-      `任务 ${task.summary.id} 推送卡前发现 ${pending.length} 条检视意见未处理完成,重新派单(${key})`);
-    return "dispatched";
   }
 
   private hasPublishedOverallStory(task: TaskState): boolean {
@@ -4806,13 +3897,55 @@ export class TaskService {
       return this.requirementGraphAnnotationContent(task);
     }
     const root = this.artifactRoot(task.summary.id);
-    return readArtifact(root, artifact, {
+    return readArtifact(root, artifact, this.annotationDocumentSources(task))?.content;
+  }
+
+  private renderWorkspaceAnnotations(task: TaskState, items: Annotation[]): string {
+    let batch = items;
+    if (items.some(item => item.kind === "doc")) {
+      const root = this.artifactRoot(task.summary.id);
+      const workRoot = root && join(root, ".mae-flow-work") + sep;
+      const documents = reviewDocumentFiles(root, this.annotationDocumentSources(task));
+      const byArtifact = new Map(documents.map(doc => [doc.annotationName ?? doc.name, doc]));
+      batch = items.map(item => {
+        if (item.kind !== "doc") return item;
+        const doc = byArtifact.get(item.artifact);
+        if (doc?.workingFile) return { ...item, file: doc.workingFile };
+        if (workRoot && doc?.path.startsWith(workRoot)) {
+          const file = relative(task.cwd ?? task.summary.workspace, doc.path).split(sep).join("/");
+          return { ...item, file };
+        }
+        if (root && !doc && item.artifact.includes("/") && item.artifact.endsWith(".md")) {
+          return { ...item, file: `历史文档 ${item.artifact}（请核对当前位置和原文）` };
+        }
+        return item;
+      });
+    }
+    if (this.isTsTaskFlow(task)) return draftTextFromAnnotations(batch);
+    return renderAnnotations(batch, this.ticketOf(task), { batch: true });
+  }
+
+  private annotationDocumentSources(task: TaskState) {
+    return {
       pipelineRoot: join(task.summary.workspace, "pipeline"),
       taskMaterialRoot: task.summary.workspace,
       analysisStory: task.summary.requirement_graph && !task.summary.parent_task_id && !isMainTaskDelivery(task.summary)
         ? `${task.summary.ticket ?? task.summary.id}/story.md` : undefined,
       publishedStory: this.hasPublishedOverallStory(task),
-    })?.content;
+      singleUnitDelivery: isMainTaskDelivery(task.summary),
+    };
+  }
+
+  private async readAgentDocument(task: TaskState, artifact: string): Promise<string | undefined> {
+    const virtual = artifact === TASK_REQUIREMENT_ARTIFACT || artifact === REQUIREMENT_GRAPH_ARTIFACT || artifact === DIFF_NAME;
+    return readTaskHostDocument({ workspace: task.summary.workspace, root: this.artifactRoot(task.summary.id),
+      name: artifact, sources: this.annotationDocumentSources(task),
+      readVirtual: virtual ? () => this.annotationArtifactContentAsync(task, artifact) : undefined });
+  }
+
+  private verifyReviewDiagrams(task: TaskState, items: Annotation[], receipts: WorkspaceReviewReceipt[]) {
+    return verifyDiagramReceipts(items, receipts, artifact => this.readAgentDocument(task, artifact),
+      undefined, join(this.options.dataDir, "diagram-cache"));
   }
 
   private async annotationArtifactContentAsync(
@@ -4826,13 +3959,49 @@ export class TaskService {
       return this.requirementGraphAnnotationContent(task);
     }
     const root = this.artifactRoot(task.summary.id);
-    return (await readArtifactAsync(root, artifact, {
-      pipelineRoot: join(task.summary.workspace, "pipeline"),
-      taskMaterialRoot: task.summary.workspace,
-      analysisStory: task.summary.requirement_graph && !task.summary.parent_task_id && !isMainTaskDelivery(task.summary)
-        ? `${task.summary.ticket ?? task.summary.id}/story.md` : undefined,
-      publishedStory: this.hasPublishedOverallStory(task),
-    }))?.content;
+    return (await readArtifactAsync(root, artifact, this.annotationDocumentSources(task)))?.content;
+  }
+
+  private annotationDiffReads = new WeakMap<TaskState, Map<string, Promise<string | undefined>>>();
+
+  private readAnnotationFileDiff(task: TaskState, file: string): Promise<string | undefined> {
+    const root = this.artifactRoot(task.summary.id);
+    if (!root) return Promise.resolve(undefined);
+    const reads = this.annotationDiffReads.get(task) ?? new Map<string, Promise<string | undefined>>();
+    this.annotationDiffReads.set(task, reads);
+    const key = JSON.stringify([root, file]);
+    const pending = reads.get(key);
+    if (pending) return pending;
+    const read = readArtifactFileDiffAsync(root, file)
+      .then(diff => diff?.content)
+      .finally(() => { reads.delete(key); });
+    reads.set(key, read);
+    return read;
+  }
+
+  private async annotationChecksAsync(task: TaskState, items: Annotation[]): Promise<AnchorCheck[]> {
+    const groups = new Map<string, { artifact: string; file?: string; items: Annotation[] }>();
+    for (const item of items) {
+      const file = item.artifact === DIFF_NAME && item.file ? item.file : undefined;
+      const key = JSON.stringify([item.artifact, file]);
+      let group = groups.get(key);
+      if (!group) {
+        group = { artifact: item.artifact, file, items: [] };
+        groups.set(key, group);
+      }
+      group.items.push(item);
+    }
+    const batches = [...groups.values()];
+    const checks = new Map<string, AnchorCheck>();
+    for (let offset = 0; offset < batches.length; offset += 4) {
+      await Promise.all(batches.slice(offset, offset + 4).map(async group => {
+        const content = group.file
+          ? await this.readAnnotationFileDiff(task, group.file)
+          : await this.annotationArtifactContentAsync(task, group.artifact);
+        for (const check of reanchor(group.items, () => content)) checks.set(check.id, check);
+      }));
+    }
+    return items.map(item => checks.get(item.id)!);
   }
 
   /** 图上批注的可重锚定文本。行号只是现有批注合同的辅助字段，真正稳定
@@ -4856,7 +4025,7 @@ export class TaskService {
       const statePath = join(task.cwd ?? "", ".mae-flow.json");
       if (task.cwd && existsSync(statePath)) {
         const state = JSON.parse(readFileSync(statePath, "utf-8"));
-        const ticket = String(state?.config?.["单号"] ?? "").trim();
+        const ticket = assertSafeTicketSegment(String(state?.config?.["单号"] ?? task.summary.ticket ?? task.summary.id));
         if (ticket) return ticket;
       }
     } catch {
@@ -4883,14 +4052,12 @@ export class TaskService {
     if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
     this.reconcileResolvedDecisionAnnotations(task);
     if (task.summary.delivery?.mr_url) importStoredExternalReviews(this.annotations(task), task.summary.workspace, task.summary.delivery.mr_url, task.summary.luban_account ?? "本地用户");
-    const items = this.annotations(task).visible();
+    const items = distinctReviewNotes(this.annotations(task).list()).filter(note => note.status !== "dropped");
     const checks = reanchor(items, (artifact) =>
       this.annotationArtifactContent(task, artifact));
     return { items, checks };
   }
 
-  /** 工作台轮询专用异步读侧。先按 artifact 去重读取，再用同一份快照
-   * 重锚定，避免 N 条代码批注触发 N 次完整 Git diff。 */
   /** 面板要的全部事实。**闭环判定只在 feedbackPolicy 里做一次**:页面
    * 拿到的是结论(状态词、提示、按钮开关),不再自己按 sent_via 推一遍。
    * viewer 缺席=无认证部署的单用户语义,权限全开。 */
@@ -4901,6 +4068,7 @@ export class TaskService {
     person_name?: (username: string) => string;
   }): Promise<{
     items: Annotation[];
+    mr_feedback: FeedbackRecord[];
     checks: AnchorCheck[];
     closures: AnnotationClosure[];
     submission: AnnotationSubmissionView;
@@ -4909,18 +4077,23 @@ export class TaskService {
     const task = this.tasks.get(id);
     if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
     this.reconcileResolvedDecisionAnnotations(task);
-    if (task.summary.delivery?.mr_url) importStoredExternalReviews(this.annotations(task), task.summary.workspace, task.summary.delivery.mr_url, task.summary.luban_account ?? "本地用户");
-    const items = this.annotations(task).visible();
+    const scope = task.summary.delivery?.mr_url;
+    const store = this.annotations(task);
+    let feedback: FeedbackRecord[] = [];
+    try {
+      feedback = new FeedbackStore(join(task.summary.workspace, "feedback", "index.jsonl")).list();
+    } catch (error) {
+      // 任务详情会展示索引损坏；仍可查看和处理原批注。
+      if (!(error instanceof FeedbackStoreCorruptionError)) throw error;
+    }
+    if (scope) importStoredExternalReviews(store, task.summary.workspace, scope, task.summary.luban_account ?? "本地用户", { feedback });
+    const notes = distinctReviewNotes(store.list());
+    const items = notes.filter(note => note.status !== "dropped");
+    const mr_feedback = unmatchedMrFeedback(feedback, notes, scope);
     const reply = items.some(item => item.sent_at)
       ? this.readDisplayEvents(id).then(events => annotationReply(events, items.map(item => item.sent_at)))
         .catch(() => undefined) : Promise.resolve(undefined);
-    const contents = new Map<string, string | undefined>();
-    await Promise.all([...new Set(items.map((item) => item.artifact))]
-      .map(async (artifact) => {
-        contents.set(artifact,
-          await this.annotationArtifactContentAsync(task, artifact));
-      }));
-    const checks = reanchor(items, (artifact) => contents.get(artifact));
+    const checks = await this.annotationChecksAsync(task, items);
     const closures = annotationClosures(
       items,
       this.annotationClosureFacts(task),
@@ -4937,14 +4110,39 @@ export class TaskService {
         ...(viewer?.person_name ? { person_name: viewer.person_name } : {}),
       },
     );
-    return { items, checks, closures, submission: this.annotationSubmissionView(task), reply: await reply };
+    const icodePeriods = listICodeChangePeriods(this.icodeMutationsInput(task));
+    const enrichedItems = icodePeriods.length
+      ? items.map((item) => {
+          const fixing = matchAnnotationFixingTurn(item, icodePeriods);
+          return fixing ? { ...item, fixing_turn: { ...fixing, id: nativeRoundId(fixing.id) } } : item;
+        })
+      : items;
+    return { items: enrichedItems.map(annotationForDisplay), mr_feedback, checks, closures, submission: this.annotationSubmissionView(task), reply: await reply };
+  }
+
+  private taskReviewContract(task: TaskState, question: Record<string, unknown>, effects: StepChoiceEffect[]) {
+    const loop = task.summary.delivery?.loop;
+    const repairing = loop?.state === "repairing" && loop.review_source === "workspace";
+    return reviewDecisionContract(question, effects, this.isRequirementAnalysis(task), repairing);
+  }
+
+  private reviewChoiceEffects(task: TaskState, question?: Record<string, unknown>, waiting?: WaitingRecord): StepChoiceEffect[] {
+    return this.isTsTaskFlow(task) ? tsStageChoiceEffects(question ?? {})
+      : stepChoiceEffects(this.options.host?.kernelRoot, this.reviewContractStep(task, waiting));
+  }
+
+  private waitingReviewContract(task: TaskState, waiting: WaitingRecord) {
+    const effects = waiting.step.startsWith("cloud_") || waiting.step === HOST_PUSH_CONFIRM_STEP ? []
+      : this.reviewChoiceEffects(task, waiting.question, waiting);
+    return this.taskReviewContract(task, waiting.question, effects);
   }
 
   private annotationSubmissionView(task: TaskState): AnnotationSubmissionView {
     const waiting = task.summary.waiting;
     const push = waiting && [CLOUD_PUSH_CONFIRM_STEP, "host_push_confirm"].includes(waiting.step);
-    const reviewDecision = !!waiting && !!annotationReviewAnswer(waiting.question,
-      push ? [] : stepChoiceEffects(this.options.host?.kernelRoot, this.reviewContractStep(task, waiting)), !!push);
+    const contract = waiting && this.waitingReviewContract(task, waiting);
+    const reviewDecision = !!contract && !!annotationReviewAnswer(contract.question,
+      push ? [] : contract.effects, !!push);
     return annotationSubmissionView({ status: task.summary.status,
       openMr: this.hasOpenMergeRequest(task),
       evidenceAwaiting: !!task.summary.delivery?.evidence_gap?.missing_dimensions.length,
@@ -5014,11 +4212,15 @@ export class TaskService {
         references?: string[];
         said: Array<{ text: string; at: string }>;
       }> = [];
+      const deliveredIds = new Set<string>();
       for (const event of preparedEvents ?? readActivityEvents(this.eventLogPath(id))) {
         if (event.kind === "user_message"
             && event.payload?.via === "interrupt") {
           // 送达判定必须拿送达用的整段正文去比队列;展示另给。
           const text = String(event.payload?.text ?? "");
+          const entry = event.payload?.intervention_id;
+          if (typeof entry === "string" && deliveredIds.has(entry)) continue;
+          if (typeof entry === "string") deliveredIds.add(entry);
           const display = typeof event.payload?.display === "string"
             ? event.payload.display : text;
           const references = Array.isArray(event.payload?.references)
@@ -5031,27 +4233,24 @@ export class TaskService {
             delivered: deferred === "decision" ? !awaitingDecision.has(text)
               : deferred === "mission"
                 ? missionDelivered && !pending.has(text)
-              : !pending.has(text),
+              : typeof entry === "string" || !pending.has(text),
             ...(deferred ? { deferred } : {}),
             ...(references?.length ? { references } : {}),
             said: [],
           });
           continue;
         }
-        // 还没有人捎过话,前面的说明与这个框无关,不收。
         if (event.kind !== "assistant_message" || !rows.length) continue;
         const said = String(event.payload?.text ?? "").trim();
-        // 一条插话下面挂太多段就成了第二个过程记录,收前 4 段够看趋势;
-        // 想看全的在「过程记录」里,那才是原话的正本。
         if (said && rows[rows.length - 1].said.length < 4) {
           rows[rows.length - 1].said.push({
             text: said, at: String(event.ts ?? ""),
           });
         }
       }
-      return rows;
+      return [...rows, ...pendingInterruptRowsFromQueue(task, deliveredIds)];
     } catch {
-      return [];      // 读不动就当没有:旁路绝不挡住页面
+      return pendingInterruptRowsFromQueue(task);      // 读不动就当没有:旁路绝不挡住页面
     }
   }
 
@@ -5065,7 +4264,8 @@ export class TaskService {
     const needsOwner = route !== "agent" && route !== "memory";
     const assignee = needsOwner ? task.summary.luban_account ?? "本地用户" : undefined;
 
-    const record = this.annotations(task).add({ ...input, route, assignee });
+    const pipelineSource = input.artifact === PIPELINE_EVIDENCE_GAP_ARTIFACT ? input.pipeline_source : undefined;
+    const record = this.annotations(task).add({ ...input, route, assignee, pipeline_source: pipelineSource });
     // 记录经验关联文件的后续意见，供复盘核对；不能据此判定经验有害。
     if (route === "agent" && record.kind === "code" && record.file) {
       this.noteMemoryRework(task, record.file);
@@ -5120,24 +4320,45 @@ export class TaskService {
     };
   }
 
-  private taskMemoryContext(task: TaskState): (messages: any[]) => Promise<any[]> {
+  private taskMemoryContext(task: TaskState, mode: MemoryContextMode = "per-request"): (messages: any[]) => Promise<any[]> {
+    const onChange = mode === "on-change";
     return createMemoryContext({
+      mode,
       budgetMs: (this.memorySidecar?.searchBudgetMs ?? DEFAULT_MEMORY_BUDGETS.searchMs) + 500,
-      context: () => memoryContextQuery(task),
+      canSearch: () => Boolean(this.memorySidecar?.available) && !this.shuttingDown,
+      context: () => {
+        if (!onChange) return memoryContextQuery(task);
+        const context = memoryContextQuery({ summary: task.summary, mission: task.mission });
+        const step = this.memorySidecar ? this.taskProgress(task)?.step_id : undefined;
+        return step ? `当前步骤 ${step}\n${context}` : context;
+      },
       search: async query => {
         // 侧车在服务启动时预热；模型前台不等待最长 60 秒的冷启动。
-        if (!this.memorySidecar?.available) return undefined;
-        const eligible = new Set(this.memoryCandidates(task).map(row => row.id));
+        const sidecar = this.memorySidecar;
+        if (!sidecar?.available || this.shuttingDown) return undefined;
+        const candidates = this.memoryCandidates(task);
+        const eligible = new Set(candidates.map(row => row.id));
+        if (onChange) {
+          if (!candidates.length) return [];
+          const root = this.memories().root;
+          const sources = candidates.map(row => ({ id: row.id, path: join(root, row.file) }));
+          const hits = await this.searchMemorySources(sidecar, { query, limit: 8, repo: this.memoryRepo(task), sources });
+          return hits?.filter(hit => eligible.has(hit.id)).map(hit => hit.id);
+        }
         return (await this.memorySearch(task, { query, limit: 8 }))?.filter(hit => eligible.has(hit.id)).map(hit => hit.id);
       },
       resolve: ids => {
         const rows = new Map(this.memories().list().map(row => [row.id, row]));
+        const repo = this.memoryRepo(task), modules = this.memoryModules(task), version = task.summary.product_version;
         return ids.flatMap(id => {
           const row = rows.get(id);
-          const who = row?.judged_by === "human" ? "人确认" : row?.judged_by === "agent" ? "Agent 记录" : "流水线";
-          return row && memoryAccessible(row, this.memoryRepo(task), this.memoryModules(task), task.summary.product_version) ? [{ id, revision: String(row.revision ?? 1),
+          if (!row || !memoryAccessible(row, repo, modules, version)) return [];
+          if (onChange && (row.scope === "one_off" || (row.task === task.summary.id && row.scope !== "platform")
+              || (row.scope === "local" && task.cwd && row.paths[0] && !existsSync(join(task.cwd, row.paths[0]))))) return [];
+          const who = row.judged_by === "human" ? "人确认" : row.judged_by === "agent" ? "Agent 记录" : "流水线";
+          return [{ id, revision: String(row.revision ?? 1),
             text: `[${row.scope === "platform" ? "平台通用" : "本仓"} · ${who} · ${row.at.slice(0, 10)}] ${row.trigger}: ${row.conclusion}${row.product_versions?.length ? `（适用版本：${row.product_versions.join("、")}）` : ""}`,
-          }] : [];
+          }];
         });
       },
       onUse: event => this.logMemoryUsage(task, { moment: "context", ...event }),
@@ -5206,12 +4427,13 @@ export class TaskService {
   /** 平台与本仓有效记忆；仅仓库记忆检查路径是否仍存在。 */
   private memoryCandidates(task: TaskState): MemoryRecord[] {
     const repo = this.memoryRepo(task);
+    const modules = this.memoryModules(task);
     const store = this.memories();
     const stats = store.ledger.stats();
     // 失锚只在真现场(有 .git)里记台账:假 cwd 会把好记忆记成失锚,半年后误沉底。
     const realCheckout = !!task.cwd && existsSync(join(task.cwd, ".git"));
     const rows = store.list().filter((row) => {
-      if (!memoryAccessible(row, repo, this.memoryModules(task), task.summary.product_version)
+      if (!memoryAccessible(row, repo, modules, task.summary.product_version)
           || row.scope === "one_off" || (row.task === task.summary.id && row.scope !== "platform")) return false;
       if (row.scope === "local" && task.cwd && row.paths[0] && !existsSync(join(task.cwd, row.paths[0]))) {
         if (realCheckout && !stats.get(row.id)?.unanchored_since) {
@@ -5243,9 +4465,16 @@ export class TaskService {
     const sources = store.list().filter(row => memoryAccessible(row, repo, this.memoryModules(task), task.summary.product_version)
       && (!input.pathPrefix || row.scope === "platform" || row.paths.some(path => path.startsWith(input.pathPrefix!))))
       .map(row => ({ id: row.id, path: join(store.root, row.file) }));
-    const hits = await this.memorySidecar.search({ ...input, repo, sources });
+    const hits = await this.searchMemorySources(this.memorySidecar, { ...input, repo, sources });
     if (!hits) return undefined;
     return resolveMemoryHits(hits, id => this.memories().find(id), this.memoryRepo(task), this.memoryModules(task), task.summary.product_version);
+  }
+
+  private searchMemorySources(sidecar: MemorySidecar, input: Parameters<MemorySidecar["search"]>[0]) {
+    if (input.sources?.some(source => sidecar.indexedKey?.(source.path) === "")) {
+      this.prepareKnowledgeIndex();
+    }
+    return sidecar.search(input);
   }
 
   /** 拆分提议工具:只有单仓直接开发的主任务才挂;分析单、子任务不挂。 */
@@ -5319,8 +4548,7 @@ export class TaskService {
         ...(units.length ? ["建议的切法:", ...units.map((unit, index) => `${index + 1}. ${unit}`)] : []),
         "",
         `选「${SPLIT_PROPOSAL_ACCEPT}」:当前编码会话终止,以只读分析现场重新启动,`
-        + "走澄清→改动面盘点→划分方向卡→拆分方案→确认→按单元建子任务;"
-        + "单号在确认卡上逐单元填,按分析确认的真实依赖启动；同仓独立单元可并行并须使用不同 AR，“提前开始”仅用于后续调整。",
+        + "Agent 核实交付边界和实际依赖后提交方案。主责任人确认时可分配单元、填写单号；同仓并行单元需使用不同 AR。",
         `选「${SPLIT_PROPOSAL_DECLINE}」:Agent 原地继续,按一个任务做完,不再提议。`,
       ].join("\n"),
     });
@@ -5434,8 +4662,7 @@ export class TaskService {
   }
 
   private domainKnowledgeExtraction?: DomainKnowledgeExtraction;
-  private skillRecoveryWarnings: string[] = [];
-  knowledgeRecordWarnings(): string[] { return [...this.skillRecoveryWarnings]; }
+  knowledgeRecordWarnings(): string[] { return dataIntegrityNotices(this.options.dataDir, "skill-submissions", "knowledge-extract"); }
   getDomainKnowledgeExtraction(): DomainKnowledgeExtraction {
     return this.domainKnowledgeExtraction ??= createDomainKnowledgeExtraction({
       capacity: this.knowledgeTaskCapacity,
@@ -5472,8 +4699,33 @@ export class TaskService {
   }
 
   private knowledgeSearch?: KnowledgeSearch;
+
+  refreshKnowledgeIndexSetting(): void {
+    const enabled = this.options.settings?.runtime().knowledge_index_enabled !== 0;
+    if (!enabled) {
+      clearTimeout(this.knowledgePrepareTimer);
+      this.knowledgeSearch?.stop();
+      this.knowledgeSearch = undefined;
+      this.memorySidecar?.stop();
+      this.memorySidecar = undefined;
+      return;
+    }
+    const memory = this.options.memory;
+    if (this.shuttingDown || !memory || this.memorySidecar) return;
+    const sidecar = new MemorySidecar({
+      ...memory, corpusDir: join(this.options.dataDir, "corpus"), log: this.options.log,
+    });
+    this.knowledgeSearch?.stop();
+    this.knowledgeSearch = undefined;
+    this.memorySidecar = sidecar;
+    void sidecar.start().then(() => {
+      if (this.memorySidecar === sidecar) this.prepareKnowledgeIndex();
+    });
+  }
+
   getKnowledgeSearch(): KnowledgeSearch {
-    return this.knowledgeSearch ??= new KnowledgeSearch(this.options.dataDir, this.memorySidecar);
+    return this.knowledgeSearch ??= new KnowledgeSearch(this.options.dataDir, this.memorySidecar,
+      knowledgeIndexHasForegroundRequests);
   }
 
   private knowledgeAnswers?: KnowledgeAnswers;
@@ -5532,6 +4784,7 @@ export class TaskService {
     if (Date.now() - this.knowledgePublicationCheckedAt >= 60_000) {
       this.knowledgePublicationCheckedAt = Date.now();
       void this.domainKnowledgeExtraction?.refreshPublicationStatus().catch(error => this.options.log?.(`知识 MR 状态刷新失败：${String(error)}`));
+      void this.knowledgeSearch?.recoverIndex().catch(error => this.options.log?.(`知识补索引未完成：${String(error)}`));
     }
     if (this.knowledgeRepositorySyncs.size >= 2) return;
     try {
@@ -5562,7 +4815,7 @@ export class TaskService {
     if (!this.memorySidecar || this.shuttingDown) return;
     clearTimeout(this.knowledgePrepareTimer);
     this.knowledgePrepareTimer = setTimeout(() => {
-      const search = this.knowledgeSearch ??= new KnowledgeSearch(this.options.dataDir, this.memorySidecar);
+      const search = this.getKnowledgeSearch();
       void search.prepare().catch(error => this.options.log?.(`知识预索引失败：${String(error)}`));
     }, 250);
     this.knowledgePrepareTimer.unref?.();
@@ -5587,7 +4840,7 @@ export class TaskService {
       .map(tool => ({ ...tool, promptSnippet: undefined, promptGuidelines: [],
         description: `历史会话兼容入口；新的检索和展开请使用 knowledge。${tool.description}` })) : [];
     return [...legacy, ...memoryTools.filter(tool => tool.name === "corpus_write"), createKnowledgeTool({
-      service: () => this.knowledgeSearch ??= new KnowledgeSearch(this.options.dataDir, this.memorySidecar),
+      service: () => this.getKnowledgeSearch(),
       context: () => this.taskKnowledgeContext(task),
       onUse: event => this.logMemoryUsage(task, event),
       plan: () => this.componentPlan(task),
@@ -5653,7 +4906,10 @@ export class TaskService {
     if (this.memories().find(memoryId)?.task !== id) throw new NotFoundError("记忆不属于本任务");
     try {
       const record = this.memories().review(memoryId, by, input);
-      if (record.review?.status === "accepted") void this.memorySidecar?.ingest(join(this.memories().root, record.file)).catch(error => this.options.log?.(`经验索引更新失败，采纳记录已保存: ${String(error)}`));
+      if (record.review?.status === "accepted" && this.memorySidecar) {
+        void this.getKnowledgeSearch().queueMemory(join(this.memories().root, record.file), record.id)
+          .catch(error => this.options.log?.(`经验索引更新失败，采纳记录已保存：${String(error)}`));
+      }
       return record;
     } catch (error) { throw error instanceof MemoryError ? new TaskControlError(error.message) : error; }
   }
@@ -5706,8 +4962,7 @@ export class TaskService {
 
   /** 目录摘要:按成员 id 集合缓存在 corpus/_digests/ 下;成员没变就复用,
    * 变了就重做(模型 10 s 预算,失败用确定性兜底)。 */
-  /** §6 沉底扫描。归档了东西就重建索引,让它们真的不再被检索到;
-   * 重建是旁路(预算见 sidecar),没完成前归档的仍可能被搜到——如实记日志。 */
+  /** 归档保留原文，检索按目前仍有效的来源筛选。后台随后核对索引。 */
   sweepMemoryArchive(options: {
     now?: number; idleDays?: number; unanchoredDays?: number;
   } = {}): Array<{ id: string; reason: string }> {
@@ -5716,10 +4971,9 @@ export class TaskService {
       if (archived.length) {
         this.options.log?.(`任务记忆沉底 ${archived.length} 条:`
           + archived.map((row) => `${row.id}(${row.reason})`).join("; "));
-        void this.memorySidecar?.reindex().then((chunks) => this.options.log?.(
-          chunks === undefined
-            ? "沉底后索引重建未完成(旁路不可用),归档的记忆在重建前仍可能被检索到"
-            : `沉底后索引重建完成,${chunks} 块`));
+        if (this.memorySidecar) void this.getKnowledgeSearch().prepare()
+          .then(() => this.options.log?.("沉底后索引已核对"))
+          .catch(error => this.options.log?.(`沉底后索引暂未核对：${String(error)}`));
       }
       return archived;
     } catch (error) {
@@ -5861,6 +5115,7 @@ export class TaskService {
     if (dropped.status === "dropped") this.resolveFeedbackRecords(task, (record) =>
       record.source === "workspace" && record.source_id === dropped.id,
       "closed", "责任人删除待处理意见");
+    this.reconcileWorkspaceFeedbackAuthority(task);
     this.refreshWorkspaceReviewClosure(task);
     return dropped;
   }
@@ -5896,26 +5151,49 @@ export class TaskService {
     annotationId: string,
     by: string,
     override = false,
-    decision?: Omit<AnnotationResolution, "by" | "at">,
+    decision?: Omit<AnnotationResolution, "by" | "at"> | number,
   ): Annotation {
     const task = this.tasks.get(id);
     if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
     const annotations = this.annotations(task);
     const item = annotations.list().find((one) => one.id === annotationId);
     this.assertAnnotationOwner(task, by);
-    if (task.summary.status === "completed" && !(this.hasPublishedOverallStory(task) && item?.artifact === OVERALL_STORY_ARTIFACT)) throw new TaskControlError("任务已归档，代码检视记录只读");
     if (!item) throw new NotFoundError(`批注 ${annotationId} 不存在`);
-    if (!(item.response && item.response.revision === (item.rework ?? 0)) && !(item.owner_reply && item.sent_via === "owner_pending")) throw new TaskControlError("请先交给 Agent 处理并取得处理依据，或由责任人自行答复后再确认闭环");
-    const verified = annotations.resolveAsOwner(annotationId, by, decision ?? {
-      revision: item.rework ?? 0, outcome: "fixed", reason: "",
+    if (!(typeof decision === "object" && decision.outcome === "owner_confirmed")
+        && !(item.response && item.response.revision === (item.rework ?? 0)) && !(item.owner_reply && item.sent_via === "owner_pending")) throw new TaskControlError("请先交给 Agent 处理并取得处理依据，或由责任人自行答复后再确认闭环");
+    const verified = annotations.resolveAsOwner(annotationId, by, typeof decision === "object" ? decision : {
+      revision: decision ?? item.rework ?? 0,
+      outcome: item.owner_reply && item.sent_via === "owner_pending" && item.resolution?.outcome !== "fixed" ? "answered" : "fixed",
+      reason: "",
     });
+    this.syncWorkspaceReviewResolutions(task);
     // 闭环保留原始依据；经验统一在 MR 合入完成后提炼。
     this.resolveFeedbackRecords(task, (record) =>
       record.source === "workspace" && record.source_id === verified.id
         && record.source_revision === (verified.rework ?? 0),
-    "closed", `责任人 ${by} 逐条处置：${verified.resolution?.outcome}；${verified.resolution?.reason || verified.response?.summary || "已核对答复"}`);
+    "closed", verified.resolution?.outcome === "owner_confirmed" ? `责任人 ${by} 已核对并闭环` : `责任人 ${by} 逐条处置：${verified.resolution?.outcome}；${verified.resolution?.reason || verified.response?.summary || "已核对答复"}`);
+    this.reconcileWorkspaceFeedbackAuthority(task);
     this.refreshWorkspaceReviewClosure(task);
     return verified;
+  }
+
+  closeMrFeedback(id: string, feedbackId: string, by: string): void {
+    const task = this.tasks.get(id);
+    if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
+    this.assertAnnotationOwner(task, by);
+    const store = new FeedbackStore(join(task.summary.workspace, "feedback", "index.jsonl"));
+    this.reconcileWorkspaceFeedbackAuthority(task, store);
+    const record = store.list().find(item => item.id === feedbackId && item.source === "mr_discussion");
+    if (!record) throw new NotFoundError("找不到这条 MR 检视意见");
+    const mirror = mrFeedbackNote(record, distinctReviewNotes(this.annotations(task).list()), task.summary.delivery?.mr_url);
+    if (mirror) {
+      if (endedMrFeedback(record)) return;
+      this.verifyAnnotation(id, mirror.id, by, false, { revision: mirror.rework ?? 0, outcome: "owner_confirmed", reason: "" });
+      return;
+    }
+    this.resolveFeedbackRecords(task, row => row.source === "mr_discussion" && row.source_id === record.source_id
+      && row.source_revision === record.source_revision && !endedMrFeedback(row),
+    "closed", `已在工作台闭环：${by}确认历史 MR 意见`);
   }
 
   private assertAnnotationOwner(task: TaskState, by: string): void {
@@ -5925,16 +5203,17 @@ export class TaskService {
   /** 裁决另半边:返工。锚点若已失效,趁重锚定结果在手边把它换成当前
    * 原文——不换的话,退回的草稿定位还是指着一段已经不存在的文字。
    * 异步读产物:代码批注锚在完整 diff 上,同步读等于在 HTTP 路由里
-   * 现算全工作区 diff(内网实锤:大仓上一次就是主线程堵 20 秒)。 */
+   * 现算全工作区 diff(私有网络实锤:大仓上一次就是主线程堵 20 秒)。 */
   async reopenAnnotation(
     id: string, annotationId: string, by: string, expectedRevision?: number,
+    clarification?: { answer: string; responded_at: string },
+    reworkRequest?: string,
   ): Promise<Annotation> {
     const task = this.tasks.get(id);
     if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
     this.assertAnnotationOwner(task, by);
     const store = this.annotations(task);
     const item = store.list().find((one) => one.id === annotationId);
-    if (task.summary.status === "completed" && !(this.hasPublishedOverallStory(task) && item?.artifact === OVERALL_STORY_ARTIFACT)) throw new TaskControlError("任务已归档，代码检视记录只读");
     let update: { line?: number; anchor?: string } | undefined;
     if (item) {
       const content = await this.annotationArtifactContentAsync(
@@ -5946,11 +5225,74 @@ export class TaskService {
       }
     }
     this.assertAnnotationOwner(task, by);
+    if (this.tasks.get(id) !== task) throw new TaskControlError("任务已进入新一轮，请刷新后继续处理");
     const current = store.list().find((one) => one.id === annotationId);
     if (expectedRevision !== undefined && expectedRevision !== (current?.rework ?? 0)) throw new TaskControlError("意见版本已变化，请刷新后处理");
-    if (current?.status !== "sent" && current?.status !== "verified") throw new TaskControlError("这条意见已退回，请刷新查看记录");
-    if (current.status === "sent" && current.sent_via !== "owner_pending" && !current.response) throw new TaskControlError("Agent 尚在处理，请等待答复后继续处理");
-    return store.reopen(annotationId, by, update, true);
+    const returned = reworkRequest !== undefined && task.summary.status === "completed"
+      && current?.status === "draft" && (current.returned ?? 0) > 0;
+    if (!current || (!returned && current.status !== "sent" && current.status !== "verified"))
+      throw new TaskControlError("这条意见已退回，请刷新查看记录");
+    if (!annotationClosure(current, this.annotationClosureFacts(task), {
+      username: by, can_override: false, can_route_others: true,
+    }).can_reopen) {
+      throw new TaskControlError(current.status === "verified"
+        ? "这条检视意见已闭环"
+        : "Agent 尚在处理，请等待答复后继续处理");
+    }
+    const waitingQuestion = task.summary.waiting?.question;
+    const versions = waitingQuestion?.annotation_revisions as Record<string, number> | undefined;
+    if (clarification && task.summary.status === "waiting_for_human" && waitingQuestion?.purpose === "clarification"
+        && Array.isArray(waitingQuestion.annotation_ids) && waitingQuestion.annotation_ids.includes(annotationId)
+        && (!versions || versions[annotationId] === (current.rework ?? 0))) {
+      throw new TaskControlError("已有等你答复的追问，请打开问答卡回复");
+    }
+    if (reworkRequest === undefined) return store.reopen(annotationId, by, { ...update, clarification }, true);
+    const request = reworkRequest.trim();
+    if (request.length > 4000) throw new TaskControlError("返工意见最多 4000 字");
+    if (clarification) throw new TaskControlError("请先回复 Agent 的追问");
+    const previous = returned ? store.lastReturnedAttempt(current) : previousAnnotationAttempt(current);
+    const publishedStory = current.artifact === OVERALL_STORY_ARTIFACT && this.hasPublishedOverallStory(task);
+    const completed = task.summary.status === "completed" && !publishedStory;
+    const local = completed && !this.options.host && !this.isRequirementAnalysis(task)
+      && !task.summary.repo_url && !task.summary.workspace_reclaimed_at
+      && !task.summary.delivery?.mr_url && !task.summary.delivery?.mr_state
+      && !task.summary.delivery?.final_mr && !task.summary.delivery?.git_push
+      && existsSync(task.cwd ?? task.summary.workspace);
+    if (completed && !local) {
+      const revision = (current.rework ?? 0) + (returned ? 0 : 1);
+      const next: Annotation = {
+        ...current, ...update, rework: revision, returned: (current.returned ?? 0) + (returned ? 0 : 1),
+        previous_attempt: previous,
+        agent_context: request ? { text: request, by, at: new Date().toISOString(), revision } : undefined,
+      };
+      const text = this.renderWorkspaceAnnotations(task, [next])
+        + "\n\n" + workspaceReviewReceiptInstructions([next]);
+      const key = createHash("sha256").update(`${annotationId}:${current.rework ?? 0}`).digest("hex");
+      await this.continueDelivery(id, text, `review-${key.slice(0, 32)}`, by, { id: annotationId, request });
+      return store.list().find(row => row.id === annotationId)!;
+    }
+    if (local && (task.driver || task.container || task.assistantActive || task.deliveryActive))
+      throw new TaskControlError("上一轮仍在结束，请稍后提交返工");
+    if (!local) {
+      const action = this.annotationSubmissionView(task)[publishedStory ? "story" : "ordinary"];
+      if (!action.enabled) throw new TaskControlError(action.hint);
+      if (action.requirementOnly && current.artifact !== TASK_REQUIREMENT_ARTIFACT)
+        throw new TaskControlError("当前只能交办需求原文上的意见");
+    }
+    const reopened = returned ? store.saveAgentContext(annotationId, by, request, previous)
+      : store.reopen(annotationId, by, { ...update, reworkRequest: request }, true);
+    if (local) {
+      await submitAnnotationSnapshot(store, [reopened], by, "", async (picked) => {
+        store.markSentFor(picked, "interrupt", by);
+        this.enqueueRepair(task, [
+          this.renderWorkspaceAnnotations(task, picked),
+          this.reviewReceiptInstructionsFor(task, picked),
+        ].join("\n\n"), "已交办返工，继续处理这条检视意见");
+      });
+    } else {
+      await this.sendAnnotations(id, [annotationId], by, true, true);
+    }
+    return store.list().find(row => row.id === annotationId)!;
   }
 
   /** 把批注渲染成模型清单。ids 省略=全部待送出的。
@@ -5959,7 +5301,7 @@ export class TaskService {
     const task = this.tasks.get(id);
     if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
     const picked = this.pickDrafts(task, ids);
-    return renderAnnotations(picked, this.ticketOf(task));
+    return this.renderWorkspaceAnnotations(task, picked);
   }
 
   /** 送批注:走插话通道,当场发给正在跑的模型。
@@ -5972,6 +5314,7 @@ export class TaskService {
     allowForeign = false,
     backgroundRequirementReview = false,
     context = "",
+    submissionText = "",
   ): Promise<{
     sent: string[]; text: string; receipt?: string;
   }> {
@@ -5981,45 +5324,99 @@ export class TaskService {
     if (task.summary.status === "canceled") throw new TaskControlError("任务已由用户停止，不能再提交批注");
     const sender = actor ?? "本地用户";
     this.assertAnnotationOwner(task, sender);
+    if (this.isTsTaskFlow(task) && this.takeoverOwnsWorkspace(task, true)) throw new TaskControlError("开发助手仍掌握工作区，请先交回主任务");
     const owner = task.summary.luban_account ?? "本地用户";
     if (context.trim() && ids?.length !== 1) throw new TaskControlError("请逐条补充并发送检视意见");
     const requirementReview = task.summary.waiting?.step
       === CLOUD_REQUIREMENT_ANALYSIS_CONFIRM_STEP;
-    const { selected: picked } = annotationSubmissionPlan({
+    const submission = this.annotationSubmissionView(task);
+    const selected = annotationSubmissionPlan({
       items: this.annotations(task).list(), ids, sender, owner,
-      allowForeign, requirementReview,
-    });
+      allowForeign, requirementReview, resumeQueued: submission.ordinary.resumeQueued,
+    }).selected;
+    const picked = this.currentAnnotationInputs(task, selected);
+    assertAnnotationsNotQueued(task, picked);
+    const historyNote = selected.length > picked.length
+      ? "这份报错材料与当前需要补证的流水线不匹配，历史报错批注保留原文。" : "";
+    const historicalContext = historyNote && selected.filter(item => !picked.includes(item))
+      .map(item => `历史流水线报错（${item.pipeline_source?.sha ?? "版本未知"}，仅供参考）：\n${item.note}`).join("\n\n");
     const publishedStory = this.hasPublishedOverallStory(task);
     const overall = publishedStory ? picked.filter((item) => item.artifact === OVERALL_STORY_ARTIFACT) : [];
     if (overall.length && overall.length !== picked.length) throw new TaskControlError("请将整体 Story 与其他材料的意见分开提交");
     if (task.summary.status === "completed" && !overall.length) throw new TaskControlError("MR 已合入，任务已经结束，不能再提交批注");
     if (!picked.length) {
+      if (historyNote) throw new TaskControlError(historyNote);
       return { sent: [], text: "没有待发送的检视意见" };
     }
-    const action = this.annotationSubmissionView(task)[overall.length ? "story" : "ordinary"];
+    const action = submission[overall.length ? "story" : "ordinary"];
     if (!action.enabled) throw new TaskControlError(action.hint);
     if (task.summary.status === "waiting_for_human" && !overall.length && await this.submitAnnotationReviewDecision(task, picked, sender, context)) {
       const sent = this.annotations(task).list().filter(item => picked.some(note => note.id === item.id)
         && item.status !== "draft" && item.sent_via !== "owner_pending").map(item => item.id);
-      return { sent, text: renderAnnotations(picked, this.ticketOf(task)),
-        receipt: annotationSubmissionReceipt(this.annotations(task).list(), sent, picked.length, task.summary.status) };
+      return { sent, text: this.renderWorkspaceAnnotations(task, picked),
+        receipt: annotationSubmissionReceipt(this.annotations(task).list(), sent, picked.length, task.summary.status) + historyNote };
     }
+    const relatedText = [submissionText, historicalContext].filter(Boolean).join("\n\n");
     const delivered = await submitAnnotationWithReceipts(this.annotations(task), picked, sender, context,
-      snapshot => this.deliverAgentAnnotations(task, snapshot, undefined, false, sender, backgroundRequirementReview),
+      snapshot => this.deliverAgentAnnotations(task, snapshot, relatedText || undefined, false, sender, backgroundRequirementReview),
       { requirementReview, ticket: this.ticketOf(task) });
     return {
       sent: delivered.sent,
       text: delivered.text,
-      receipt: requirementReview ? requirementSubmissionReceipt(this.annotations(task).list(), delivered.sent)
-        : annotationSubmissionReceipt(this.annotations(task).list(), delivered.sent, picked.length, task.summary.status),
+      receipt: (requirementReview ? requirementSubmissionReceipt(this.annotations(task).list(), delivered.sent)
+        : listInterventionQueue(task).some(item => item.annotation_ids.some(id => delivered.sent.includes(id)))
+          ? `已接收 ${delivered.sent.length} 条检视意见，等待主会话接收。`
+          : annotationSubmissionReceipt(this.annotations(task).list(), delivered.sent, picked.length, task.summary.status)) + historyNote,
     };
   }
 
+  saveOverallReview(id: string, author: string, text: string, stage: StageReviewReply): Annotation {
+    const task = this.tasks.get(id);
+    if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
+    this.assertAnnotationOwner(task, author);
+    const waiting = task.summary.waiting;
+    if (!waiting || task.summary.status !== "waiting_for_human" || waiting.waiting_id !== stage.waiting_id
+        || waiting.state_version !== stage.state_version) throw new StateConflictError("阶段已变化，请刷新后核对检视意见");
+    const note = text.trim();
+    if (!note || note.length > 4000) throw new TaskControlError("请填写整体意见，最多 4000 字");
+    const requirement = waiting.step === CLOUD_REQUIREMENT_ANALYSIS_CONFIRM_STEP;
+    const artifact = requirement ? TASK_REQUIREMENT_ARTIFACT : STAGE_REVIEW_PREFIX + waiting.waiting_id;
+    let anchor = REQUIREMENT_OVERALL_ANCHOR;
+    if (!requirement) {
+      const contract = this.waitingReviewContract(task, waiting);
+      const answer = annotationReviewAnswer(contract.question, contract.effects, false, stage.answer);
+      if (!answer) throw new StateConflictError("当前阶段无法记录这条整体意见");
+      anchor = Object.keys(answer)[0];
+    }
+    const existing = this.annotations(task).list().find(item => item.author === author && item.artifact === artifact
+      && item.anchor === anchor && item.line === 0 && item.note === note && item.status === "draft" && !item.agent_assigned);
+    return existing ?? this.addAnnotation(id, { author, artifact, file: requirement ? "需求原文" : "阶段整体意见",
+      line: 0, anchor, kind: "doc", note, route: "owner_reply" });
+  }
+
   private async submitAnnotationReviewDecision(task: TaskState, picked: Annotation[], actor: string, context = ""): Promise<boolean> {
-    return submitAnnotationReviewDecision({ status: task.summary.status, waiting: task.summary.waiting,
+    if (!task.summary.waiting) return false;
+    const contract = this.waitingReviewContract(task, task.summary.waiting);
+    return submitAnnotationReviewDecision({ status: task.summary.status, waiting: { ...task.summary.waiting, question: contract.question },
       ids: picked.map(item => item.id), actor, context,
-      effects: () => stepChoiceEffects(this.options.host?.kernelRoot, this.reviewContractStep(task, task.summary.waiting)),
+      effects: () => contract.effects,
       decide: input => this.decide(task.summary.id, input) });
+  }
+
+  private currentPipelineEvidenceGap(task: TaskState) {
+    const delivery = task.summary.delivery;
+    const gap = delivery?.evidence_gap;
+    return gap?.missing_dimensions.length && gap.sha === delivery?.sha
+      && gap.sha === publicationScope(task.summary).sha ? gap : undefined;
+  }
+
+  private currentAnnotationInputs(task: TaskState, notes: Annotation[]): Annotation[] {
+    if (!notes.some(note => note.artifact === PIPELINE_EVIDENCE_GAP_ARTIFACT)) return notes;
+    const scope = publicationScope(task.summary);
+    const gap = this.currentPipelineEvidenceGap(task);
+    return notes.filter(note => note.artifact !== PIPELINE_EVIDENCE_GAP_ARTIFACT
+      || (gap && note.pipeline_source && samePublication(note.pipeline_source, scope)
+        && note.pipeline_source.run_id === task.summary.delivery?.pipeline_run_id));
   }
 
   private async deliverAgentAnnotations(
@@ -6034,11 +5431,20 @@ export class TaskService {
         && picked.some((item) => item.artifact === OVERALL_STORY_ARTIFACT)) {
       return this.overallStories.submit(task.summary.id, picked, sentBy);
     }
+    const gap = this.currentPipelineEvidenceGap(task);
+    // 接手期间已排队的批注可在交回时重送，此时原流水线可能已经结束。
+    picked = this.currentAnnotationInputs(task, picked);
+    if (!picked.length) return { sent: [], text: "历史报错批注保留原文。" };
+    const acceptsEvidence = gap && ["queued", "running", "verifying"].includes(task.summary.status);
+    const evidence = acceptsEvidence ? picked.filter(item => item.artifact === PIPELINE_EVIDENCE_GAP_ARTIFACT) : [];
+    const reviews = evidence.length ? picked.filter(item => item.artifact !== PIPELINE_EVIDENCE_GAP_ARTIFACT) : picked;
+    const rawErrors = evidence.map(item => item.note).join("\n\n");
     const text = [
       ownerDecisionContext,
-      concurrentWorkPrompt(),
-      renderAnnotations(picked, this.ticketOf(task)),
-      requirementAnnotationInstructions(picked, `.mae-flow-work/${task.summary.ticket ?? task.summary.id}/story.md`, this.isRequirementAnalysis(task)),
+      reviews.length ? this.renderWorkspaceAnnotations(task, reviews) : undefined,
+      !this.isTsTaskFlow(task) && requirementAnnotationInstructions(reviews, `.mae-flow-work/${task.summary.ticket ?? task.summary.id}/story.md`, this.isRequirementAnalysis(task)),
+      gap && evidence.length ? `人工从工作台贴回的流水线报错原文（提交 ${gap.sha}）：\n${rawErrors}` : undefined,
+      ...evidence.map(item => item.agent_context?.text),
     ].filter(Boolean).join("\n\n");
     if (task.summary.status === "waiting_for_human"
         && task.summary.waiting?.step
@@ -6051,61 +5457,53 @@ export class TaskService {
         } : undefined, sentBy);
       return { sent: picked.map((item) => item.id), text };
     }
-    const gap = task.summary.delivery?.evidence_gap;
-    // 有证据缺口时不能把任何批注都武断地解释成“流水线日志”。用户也
-    // 可能正在代码 diff 上提功能意见；那一类必须走 MR 检视修复，不能
-    // 被塞进 CI 取证字段后悄悄丢失。只有批注落在流水线材料上才回灌。
-    const pipelineEvidence = Boolean(gap?.missing_dimensions.length)
-      && picked.every((item) => /(?:pipeline|build|compile|codecheck|\but\b|日志|流水线)/i
-        .test(`${item.artifact}\n${item.file}`));
-    if (gap?.missing_dimensions.length && pipelineEvidence) {
-      const combined = [gap.human_evidence, text]
-        .map((item) => String(item ?? "").trim()).filter(Boolean)
-        .join("\n\n").slice(0, 12_000);
-      gap.human_evidence = combined;
-      gap.human_dimensions = [...new Set([
-        ...(gap.human_dimensions ?? []), ...gap.missing_dimensions,
-      ])];
-      // 活的修复会话直接收到；尚未启动的队列使命原位补充；全缺证据
-      // 停在 verifying 时则重新分诊并自动派发修复。三种状态共用一条批注账。
-      if (task.summary.status === "running" && task.driver) {
-        await task.driver.steer(text);
-      } else if (["queued", "running"].includes(task.summary.status)
-          && task.mission) {
-        task.mission += "\n\n- 人工刚从工作台贴回的流水线报错原文：\n"
-          + text;
-        if (task.retainedSession) task.pendingMainSteers = [...(task.pendingMainSteers ?? []), text];
-      } else if (task.summary.status === "verifying") {
-        task.summary.detail = "已收到人工流水线报错，正在自动恢复修复分诊";
-        task.summary.delivery!.waiting_on = undefined;
-        const loop = task.summary.delivery?.loop;
-        if (loop?.kind === "ci" && loop.last_sha === gap.sha) {
-          // 部分证据派发修复后，会话可能在人工回灌到达前因“缺信息且无新
-          // 提交”停下。同 SHA 刹车防的是拿同一份输入空转，不该挡住
-          // 新到的人类证据。把它作为原修复轮的续段重开，round 不加一。
-          loop.last_sha = undefined;
-          loop.round = Math.max(0, loop.round - 1);
-          loop.state = "verifying";
-          loop.diagnosis = undefined;
-        }
-        const max = this.repairBudget(task);
-        const sha = gap.sha;
-        const log = gap.failure_log ?? "";
-        setImmediate(() => this.bypass(task, "人工流水线证据回灌",
-          this.dispatchCiRepair(task, sha, log, max, task.controlEpoch)));
-      } else {
-        throw new NotFoundError(
-          `任务 ${task.summary.id} 当前是 ${task.summary.status}，不能恢复流水线修复`);
+    if (gap && evidence.length) {
+      let sentReviews: string[] = [];
+      const wasVerifying = task.summary.status === "verifying";
+      if (reviews.length) {
+        // 两种输入随同一条消息到达；只有明确交办的修改意见需要逐条答复。
+        sentReviews = (await this.deliverWorkspaceAnnotations(task, reviews, text, sentBy)).sent;
+      } else if (!wasVerifying) {
+        await this.continueWithPipelineEvidence(task, gap, text);
       }
-      const sent = this.annotations(task).markSentFor(picked, "pipeline_evidence", sentBy);
+      const delivery = task.summary.delivery;
+      const sent = this.annotations(task).markSentFor(evidence, "pipeline_evidence", sentBy);
+      if (delivery?.evidence_gap === gap) {
+        // 只有一项缺报错时，材料已明确所问的检查。多项缺失时，未归类的原文也交给 Agent。
+        const dimensions = gap.missing_dimensions.length === 1 ? gap.missing_dimensions
+          : assessPipelineRepairEvidence({
+            checks: gap.missing_dimensions.map(dimension => ({ dimension, status: "failed" })),
+            artifacts: [], failureSummary: rawErrors,
+          }).availableDimensions;
+        gap.human_dimensions = [...new Set([...(gap.human_dimensions ?? []), ...dimensions])];
+        gap.human_evidence = [gap.human_evidence, rawErrors].filter(Boolean).join("\n\n").slice(-12_000);
+        const loop = delivery.loop;
+        const existingRound = gap.state === "partial" && loop?.kind === "ci" && loop.last_sha === gap.sha;
+        if (existingRound) {
+          gap.available_dimensions = [...new Set([...gap.available_dimensions, ...dimensions])];
+          gap.missing_dimensions = gap.missing_dimensions.filter(dimension => !dimensions.includes(dimension));
+          if (!gap.missing_dimensions.length) delivery.evidence_gap = undefined;
+        }
+        if (!reviews.length && wasVerifying && task.summary.status === "verifying") await this.continueWithPipelineEvidence(task, gap, text);
+      }
       this.persist(task);
-      return { sent, text };
+      return { sent: [...sentReviews, ...sent], text };
     }
     if (queueAtHumanGate && task.summary.status === "waiting_for_human") {
       this.annotations(task).markSentFor(
         picked, "queued_decision", sentBy);
       this.persist(task);
       return { sent: picked.map((item) => item.id), text };
+    }
+    return this.deliverWorkspaceAnnotations(task, picked, text, sentBy);
+  }
+
+  private async deliverWorkspaceAnnotations(
+    task: TaskState, picked: Annotation[], text: string, sentBy?: string,
+  ): Promise<{ sent: string[]; text: string }> {
+    if (this.isTsTaskFlow(task)) {
+      const result = await runTaskIntervention(task, { text }, sentBy, this.interventionHost(task, true), picked);
+      return { sent: result.sent_annotation_ids, text };
     }
     if (["paused", "pausing"].includes(task.summary.status)) {
       const sent = this.annotations(task).markSentFor(picked, "queued_decision", sentBy);
@@ -6174,7 +5572,6 @@ export class TaskService {
         "当前 MR 已结束，不能再向原分支提交检视修改");
     }
 
-    const delivered = this.mergeRequestReviewPrompt(task, text, picked);
     // prepush 是另一只专项 Agent，也会暂时占用 task.driver。把功能检视
     // steer 给它会与“只做编译/UT”使命打架。安全中止旧验证（不清现场），
     // 换代 epoch 让旧回调失去写状态权，再开正式 review 轮；新轮结束后
@@ -6193,6 +5590,16 @@ export class TaskService {
     // 内核若已有 active batch 会把它排成 queued；绝不因新意见并发启动
     // 第二个 Agent。材料先落盘，重启后仍能从同一 source revision 恢复。
     assertDeliverable();
+    const saved = new Map(this.annotations(task).list().map(item => [item.id, item]));
+    const pending = picked.filter(item => !resolvedWorkspaceFeedback(
+      { id: item.id, source_revision: item.rework ?? 0 }, saved.get(item.id)));
+    if (!pending.length) return { sent: [], text: "这批工作台意见已经闭环或更新" };
+    if (pending.length < picked.length) {
+      text = text.replace(this.renderWorkspaceAnnotations(task, picked),
+        this.renderWorkspaceAnnotations(task, pending));
+      picked = pending;
+    }
+    const delivered = this.mergeRequestReviewPrompt(task, text, picked);
     const reviewsDir = join(task.summary.workspace, "reviews");
     mkdirSync(reviewsDir, { recursive: true });
     writeFileSync(join(reviewsDir, "local-annotations.json"), JSON.stringify({
@@ -6241,10 +5648,8 @@ export class TaskService {
       }
       this.rememberWorkspaceReview(task, picked);
       this.persist(task);
-    } else if (task.summary.status === "queued" && task.mission) {
-      // 还没拿到并发槽，直接把意见并进同一份持久使命；不会多起一轮。
-      task.mission += `\n\n${delivered}`;
-      if (task.retainedSession) task.pendingMainSteers = [...(task.pendingMainSteers ?? []), delivered];
+    } else if (task.summary.status === "queued") {
+      task.pendingMainSteers = [...(task.pendingMainSteers ?? []), delivered];
       this.rememberWorkspaceReview(task, picked);
       this.persist(task);
     } else if (task.summary.status === "waiting_for_human") {
@@ -6256,8 +5661,11 @@ export class TaskService {
     } else {
       // 终止旧 SHA 的流水线/合入监控写权限，平台上的旧流水线可以自然
       // 跑完，但它再也不能把新开的检视轮状态覆盖回去。
+      const oldReplies = resolve(task.summary.workspace, "review_replies.md");
+      if (existsSync(oldReplies)) writeFileSync(oldReplies, "");
+      rmSync(this.reviewReceiptsPath(task), { force: true });
       task.controlEpoch += 1;
-      this.dispatchWorkspaceReviewRepair(task, picked, text);
+      this.dispatchWorkspaceReviewRepair(task, picked, delivered);
     }
     const sent = this.annotations(task).markSentFor(picked, "review_repair", sentBy);
     return { sent, text };
@@ -6278,7 +5686,6 @@ export class TaskService {
       "[MR 本地检视 · 用户已明确提交]",
       "这批意见是责任人明确交办的当前 MR 修改要求，结合正在进行的修复处理；不要另起交付分支或 MR。",
       text,
-      "逐条核对并处理：要求明确就直接修改，不要再问一次‘是否接纳’；只有语义确实不清、不同理解会造成不同代码结果时才举卡，并把歧义说具体。",
       this.reviewReceiptInstructionsFor(task, annotations),
       "按责任人的最新目标安排工作；明确暂缓的旧问题用 task_control 登记，未取消的问题仍保留。已提交成果可用 task_control push 请求宿主阶段性推送，无需等所有问题修完。",
     ].filter(Boolean).join("\n\n");
@@ -6337,17 +5744,7 @@ export class TaskService {
     }
   }
 
-  /** 消费本地检视 Agent 的结构化逐条回执。机器回应只写回批注账，不
-   * 自动 verify；作者仍要看新代码后亲自裁决。 */
-  /** 本轮还欠 Agent 回执的意见:已送出、且当前轮还没答。Agent 已经答
-   * "需要补充说明"的那条不算欠——球在作者脚下,再要它答一遍就是让它把
-   * 同一个问题重复问(内网实锤)。 */
-  private awaitingAgentReceipt(item: Annotation): boolean {
-    if (item.status !== "sent") return false;
-    return !(item.response?.revision === (item.rework ?? 0)
-      && item.response.outcome === "needs_clarification");
-  }
-
+  /** 修复轮收口只从旧文件补导尚未登记的意见。 */
   private async consumeWorkspaceReviewReceipts(task: TaskState): Promise<{
     ok: boolean;
     detail?: string;
@@ -6360,8 +5757,7 @@ export class TaskService {
     const wanted = new Set(loop.workspace_review_annotation_ids ?? []);
     if (!wanted.size) return { ok: true }; // 只有整体说明，由最终总检卡闭环
     const listed = this.annotations(task).list();
-    const expected = agentReviewAnnotations(listed).filter((item) =>
-      wanted.has(item.id) && this.awaitingAgentReceipt(item));
+    const expected = unansweredAnnotations(agentReviewAnnotations(listed), wanted);
     if (!expected.length) return { ok: true };
     // 同一回执文件服务多批意见：已知但不属于当前批的条目不算“多出”，
     // 不替其他批次或专项会话登记；真正未知的 ID 仍明确报错。
@@ -6420,6 +5816,8 @@ export class TaskService {
       };
     }
     const sha = task.cwd ? (await this.prePushRevision(task)).sha : undefined;
+    try { await this.verifyReviewDiagrams(task, expected, parsed.receipts); }
+    catch (error) { return { ok: false, detail: String(error) }; }
     const latest = new Map(agentReviewAnnotations(this.annotations(task).list()).map((item) => [item.id, item]));
     if (!this.current(task, epoch) || parsed.receipts.some((receipt) =>
       !latest.has(receipt.annotation_id) || (latest.get(receipt.annotation_id)!.rework ?? 0) !== receipt.revision)) {
@@ -6439,7 +5837,7 @@ export class TaskService {
     if (!clarification.length) return { ok: true };
     // "需要补充说明"是合法结论:回执齐了、球在作者脚下。原来把它当回执
     // 失败——先催 Agent"只补回执"(它只能把同一个问题再写一遍),两次后
-    // 判 halted、通知责任人"自动补交仍未完成"(内网实锤:人看到的是一条
+    // 判 halted、通知责任人"自动补交仍未完成"(私有网络实锤:人看到的是一条
     // 报错,不是一个问题)。现在:通知意见作者,流程照走,push 前的
     // "逐条意见未闭环"那层会等作者补充并重提。
     const byId = new Map(listed.map((item) => [item.id, item]));
@@ -6463,42 +5861,75 @@ export class TaskService {
     };
   }
 
-  /** 人工意见修复完以后，意见作者是唯一裁决人。最后一条点通过时只
-   * 解除“逐条意见未闭环”这一层，不替任务责任人点击最终 push 卡。
-   * 两层职责分开，既不会被责任人越权代签，也不会因为旧卡状态互相
-   * 覆盖而出现“都通过了仍提交不了”。 */
+  /** 本轮意见处理完毕后结束复检视图。推送决定独立记录。 */
   private refreshWorkspaceReviewClosure(task: TaskState): void {
     const loop = task.summary.delivery?.loop;
     if (loop?.review_source !== "workspace"
         || !loop.workspace_review_recheck_required) return;
     const wanted = new Set(loop.workspace_review_annotation_ids ?? []);
-    if (!wanted.size) return; // 只有整体说明，由最终总检卡闭环
-    const pending = this.annotations(task).list().filter((item) =>
+    if (!wanted.size) return;
+    const pending = this.annotations(task).list().some((item) =>
       wanted.has(item.id)
       && (item.status === "draft" || item.status === "sent"));
-    if (task.summary.waiting?.step === CLOUD_PUSH_CONFIRM_STEP) {
-      task.summary.detail = pending.length
-        ? `等待 ${pending.length} 条检视意见由责任人逐条处置`
-        : "检视意见已全部闭环，等待责任人确认推送";
-      this.persist(task);
+    if (pending) return;
+    loop.workspace_review_recheck_required = false;
+    this.persist(task);
+  }
+
+  /** Rebuild the reading copy and retire the batches covered by owner decisions. */
+  private syncWorkspaceReviewResolutions(task: TaskState, beforePush = false): void {
+    const closed = new Map(this.annotations(task).list().filter(item =>
+      item.status === "verified" && item.resolution?.revision === (item.rework ?? 0))
+      .map(item => [item.id, item]));
+    if (!closed.size) return;
+    const { workspace, id } = task.summary;
+    const material = join(workspace, "reviews", "local-annotations.json");
+    try {
+      if (existsSync(material)) {
+        assertTaskReadRoot(workspace, material);
+        const snapshot = JSON.parse(readFileSync(material, "utf8"));
+        if (Array.isArray(snapshot?.annotations)) {
+          const updated = snapshot.annotations.map((item: Annotation) => {
+            const resolved = closed.get(item.id);
+            return resolved && (resolved.rework ?? 0) === (item.rework ?? 0) ? resolved : item;
+          });
+          if (JSON.stringify(updated) !== JSON.stringify(snapshot.annotations)) {
+            const temporary = `${material}.${randomUUID()}.tmp`;
+            try {
+              writeFileSync(temporary, JSON.stringify({ ...snapshot, annotations: updated }, null, 2), { flag: "wx" });
+              renameSync(temporary, material);
+            } finally { rmSync(temporary, { force: true }); }
+          }
+        }
+      }
+    } catch (error) {
+      this.options.log?.(`任务 ${id} 的检视材料暂未同步：${String(error)}`);
     }
-    if (pending.length || task.summary.waiting?.step !== CLOUD_PUSH_CONFIRM_STEP) {
-      return;
+
+    const { host } = this.options;
+    if (!host || !task.cwd || task.summary.status === "canceled") return;
+    try {
+      const ts = this.isTsTaskFlow(task) ? readTsFlowState(task.cwd) : undefined;
+      if (!ts && (!host.continuousReview || !this.continuousReviewTask(task))) return;
+      const state = ts ?? JSON.parse(readFileSync(join(task.cwd, ".mae-flow.json"), "utf8"));
+      if (state.current === "end") return;
+      const batches = ts ? tsWorkspaceReviewBatches(ts) : (state.delivery_loop?.batches as Array<KernelFeedbackBatch & { status: string }> | undefined)
+        ?.filter(batch => ["queued", "repairing", "needs_human", "awaiting_verification", "addressed", "deferred"].includes(batch.status));
+      const batchIds = (batches ?? []).filter(batch =>
+        batch.items?.length && batch.items.every(item => item.source === "workspace"
+          && closed.get(item.source_id)?.resolution?.revision === item.source_revision))
+        .map(batch => batch.batch_id);
+      if (batchIds.length) {
+        closeKernelWorkspaceFeedback({ host: { ...host, flowEngine: task.summary.flow_engine }, cwd: task.cwd, workspace, taskId: id, batchIds });
+        if (!beforePush) {
+          this.reconcileWorkspaceFeedbackAuthority(task);
+          this.refreshWorkspaceReviewClosure(task);
+        }
+      }
+    } catch (error) {
+      this.options.log?.(`任务 ${id} 的责任人闭环待同步：${String(error)}`);
+      if (beforePush) throw new TaskControlError("责任人闭环已保存，内核状态待同步，请稍后重试推送");
     }
-    const account = task.summary.luban_account;
-    const notifier = this.options.notifier;
-    if (!account || !notifier) return;
-    const cycle = createHash("sha256")
-      .update(loop.review_ids ?? [...wanted].sort().join(","))
-      .digest("hex").slice(0, 16);
-    this.bypass(task, "检视意见全部闭环通知", notifier.notifyOutcome({
-      taskId: task.summary.id,
-      account,
-      status: `review-ready-to-push:${cycle}`,
-      summary: "本轮人工检视意见已全部由责任人逐条处置，可以打开任务完成最终确认并推送。",
-      link: personalTaskLink(
-        this.notificationLinkBase(), account, task.summary.id),
-    }));
   }
 
   private pickDrafts(
@@ -6548,7 +5979,7 @@ export class TaskService {
   }
 
   /** 生效的提交信息规范(设置层压部署层)。平台钩子按正则拒收不合规
-   * 提交(内网实测),这条规矩要在每个会话开场就给——包括修复会话。 */
+   * 提交(私有网络实测),这条规矩要在每个会话开场就给——包括修复会话。 */
   private effectiveCommitConvention(): string | undefined {
     const text = this.options.commitConvention;
     const trimmed = String(text ?? "").trim();
@@ -6612,12 +6043,15 @@ export class TaskService {
   previewLaunchKnowledge(
     input: LaunchKnowledgePreviewInput,
   ): LaunchKnowledgePreview {
-    return previewLaunchKnowledge(this.options.dataDir, input);
+    const fixedRepo = this.effectiveDefaultRepo();
+    const repositories = fixedRepo && !input.repositories?.some(repository => repository.trim())
+      ? [fixedRepo] : input.repositories;
+    return previewLaunchKnowledge(this.options.dataDir, { ...input, repositories });
   }
 
   /** 下单表单的数据源。
    *
-   * 口径(用户 2026-08-18 拍板,按内网实战定的):
+   * 口径(用户 2026-08-18 拍板,按私有网络实战定的):
    * - **交付仓必填**,没有"默认仓"这回事——一个部署要服务很多个仓,
    *   默认仓只会让人漏看一眼就把单下错地方;
    * - **模型不给选**:管理员统一配一个,所有人用同一个。选择权留给
@@ -6634,8 +6068,7 @@ export class TaskService {
     /** 当前默认修复轮；缺省仍明确返回平台兜底 20。 */
     repair_rounds?: number;
     repo: ReturnType<typeof launchRepositoryOptions>;
-    /** 单号/基线分支:内核配置确认要的两项事实,表单下单就收——
-     * 和交付方式同一逻辑,不让模型开工后逐项来问。 */
+    /** 兼容旧下单客户端读取；AR 在确认交付方案时填写。 */
     ticket: { enabled: boolean; required: boolean };
     baseline: { enabled: boolean; default: string };
     /** 交付方式选项:**现读内核 flow.json**,不在 TS 侧另抄一份。
@@ -6771,13 +6204,7 @@ export class TaskService {
         ?? this.options.delivery?.repairRounds
         ?? DEFAULT_REPAIR_ROUNDS,
       repo: launchRepositoryOptions(this.options.host, this.options.requirementDisabled),
-      // AR/REQ 是业务任务身份，不是内核实现细节。即使是纯会话或本地
-      // 演示形态也要保留填写入口；只有“是否强制填写”才随代码交付
-      // 形态变化，避免同一套创建页在不同部署里凭空少一项。
-      ticket: {
-        enabled: true,
-        required: !!this.options.host && !this.options.host.repoPath,
-      },
+      ticket: { enabled: false, required: false },
       baseline: { enabled: !!this.options.host, default: "master" },
       workflows: workflowChoices(workflowCatalogRoot),
       execution_playbooks: executionPlaybooks,
@@ -6788,8 +6215,8 @@ export class TaskService {
       needs: {
         // 个人令牌该不该要,由部署形态决定(同上:只拦真会咬人的)。
         git_token: !!this.options.host,
-        // 假通知服务不索令牌(没人消费它);切了真端点要求立刻恢复。
-        // 判定在 Notifier 里,跟着生效端点走——内网 agent 实测在演示
+        // 假小协作平台不索令牌(没人消费它);切了真端点要求立刻恢复。
+        // 判定在 Notifier 里,跟着生效端点走——私有网络 agent 实测在演示
         // 形态被"先配令牌"挡住,那是一道谁也过不去也不必过的假门。
         luban_token: this.options.notifier?.needsPersonalToken() ?? false,
       },
@@ -6811,6 +6238,11 @@ export class TaskService {
       .map((item) => String(item?.id ?? "")).filter(Boolean);
     const model = override.model || listed[0] || this.options.model;
     return provider && model ? { provider, model } : undefined;
+  }
+
+  private taskThinkingLevel(task: TaskState): ThinkingLevel {
+    const account = task.summary.luban_account;
+    return resolveThinkingLevel(account && this.options.personalThinkingLevel?.(account));
   }
 
   /** 网关解析咽喉(ADR-0039/0068):「settings 压部署参数」的唯一合并点,
@@ -6859,251 +6291,12 @@ export class TaskService {
     return { ...resolved, choice };
   }
 
-  /**
-   * 用户在下单页显式触发的只读目录发现。令牌把“谁、哪些仓、哪条
-   * 基线、当时看到的 Skill”绑在一起；创建任务只交所选 id，不接受
-   * 浏览器自报路径或正文。
-   */
-  async scanRepositorySkills(input: {
-    repositories: string[]; previewBlocked?: boolean;
-    baseline?: string;
-    account?: string;
-  }): Promise<RepositorySkillCatalogResponse> {
-    if (!this.options.host) throw new Error("本部署未接代码仓，无法读取仓内能力");
-    const repositories = input.repositories
-      .map((item) => String(item).trim()).filter(Boolean)
-      .filter((item, index, all) => all.indexOf(item) === index);
-    if (!repositories.length) throw new Error("请先填写至少一个代码仓");
-    if (repositories.length > 12) throw new Error("一次最多读取 12 个代码仓");
-    repositories.forEach(validateRepositoryAddress);
-    const baseline = input.baseline?.trim() || "master";
-    if (/\s/.test(baseline)) throw new Error("基线分支不能含空白字符");
-
-    const credential = this.options.gitCredential?.(input.account);
-    // 只读发现同样带着用户的个人令牌上网,和 clone/push 用同一套加固
-    // 沙箱:部署机全局配置里的 insteadOf 改道不能把令牌带去别处。
-    const prepared = credential
-      ? this.prepareHostGitSandbox(credential) : undefined;
-    const catalogs: RepositorySkillCatalog[] = [];
-    try {
-      for (const repository of repositories) {
-        const discovered = await discoverRepositorySkills({
-          repository,
-          blockedPaths: readResourceBlocks(this.options.dataDir), previewBlocked: input.previewBlocked,
-          baseline,
-          credentialHelper: prepared?.helper,
-          credentialArgs: prepared?.args,
-          credentialEnv: prepared?.env,
-          timeoutMs: 30_000,
-        });
-        catalogs.push(this.catalogWithConflicts({
-          ...discovered,
-          // 服务端选择与任务 summary 均使用用户输入的规范化字符串；
-          // 发现器内部即使为本地相对路径做了绝对化，也不能让 key 漂移。
-          repository,
-        }));
-      }
-    } finally {
-      this.cleanupHostGitCredential(prepared);
-    }
-
-    const now = Date.now();
-    for (const [key, value] of this.repositorySkillCatalogs) {
-      if (value.expiresAt <= now) this.repositorySkillCatalogs.delete(key);
-    }
-    while (this.repositorySkillCatalogs.size >= 64) {
-      const oldest = this.repositorySkillCatalogs.keys().next().value;
-      if (!oldest) break;
-      this.repositorySkillCatalogs.delete(oldest);
-    }
-    const catalogToken = randomUUID();
-    this.repositorySkillCatalogs.set(catalogToken, {
-      account: input.account,
-      repositories,
-      baseline,
-      expiresAt: now + 10 * 60_000,
-      catalogs,
-    });
-    return { catalog_token: catalogToken, repositories: catalogs };
+  async scanRepositorySkills(input: RepositorySkillCatalogInput): Promise<RepositorySkillCatalogResponse> {
+    return this.repositoryLaunch.scanSkills(input);
   }
 
-  /**
-   * 下单前的轻量可达性探测。这里只问远端“能否读取引用”，不 clone、
-   * 不扫描内容，也不在浏览器里碰个人令牌。与真正 clone/push 共用同一
-   * 套临时凭据和隔离 Git 环境，避免表单探测绿、真正执行却因身份不同红。
-   */
-  async probeRepositories(input: {
-    repositories: string[];
-    account?: string;
-  }): Promise<RepositoryProbeResponse> {
-    if (!this.options.host) {
-      throw new Error("本部署未接代码仓，无法探测仓库地址");
-    }
-    const repositories = input.repositories
-      .map((item) => String(item).trim()).filter(Boolean)
-      .filter((item, index, all) => all.indexOf(item) === index);
-    if (repositories.length > 12) throw new Error("一次最多探测 12 个代码仓");
-    const credential = this.options.gitCredential?.(input.account);
-    const sandbox = this.prepareHostGitSandbox(credential);
-    try {
-      const results = await Promise.all(repositories.map(async (repository) => {
-        try {
-          validateRepositoryAddress(repository);
-          const windowsDrive = /^[a-z]:[\\/]/i.test(repository);
-          if (!windowsDrive
-              && /^[a-z][a-z\d+.-]*:/i.test(repository)
-              && !/^(?:https?|file):\/\//i.test(repository)) {
-            throw new Error("代码仓传输协议不受支持，只允许 HTTPS 或本地仓");
-          }
-          const remote = /^(?:https?|file):\/\//i.test(repository)
-            ? repository : resolve(repository);
-          const checked = await runGitProcess([
-            ...sandbox.args, "ls-remote", "--symref", remote, "HEAD",
-          ], {
-            timeoutMs: 8_000,
-            maxBuffer: 64 * 1024,
-            env: sandbox.env,
-          });
-          if (checked.status === 0 && !checked.error && !checked.timedOut) {
-            return { repository, reachable: true,
-              message: "地址有效，仓库可访问" };
-          }
-          const detail = `${checked.stderr}\n${checked.error?.message ?? ""}`;
-          const message = checked.timedOut
-            ? "连接超时，请检查仓库服务或网络"
-            : /authentication|authorization|access denied|forbidden|403|401|could not read username|terminal prompts disabled/i.test(detail)
-              ? "仓库需要权限，请检查个人 Git Token"
-              : /not found|does not exist|repository.*not found|no such file|not a git repository|does not appear to be a git repository/i.test(detail)
-                ? "仓库不存在或地址填写有误"
-                : /could not resolve host|name or service not known/i.test(detail)
-                  ? "无法解析仓库主机，请检查域名"
-                  : /failed to connect|couldn't connect|connection refused|network is unreachable/i.test(detail)
-                    ? "无法连接仓库服务，请检查网络或地址"
-                    : "仓库无法访问，请检查地址和个人 Git Token";
-          return { repository, reachable: false, message };
-        } catch (error) {
-          return { repository, reachable: false,
-            message: error instanceof Error ? error.message : "仓库地址无效" };
-        }
-      }));
-      return { repositories: results };
-    } finally {
-      this.cleanupHostGitCredential(sandbox);
-    }
-  }
-
-  private catalogWithConflicts(
-    catalog: RepositorySkillCatalog,
-  ): RepositorySkillCatalog {
-    const hostNames = new Set(
-      hostSkillNames(this.options.dataDir).map((name) => name.toLowerCase()));
-    const counts = new Map<string, number>();
-    for (const skill of catalog.skills) {
-      const key = skill.name.toLowerCase();
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-    const reserved = (name: string) => name === "mae-flow"
-      || name === "build-fix"
-      || /^(?:comet|openspec|ponytail)(?:-|$)/.test(name);
-    const skills = catalog.skills.map((skill): RepositorySkillDescriptor => {
-      const name = skill.name.toLowerCase();
-      const conflict = hostNames.has(name)
-        ? "与平台常驻 Skill 同名"
-        : reserved(name)
-          ? "与 Mae-Flow 平台能力重名"
-          : (counts.get(name) ?? 0) > 1
-            ? "本仓存在同名 Skill，无法确定应加载哪一个"
-            : undefined;
-      return conflict
-        ? { ...skill, selectable: false, warning: conflict }
-        : skill;
-    });
-    return { ...catalog, skills };
-  }
-
-  private selectedResourcesFromCatalog(options: {
-    catalogToken?: string;
-    selectedSkillIds?: string[];
-    repositories: string[];
-    baseline?: string;
-    account?: string;
-    /** Chain 检视重新读取目录时，不能因单个仓临时扫描失败
-     * 就把父任务上已经确认的 Skill 清掉。仅该场景传入旧值；
-     * 新下单仍不会从扫描失败的仓带入任何选择。 */
-    preserveSkillsForErroredRepositories?: SelectedRepositorySkill[];
-  }): {
-    skills: SelectedRepositorySkill[];
-  } {
-    const skillIds = [...new Set((options.selectedSkillIds ?? []).map(String))];
-    if (!skillIds.length && !options.catalogToken) {
-      return { skills: [] };
-    }
-    if (!options.catalogToken) throw new Error("选择仓内能力前请重新读取 Skill 目录");
-    const ticket = this.repositorySkillCatalogs.get(options.catalogToken);
-    if (!ticket || ticket.expiresAt <= Date.now()) {
-      this.repositorySkillCatalogs.delete(options.catalogToken);
-      throw new Error("仓内能力目录已过期，请重新读取后再发起任务");
-    }
-    if (ticket.account !== options.account) {
-      throw new Error("仓内能力目录不属于当前登录用户");
-    }
-    if (JSON.stringify(ticket.repositories) !== JSON.stringify(options.repositories)
-        || ticket.baseline !== options.baseline) {
-      throw new Error("代码仓或基线已变化，请重新读取仓内能力");
-    }
-    if (skillIds.length > 20) throw new Error("每个任务最多选择 20 个仓内 Skill");
-    const skillsById = new Map<string, {
-      catalog: RepositorySkillCatalog;
-      skill: RepositorySkillDescriptor;
-    }>();
-    const successfulRepositories = new Set(
-      ticket.catalogs.filter((catalog) => !catalog.error)
-        .map((catalog) => catalog.repository));
-    for (const catalog of ticket.catalogs) {
-      // 失败目录不参与 ID 还原。即使未来某个发现器在
-      // error 上还附了部分 skills，也不能把不完整快照当成可选清单。
-      if (catalog.error) continue;
-      for (const skill of catalog.skills) {
-        skillsById.set(skill.id, { catalog, skill });
-      }
-    }
-    const selectedSkills = skillIds.map((id): SelectedRepositorySkill => {
-      const found = skillsById.get(id);
-      if (!found || !found.skill.selectable) {
-        throw new Error("所选仓内 Skill 不存在或不可由 Agent 自主使用，请重新读取");
-      }
-      if (!validRepositorySkillPath(found.skill.relative_path)) {
-        throw new Error("仓内 Skill 路径不合法");
-      }
-      return {
-        id: found.skill.id,
-        repository: found.catalog.repository,
-        revision: found.catalog.revision,
-        name: found.skill.name,
-        description: found.skill.description,
-        relative_path: found.skill.relative_path,
-        source: found.skill.source,
-        digest: found.skill.digest,
-      };
-    });
-    const mergedSkills = options.preserveSkillsForErroredRepositories === undefined
-      ? selectedSkills
-      : ticket.repositories.flatMap((repository) => {
-          if (successfulRepositories.has(repository)) {
-            // 成功仓以本次 IDs 为准；没选中任何项就是显式清空。
-            return selectedSkills.filter((skill) => skill.repository === repository);
-          }
-          // catalog.error（以及防御性的目录缺失）保留该仓旧值，
-          // 不影响其他成功仓的更新。
-          return options.preserveSkillsForErroredRepositories!
-            .filter((skill) => skill.repository === repository)
-            .map((skill) => ({ ...skill }));
-        });
-    if (mergedSkills.length > 20) {
-      throw new Error("每个任务最多选择 20 个仓内 Skill");
-    }
-    this.repositorySkillCatalogs.delete(options.catalogToken);
-    return { skills: mergedSkills };
+  async probeRepositories(input: RepositoryProbeInput): Promise<RepositoryProbeResponse> {
+    return this.repositoryLaunch.probeRepositories(input);
   }
 
   /** 仓内知识的事实源只有 Git。首次进入 checkout 时把发现到的精确
@@ -7128,11 +6321,9 @@ export class TaskService {
       repo?: string;
       repos?: string[];
       lane?: string;
-      /** 需求/问题单号(REQ/DTS):内核配置确认的"单号"项,下单就给,
-       * 不让模型开工后再来问一遍(用户 2026-08-19 拍板)。 */
+      /** 兼容直接开发和旧客户端传入已有 AR。 */
       ticket?: string;
-      /** 多仓发起时按仓库地址绑定的 AR 单号。缺席时兼容旧客户端：
-       * 所有仓沿用 ticket；一旦提交则每个仓都必须有且只能有一个。 */
+      /** 旧客户端可按仓库预填 AR；需求分析只校验已填值。 */
       repositoryTickets?: Record<string, string>;
       /** 旧客户端可在多仓发起时按仓库地址预填执行人；新入口统一在
        * 最终交付单元形成后再分配。普通单仓缺席时仍默认为下单人。 */
@@ -7183,7 +6374,7 @@ export class TaskService {
       requirementAnalysisConfirmation?: boolean;
       /** Chain 确认后生成的仓库交付任务使用；不暴露给普通 API。 */
       parentTaskId?: string;
-      /** Chain 拆单内部定格的两份任务材料。当前单元任务书是执行入口，
+      /** 按已确认分工保存的两份任务材料。开发任务说明是执行入口，
        * 整体方案只负责解释上下游；普通下单 API 不接收。 */
       deliveryUnitMaterials?: { chain: string; unit: string };
       blockedBy?: string[];
@@ -7266,12 +6457,8 @@ export class TaskService {
       throw new Error(
         `交付方式只能是 ${laneChoices.join("/")},收到: ${requestedLane}`);
     }
-    // 单号/基线分支:内核配置确认要的两项事实,下单就收齐(和交付方式
-    // 同一逻辑:能在表单上一次给完的,不让模型开工后逐项来问)。单号
-    // 只在内核模式必填——纯会话形态没有配置确认这回事。校验只做"像不
-    // 像个单号"的最低限(非空、无空白);REQ→feat/DTS→fix 的推导是
-    // 内核的判定,宿主不代判。
-    const legacyTicket = (options.ticket ?? "").trim() || undefined;
+    // 历史客户端可预填已有 AR。正式下单允许先分析，确认交付单元时再收齐。
+    const legacyTicket = options.ticket?.trim() ? assertSafeTicketSegment(options.ticket) : undefined;
     if (legacyTicket && /\s/.test(legacyTicket)) {
       throw new Error("单号不能含空白字符");
     }
@@ -7280,30 +6467,34 @@ export class TaskService {
     if (baseline && /\s/.test(baseline)) {
       throw new Error("基线分支不能含空白字符");
     }
-    const repositories = (options.repos?.length
-      ? options.repos : options.repo ? [options.repo] : [])
+    const requestedRepo = options.repo?.trim()
+      || (options.requirementAnalysisConfirmation ? this.effectiveDefaultRepo() : undefined);
+    const repositories = (options.repos ?? [])
       .map((item) => String(item).trim()).filter(Boolean)
       .filter((item, index, all) => all.indexOf(item) === index);
+    if (!repositories.length && requestedRepo) repositories.push(requestedRepo);
     const analysisParent = !options.parentTaskId
-      && (repositories.length > 1 || options.requirementAnalysis === true);
+      && (repositories.length > 1 || options.requirementAnalysis === true
+        || (options.requirementAnalysisConfirmation === true && repositories.length === 1));
     const repositoryTickets = new Map<string, string>();
     if (options.repositoryTickets !== undefined) {
       for (const [rawRepository, rawTicket] of Object.entries(
           options.repositoryTickets)) {
         const repository = rawRepository.trim();
+        const current = String(rawTicket).trim();
+        if (!current && analysisParent) continue;
         if (!repositories.includes(repository)) {
           throw new Error(`逐仓单号对应了本任务之外的代码仓：${repository}`);
         }
-        const current = String(rawTicket).trim();
         if (!current) {
           throw new Error(`请填写代码仓 ${repository} 对应的 AR 单号`);
         }
         if (/\s/.test(current)) {
           throw new Error(`代码仓 ${repository} 的 AR 单号不能含空白字符`);
         }
-        repositoryTickets.set(repository, current);
+        repositoryTickets.set(repository, assertSafeTicketSegment(current));
       }
-      const missing = repositories.find((repository) =>
+      const missing = !analysisParent && repositories.find((repository) =>
         !repositoryTickets.has(repository));
       if (missing) {
         throw new Error(`请填写代码仓 ${missing} 对应的 AR 单号`);
@@ -7312,15 +6503,9 @@ export class TaskService {
       repositories.forEach((repository) =>
         repositoryTickets.set(repository, legacyTicket));
     }
-    const ticket = repositories.length
-      ? repositoryTickets.get(repositories[0]) ?? legacyTicket
-      : legacyTicket;
-    // 多仓或显式勾选"先分析拆分"的主任务不跑内核交付(只读分析,
-    // 无分支无 MR),单号在拆分确认卡上逐单元收——那时才知道有几个交付。见
-    // requirementGraphPlan 的对称校验:确认时每个单元必须有真单号。
-    const ticketDeferredToSplit = analysisParent;
-    if (!ticket && this.options.host && !this.options.host.repoPath
-        && !ticketDeferredToSplit) {
+    const ticket = (repositories.length && repositoryTickets.size === repositories.length
+      ? repositoryTickets.get(repositories[0]) : undefined) ?? legacyTicket;
+    if (!ticket && repositories.length && !analysisParent && this.options.host && !this.options.host.repoPath) {
       throw new Error("请填写每个代码仓对应的 AR 单号——分支名和提交信息都要用它");
     }
     const repositoryAssignees = new Map<string, string>();
@@ -7460,7 +6645,7 @@ export class TaskService {
       || options.selectedRepositorySkillIds !== undefined;
     const selectedResources = !options.preserveUndefinedRepositorySkills
         && !directResources && explicitCatalogSelection
-      ? this.selectedResourcesFromCatalog({
+      ? this.repositoryLaunch.selectedResourcesFromCatalog({
           catalogToken: options.repositorySkillCatalogToken,
           selectedSkillIds: options.selectedRepositorySkillIds,
           repositories,
@@ -7568,10 +6753,8 @@ export class TaskService {
         if (!options.parentTaskId) {
           throw new Error("只有拆分后的子任务可以携带单元任务书");
         }
-        writeFileSync(join(workspace, DELIVERY_CHAIN_SOURCE),
-          options.deliveryUnitMaterials.chain, { mode: 0o600 });
-        writeFileSync(join(workspace, DELIVERY_UNIT_SOURCE),
-          options.deliveryUnitMaterials.unit, { mode: 0o600 });
+        publishDeliveryDocument(workspace, DELIVERY_CHAIN, options.deliveryUnitMaterials.chain);
+        publishDeliveryDocument(workspace, DELIVERY_UNIT, options.deliveryUnitMaterials.unit);
       }
       if (options.businessModules !== undefined) {
         if (!options.businessModuleSourceWorkspace) {
@@ -7722,8 +6905,9 @@ export class TaskService {
           workflowProfile, supplements);
       }
     }
+    const flow_engine = isTsRequirementFlowEnabled() ? "ts" : "python";
     const summary: TaskSummary = {
-      id,
+      id, flow_engine, agent_engine: defaultTaskAgentEngine(flow_engine),
       // 旧调用方/历史兼容仍可从首行生成；产品下单界面会明确收任务名称，
       // 不再让用户输入的长需求文档悄悄承担标题职责。
       title: explicitTitle ?? taskTitle(requirement),
@@ -7768,7 +6952,7 @@ export class TaskService {
           }
         : undefined,
       parent_task_id: options.parentTaskId,
-      ...(options.requirementAnalysis === true && !options.parentTaskId
+      ...(analysisParent
         ? { requirement_analysis_requested: true } : {}),
       ...(options.requirementAnalysisConfirmation === true
           && !options.parentTaskId && !options.internalRequirement
@@ -7847,7 +7031,7 @@ export class TaskService {
           provided: options.repairRounds !== undefined,
           value: options.repairRounds ?? null,
         },
-        requirement_analysis: options.requirementAnalysis === true,
+        requirement_analysis: analysisParent,
         collaborators: collaborators.length ? collaborators : null,
         task_instructions: taskInstructions ? {
           bytes: Buffer.byteLength(taskInstructions, "utf-8"),
@@ -7981,7 +7165,8 @@ export class TaskService {
         cwd: task.cwd,
         mission: task.mission,
         assistant_handoff: task.pendingAssistantHandoff,
-        pending_main_steers: task.pendingMainSteers,
+        pending_main_steers: savePendingMainSteers(task),
+        queued_interventions: task.queuedInterventions,
         pending_decision_knowledge: task.pendingDecisionKnowledge,
         pending_resume_waiting_id: task.pendingResume?.waiting_id,
         applied_developer_intervention_id:
@@ -8026,17 +7211,24 @@ export class TaskService {
   /** 子任务的状态变化必须回写主任务。取消表示这部分工作不再需要；
    * 其余范围全部完成后主任务收口，不能把取消项写成已交付。 */
   private reconcileRequirementParent(parent: TaskState, recoverLinks = false): void {
-    const graph = parent.summary.requirement_graph;
-    if (!this.isRequirementAnalysis(parent) || !graph
-        || graph.repositories.length === 0
-        || parent.summary.status === "canceled"
-        || parent.summary.status === "failed") return;
+    const { status, requirement_graph: graph } = parent.summary;
+    if (status === "canceled" || status === "failed"
+        || (status !== "coordinating" && !this.isRequirementAnalysis(parent))) return;
     // 已交给子任务的历史主单可能被展示投影覆盖，丢掉 stage/task_id。
     // 从真实父子关系恢复，不能要求人重新审批，也不能按同仓/同 AR 猜。
-    if (graph.stage !== "confirmed" && (!recoverLinks
-        || !["coordinating", "completed"].includes(parent.summary.status))) return;
+    const hasPlan = !!graph?.repositories.length
+      && (graph.stage === "confirmed" || (recoverLinks && ["coordinating", "completed"].includes(status)));
+    if (!hasPlan && status !== "coordinating") return;
     const actualChildren = [...this.tasks.values()].filter((child) =>
       child.summary.parent_task_id === parent.summary.id);
+    if (status === "coordinating" && !actualChildren.length) {
+      parent.summary.status = "failed";
+      parent.summary.detail = "未找到子任务记录，主任务无法继续。";
+      parent.summary.waiting = undefined;
+      this.persist(parent, false, false);
+      return;
+    }
+    if (!hasPlan) return;
     const used = new Set(graph.repositories.map((node) => node.task_id).filter(Boolean));
     let repaired = false;
     for (const node of graph.repositories) {
@@ -8050,8 +7242,8 @@ export class TaskService {
           // 同仓多单元只认创建时随任务保存的任务书；标题/单号可以改，
           // 不能用它们猜测模块归属。旧材料缺失时保留现场，不误收口。
           try {
-            return readFileSync(join(child.summary.workspace, DELIVERY_UNIT_SOURCE), "utf8")
-              .split(/\r?\n/, 1)[0] === `# 当前单元任务书：${label}`;
+            const heading = readDeliverySeed(child.summary.workspace, DELIVERY_UNIT)?.split(/\r?\n/, 1)[0];
+            return heading === `# 开发任务说明：${label}` || heading === `# 当前单元任务书：${label}`;
           } catch { return false; }
         });
       if (candidates.length !== 1) continue;
@@ -8100,6 +7292,23 @@ export class TaskService {
     }
   }
 
+  private restoreFailedWaiting(task: TaskState): boolean {
+    const summary = task.summary;
+    if (summary.status !== "failed" || summary.delivery?.final_mr || continuationPending(summary)
+        || ticketCorrectionBlocks(summary.ticket_correction)) return false;
+    const records = task.humanGate.all();
+    const currentId = summary.waiting?.waiting_id;
+    let waiting = records.at(-1);
+    if (currentId) waiting = records.find(record => record.waiting_id === currentId);
+    else if (records.filter(record => record.status === "waiting").length !== 1) return false;
+    if (waiting?.status !== "waiting" || waiting.task_id !== summary.id
+        || task.obsoleteDeveloperWaiting?.waitingId === waiting.waiting_id) return false;
+    summary.waiting = waiting;
+    summary.status = "waiting_for_human";
+    summary.detail = waitingTaskDetail(waiting);
+    return true;
+  }
+
   /** 任务事实落盘(原子写):进程可死,任务不能死。
    * summary+cwd 就是重启后重建 TaskState 需要的全部——待办在
    * waiting.json、事件在 events.jsonl、流程真相在内核状态文件。 */
@@ -8109,18 +7318,18 @@ export class TaskService {
     reconcileParent = true,
   ): void {
     if (this.tasks.get(task.summary.id) !== task) return;
-    if (!this.isRequirementAnalysis(task) || task.summary.requirement_graph?.stage === "confirmed"
-        || ["canceled", "completed", "failed"].includes(task.summary.status)) {
-      this.requirementGraphCorrections.delete(task.summary.id);
-    }
+    this.restoreFailedWaiting(task);
+    if (task.summary.status !== "await_merge") task.mergeIdle = undefined;
     if (task.retainedSession && (task.retainedSession.epoch !== task.controlEpoch
-        || ["paused", "pausing", "canceled", "completed", "failed", "await_merge"].includes(task.summary.status))) {
+        || ["paused", "pausing", "canceled", "completed", "failed"].includes(task.summary.status)
+        || (task.summary.status === "await_merge" && !task.hostActionActive && !task.pendingMainSteers?.length))) {
       discardRetainedSession(task);
     }
     const now = new Date().toISOString();
     if (task.lastPersistedStatus !== undefined
         && task.lastPersistedStatus !== task.summary.status) {
       task.summary.last_progress_at = now;
+      if (["completed", "canceled"].includes(task.summary.status)) this.bypass(task, "保存最后一轮改动", this.changeArchives.get(task)?.endTask());
     }
     if (task.summary.status === "completed") {
       task.summary.completed_at ??= now;
@@ -8131,8 +7340,13 @@ export class TaskService {
     task.lastPersistedStatus = task.summary.status;
     this.writeTaskState(task, strict);
     if (!task.summary.delivery?.final_mr) {
-      this.deliveryExperiences.start(task);
-      this.deliverySummaries.start(task);
+      if (this.shouldAutoRunPostMergeAnalysis(task)) {
+        this.deliveryExperiences.start(task);
+      }
+      if (!isFinalCodeReview(task.summary.waiting) && !(task.summary.delivery?.mr_url
+          && task.summary.status === "running" && this.taskProgress(task)?.step_id === "delivery_review")) {
+        this.deliverySummaries.start(task);
+      }
     }
     this.considerDeliveryImprovement(task);
     if (isReviewTaskEnded(task.summary.status)) this.reviews.cancelTask(task.summary.id);
@@ -8241,6 +7455,9 @@ export class TaskService {
         }
         const savedCwd = typeof saved.cwd === "string" ? saved.cwd : undefined;
         const recoveredCwd = recoverTaskCwd(summary, workspace, savedCwd);
+        const inferFlow = summary.flow_engine === undefined || summary.agent_engine === undefined;
+        summary.flow_engine ??= inferTaskFlowEngine(summary, recoveredCwd);
+        summary.agent_engine ??= restoreTaskAgentEngine(summary, recoveredCwd);
         const task: TaskState = {
           summary,
           tokenUsage: restoreTokenUsageState(saved.token_usage_state),
@@ -8252,8 +7469,8 @@ export class TaskService {
           pendingAssistantHandoff:
             typeof saved.assistant_handoff === "string"
               ? saved.assistant_handoff : undefined,
-          pendingMainSteers: Array.isArray(saved.pending_main_steers)
-            ? saved.pending_main_steers.map(String).filter(Boolean) : undefined,
+          ...restorePendingMainSteers(saved.pending_main_steers),
+          queuedInterventions: Array.isArray(saved.queued_interventions) ? saved.queued_interventions : undefined,
           pendingDecisionKnowledge:
             Array.isArray(saved.pending_decision_knowledge)
               ? saved.pending_decision_knowledge.map(String).filter(Boolean)
@@ -8281,6 +7498,10 @@ export class TaskService {
           if (pending?.status === "resolved") task.pendingResume = pending;
         }
         this.tasks.set(summary.id, task);
+        if (inferFlow) this.writeTaskState(task, true);
+        reconcileQueuedInterventions(task, () => this.annotations(task), () => this.writeTaskState(task, true), true);
+        this.restoreOwnerMessages(task);
+        if (recoverCorrectedMr(summary)) this.writeTaskState(task);
         // 准备继续修改可能在 Git/内核初始化之间中断，不能用旧合入记录恢复完成或启动 Agent。
         if (continuationPending(summary)) {
           restored++;
@@ -8328,11 +7549,49 @@ export class TaskService {
           restored += 1;
           continue;
         }
+        const assistantSnapshot = this.recoverDeveloperAssistantHandoff(task);
+        const recoveringHandoff = assistantSnapshot.handoff;
+        if (task.appliedDeveloperInterventionId && recoveringHandoff && recoveringHandoff.state !== "returned"
+            && task.appliedDeveloperInterventionId === (recoveringHandoff.id ?? recoveringHandoff.started_at)) {
+          const obsolete = task.obsoleteDeveloperWaiting;
+          if (obsolete) {
+            this.supersedeWaitingForUserIntervention(task, {
+              waiting_id: obsolete.waitingId,
+              state_version: obsolete.stateVersion,
+            });
+          }
+          this.markPreparedDeveloperAssistantReturned(task);
+        }
+        // 启动恢复先辨认工作区所有者，避免旧任务回放在接手期间重新写入工作区。
+        if (this.takeoverOwnsWorkspace(task) || (summary.delivery?.takeover_remote_end
+            && ["verifying", "await_merge"].includes(summary.status))) {
+          this.counter = Math.max(this.counter, Number(name.slice("task-".length)) || 0);
+          restored++;
+          if (summary.status === "pausing") {
+            summary.status = "paused";
+            this.persist(task);
+          }
+          if (summary.status === "paused") {
+            if (assistantSnapshot.state === "acquiring") this.activatePendingDeveloperAssistant(task);
+            else this.observeDuringTakeover(task);
+          } else if (summary.delivery?.takeover_remote_end) {
+            this.bypass(task, "恢复交回后的 MR 核对", this.settleAfterTakeover(task, summary.delivery.takeover_remote_end));
+          }
+          this.replayProjection(task);
+          continue;
+        }
+        if (this.restoreFailedWaiting(task)) this.writeTaskState(task);
         this.deliveryExperiences.start(task);
         if (recoverHostPushProjection(summary)) this.writeTaskState(task);
-        this.deliverySummaries.start(task, true);
-        if (!["completed", "canceled"].includes(summary.status) && validPushReceipt(summary.delivery?.git_push))
-          this.recordPublishedPush(task, summary.delivery.git_push);
+        if (!isFinalCodeReview(summary.waiting)) this.deliverySummaries.start(task, true);
+        if (!["completed", "canceled"].includes(summary.status) && validPushReceipt(summary.delivery?.git_push)) {
+          try { this.recordPublishedPush(task, summary.delivery.git_push); }
+          catch (error) {
+            const conflict = ownerDecisionConflict(error);
+            if (!conflict) throw error;
+            if (summary.status !== "waiting_for_human") this.markVerificationStalled(task, conflict, "safety");
+          }
+        }
         if (recoveredCwd !== savedCwd) {
           this.options.log?.(
             `任务 ${summary.id} 已从单号目录恢复代码现场: ${recoveredCwd ?? "未找到唯一候选"}`,
@@ -8352,6 +7611,7 @@ export class TaskService {
         resetQueuedRequirementReviews(this.annotations(task));
         try { this.overallStories.recoverTask(summary.id); }
         catch (error) { this.options.log?.(`整体 Story 恢复失败 ${summary.id}：${String(error)}`); }
+        this.refreshRequirementGraph(task);
         if (summary.requirement_revision?.state === "running") {
           const interruptedIds = new Set(
             summary.requirement_revision.annotation_ids ?? []);
@@ -8373,7 +7633,7 @@ export class TaskService {
         // 先迁移内核事实，再让任何恢复队列/对账逻辑观察它。这样旧的
         // await_merge end 不会被当伪终态重跑，真实事故留下的 config
         // 重开现场也不会先启动第二只 Agent。completed/canceled 原样跳过。
-        if (this.options.host?.continuousReview && task.cwd) {
+        if (this.options.host?.continuousReview && task.cwd && !this.isTsTaskFlow(task)) {
           try {
             const migrated = migrateContinuousReviewTask({
               host: this.options.host,
@@ -8403,6 +7663,9 @@ export class TaskService {
               stallClassForError(error, "contract"));
           }
         }
+        if (!["completed", "canceled"].includes(summary.status) && !summary.workspace_reclaimed_at) {
+          this.syncWorkspaceReviewResolutions(task);
+        }
         if (!["completed", "canceled"].includes(summary.status)
             && this.continuousReviewTask(task)) {
           const completed = this.taskCompletionAttestation(task);
@@ -8424,7 +7687,7 @@ export class TaskService {
             summary.detail = unpushedCommits || unpushedPaths
               ? `服务重启后已从可信 close 恢复完成；合入时另有 ${unpushedCommits}`
                 + ` 个未推送提交、${unpushedPaths} 个未提交路径，均已留痕`
-              : "服务重启后已从可信 MR 合入 close 恢复完成";
+              : "服务重启后已从平台核验记录恢复交付完成";
             this.persist(task);
             const account = summary.luban_account;
             if (this.options.notifier && account) {
@@ -8434,16 +7697,29 @@ export class TaskService {
                 status: "merged",
                 summary: `MR 已合入${summary.delivery?.mr_url
                   ? `:${summary.delivery.mr_url}` : ""}`,
-                link: personalTaskLink(
-                  this.notificationLinkBase(), account, summary.id),
+                link: personalTaskLink(this.notificationLinkBase(), account, summary.id),
               }));
             }
+          } else if (this.isTsTaskFlow(task) && completed?.terminal) {
+            summary.status = "verifying";
+            summary.detail = "正在核对平台的 MR 合入结果";
+            this.persist(task);
           }
         }
         this.reconcileResolvedDecisionAnnotations(task);
         this.annotations(task).resetUnsentAssignments(this.annotations(task).list());
         let authoritativeWaiting = summary.waiting
           ? task.humanGate.get(summary.waiting.waiting_id) : undefined;
+        if (!authoritativeWaiting && this.isRequirementAnalysis(task) && summary.status === "running") {
+          const planReview = task.humanGate.pending().find(wait => wait.step === CLOUD_REQUIREMENT_PLAN_REVIEW_STEP);
+          if (planReview) {
+            authoritativeWaiting = planReview;
+            summary.waiting = planReview;
+            summary.status = "waiting_for_human";
+            summary.detail = waitingTaskDetail(planReview);
+            this.writeTaskState(task);
+          }
+        }
         if (summary.status === "waiting_for_human"
             && retireKernelReviewRequest(task.humanGate, authoritativeWaiting)) {
           summary.waiting = undefined;
@@ -8452,8 +7728,8 @@ export class TaskService {
           authoritativeWaiting = undefined;
           this.persist(task);
         }
-        if (this.recoverMisroutedRequirementAnalysisWaiting(
-          task, authoritativeWaiting)) {
+        if ((summary.status === "waiting_for_human" && this.retireCompletedAnalysisQuestion(task, authoritativeWaiting))
+            || this.recoverMisroutedRequirementAnalysisWaiting(task, authoritativeWaiting)) {
           authoritativeWaiting = undefined;
         }
         // 升级前已经停在最终方案确认卡的任务没有 review_snapshot。
@@ -8469,6 +7745,10 @@ export class TaskService {
         // 状态变化；这也是升级后让在途任务立即自愈的入口。
         if (summary.status === "waiting_for_human"
             && authoritativeWaiting?.status === "waiting") {
+          if (isFinalCodeReview(authoritativeWaiting) && !hasCurrentReviewReport(
+            deliveryReportView(summary.workspace), authoritativeWaiting.waiting_id)) {
+            this.bypass(task, "补全本次交付报告", this.preparePendingReviewReport(task));
+          }
           const detail = waitingTaskDetail(authoritativeWaiting);
           if (summary.detail !== detail) {
             summary.detail = detail;
@@ -8482,24 +7762,11 @@ export class TaskService {
         // 消费完，真实当前动作其实是 prepush/流水线验证；恢复时同步
         // 校正，不能让重新部署后的老任务继续同时显示两种当前阶段。
         if (enterRepairVerification(task)) this.persist(task);
-        const assistantSnapshot = readDeveloperAssistant(workspace);
-        if (assistantSnapshot.handoff?.id
-            && assistantSnapshot.handoff.state !== "returned"
-            && task.appliedDeveloperInterventionId
-              === assistantSnapshot.handoff.id) {
-          const obsolete = task.obsoleteDeveloperWaiting;
-          if (obsolete) {
-            this.supersedeWaitingForUserIntervention(task, {
-              waiting_id: obsolete.waitingId,
-              state_version: obsolete.stateVersion,
-            });
-          }
-          this.markPreparedDeveloperAssistantReturned(task);
-        }
         this.counter = Math.max(
           this.counter, Number(name.slice("task-".length)) || 0);
         restored += 1;
         let terminalMismatch = false;
+        let resumePublishedPipeline = false;
         // 现场回收过的单:内核状态原件已经删了,再对账一次必然"读不到证据"
         // → 老单被翻成验证中,tryDeliver 甚至会把早已合入的分支重新推回去。
         // 这正是"老单不被新尺子重新量"那条教训的同一个坑,只是这回尺子
@@ -8513,7 +7780,9 @@ export class TaskService {
           if (attestation && !attestation.complete) {
             terminalMismatch = true;
             delete summary.completed_at;
-            if (attestation.kind === "external_verify"
+            if (summary.status === "await_merge" && this.waitForPublishedPipeline(task, attestation)) {
+              resumePublishedPipeline = true;
+            } else if (attestation.kind === "external_verify"
                 || (attestation.terminal && attestation.external_required)) {
               // 进程可能死在“平台已回结果→内核登记→状态投影”之间。
               // 恢复只重做对账/核销，不拿旧 task.json 直接放行。
@@ -8537,10 +7806,16 @@ export class TaskService {
         // 进程退出时可能只来得及留下 running，内核已明确交给宿主。
         // 不再派一轮只会 current/done 的 Agent；未答卡、暂停和待执行的
         // 宿主请求仍各走原入口，不能被这次恢复抢走。
-        if (["running", "queued"].includes(summary.status) && !task.mission && this.atExternalVerificationWait(task)
+        if (["running", "queued"].includes(summary.status) && !task.mission && !task.pendingMainSteers?.length && !hasSendableIntervention(task) && !task.pendingAssistantHandoff
             && authoritativeWaiting?.status !== "waiting" && !new TaskHostLedger(summary).pending()) {
-          summary.status = "verifying"; summary.detail = "Agent 已结束，宿主正在接续交付与流水线验证";
-          task.mission = undefined; this.persist(task);
+          const position = inspectKernelPosition(task.cwd, this.options.host?.kernelRoot);
+          if (position.kind === "external_verify") {
+            summary.status = "verifying"; summary.detail = "Agent 已结束，宿主正在接续交付与流水线验证";
+            this.persist(task);
+          } else if (position.kind === "delivery_watch" && summary.status === "running" && !summary.waiting) {
+            resumePublishedPipeline = this.waitForPublishedPipeline(task, this.deliveryReadyAttestation(task));
+            if (resumePublishedPipeline) this.persist(task);
+          }
         }
         // annotations.jsonl 是工作台人工裁决的权威账。部署前若批注已被
         // 撤回/确认、进程却死在 FeedbackStore 核销前，不能在重启后把
@@ -8550,10 +7825,13 @@ export class TaskService {
           this.syncFeedbackStoreFromKernel(task, true);
           this.reconcileWorkspaceFeedbackAuthority(task);
         } catch (error) {
-          const detail = `持续检视索引损坏或不可写，已停止自动闭环，不能静默隐藏反馈：${
-            String(error).slice(0, 800)}`;
+          const receiptRecovery = error instanceof KernelUnavailableError && summary.status === "verifying"
+            && heldForKernelUnavailable(summary.delivery?.waiting_on);
+          const detail = receiptRecovery
+            ? "内核暂时无法核对持续检视反馈，恢复后会继续登记回执"
+            : `持续检视索引损坏或不可写，已停止自动闭环，不能静默隐藏反馈：${String(error).slice(0, 800)}`;
           this.options.log?.(`任务 ${summary.id} ${detail}`);
-          if (!["completed", "canceled"].includes(summary.status)) {
+          if (!receiptRecovery && !["completed", "canceled"].includes(summary.status)) {
             this.markVerificationStalled(task, detail, "infrastructure");
           }
         }
@@ -8585,6 +7863,11 @@ export class TaskService {
             && readDeveloperAssistant(workspace).state === "acquiring") {
           this.activatePendingDeveloperAssistant(task);
         }
+        if (["running", "queued"].includes(summary.status) && !summary.waiting
+            && task.mission?.startsWith(LEGACY_HOST_PUSH_REPAIR)) {
+          const last = this.lastLegacyHostPushDecision(task);
+          if (last && this.legacyPushDeferred(task, last)) this.pauseLegacyPush(task, last);
+        }
         if (this.recoverFailedEarlyPipeline(task)) { requeued += 1; continue; }
         const prepushRecovery = this.reconcileInterruptedPrePush(task);
         if (prepushRecovery !== "none") {
@@ -8593,15 +7876,34 @@ export class TaskService {
           // 通用 verifying/任务队列分支启动第二条恢复链。
           continue;
         }
-        // 尚无 MR 时先继续交付，不能拿旧 not_found 空查裸分支。
+        if (hasSendableIntervention(task) && !summary.waiting && ["verifying", "await_merge", "failed"].includes(summary.status)
+            && !this.takeoverOwnsWorkspace(task, true) && !new TaskHostLedger(summary).pending()) {
+          this.queueMainSession(task, "已恢复待发送消息，继续主会话");
+          requeued += 1;
+          continue;
+        }
         if (summary.status === "verifying" && !summary.delivery?.stalled
-            && this.needsDeliveryBeforePipeline(task)) {
+            && heldForKernelUnavailable(summary.delivery?.waiting_on)) {
+          this.scheduleDeliveryRecovery(task, task.controlEpoch);
+          continue;
+        }
+        // 只做过后台观察的提交，还没有经过正式交付。恢复时沿用同一个交付入口。
+        if (summary.status === "verifying" && !summary.delivery?.stalled
+            && this.readyToHandOffDelivery(task)
+            && (!this.hasDeliveryMr(task) || summary.delivery?.pipeline_background)) {
           this.bypass(task, "恢复交付", this.tryDeliver(task, task.controlEpoch));
           continue;
         }
         if (this.recoverEarlyPipeline(task)) { requeued += 1; continue; }
+        const partialGap = summary.delivery?.evidence_gap;
+        const currentRepairHasGap = partialGap?.state === "partial" && partialGap.sha === publicationScope(summary).sha
+          && summary.delivery?.loop?.kind === "ci" && summary.delivery.loop.last_sha === partialGap.sha;
+        const recoveringPartialEvidence = currentRepairHasGap && Boolean(partialGap.retry_deadline);
+        if (recoveringPartialEvidence && summary.status !== "verifying") this.bypass(task, "恢复并行补取流水线证据",
+          this.supplementPartialRepairEvidence(task, task.controlEpoch));
         if (summary.status === "verifying"
             && !summary.delivery?.stalled
+            && !currentRepairHasGap
             && summary.delivery?.pipeline !== "success"
             && this.dispatchPromotedFeedback(task)) {
           requeued += 1;
@@ -8622,23 +7924,31 @@ export class TaskService {
           // 更不能把主 Agent 从 current 重新拉起来猜改。
           const gap = summary.delivery.evidence_gap;
           const max = this.repairBudget(task);
-          this.bypass(task, "流水线失败证据恢复",
+          if (recoveringPartialEvidence) this.bypass(task, "恢复并行补取流水线证据",
+            this.supplementPartialRepairEvidence(task, task.controlEpoch));
+          else if (!currentRepairHasGap) this.bypass(task, "流水线失败证据恢复",
             this.dispatchCiRepair(task, summary.delivery.sha,
               gap.failure_log ?? "", max, task.controlEpoch));
         } else if (summary.status === "verifying" && !summary.delivery?.stalled
-            && (summary.delivery?.pipeline?.startsWith("running") || summary.delivery?.pipeline === "not_found"
+            && (resumePublishedPipeline || summary.delivery?.pipeline?.startsWith("running") || summary.delivery?.pipeline === "not_found"
               || summary.delivery?.pipeline === "查询失败，正在重试")) {
           // 已有 MR 且远端尚未给终态，续查同 SHA；不要重建 MR 或重触发。
           // running 可能带注记，仍属运行中；查不到有效 run 则受原验证期限约束。
           this.bypass(task, "流水线轮询",
-            this.pollPipeline(task, task.controlEpoch));
+            this.pollPipeline(task, task.controlEpoch, { immediately: true }));
         } else if (summary.status === "verifying"
+            && !summary.delivery?.stalled
             && summary.delivery?.pipeline === "success"
             && summary.delivery.sha) {
           // 平台已绿但内核还没 PASS（进程可能死在登记窗口，或当时逐项
           // 结果不完整）：重启只重做核销，不重复触发同 SHA 流水线。
-          this.bypass(task, "流水线证据核销",
-            this.pipelineVerdict(task, summary.delivery.sha, "success", "", summary.delivery.checks, task.controlEpoch));
+          if (summary.delivery.verify_deadline) {
+            this.schedulePipelineEvidenceRetry(task, summary.delivery.sha, task.controlEpoch,
+              summary.delivery.attested?.startsWith("STALE@") ?? false);
+          } else {
+            this.bypass(task, "流水线证据核销",
+              this.pipelineVerdict(task, summary.delivery.sha, "success", "", summary.delivery.checks, task.controlEpoch));
+          }
         } else if (summary.status === "verifying"
             && !summary.delivery?.stalled) {
           // 没有可续轮的旧平台状态也不能静默蹲住；让 tryDeliver 查远端
@@ -8652,7 +7962,9 @@ export class TaskService {
         }
         // task.json 仍在等人而权威账已 resolved/superseded：前者带决定
         // 续跑，后者仅恢复宿主 MR 描述卡；普通 Agent 旧卡不得复活。
-        if (summary.status === "waiting_for_human" &&
+        if (summary.status === "waiting_for_human" && this.continueRetiredPushWaiting(task)) {
+          requeued += 1;
+        } else if (summary.status === "waiting_for_human" &&
             authoritativeWaiting?.status === "superseded"
             && authoritativeWaiting.step === MR_DESCRIPTION_STEP) {
           // 保留旧卡审计，回到原交付入口按同一 AR 单另举新卡。
@@ -8683,9 +7995,7 @@ export class TaskService {
       }
     }
     // 全部任务加载后先恢复父子关联，再发布 Story/补任务书；不受加载顺序影响。
-    for (const task of this.tasks.values()) {
-      if (this.isRequirementAnalysis(task)) this.reconcileRequirementParent(task, true);
-    }
+    for (const task of this.tasks.values()) this.reconcileRequirementParent(task, true);
     // 确认建单后发布 Story 的进程中断可恢复；先加载全部子任务再同步。
     for (const task of this.tasks.values()) {
       if (task.summary.requirement_graph?.stage !== "confirmed") continue;
@@ -8720,7 +8030,7 @@ export class TaskService {
     // 独立于恢复分支；修复排队、prepush 恢复的 continue 也不能漏掉 MR。
     for (const task of this.tasks.values()) {
       this.ensureMergeWatch(task);
-      if (!task.summary.delivery?.final_mr && needsRemoteRecovery(task.summary, task.cwd, task.mission)) {
+      if (!task.summary.delivery?.final_mr && !task.summary.delivery?.takeover_remote_end && !this.takeoverOwnsWorkspace(task) && needsRemoteRecovery(task.summary, task.cwd, task.mission)) {
         if (["running", "queued", "failed"].includes(task.summary.status)) { task.summary.status = "verifying"; this.persist(task); }
         this.bypass(task, "恢复推送确认前核验远端", this.refreshRemoteDelivery(task.summary.id, task.summary.luban_account));
       }
@@ -8761,6 +8071,7 @@ export class TaskService {
    */
   private activeBuildCacheKeys(): Set<string> {
     const keys = new Set<string>();
+    for (const key of this.options.externalBuildCacheKeys?.() ?? []) keys.add(key);
     for (const context of this.activeContainerContexts.values()) {
       context.cacheKeys.forEach((key) => keys.add(key));
     }
@@ -8803,7 +8114,7 @@ export class TaskService {
         now: options.now,
       });
       if (result.reclaimed || result.failed.length || result.skipped_active) {
-        this.options.log?.(`[build-cache] 回收 ${result.reclaimed} 个分区，释放 `
+        this.options.log?.(`[${new Date().toISOString()}] [build-cache] 回收 ${result.reclaimed} 个分区，释放 `
           + `${humanBytes(result.freed_bytes)}`
           + `${result.skipped_active ? `，跳过占用中 ${result.skipped_active} 个` : ""}`
           + `${result.failed.length ? `，失败 ${result.failed.length} 个` : ""}`);
@@ -8940,7 +8251,7 @@ export class TaskService {
     return this.retry(id, actor);
   }
 
-  /** 用户显式重跑推送前编译。实锤场景(2026-08-27 内网):部署重启杀掉
+  /** 用户显式重跑推送前编译。实锤场景(2026-08-27 私有网络):部署重启杀掉
    * 在途编译轮后,任务停在 verifying、prepush 停在 preparing,而
    * 「重跑续推」按 verifying 在途拒绝——人对着僵尸现场没有任何出路。
    * 这个口子同时是活性探针:真在跑时 prepushActive 挡住并明说
@@ -9054,6 +8365,10 @@ export class TaskService {
     // stalled = 外部验证的自愈预算已经烧完并如实停下(推送一直失败、
     // 流水线迟迟不给可核销结果……)。它必须和修复环停机同等对待:
     // 那种状态下没有任何东西在收敛,再拦着人重跑就是把任务锁死。
+    if (status === "verifying" && delivery?.takeover_remote_end === "merged" && delivery.stalled) {
+      this.bypass(task, "重新核对交回的工作区", this.settleAfterTakeover(task, "merged"));
+      return this.project(task);
+    }
     const evidenceStopped = delivery?.evidence_gap?.state === "waiting_human";
     const repairStopped = deliveryStopped(delivery) || evidenceStopped;
     if (status === "verifying" && !repairStopped) {
@@ -9072,6 +8387,7 @@ export class TaskService {
         + "请先取消重试或重启服务触发 ownership 清扫",
       );
     }
+    this.syncWorkspaceReviewResolutions(task);
     // 常规“重跑续推”只续接交付，不因旧 Build-Fix 失败强制再烧一轮。
     // 原结果保留；真正重跑独立验证仍由 retryPrePush / retry_verification 发起。
     const failedPrePush = delivery?.prepush;
@@ -9104,6 +8420,29 @@ export class TaskService {
           max, task.controlEpoch));
       return { ...task.summary };
     }
+    if (status === "verifying" && delivery?.stalled && delivery.loop?.state === "halted"
+        && this.activeFeedbackResult(task)) {
+      const failure = this.recordActiveFeedbackResult(task);
+      if (failure) {
+        const verdict = classifyDeliveryFailure(failure, "receipt");
+        if (verdict.disposition !== "stall") {
+          delivery.stalled = undefined;
+          delivery.stall_class = undefined;
+          delivery.waiting_on = undefined;
+          delivery.verify_deadline = undefined;
+          delivery.loop.feedback_receipt_retry_for = undefined;
+        }
+        if (verdict.disposition === "dispatch" || verdict.disposition === "repair") {
+          delivery.loop.state = "repairing";
+          this.enqueueRepair(task, this.feedbackReceiptRepairPrompt(failure), "已重新交给 Agent 补齐逐条反馈回执");
+        } else if (verdict.disposition === "retry") {
+          this.holdWithRecovery(task, failure, task.controlEpoch);
+        } else {
+          this.markVerificationStalled(task, failure, verdict.stall_class);
+        }
+        return this.project(task);
+      }
+    }
     // 检视轮因缺逐条回执停机时,generic retry 曾把 loop 连同批注 id、
     // review_source 一起清空——批注停在 sent、恢复意图全丢,唯一出路
     // 变成删批注(e2e-picky-20260830 双复现,MFC-003)。这里改成保留
@@ -9120,7 +8459,6 @@ export class TaskService {
         loop.diagnosis = undefined;
         // 人明确点了重跑，这是一次新的恢复尝试；新会话仍应先自己补救
         // 一次格式/落盘疏漏，不能因为上一会话用过自动预算就立即停机。
-        loop.workspace_review_receipt_retry_for = undefined;
         task.summary.delivery!.stalled = undefined;
         task.summary.delivery!.stall_class = undefined;
         task.summary.delivery!.waiting_on = undefined;
@@ -9194,7 +8532,7 @@ export class TaskService {
   }
 
   /** 已合入任务的继续修改：保留任务、目录和缓存，显式开始新的内核流程。 */
-  async continueDelivery(id: string, text: string, requestId: string, actor: string): Promise<TaskSummary> {
+  async continueDelivery(id: string, text: string, requestId: string, actor: string, review?: TaskContinuation["review"]): Promise<TaskSummary> {
     let task = this.tasks.get(id);
     if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
     if (!/^[a-zA-Z0-9-]{8,80}$/.test(requestId)) throw new TaskControlError("继续修改请求编号无效");
@@ -9228,16 +8566,17 @@ export class TaskService {
       const branch = previous.continuation && pending ? previous.continuation.branch : previous.delivery?.source_branch;
       const baseline = continuationTarget(previous);
       if (!branch || !baseline) throw new TaskControlError("历史交付缺少工作分支或基准分支，无法继续修改");
+      const tsPrepared = this.isTsTaskFlow(task) && pending && !!task.cwd && tsContinuationHasStarted(task.cwd, branch);
       if (task.cwd && existsSync(task.cwd)) {
         const state = new KernelHost({ kernelRoot: this.options.host.kernelRoot,
           workspace: task.cwd, taskId: id, transcriptPath: join(previous.workspace, "transcript.jsonl") }).flowState();
-        if (state && !state.terminal && !(pending && state.current === "config_confirm")) {
+        if (state && !state.terminal && !tsPrepared && !(pending && !this.isTsTaskFlow(task) && state.current === "config_confirm")) {
           throw new TaskControlError(`内核仍在 ${state.current}，不能重置代码目录`);
         }
       }
       const continuation: TaskContinuation = pending ? { ...previous.continuation!, state: "preparing", error: undefined }
-        : { id: requestId, text: message, actor, at: new Date().toISOString(), state: "preparing", branch, baseline };
-      if (pending && message !== continuation.text) throw new TaskControlError("上次准备尚未完成，请先按已保存的要求重试");
+        : { id: requestId, text: message, actor, at: new Date().toISOString(), state: "preparing", branch, baseline, ...(review ? { review } : {}) };
+      if (pending && (requestId !== continuation.id || message !== continuation.text)) throw new TaskControlError("上次准备尚未完成，请先按已保存的要求重试");
       snapshotContinuation(previous, task.cwd, continuation.id);
       // 替换运行对象，使旧监听与迟到回调仍属于旧对象；任务 ID 和累计用量保留。
       task.controlEpoch += 1;
@@ -9263,16 +8602,23 @@ export class TaskService {
             this.options.gitCredential?.(task.summary.luban_account), repo, baseline);
           this.writeTaskState(task, true);
         }
-        await resetContinuationBranch({ cwd: task.cwd, repo, branch, baseline, sandbox });
+        if (!tsPrepared) await resetContinuationBranch({ cwd: task.cwd, repo, branch, baseline, sandbox });
       } finally { this.cleanupHostGitCredential(sandbox); }
       if (this.shuttingDown) throw new TaskControlError("服务正在关闭，请重启后重试继续修改");
       const original = snapshotContinuation(task.summary, task.cwd, continuation.id);
       archiveContinuationRuntime(task.summary.workspace, continuation.id, new TaskHostLedger(task.summary).path);
-      const kernel = new KernelHost({ kernelRoot: this.options.host.kernelRoot, python: this.options.host.python,
+      if (this.isTsTaskFlow(task)) {
+        initializeNextTsDelivery({ cwd: task.cwd!, workspace: previous.workspace, taskId: id,
+          ticket: previous.ticket ?? id, branch, baseline, badge: previous.luban_account ?? actor });
+      } else await new KernelHost({ kernelRoot: this.options.host.kernelRoot, python: this.options.host.python,
         workspace: task.cwd!, fileAccessRoot: task.summary.workspace,
-        transcriptPath: join(task.summary.workspace, "transcript.jsonl"), taskId: id });
-      await kernel.initializeNextDelivery();
+        transcriptPath: join(task.summary.workspace, "transcript.jsonl"), taskId: id }).initializeNextDelivery();
       if (this.shuttingDown) throw new TaskControlError("服务正在关闭，请重启后重试继续修改");
+      restoreContinuationReview(task.summary.workspace, continuation);
+      if (continuation.review) {
+        const assigned = this.annotations(task).list().find(item => item.id === continuation.review!.id);
+        if (assigned) this.bypass(task, "保存返工轮次", this.reviewRoundArchive(task).submitted([assigned]));
+      }
       const summary = task.summary;
       summary.delivery_history = [...(original.delivery_history ?? []), {
         id: original.delivery_generation ?? "initial", started_at: original.delivery_started_at ?? original.created_at,
@@ -9292,7 +8638,10 @@ export class TaskService {
       task.humanGate = new HumanGate(join(summary.workspace, "waiting.json"));
       task.resume = false;
       try { this.persist(task, true, true); }
-      catch (error) { summary.continuation.state = "failed"; throw error; }
+      catch (error) {
+        task.summary = { ...previous, continuation };
+        throw error;
+      }
       try {
         const log = new EventLog(this.eventLogPath(id), event => this.bypass(task, "记录继续修改", this.options.projection?.appendEvent(event)));
         log.append({ eventId: log.lastEventId() + 1, taskId: id, sessionId: "main", ts: continuation.at,
@@ -9430,6 +8779,8 @@ export class TaskService {
       this.reviews.purgeTask(id);
       this.options.notifier?.purgeTask(id);
       if (hadWorkspace) removeTaskTree(backup);
+      try { removeTaskTree(reviewArchiveDirectory(this.options.dataDir, id)); }
+      catch (error) { this.options.log?.(`任务 ${id} 清理旧检视改动失败：${String(error)}`); }
       this.queue.push(id);
       this.bypass(undefined, "任务泵", this.pump());
       return replacement;
@@ -9524,6 +8875,7 @@ export class TaskService {
       );
     }
 
+    removeTaskTree(reviewArchiveDirectory(this.options.dataDir, id));
     const reviewsRemoved = this.reviews.purgeTask(id);
     const notificationsRemoved = this.options.notifier?.purgeTask(id) ?? 0;
     this.removeFromQueue(id);
@@ -9554,6 +8906,8 @@ export class TaskService {
 
     removeTaskTree(workspace);
     this.tasks.delete(id);
+    const parent = task?.summary.parent_task_id && this.tasks.get(task.summary.parent_task_id);
+    if (parent) this.reconcileRequirementParent(parent);
     return {
       id,
       deleted: true,
@@ -9572,14 +8926,9 @@ export class TaskService {
     return () => this.historyMutationActive.delete(id);
   }
 
-  /** 需求图体检(只验不建):图齐不齐、依赖合不合法、有没有环。
-   * 单独成函数的原因是 decide() 的顺序纪律——校验必须在决定落袋
-   * (humanGate.resolve 的乐观锁)之前,建任务必须在之后;原来两件事
-   * 挤在一个函数里,版本冲突 409 时子任务已经先落地了。 */
-  private requirementGraphPlan(
+  /** 举卡与提交共用方案、依赖合法性校验。单号与分工可在确认时填写。 */
+  private requirementGraphSchedule(
     task: TaskState,
-    assignmentOverrides?: Record<string, string>,
-    ticketOverrides?: Record<string, string>,
   ): {
     graph: RequirementGraph;
     order: string[];
@@ -9598,25 +8947,9 @@ export class TaskService {
         `模块拆分与依赖图尚未生成完整${reason}。请让 Agent 补齐后再确认`,
       );
     }
-    const ticket = task.summary.ticket ?? task.summary.id;
     const artifact = currentRequirementPlan(task.summary, task.cwd);
     if (!artifact?.content.trim()) {
       throw new NotFoundError("全局设计正文尚未生成，请先让 Agent 补齐 Story");
-    }
-    // 执行顺序由显式依赖计算；参考路径不参与权限或计划确认。
-    // 下单免了单号的分析单,确认是单号的最后收口:每个单元必须有
-    // 真单号(覆盖值或已分工保存的),否则子任务建出来内核没法派生
-    // 分支。不查这里,撞分支校验会拿任务 id 兜底,报出"同单号"这种
-    // 让人摸不着头脑的错。纯会话形态(无内核)不强制,与下单同口径。
-    if (this.options.host && !this.options.host.repoPath) {
-      const missing = graph.repositories.find((repository) =>
-        !(ticketOverrides?.[repository.id] ?? repository.ticket
-          ?? task.summary.ticket));
-      if (missing) {
-        throw new TaskControlError(
-          `请为交付单元「${missing.scope?.name ?? missing.name}」填写 AR `
-          + "单号——下单时未填单号的需求,确认拆分时逐单元补齐");
-      }
     }
     // 真实前置合入后从最新基线启动；无依赖的单元各自分支、MR 并行。
     const ids = new Set(graph.repositories.map((repository) => repository.id));
@@ -9637,23 +8970,57 @@ export class TaskService {
       if (!ready.length) throw new NotFoundError("仓库依赖存在循环，不能生成任务");
       ready.forEach((id) => { remaining.delete(id); order.push(id); });
     }
+    return { graph, order, incoming: prerequisites };
+  }
+
+  private requirementPlanForReview(task: TaskState): RequirementGraph {
+    try { if (task.cwd) prepareAnalysisPlanSubmission(task.cwd, task.summary); }
+    catch (error) { this.refreshRequirementGraph(task); throw error; }
+    const { graph } = this.requirementGraphSchedule(task);
+    const previous = graph.review_snapshot;
+    if (previous?.projection_sha256 === graph.projection_sha256 && previous?.chain_sha256 === graph.chain_sha256 && previous) {
+      const card = task.humanGate.get(previous.waiting_id);
+      if (card?.status === "resolved" && [card.decision, ...Object.values(card.answers ?? {})].some(confirmsRequirementGraph)) {
+        throw new NotFoundError("该版方案已获批准");
+      }
+    }
+    return graph;
+  }
+
+  /** 在保存人工决定前检查单号，实际建单仍在决定落盘后。 */
+  private requirementGraphPlan(
+    task: TaskState,
+    assignmentOverrides?: Record<string, string>,
+    ticketOverrides?: Record<string, string>,
+  ) {
+    const schedule = this.requirementGraphSchedule(task);
+    const { graph, incoming } = schedule;
+    const ticketFor = (repository: RequirementGraph["repositories"][number]) =>
+      (ticketOverrides?.[repository.id] ?? repository.ticket ?? task.summary.ticket)?.trim();
+    if (this.options.host && (!this.options.host.repoPath || task.summary.requirement_analysis_confirmation_required)) {
+      const missing = graph.repositories.find((repository) => !ticketFor(repository));
+      if (missing) {
+        throw new TaskControlError(
+          `请为交付单元「${missing.scope?.name ?? missing.name}」填写 AR `
+          + "单号——下单时未填单号的需求,确认拆分时逐单元补齐");
+      }
+    }
     // 只执行已确认的真实依赖；同仓不能自动推导串行。
     const dependsOn = (from: string, target: string): boolean =>
-      (prerequisites.get(from) ?? []).some(id => id === target || dependsOn(id, target));
+      (incoming.get(from) ?? []).some(id => id === target || dependsOn(id, target));
     for (let i = 0; i < graph.repositories.length; i++) {
       const left = graph.repositories[i];
       for (const right of graph.repositories.slice(i + 1)) {
         if (repositoryIdentity(left.url) !== repositoryIdentity(right.url)
             || dependsOn(left.id, right.id) || dependsOn(right.id, left.id)) continue;
-        const leftTicket = ticketOverrides?.[left.id] ?? left.ticket ?? task.summary.ticket;
-        const rightTicket = ticketOverrides?.[right.id] ?? right.ticket ?? task.summary.ticket;
+        const leftTicket = ticketFor(left), rightTicket = ticketFor(right);
         // 已建单任务沿用持久化的执行安排，不因新建单规则阻断旧任务材料恢复。
         if (graph.stage !== "confirmed" && leftTicket && leftTicket === rightTicket) {
           throw new TaskControlError(`同仓并行单元「${left.scope?.name ?? left.name}」与「${right.scope?.name ?? right.name}」不能共用 AR ${leftTicket}，请填写不同单号；只有真实依赖才应安排串行`);
         }
       }
     }
-    return { graph, order, incoming: prerequisites };
+    return schedule;
   }
 
   /** 主任务采用“一个主责任人 + 多位共同开发者”。协作者参与澄清，
@@ -9669,8 +9036,7 @@ export class TaskService {
     }
     this.refreshRequirementGraph(task);
     const graph = task.summary.requirement_graph;
-    // 单仓拆分后主任务可能只有一个仓:协作者在澄清期就要能进场
-    // (划分方向卡批注插话),不再要求图先拆出 ≥2 节点。
+    // 单仓需求也支持邀请协作者参与澄清和方案检视。
     if (!graph || !graph.repositories.length) {
       throw new NotFoundError("需求图尚未生成，暂不能邀请共同开发者");
     }
@@ -9701,7 +9067,7 @@ export class TaskService {
    * 全量提交避免半张图新、半张图旧；就绪校验失败时一项都不落盘。 */
   assignRequirementRepositories(
     id: string,
-    assignments: Record<string, string>,
+    assignments: Record<string, string> | undefined,
     tickets?: Record<string, string>,
   ): TaskSummary {
     const task = this.tasks.get(id);
@@ -9720,22 +9086,20 @@ export class TaskService {
       throw new TaskControlError("仓库任务已经生成，责任人不能在主任务上改派");
     }
     const ids = new Set(graph.repositories.map((repository) => repository.id));
-    const submitted = Object.keys(assignments);
+    const submitted = Object.keys(assignments ?? {});
     const unknown = submitted.filter((repositoryId) => !ids.has(repositoryId));
-    const missingRepositories = [...ids].filter((repositoryId) =>
-      !Object.prototype.hasOwnProperty.call(assignments, repositoryId));
+    const missingRepositories = assignments ? [...ids].filter((repositoryId) =>
+      !Object.prototype.hasOwnProperty.call(assignments, repositoryId)) : [];
     const ticketKeys = Object.keys(tickets ?? {});
     const unknownTickets = ticketKeys.filter((repositoryId) => !ids.has(repositoryId));
-    const missingTickets = tickets ? [...ids].filter((repositoryId) =>
-      !Object.prototype.hasOwnProperty.call(tickets, repositoryId)) : [];
     if (unknown.length || missingRepositories.length
-        || unknownTickets.length || missingTickets.length) {
+        || unknownTickets.length) {
       throw new TaskControlError("请为需求图中的每个仓库完整选择责任人后再保存");
     }
     const normalized = new Map<string, string>();
     const normalizedTickets = new Map<string, string>();
     for (const repository of graph.repositories) {
-      const account = String(assignments[repository.id] ?? "").trim();
+      const account = String((assignments ? assignments[repository.id] : repository.assignee ?? task.summary.luban_account) ?? "").trim();
       if (!account) {
         throw new TaskControlError(`仓库 ${repository.name} 尚未选择责任人`);
       }
@@ -9889,81 +9253,6 @@ export class TaskService {
     return recorded;
   }
 
-  /** 从已确认机读图机械生成当前单元任务书。它是子任务的执行边界；
-   * 原始需求与全局 Story 提供业务背景、约束来源和上下游解释，不能
-   * 反过来把本单元扩大成整张需求。 */
-  private deliveryUnitBrief(
-    parent: TaskState,
-    repository: RequirementRepository,
-    order: string[],
-    incoming: Map<string, string[]>,
-  ): string {
-    const graph = parent.summary.requirement_graph!;
-    const id = repository.id;
-    const label = repository.scope?.name ?? repository.name;
-    const position = `${order.indexOf(id) + 1}/${order.length}`;
-    const describe = (otherId: string): string => {
-      const other = graph.repositories.find((item) => item.id === otherId);
-      return other ? (other.scope?.name ?? other.name) : otherId;
-    };
-    const reasonFor = (dependent: string, prerequisite: string): string =>
-      graph.dependencies.find((edge) =>
-        edge.from === dependent && edge.to === prerequisite)?.reason?.trim() ?? "";
-    const upstream = (incoming.get(id) ?? []).map((otherId) => {
-      const reason = reasonFor(id, otherId);
-      return `- ${describe(otherId)}${reason ? `：${reason}` : ""}`;
-    });
-    const downstream = order
-      .filter((otherId) => (incoming.get(otherId) ?? []).includes(id))
-      .map((otherId) => {
-        const reason = reasonFor(otherId, id);
-        return `- ${describe(otherId)}${reason ? `：${reason}` : ""}`;
-      });
-    return [
-      `# 当前单元任务书：${label}`,
-      "",
-      "> **这是当前任务的执行入口和范围边界。** 整体方案用于"
-        + "核对上下游，原始需求用于按需核对背景、约束和验收来源；不得仅因"
-        + "参考材料涉及其他模块，就擅自扩大本单元范围。",
-      "",
-      "## 材料优先级",
-      "",
-      `1. \`${AGENT_DELIVERY_UNIT}\`：先读本任务书，明确自己要交付什么。`,
-      `2. \`${AGENT_DELIVERY_CHAIN}\`：再读全局 Story（历史任务为拆分方案），核对 4+1、接口与上下游。`,
-      `3. \`${AGENT_REQUIREMENT_DOCUMENT}\`：按需查阅用户原始需求，核对业务背景、约束和验收来源。`,
-      "",
-      "## 本单元交付",
-      "",
-      `- 位置：第 ${position} 个交付单元`,
-      `- 单元：${label}`,
-      `- 代码仓：${repository.name}`,
-      `- 责任人：${repository.assignee ?? parent.summary.luban_account ?? "未指定"}`,
-      `- AR 单号：${repository.ticket ?? parent.summary.ticket ?? "未填写"}`,
-      `- 核心职责：${repository.responsibility ?? "以整体拆分方案中的当前单元章节为准"}`,
-      "",
-      "## 预计涉及的代码位置（仅供参考）",
-      "",
-      ...(repository.scope?.paths.length
-        ? repository.scope.paths.map((path) => `- \`${path}\``)
-        : ["- 未限定目录；可在当前代码仓内完成上述职责所需的最小改动。"]),
-      "",
-      "## 上下游关系",
-      "",
-      ...(upstream.length ? ["### 依赖的上游", "", ...upstream, ""]
-        : ["- 无前置交付单元。", ""]),
-      ...(downstream.length ? ["### 依赖本单元的下游", "", ...downstream, ""]
-        : ["- 无下游交付单元。", ""]),
-      "## 执行边界",
-      "",
-      "- 按职责完成模块实现与验证；公共骨架按契约、装配和编译验收，不冒充业务可用。参考路径不是修改白名单。",
-      "- 全局 Story 定义模块职责、关键类与接口、4+1 和验收依据；开发阶段的 Spec 细化模块测试设计，Story 细化实现。",
-      "- 上游已合入时，核对当前代码接口与全局 Story；设计修订时同步核对变化及影响，不把旧快照当作最新约定。",
-      "- 局部兼容调整自主完成并说明；影响验收、兼容性或其他模块的变化优先交责任人判断，不因文件变化机械阻断。",
-      "- 不得重新询问主任务已经确认的事项，也不得把其他单元的工作收进本单元。",
-      "",
-    ].join("\n");
-  }
-
   /** 升级前的子任务只有 chain-plan.md，任务书被拼在长需求末尾。重启时
    * 从父任务已确认图补出独立任务书，并把“需求原文”恢复成用户原文。
    * 只修同时能找到父任务和 task_id 映射的确定形态，无法确认时不猜。 */
@@ -9973,31 +9262,24 @@ export class TaskService {
     const repository = parent?.summary.requirement_graph?.repositories
       .find((item) => item.task_id === task.summary.id);
     if (!parent || !repository) return false;
-    const chainPath = join(task.summary.workspace, DELIVERY_CHAIN_SOURCE);
-    const unitPath = join(task.summary.workspace, DELIVERY_UNIT_SOURCE);
+    const workspace = task.summary.workspace;
+    const hasChain = hasDeliverySeed(workspace, DELIVERY_CHAIN);
+    const hasUnit = hasDeliverySeed(workspace, DELIVERY_UNIT);
     const requirementPolluted = task.summary.requirement
       !== parent.summary.requirement
       && task.summary.requirement.startsWith(parent.summary.requirement)
       && task.summary.requirement.includes("本单元任务书");
-    if (parent.summary.requirement_graph?.source_document === "story.md"
-        && parent.summary.requirement_graph.stage === "confirmed") {
-      const plan = currentRequirementPlan(parent.summary, parent.cwd);
-      const revision = readStoryState(parent.summary.workspace).current;
-      if (plan?.content && revision) this.syncPublishedStory(parent, plan.content, revision);
-    }
-    if (existsSync(chainPath) && existsSync(unitPath) && !requirementPolluted) {
+    if (hasChain && hasUnit && !requirementPolluted) {
       return false;
     }
     const { order, incoming } = this.requirementGraphPlan(parent);
-    if (!existsSync(chainPath)) {
+    if (!hasChain) {
       const artifact = currentRequirementPlan(parent.summary, parent.cwd);
       if (!artifact?.content) return false;
-      writeFileSync(chainPath, artifact.content, { mode: 0o600 });
+      publishDeliveryDocument(workspace, DELIVERY_CHAIN, artifact.content);
     }
-    if (!existsSync(unitPath)) {
-      writeFileSync(unitPath,
-        this.deliveryUnitBrief(parent, repository, order, incoming),
-        { mode: 0o600 });
+    if (!hasUnit) {
+      publishDeliveryDocument(workspace, DELIVERY_UNIT, deliveryUnitBrief(parent.summary, repository, order, incoming));
     }
     if (requirementPolluted) {
       task.summary.requirement = parent.summary.requirement;
@@ -10010,7 +9292,7 @@ export class TaskService {
       this.persist(task);
     }
     this.options.log?.(
-      `任务 ${task.summary.id} 已补齐当前单元任务书与整体拆分方案入口`);
+      `任务 ${task.summary.id} 已补齐开发任务说明与需求设计入口`);
     return true;
   }
 
@@ -10036,12 +9318,13 @@ export class TaskService {
     const artifact = currentRequirementPlan(task.summary, task.cwd);
     if (!artifact?.content) {
       throw new TaskControlError(
-        "已确认的整体拆分方案暂时无法读取，未生成子任务；请刷新后重试");
+        "已确认的需求设计暂时无法读取，未生成子任务；请刷新后重试");
     }
     if (graph.repositories.length === 1) {
-      materializeDeliveryDocument(task.summary.workspace, DELIVERY_CHAIN_SOURCE, artifact.content);
-      writeFileSync(join(task.summary.workspace, DELIVERY_UNIT_SOURCE),
-        this.deliveryUnitBrief(task, graph.repositories[0], order, incoming), { mode: 0o600 });
+      if (!this.isTsTaskFlow(task)) {
+        publishDeliveryDocument(task.summary.workspace, DELIVERY_CHAIN, artifact.content);
+        publishDeliveryDocument(task.summary.workspace, DELIVERY_UNIT, deliveryUnitBrief(task.summary, graph.repositories[0], order, incoming));
+      }
       graph.stage = "confirmed";
       graph.repositories[0].task_id = task.summary.id;
       this.persist(task, true);
@@ -10063,7 +9346,7 @@ export class TaskService {
       const blockers = (incoming.get(id) ?? [])
         .map((parent) => taskIds.get(parent)).filter(Boolean) as string[];
       const unitLabel = repository.scope?.name ?? repository.name;
-      const unitBrief = this.deliveryUnitBrief(task, repository, order, incoming);
+      const unitBrief = deliveryUnitBrief(task.summary, repository, order, incoming);
       const preserveUndefinedRepositorySkills =
         task.summary.repository_skills === undefined;
       const parentWorkflow = task.summary.workflow_profile;
@@ -10155,22 +9438,25 @@ export class TaskService {
           !== task.summary.requirement_graph.chain_sha256) {
       throw new TaskControlError("分析 Story 已偏离确认版本，保留现有任务材料，请恢复已确认文档后重试发布");
     }
-    const ticket = task.summary.ticket ?? task.summary.id;
-    const semanticArchitecture = readAnalysisSemanticArchitecture(task.cwd, ticket);
+    const architecture = readAnalysisArchitectureInput(task.cwd, task.summary.ticket ?? task.summary.id);
     this.overallStories.adoptAnalysis(task.summary.id, plan.content,
-      task.summary.luban_account ?? "责任人",
-      semanticArchitecture ? undefined : readAnalysisArchitecture(task.cwd, ticket),
-      semanticArchitecture);
+      task.summary.luban_account ?? "责任人", architecture.legacy, architecture.semantic);
   }
   /** 派生材料随发布版本更新；通知使用已有持久账本，不改变任务编排。 */
   private syncPublishedStory(parent: TaskState, content: string, revision: string): void {
+    if (!parent.summary.parent_task_id && parent.cwd && !parent.summary.workspace_reclaimed_at
+        && existsSync(join(parent.cwd, ".git"))) {
+      try { syncPublishedStoryCopy(parent.summary.workspace, parent.cwd, parent.summary.ticket ?? parent.summary.id, content); }
+      catch (error) { this.options.log?.(`任务 ${parent.summary.id} 无法同步仓内 Story：${String(error)}`); }
+    }
     if (parent.summary.requirement_graph?.source_document !== "story.md") return;
     for (const node of parent.summary.requirement_graph.repositories) {
       const child = node.task_id ? this.tasks.get(node.task_id) : undefined;
       if (!child) continue;
       try {
-        materializeDeliveryDocument(child.summary.workspace, DELIVERY_CHAIN_SOURCE, content);
-        if (child.cwd && existsSync(child.cwd)) materializeDeliveryDocument(child.cwd, AGENT_DELIVERY_CHAIN, content);
+        const cwd = child.cwd && child.cwd !== child.summary.workspace && !child.summary.workspace_reclaimed_at
+          && !this.isRequirementAnalysis(child) && existsSync(child.cwd) ? child.cwd : undefined;
+        publishDeliveryDocument(child.summary.workspace, DELIVERY_CHAIN, content, cwd);
       } catch (cause) {
         this.options.log?.(`全局 Story ${revision} 向 ${child.summary.id} 同步失败，下次启动重试: ${cause}`);
       }
@@ -10178,8 +9464,8 @@ export class TaskService {
     if (isMainTaskDelivery(parent.summary)) return;
     const id = `story-${revision}`;
     const alreadyRecorded = parent.summary.cross_repository_updates?.some((item) => item.id === id);
-    const message = `全局 Story 已发布版本 ${revision}。请读取 ${AGENT_DELIVERY_CHAIN}，`
-      + "核对本模块职责、接口和验收场景的变化；必要时同步子 Spec/Story。"
+    const message = `全局 Story 已发布版本 ${revision}。用 task_document 读取父任务 ${parent.summary.id} 的 ${OVERALL_STORY_ARTIFACT}，`
+      + `与本模块工作稿 ${DELIVERY_CHAIN.working} 核对职责、接口和验收场景的变化，保留已有修改，必要时同步子 Spec/Story。`
       + "文档更新不表示代码已完成，也不自动重启任务。职责或接口出现歧义、冲突时请责任人判断。";
     const update: CrossRepositoryUpdate = {
       id, parent_task_id: parent.summary.id, source_task_id: parent.summary.id,
@@ -10302,39 +9588,23 @@ export class TaskService {
       return { ...task.summary };
     }
     if (task.summary.status === "waiting_for_human" && task.summary.waiting) {
-      const questions = (
-        requirementDecisionContract(task.summary.waiting.question, true).questions ?? []
-      ) as Array<{ question?: string; options?: string[] }>;
-      if (questions.length !== 1) {
-        throw new NotFoundError(
-          "仍有多项需求问题待澄清，请先逐题处理，再确认跨仓方案",
-        );
+      if (!this.isRequirementGraphReviewWaiting(task)) {
+        throw new NotFoundError("当前还有其他问题待处理，请完成后再确认交付方案");
       }
-      const expectedConfirmation = REQUIREMENT_GRAPH_APPROVE;
-      const decision = questions[0]?.options?.find((option) =>
-        confirmsRequirementGraph(option)) ?? expectedConfirmation;
-      await this.decide(id, {
+      return this.decide(id, {
         state_version: task.summary.waiting.state_version,
-        decision,
+        decision: REQUIREMENT_GRAPH_APPROVE,
         repository_skill_catalog_token: skillSelection?.catalog_token,
         selected_repository_skill_ids: skillSelection?.selected_ids,
         repository_assignees: skillSelection?.repository_assignees,
         repository_tickets: skillSelection?.repository_tickets,
-        // 收尾令随决定送达:确认后父会话再举卡会被系统代答赶下台
-        // (autoAnswerFor 的分析单兜底),但第一选择是它自己别举。
-        notes: "方案确认后由平台接续开发：一个单元在本任务继续，多个单元生成子任务；"
-          + "请写一段简短收尾说明后立即结束,不要再提问。",
       });
-      // decide 会在标准选项命中时生成任务；这里再走一次幂等兜底，
-      // 让模型即使把选项写成“方案通过”也不会丢掉拆单动作。
-      if (this.isRequirementAnalysis(task)) this.createRepositoryDeliveries(task);
-      return { ...task.summary };
     }
     if (task.summary.status === "canceled") throw new TaskControlError("任务已取消，不能继续确认方案");
     if (!["completed", "failed"].includes(task.summary.status)) {
       throw new NotFoundError("需求分析尚未进入人工检视，暂不能确认方案");
     }
-    if (skillSelection?.repository_assignees && !alreadyGenerated) {
+    if ((skillSelection?.repository_assignees || skillSelection?.repository_tickets) && !alreadyGenerated) {
       this.assignRequirementRepositories(id, skillSelection.repository_assignees,
         skillSelection.repository_tickets);
     }
@@ -10354,6 +9624,7 @@ export class TaskService {
     else task.summary.completed_at = new Date().toISOString();
     task.mission = undefined;
     this.persist(task);
+    task.connectingDriverCancel?.();
     const driver = task.driver;
     const container = task.container;
     const prepushAbort = task.prepushAbort;
@@ -10398,125 +9669,6 @@ export class TaskService {
     this.bypass(undefined, "任务泵", this.pump());
   }
 
-  private normalizeDecisionSubmission(
-    waiting: WaitingRecord,
-    input: DecisionSubmission,
-  ): {
-    decision: string;
-    answers: Record<string, string>;
-    notes?: string;
-  } {
-    const questions = (((waiting.question as {
-      questions?: unknown;
-    } | undefined)?.questions) ?? []) as Array<{
-      question?: unknown;
-      options?: unknown;
-    }>;
-    const menu = questions.map((item) => ({
-      question: String(item?.question ?? "").trim(),
-      options: Array.isArray(item?.options)
-        ? item.options.map(String).map((value) => value.trim()).filter(Boolean)
-        : [],
-    })).filter((item) => item.question);
-    // 升级前已打开的卡仍可提交旧确认串；仅在卡片提供规范确认选项时兼容。
-    const matchesOption = (options: string[], answer: string) => options.includes(answer)
-      || (options.includes(REQUIREMENT_GRAPH_APPROVE) && confirmsRequirementGraph(answer));
-    const usesStructuredContract = input.selected_options !== undefined
-      || input.free_responses !== undefined
-      || input.comment !== undefined;
-    const answers: Record<string, string> = {};
-    const notes = [input.comment, input.notes]
-      .map((value) => String(value ?? "").trim()).filter(Boolean);
-
-    if (usesStructuredContract) {
-      const selected = input.selected_options ?? {};
-      const free = input.free_responses ?? {};
-      const known = new Set(menu.map((item) => item.question));
-      for (const key of [...Object.keys(selected), ...Object.keys(free)]) {
-        if (!known.has(key)) {
-          throw new TaskControlError(`决定包含未知问题：${key}`);
-        }
-      }
-      for (const item of menu) {
-        const selectedOption = String(selected[item.question] ?? "").trim();
-        const freeResponse = String(free[item.question] ?? "").trim();
-        const optional = /可忽略|若上题|如无|可跳过|可不填/.test(item.question);
-        if (item.options.length) {
-          if (selectedOption) {
-            if (!matchesOption(item.options, selectedOption)) {
-              throw new TaskControlError(
-                `“${item.question}”必须选择卡片中的结构化选项，不能把自由说明当作流程分支`,
-              );
-            }
-            answers[item.question] = selectedOption;
-          }
-          if (freeResponse) {
-            if (selectedOption) {
-              notes.push(`问题“${item.question}”的补充说明：${freeResponse}`);
-            } else {
-              // 模型给出的选项可能不完备。强迫用户任选一个再补充会把
-              // 错误分支写进内核收据；没有选项时，自由回复就是主答案。
-              answers[item.question] = freeResponse;
-            }
-          }
-          if (!selectedOption && !freeResponse && !optional) {
-            throw new TaskControlError(
-              `“${item.question}”尚未选择选项或填写自定义答复`);
-          }
-        } else {
-          if (selectedOption) {
-            throw new TaskControlError(`“${item.question}”是开放题，不接受结构化选项`);
-          }
-          if (freeResponse) answers[item.question] = freeResponse;
-          if (!freeResponse && !optional) {
-            throw new TaskControlError(`“${item.question}”尚未填写开放题答案`);
-          }
-        }
-      }
-    } else if (input.answers && Object.keys(input.answers).length) {
-      Object.assign(answers, input.answers);
-      for (const item of menu) {
-        const value = String(answers[item.question] ?? "").trim();
-        if (value && item.options.length && !matchesOption(item.options, value)) {
-          throw new TaskControlError(
-            `“${item.question}”必须选择卡片中的结构化选项；自由说明请使用 comment`,
-          );
-        }
-      }
-    }
-
-    let decision = String(
-      input.decision ?? Object.values(answers).join("\n"),
-    ).trim();
-    if (!usesStructuredContract && menu.length > 1) {
-      for (const item of menu) {
-        if (/可忽略|若上题|如无|可跳过|可不填/.test(item.question)) continue;
-        if (!String(answers[item.question] ?? "").trim()) {
-          throw new TaskControlError(`“${item.question}”尚未填写决定`);
-        }
-      }
-    }
-    if (!Object.keys(answers).length && decision && menu.length === 1
-        && menu[0].options.length && !matchesOption(menu[0].options, decision)) {
-      throw new TaskControlError(
-        `“${menu[0].question}”必须选择卡片中的结构化选项；自由说明请使用 comment`,
-      );
-    }
-    if (!decision && Object.keys(answers).length) {
-      decision = Object.values(answers).join("\n").trim();
-    }
-    if (!decision) {
-      throw new NotFoundError(
-        "决定不能为空：选择题请提交 selected_options，开放题请提交 free_responses",
-      );
-    }
-    return {
-      decision,
-      answers,
-      notes: notes.length ? notes.join("\n\n") : undefined,
-    };
-  }
-
   private unresolvedAnnotations(task: TaskState): Annotation[] {
     return blockingAnnotations(
       this.annotations(task).visible(),
@@ -10535,25 +9687,23 @@ export class TaskService {
     task: TaskState,
     waiting: WaitingRecord,
   ): void {
+    const durableIds = waiting.continuation?.annotation_ids;
+    if (waiting.request_digest && !Array.isArray(durableIds)) return;
     try {
-      const drafts = this.annotations(task).pendingReview();
-      const durableIds = waiting.continuation?.annotation_ids;
+      const store = this.annotations(task);
+      const items = store.list();
+      const drafts = items.filter(pendingReviewAnnotation);
+      const queued = items.filter(item => queuedDecisionAnnotation(item) && !!item.sent_at && item.sent_at <= waiting.resolved_at);
       const ids = Array.isArray(durableIds)
         ? durableIds.map(String)
-        // 新记录明确没带 annotation_ids 就是真的没选，不能因为自由说明
-        // 恰好重复了批注原文而误标。只有修复前的旧账才走正文反推。
-        : waiting.request_digest
-          ? []
-          // 兼容修复前已 resolved、却死在 markSent 前的记录。旧账没有
-          // id，只认 resolved_at 之前且“要求+原文”都逐字进入决定 notes
-          // 的草稿；后来新圈的意见绝不能被旧决定顺手标成已发送。
-          : drafts.filter((item) => item.created_at <= waiting.resolved_at
-            && waiting.notes.includes(item.note)
-            && waiting.notes.includes(item.anchor)).map((item) => item.id);
+        // 旧记录缺少意见 ID，且原文和要求都在已提交的决定里才补记。
+        : drafts.filter((item) => item.created_at <= waiting.resolved_at
+          && waiting.notes.includes(item.note)
+          && waiting.notes.includes(item.anchor)).map((item) => item.id);
       if (!ids.length) return;
       const versions = waiting.continuation?.annotation_versions;
-      const history = Array.isArray(versions) ? [] : this.annotations(task).history();
-      const pending = drafts.filter((item) => {
+      const history = Array.isArray(versions) ? [] : store.history();
+      const included = (item: Annotation) => {
         if (!ids.includes(item.id)) return false;
         if (Array.isArray(versions)) {
           // 同一个 id 会在退回、改字后继续使用；旧决定只授权当时那版正文。
@@ -10569,12 +9719,12 @@ export class TaskService {
             || operation.op === "delivery_reset" || operation.op === "clarified")
             && operation.id === item.id && operation.at >= waiting.resolved_at;
         });
-      }).map((item) => item.id);
-      for (const id of pending) {
-        const item = drafts.find(item => item.id === id)!;
-        if (pendingReviewAnnotation(item)) this.annotations(task).assignToAgent(id, waiting.decided_by ?? task.summary.luban_account ?? "本地用户");
-      }
-      if (pending.length) this.annotations(task).markSent(pending, "decision", waiting.decided_by);
+      };
+      const pending = drafts.filter(included).map(item => item.id);
+      for (const id of pending) store.assignToAgent(id, waiting.decided_by ?? task.summary.luban_account ?? "本地用户");
+      store.markSent(pending, "decision", waiting.decided_by);
+      // 答卡的人可能是检视人。排队意见保留原交办人的身份。
+      store.markSent(queued.filter(included).map(item => item.id), "decision");
     } catch (error) {
       // waiting.json 已经把决定、批注 id 和完整原文一起落袋。批注账只是
       // 展示投影，写坏不能把已经生效的决定伪装成“提交失败”；重启或
@@ -10583,15 +9733,32 @@ export class TaskService {
     }
   }
 
+  private projectResolvedReviewDecision(task: TaskState, waiting: WaitingRecord): void {
+    this.markResolvedDecisionAnnotations(task, waiting);
+    try {
+      this.projectReviewClarification(task, waiting);
+    } catch (error) {
+      this.options.log?.(`任务 ${task.summary.id} 追问答复暂未更新到检视看板: ${String(error)}`);
+    }
+  }
+
   /** 决定事实和批注展示是两个 append-only 账。若进程死在两次写之间，
    * 任务可能已经继续、summary.waiting 也已清空；因此不能只在“当前卡”
    * 恢复时对账。任务恢复和批注读侧都用全部 resolved 收据补投影。 */
   private reconcileResolvedDecisionAnnotations(task: TaskState): void {
     try {
-      if (!this.annotations(task).pendingReview().length) return;
+      const items = this.annotations(task).list();
+      const hasUndelivered = items.some(item => pendingReviewAnnotation(item) || queuedDecisionAnnotation(item));
+      const pending = new Set(pendingReviewProcessing(items).map(item => item.id));
+      if (!hasUndelivered && !pending.size) return;
       for (const waiting of task.humanGate.resolved()) {
-        this.markResolvedDecisionAnnotations(task, waiting);
+        const ids = waiting.question.annotation_ids;
+        if (hasUndelivered || (Array.isArray(ids) && ids.some(id => pending.has(id)))) {
+          this.projectResolvedReviewDecision(task, waiting);
+        }
       }
+      const current = task.summary.waiting && task.humanGate.get(task.summary.waiting.waiting_id);
+      if (current?.status === "waiting") this.projectReviewClarification(task, current);
     } catch (error) {
       this.options.log?.(
         `任务 ${task.summary.id} 批注送达投影暂无法对账: ${String(error)}`);
@@ -10604,6 +9771,11 @@ export class TaskService {
     task: TaskState,
     waiting: WaitingRecord,
   ): void {
+    const review = this.legacyPushReviewText(task, waiting);
+    if (this.legacyPushDeferred(task, waiting, review)) {
+      this.pauseLegacyPush(task, waiting);
+      return;
+    }
     // 返工先登记正式反馈批次，而且必须在消费卡、改任何内存态之前。
     // feedback-open 幂等；失败时卡和 Cloud 状态原样保留，可安全重放。
     if (!this.pushConfirmationAccepted(waiting)) {
@@ -10613,7 +9785,7 @@ export class TaskService {
         source_id: waiting.waiting_id,
         source_revision: 0,
         kind: "delivery_scope",
-        summary: waiting.notes.trim().slice(0, 1000)
+        summary: review.slice(0, 1000)
           || "用户要求调整本轮待推送文件",
         verification: waiting.decided_by
           ?? task.summary.luban_account ?? "owner",
@@ -10628,14 +9800,10 @@ export class TaskService {
     }
     if (task.summary.delivery) delete task.summary.delivery.push_review;
     if (this.pushConfirmationAccepted(waiting)) {
+      this.releasePushDecisionAnnotations(task);
       this.resolveFeedbackRecords(task,
         (record) => record.source === "push_confirmation",
         "closed", "任务责任人已确认本轮待推送内容");
-      const loop = task.summary.delivery?.loop;
-      if (loop?.workspace_review_recheck_required) {
-        loop.workspace_review_recheck_required = false;
-        loop.workspace_review_annotation_ids = undefined;
-      }
       task.summary.status = "verifying";
       task.summary.detail = "已确认推送，继续交付";
       this.persist(task);
@@ -10643,7 +9811,6 @@ export class TaskService {
         this.tryDeliver(task, task.controlEpoch));
       return;
     }
-    const review = [waiting.decision, ...Object.values(waiting.answers ?? {}), waiting.notes].filter(Boolean).join("\n").trim();
     const annotationIds = Array.isArray(waiting.continuation?.annotation_ids)
       ? waiting.continuation.annotation_ids.map(String) : [];
     const annotations = this.annotations(task).list().filter((item) =>
@@ -10676,9 +9843,6 @@ export class TaskService {
       review,
       "文件勾选机制已取消，不读取历史清单来限制修复或要求扩大范围；用户明确的修改要求仍须遵守。",
       "完成后继续现有推送与流水线验证。",
-      // 回执契约必须与 post-MR review 同一份:少了它,Agent 改完代码
-      // 也不知道要写 local-receipts.json,收口时被回执门禁如实拦下,
-      // 形成"改了却过不去"的死锁(e2e-picky-20260830 双复现,MFC-002)。
       this.reviewReceiptInstructionsFor(task, annotations),
     ].filter(Boolean).join("\n"), "按检视意见继续修改");
   }
@@ -10702,6 +9866,7 @@ export class TaskService {
   private ownerOnlyWaiting(waiting: { step: string }): boolean {
     return waiting.step === CLOUD_REQUIREMENT_ANALYSIS_CONFIRM_STEP
       || waiting.step === CLOUD_SPLIT_PROPOSAL_STEP
+      || waiting.step === ANALYSIS_REPOSITORY_STEP
       || waiting.step === MR_DESCRIPTION_STEP;
   }
 
@@ -10720,32 +9885,26 @@ export class TaskService {
     return [...people];
   }
 
-  /** 分析清单里的仓库名,按下单顺序对应机读序号 repo-1、repo-2…
-   * (与 create() 建图节点的规则一致);名字取仓库地址末段。 */
-  private analysisRepositoryNames(
-    task: TaskState,
-  ): Array<{ id: string; name: string }> {
-    return (task.summary.repositories ?? []).map((url, index) => ({
-      id: `repo-${index + 1}`,
-      name: basename(url).replace(/\.git$/, "") || `仓库 ${index + 1}`,
-    }));
-  }
-
   private continueAfterMrDescription(task: TaskState, detail: string): void {
+    const pendingHost = new TaskHostLedger(task.summary).pending();
     task.summary.waiting = undefined;
-    task.summary.status = "verifying";
+    task.summary.status = this.isTsTaskFlow(task) && pendingHost?.input.action === "create_mr"
+      && !pendingHost.repo_url && !this.atHostDeliveryWait(task) ? "running" : "verifying";
     task.summary.detail = detail;
     this.persist(task);
-    const pendingHost = new TaskHostLedger(task.summary).pending();
-    this.bypass(task, "MR 描述卡后继续交付", pendingHost?.input.action === "create_mr"
-      ? this.finishHostAction(task)
-      : this.tryDeliver(task, task.controlEpoch));
+    const epoch = task.controlEpoch;
+    this.bypass(task, "MR 描述卡后继续交付", Promise.allSettled([task.hostActionActive, task.deliveryActive]).then(() => {
+      if (!this.current(task, epoch)) return;
+      if (pendingHost?.input.action === "create_mr") return this.finishHostAction(task).then(() => undefined);
+      return this.tryDeliver(task, epoch);
+    }));
   }
 
   private async resumeResolvedDecision(
     task: TaskState,
     waiting: WaitingRecord,
   ): Promise<void> {
+    this.rememberOwnerDecision(task, waiting);
     // 正常卡和 push 卡都可能死在 waiting.json 已落袋、批注投影尚未
     // markSent 的窗口。恢复动作首先对账，不能只让 Agent 收到正文却在
     // 页面继续显示“待提交”。失败会由 helper 记日志并保持流程可继续。
@@ -10757,11 +9916,17 @@ export class TaskService {
       this.finishHostPushDecision(task, waiting);
       return;
     }
-    this.markResolvedDecisionAnnotations(task, waiting);
-    if (this.isRequirementAnalysis(task) && [...Object.values(waiting.answers ?? {}), waiting.decision]
+    if (waiting.step === ANALYSIS_REPOSITORY_STEP) {
+      await this.applyAnalysisRepositoryDecision(task, waiting);
+      return;
+    }
+    this.projectResolvedReviewDecision(task, waiting);
+    if (this.isRequirementGraphReviewWaiting(task, waiting) && [...Object.values(waiting.answers ?? {}), waiting.decision]
         .some(answer => confirmsRequirementGraph(answer ?? ""))) {
       this.createRepositoryDeliveries(task);
-      if (task.driver) this.bypass(task, "分析确认恢复", task.driver.resumeWithDecision(waiting).then(() => undefined));
+      if (task.driver && waiting.step !== CLOUD_REQUIREMENT_PLAN_REVIEW_STEP) {
+        this.bypass(task, "分析确认恢复", task.driver.resumeWithDecision(waiting).then(() => undefined));
+      }
       await this.finishRequirementAnalysis(task);
       return;
     }
@@ -10784,19 +9949,27 @@ export class TaskService {
       }
       return;
     }
+    this.continueAgentAfterDecision(task, waiting, true);
+  }
+
+  private continueAgentAfterDecision(task: TaskState, waiting: WaitingRecord, recovered = false): void {
     task.summary.waiting = undefined;
     if (task.driver) {
+      this.checkTaskGitOwnership(task);
       task.summary.status = "running";
       task.summary.detail = "决定已收到，Agent 正在继续处理";
       this.persist(task);
-      this.bypass(task, "已决待办自愈续跑",
-        this.settle(task, task.driver.resumeWithDecision(waiting)));
+      this.bypass(task, recovered ? "已决待办自愈续跑" : "决定后续跑",
+        this.settle(task, waiting.step === CLOUD_REQUIREMENT_PLAN_REVIEW_STEP
+          ? task.driver.continueWith(renderDecision(waiting)) : task.driver.resumeWithDecision(waiting)));
       return;
     }
+    // 没有活会话时先保存决定，重建会话后再补登记。
     task.pendingResume = waiting;
     task.resume = true;
     task.summary.status = "queued";
-    task.summary.detail = "检测到已完成的决定，等待重建会话续跑";
+    task.summary.detail = recovered ? "检测到已完成的决定，等待重建会话续跑"
+      : "决定已收到,等待重建会话续跑";
     this.persist(task);
     if (!this.queue.includes(task.summary.id)) this.queue.push(task.summary.id);
     this.bypass(undefined, "任务泵", this.pump());
@@ -10812,7 +9985,7 @@ export class TaskService {
     // 化答案 + 补充说明对拍。不能仅看 state_version（每张卡都从 1
     // 开始），也不能把不同的后到决定误当重试吞掉。
     try {
-      const normalized = this.normalizeDecisionSubmission(waiting, input);
+      const normalized = normalizeDecisionSubmission(waiting, input);
       const answers = orderedRecord(normalized.answers) ?? {};
       const recorded = orderedRecord(waiting.answers) ?? {};
       if (normalized.decision !== waiting.decision
@@ -10831,6 +10004,7 @@ export class TaskService {
   async decide(
     id: string,
     input: DecisionSubmission,
+    automatic?: "workspace_review" | "preauthorized",
   ): Promise<TaskSummary> {
     const task = this.tasks.get(id);
     if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
@@ -10851,7 +10025,7 @@ export class TaskService {
     // resolved 分叉自愈也必须进入同一把锁：若两个网络重试同时命中
     // waiting.json 已决、task.json 未推进的窗口，仍只能恢复一次。
     const promise = this.decideUnderLock(
-      id, input, waitingId, digest);
+      id, input, waitingId, digest, automatic);
     this.activeDecisions.set(id, { waitingId, digest, promise });
     try {
       return await promise;
@@ -10866,6 +10040,7 @@ export class TaskService {
     input: DecisionSubmission,
     waitingId: string,
     digest: string,
+    automatic?: "workspace_review" | "preauthorized",
   ): Promise<TaskSummary> {
     const task = this.tasks.get(id)!;
     const authoritative = task.humanGate.get(waitingId);
@@ -10890,7 +10065,7 @@ export class TaskService {
       throw new StateConflictError(
         `任务状态已变化:当前待办是 ${current.waiting_id},不是 ${waitingId}`);
     }
-    return this.decideOnce(id, input, waitingId, digest);
+    return this.decideOnce(id, input, waitingId, digest, automatic);
   }
 
   private async decideOnce(
@@ -10898,6 +10073,7 @@ export class TaskService {
     input: DecisionSubmission,
     waitingId: string,
     requestDigest: string,
+    automatic?: "workspace_review" | "preauthorized",
   ): Promise<TaskSummary> {
     const task = this.tasks.get(id)!;
     let waiting = task.summary.waiting;
@@ -10908,12 +10084,14 @@ export class TaskService {
       throw new StateConflictError(
         `任务状态已变化:当前待办是 ${waiting.waiting_id},不是 ${waitingId}`);
     }
-    const reviewContract = reviewDecisionContract(requirementDecisionContract(waiting.question, this.isRequirementAnalysis(task)),
-      waiting.step.startsWith("cloud_") || waiting.step === HOST_PUSH_CONFIRM_STEP ? []
-        : stepChoiceEffects(this.options.host?.kernelRoot, this.reviewContractStep(task, waiting)));
+    const reviewContract = this.waitingReviewContract(task, waiting);
     waiting = { ...waiting, question: reviewContract.question };
-    const normalized = this.normalizeDecisionSubmission(waiting, input);
+    const normalized = normalizeDecisionSubmission(waiting, input);
     const { answers, decision } = normalized;
+    const stageDecision = tsStageDecision(waiting, input);
+    if (stageDecision === "approve" && (automatic || !this.isDevelopmentOwner(task, input.actor))) {
+      throw new TaskControlError("只有任务责任人可以确认当前交付阶段");
+    }
     if (waiting.step === MR_DESCRIPTION_STEP) {
       this.assertOwnerDecides(task, input.actor, "填写 AR 描述");
       const description = String(Object.values(answers)[0] ?? decision).trim();
@@ -10928,13 +10106,13 @@ export class TaskService {
       await this.resumeResolvedDecision(task, resolved);
       return { ...task.summary };
     }
-    if (waiting.step === CLOUD_SPLIT_PROPOSAL_STEP) {
-      this.assertOwnerDecides(task, input.actor, "决定拆不拆");
+    if (waiting.step === CLOUD_SPLIT_PROPOSAL_STEP || waiting.step === ANALYSIS_REPOSITORY_STEP) {
+      const supplement = waiting.step === ANALYSIS_REPOSITORY_STEP;
+      this.assertOwnerDecides(task, input.actor, supplement ? "决定是否补充代码仓" : "决定拆不拆");
+      const choices: readonly string[] = supplement ? ANALYSIS_REPOSITORY_CHOICES : [SPLIT_PROPOSAL_ACCEPT, SPLIT_PROPOSAL_DECLINE];
       const submitted = [...Object.values(answers), decision];
-      if (!submitted.includes(SPLIT_PROPOSAL_ACCEPT)
-          && !submitted.includes(SPLIT_PROPOSAL_DECLINE)) {
-        throw new TaskControlError(
-          `请选择「${SPLIT_PROPOSAL_ACCEPT}」或「${SPLIT_PROPOSAL_DECLINE}」`);
+      if (!submitted.some(answer => choices.includes(answer))) {
+        throw new TaskControlError(`请选择「${choices.join("」或「")}」`);
       }
       const resolved = task.humanGate.resolve(waiting.waiting_id, {
         stateVersion: input.state_version,
@@ -10944,7 +10122,7 @@ export class TaskService {
         requestDigest,
         decidedBy: input.actor,
       });
-      await this.applySplitProposalDecision(task, resolved);
+      await this.resumeResolvedDecision(task, resolved);
       return { ...task.summary };
     }
     if (waiting.step === HOST_PUSH_CONFIRM_STEP) {
@@ -10964,8 +10142,7 @@ export class TaskService {
       }
       // 普通交付不让路人草稿暗中锁单；需求确认则是已建立的多人共同
       // 检视现场，任何可见草稿或已提交意见都不能被责任人越过。
-      const unresolved = this.annotations(task).visible().filter((item) =>
-        item.status === "draft" || item.status === "sent");
+      const unresolved = distinctReviewNotes(this.annotations(task).list()).filter(unclosedReviewAnnotation);
       if (unresolved.length) {
         const drafts = unresolved.filter((item) => item.status === "draft").length;
         const submitted = unresolved.length - drafts;
@@ -10994,9 +10171,33 @@ export class TaskService {
     // 错,决定不消费,agent 继续等,用户看得到原因);建任务放在落袋
     // **之后**(乐观锁 409 时不许先把子任务生出来)。举卡、展示与提交
     // 共用平台确认选项；不把备注或自由答复中提及确认当作授权。
-    const confirmingGraph = this.isRequirementAnalysis(task)
+    const confirmingGraph = this.isRequirementGraphReviewWaiting(task, waiting)
       && Object.values(answers).concat(decision).some((answer) =>
         confirmsRequirementGraph(answer));
+    // 待修改批注与“确认关闭检视”是矛盾事实。结构化返工从内核
+    // next → clear_hint/allow_source_edit 推导；Spec/Story 等原步修改则
+    // 以 confirmation_answers 识别关闭答案。Cloud 不认识任何步骤名。
+    const effects = reviewContract.effects;
+    const closingEffects = effects.filter((effect) => effect.closesFeedback);
+    const submitted = Object.keys(answers).length
+      ? Object.values(answers) : [decision];
+    const clarification = waiting.question?.purpose === "clarification";
+    const closureChoices = clarification ? Object.values(input.selected_options ?? {}) : submitted;
+    const closesFeedback = stageDecision ? stageDecision === "approve"
+      : closureChoices.some(answer => closingEffects.some(effect => matchesStepChoice(effect, answer)));
+    if (clarification && closesFeedback) throw new TaskControlError("补充信息不能代替验收，未闭环的检视意见由责任人单独处置。");
+    const stageReview = !clarification && Array.isArray(waiting.question?.questions)
+      && waiting.question.questions.length === 1 && closingEffects.length > 0;
+    const adjusting = stageDecision ? stageDecision === "rework" : submitted.some(answer => explicitlyRequestsReviewFeedback(answer)
+      || effects.some(effect => effect.handlesFeedback && matchesStepChoice(effect, answer)));
+    if (!stageDecision && (closesFeedback || (stageReview && !adjusting))) {
+      // 工作台返工轮内部可以接着修；这些意见仍保留到责任人逐条核对。
+      const loop = task.summary.delivery?.loop;
+      const repairing = automatic === "workspace_review" && loop?.review_source === "workspace" && loop.state === "repairing";
+      const open = distinctReviewNotes(this.annotations(task).list()).filter(item =>
+        unclosedReviewAnnotation(item) && !(repairing && item.sent_via === "review_repair"));
+      if (open.length) throw new TaskControlError(`当前还有 ${open.length} 条检视意见未闭环，请先到检视意见中逐条处理。`);
+    }
     if ((input.repository_assignees || input.repository_tickets) && !confirmingGraph) {
       throw new NotFoundError("模块责任人与 AR 单号只能随拆分方案确认提交");
     }
@@ -11007,7 +10208,7 @@ export class TaskService {
       this.sealRequirementGraphReview(task, waiting);
       this.requirementGraphPlan(task, input.repository_assignees,
         input.repository_tickets);
-      if (input.repository_assignees) {
+      if (input.repository_assignees || input.repository_tickets) {
         if (waiting.state_version !== input.state_version
             || waiting.status !== "waiting") {
           throw new StateConflictError(
@@ -11033,7 +10234,7 @@ export class TaskService {
         throw new StateConflictError(`任务状态已变化:待办 ${waiting.waiting_id} 版本不匹配`);
       }
       this.requirementGraphPlan(task);
-      const resources = this.selectedResourcesFromCatalog({
+      const resources = this.repositoryLaunch.selectedResourcesFromCatalog({
         catalogToken: input.repository_skill_catalog_token,
         selectedSkillIds: input.selected_repository_skill_ids,
         repositories: task.summary.repositories ?? [],
@@ -11047,35 +10248,23 @@ export class TaskService {
       // 后父会话会立刻收口，重启也只能从 task.json 恢复这份选择。
       this.persist(task);
     }
-    // 待修改批注与“确认关闭检视”是矛盾事实。结构化返工从内核
-    // next → clear_hint/allow_source_edit 推导；Spec/Story 等原步修改则
-    // 以 confirmation_answers 识别关闭答案。Cloud 不认识任何步骤名。
-    const effects = reviewContract.effects;
-    const closingEffects = effects.filter((effect) => effect.closesFeedback);
-    const submitted = Object.keys(answers).length
-      ? Object.values(answers) : [decision];
-    const closesFeedback = closingEffects.length > 0
-      && submitted.some((answer) => closingEffects.some((effect) =>
-        matchesStepChoice(effect, answer)));
-    // push 前确认卡是云端原生步骤(不在内核流程里,effects 为空),
-    // 关闭语义由选项原文判定;确认视同关闭检视——未闭环批注同样拦。
+    // 推送决定只授权传输当前提交。内核检视步骤仍有自己的通过语义。
     const pushConfirmCard = waiting.step === CLOUD_PUSH_CONFIRM_STEP;
     const confirmingPush = pushConfirmCard
       && this.pushConfirmationAccepted({ ...waiting, answers, decision });
+    if (closesFeedback && isFinalCodeReview(waiting) && !hasCurrentReviewReport(deliveryReportView(task.summary.workspace), waitingId)) {
+      throw new TaskControlError("本次交付报告还未就绪，请在报告生成后检视");
+    }
     if (pushConfirmCard || closesFeedback) this.assertOwnerDecides(task, input.actor, "决定最终提交或检视通过");
-    const handlesFeedback = effects.some((effect) => effect.handlesFeedback
-      && submitted.some((answer) => matchesStepChoice(effect, answer)))
+    const guestGraphAdjustment = this.isRequirementGraphReviewWaiting(task, waiting)
+      && input.actor && input.actor !== (task.summary.luban_account ?? "本地用户");
+    const handlesFeedback = !clarification && !guestGraphAdjustment && (adjusting
       // 云端 push 卡不在内核 effect 契约里；除明确确认外都意味着进入
       // 新修复会话。这里必须由服务端认定为“处理意见”，不能依赖网页
-      // 携带 annotation_ids——通知服务回复只有选项和说明。
-      || (pushConfirmCard && !confirmingPush)
-      || submitted.some(explicitlyRequestsReviewFeedback);
+      // 携带 annotation_ids——小协作平台回复只有选项和说明。
+      || (pushConfirmCard && !confirmingPush));
     if (handlesFeedback) this.assertOwnerDecides(task, input.actor, "随决定送出检视意见");
-    // MR 修复轮(review_repair)的意见只能在最终推送确认卡上闭环:逐条回执
-    // 要等会话本轮结束才登记,作者中途点不了通过。内核中途的确认卡若也拿
-    // 它们拦"关闭",责任人确认不了、作者闭不了环,只剩"需要调整"能点
-    // (内网实锤 2026-09-04:9 条意见、Agent 说全闭环、卡上过不去)。所以
-    // 拦截只放在人能闭环的地方——push 确认卡仍是硬闸,中途卡不计它们。
+    // 工作台修改的答复可独立核对；内核中途的确认不裁决这些意见。
     const responsibilityDrafts = (input.actor ?? task.summary.luban_account)
         === (task.summary.luban_account ?? "本地用户")
       ? this.annotations(task).pendingReview().filter(item => pendingReviewAnnotation(item)
@@ -11086,29 +10275,6 @@ export class TaskService {
         pushConfirmCard || item.sent_via !== "review_repair"),
       ...responsibilityDrafts,
     ].map(item => [item.id, item])).values()];
-    if (unresolved.length && (closesFeedback || confirmingPush)) {
-      const menuQuestions = Array.isArray(waiting.question?.questions)
-        ? waiting.question.questions as Array<{ options?: string[] }> : [];
-      const menuOptions = menuQuestions
-        .flatMap((question) => question.options ?? []);
-      const handled = effects.filter((effect) => effect.handlesFeedback)
-        .flatMap((effect) => effect.answers)
-        .find((answer) => menuOptions.includes(answer));
-      const nonClosing = menuOptions.filter((option) =>
-        !closingEffects.some((effect) => matchesStepChoice(effect, option)));
-      const recommended = handled
-        ?? nonClosing.find(isReviewAdjustmentAnswer)
-        ?? nonClosing[0]
-        ?? "需要调整";
-      // 必须在整理提交、消费待办之前拒绝。旧顺序先机械改 commit 再报
-      // “意见未闭环”，责任人一次误点就会让现场变化、卡片变旧，形成
-      // 明明后来全点通过却仍提交不了的假死。
-      throw new TaskControlError(
-        `当前仍有 ${unresolved.length} 条检视意见未闭环，不能继续放行。`
-        + `责任人的“继续提交”不能代替逐条处置。建议选择“${recommended}”`
-        + "继续处理；若已经修好，请由当前任务责任人逐条处置。",
-      );
-    }
     // 责任人明确选择按检视意见修复时，可统一转交待处理草稿。
     // 其他答复仍只携带自己的草稿与已由责任人排队的意见。
     // 无 actor 的旧回调按任务责任人收口；旧单也没有责任人时才保留
@@ -11126,41 +10292,35 @@ export class TaskService {
       && (item.status !== "draft" || !draftAuthor || item.author === draftAuthor));
     // 等待期间经 queued_decision 提交的意见:状态是 sent,但正文还没
     // 送到过任何 Agent——随这次决定一并送达,送完转正常 decision 账。
-    const queued = this.annotations(task).list().filter((item) =>
-      item.status === "sent" && item.sent_via === "queued_decision"
-      && item.response?.revision !== (item.rework ?? 0));
-    const localReviewRound = task.summary.delivery?.loop?.kind === "review"
-      && task.summary.delivery.loop.review_source === "workspace"
-      && task.summary.delivery.loop.state === "repairing";
-    const picked = handlesFeedback
+    const queued = this.annotations(task).list().filter(queuedDecisionAnnotation);
+    const picked = confirmingPush ? [] : handlesFeedback
       // 普通检视仍回到同一会话，sent 已经在上下文里，不重复送；push
       // 返工会开一只全新会话，必须把 draft + sent 的全部未闭环意见
       // 都带过去，否则“提前主动送达”的意见会断在上一只 Agent 里。
       ? [...new Map([...(pushConfirmCard ? deliverableUnresolved : [...queued, ...drafts]), ...reviewDrafts].map(item => [item.id, item])).values()]
         // 批量提交明确带了 ID 时，只发送这批新意见。此前已提交的意见仍
         // 随会话继续，不能把另一份材料尚未提交的草稿也悄悄送出。
-        .filter(item => !input.annotation_ids?.length || input.annotation_ids.includes(item.id)
+        .filter(item => !input.annotation_ids || input.annotation_ids.includes(item.id)
           || (item.status === "sent" && item.sent_via !== "owner_pending"))
-      // 本地 review 轮里若 Agent 因真实歧义举卡，用户在等待期间新圈的
-      // 批注随这张卡一并回注；不能让人答完歧义后还要再点一次提交。
-      : localReviewRound ? [...queued, ...drafts]
-      : input.annotation_ids?.length
-        ? this.pickDecisionDrafts(task, input.annotation_ids, draftAuthor)
+      : !clarification && input.annotation_ids?.length
+        ? [...queued, ...this.pickDecisionDrafts(task, input.annotation_ids, draftAuthor)]
         : queued;
     // 批注与自由说明都进 notes，不污染内核用于 choice receipt 的选项。
     const notes = [
       normalized.notes,
       crossRepositoryUpdateContext(task),
-      picked.length ? renderAnnotations(picked, this.ticketOf(task)) : undefined,
-      picked.length ? "以上是责任人随本次决定送出的待处理意见，请逐条处理并答复；此前联合检视的 CLEAR 不代表这些意见已解决。" : undefined,
-      picked.length
+      picked.length ? this.renderWorkspaceAnnotations(task, picked) : undefined,
+      picked.length && !this.isTsTaskFlow(task)
         ? requirementAnnotationInstructions(picked, `.mae-flow-work/${task.summary.ticket ?? task.summary.id}/story.md`, this.isRequirementAnalysis(task)) : undefined,
       // push 返工的使命里已经带了同一份回执契约,不重复。
-      picked.length && !pushConfirmCard
+      picked.length && !pushConfirmCard && !this.isTsTaskFlow(task)
         ? this.reviewReceiptInstructionsFor(task, picked) : undefined,
       // 等待期间 @ 引用的知识随本次决定送达(版本在引用时已固定)。
       ...(task.pendingDecisionKnowledge ?? []),
     ].filter(Boolean).join("\n\n") || undefined;
+    const ownerMessage = !automatic && !confirmingPush && this.isDevelopmentOwner(task, input.actor)
+      && (clarification || handlesFeedback || normalized.notes
+        || Object.values(input.free_responses ?? {}).some(answer => String(answer ?? "").trim()));
     const resolved = task.humanGate.resolve(waiting.waiting_id, {
       stateVersion: input.state_version,
       question: waiting.question,
@@ -11168,8 +10328,12 @@ export class TaskService {
       answers: Object.keys(answers).length ? answers : undefined,
       notes,
       requestDigest,
-      decidedBy: input.actor,
+      decidedBy: input.actor ?? (stageDecision ? "本地用户" : undefined),
       continuation: {
+        ...(stageDecision ? { stage_decision: stageDecision } : {}),
+        ...(ownerMessage ? { owner_message: true } : {}),
+        ...(automatic ? { decision_source: "automatic" } : {}),
+        ...(clarification ? { clarification_answer: renderDecision({ decision, answers, notes: normalized.notes }).trim() } : {}),
         ...(picked.length
           ? { annotation_ids: picked.map((item) => item.id),
               annotation_versions: picked.map((item) => ({
@@ -11177,22 +10341,13 @@ export class TaskService {
               })) } : {}),
       },
     });
+    this.rememberOwnerDecision(task, resolved);
     // 引用已随本次决定送达;不清会在下一张决定卡重复注入同一份正文。
     task.pendingDecisionKnowledge = undefined;
-    // 决定已经落袋(waiting.json 写完),批注才算送出去。
-    this.markResolvedDecisionAnnotations(task, resolved);
+    // 状态从已保存的决定更新，重启后也按同一份决定恢复。
+    this.projectResolvedReviewDecision(task, resolved);
     if (picked.length) this.ensureReviewsDir(task);
-    // 澄清卡的答复落到被追问的意见上:回执清空,Agent 按答复继续处理。
-    this.recordClarificationAnswers(task, waiting, resolved, input.actor);
     this.refreshOwnerInputs(task);
-    // 等待期入队的意见随这次决定完成送达:账目从 queued_decision 转
-    // "decision",下一张卡不再重复携带同一份正文。
-    const queuedDelivered = picked
-      .filter((item) => item.sent_via === "queued_decision")
-      .map((item) => item.id);
-    if (queuedDelivered.length) {
-      this.annotations(task).markSent(queuedDelivered, "decision");
-    }
     // 决定生效之后才生子任务(体检在落袋前做过,这里不会因图不齐半途
     // 而废)。建任务失败不回滚决定——决定是用户的事实;失败原因写进
     // detail,面板确认按钮随时可重试(可重入)。
@@ -11209,7 +10364,7 @@ export class TaskService {
         // 等这份决定,不解开它 abort 会一直等回合收束(实测挂死——
         // 等待必须带出路,不许无限等的红线在自己身上也成立)。回注是
         // 同步解扣,后续回合不等,收口里的 abort 负责掐断。
-        if (task.driver) {
+        if (task.driver && resolved.step !== CLOUD_REQUIREMENT_PLAN_REVIEW_STEP) {
           this.bypass(task, "分析收口回注",
             task.driver.resumeWithDecision(resolved).then(() => undefined));
         }
@@ -11235,27 +10390,7 @@ export class TaskService {
         task, resolved);
       return { ...task.summary };
     }
-    task.summary.waiting = undefined;
-    if (task.driver) {
-      task.summary.status = "running";
-      task.summary.detail = "决定已收到，Agent 正在继续处理";
-      this.persist(task);
-      // 决定之后的这一轮是即发即忘:settle 自己会把异常收成"任务
-      // failed",这里再兜一层——连收口都失败时,宁可只丢一条日志,
-      // 也不许一个没人接的 rejection 掀掉整台服务(内网实测的死法)。
-      this.bypass(task, "决定后续跑",
-        this.settle(task, task.driver.resumeWithDecision(resolved)));
-    } else {
-      // 恢复场景:旧会话死于服务重启,决定先落袋(waiting.json 已
-      // resolved),任务入队走重建会话——launch 会补登记这份决定。
-      task.summary.status = "queued";
-      task.summary.detail = "决定已收到,等待重建会话续跑";
-      task.pendingResume = resolved;
-      task.resume = true;
-      this.persist(task);
-      this.queue.push(task.summary.id);
-      this.bypass(undefined, "任务泵", this.pump());
-    }
+    this.continueAgentAfterDecision(task, resolved);
     return { ...task.summary };
   }
 
@@ -11442,6 +10577,7 @@ export class TaskService {
     const task = this.tasks.get(id);
     if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
     if (task.summary.delivery?.final_mr) throw new TaskControlError("已关联最终 MR，云端只跟踪合入结果");
+    if (task.summary.delivery?.takeover_remote_end === "merged" || /^(?:已合入|merged)/.test(task.summary.delivery?.mr_state ?? "")) throw new TaskControlError("MR 已合入，请使用继续修改");
     const message = text.trim();
     if (!message && !references?.length) {
       throw new NotFoundError("插话内容不能为空");
@@ -11458,40 +10594,48 @@ export class TaskService {
     // 先核对入口是否接受；被拒绝的插话不能在恢复时冒充已送出的新决定。
     const ownerMayResume = (actor ?? "本地用户") === (task.summary.luban_account ?? "本地用户")
       && (task.prepushActive || ["verifying", "await_merge", "failed"].includes(task.summary.status));
+    if (this.takeoverOwnsWorkspace(task, true)) throw new TaskControlError("开发助手仍掌握工作区，请先交回主任务");
+    if (this.isTsTaskFlow(task) && task.summary.status !== "waiting_for_human") {
+      if (!ownerMayResume && !["running", "queued"].includes(task.summary.status)) {
+        throw new TaskControlError(`任务 ${id} 当前没有可插话的会话，请先恢复任务`);
+      }
+      return (await this.intervene(id, { text: message, references }, actor)).task;
+    }
     if (task.summary.status === "waiting_for_human") {
       if (!resolved) throw new TaskControlError("这一单正等你的决定,请在决定卡里回答");
-    } else if (!(task.summary.status === "queued" && resolved)) {
-      if (ownerMayResume) {
-        if (((task.driver || task.container) && !task.prepushActive) || task.assistantActive) {
-          throw new TaskControlError("原执行者尚未释放现场，请先完成暂停或交回");
-        }
-      } else if (!["running", "queued"].includes(task.summary.status)
-          || (!task.driver && !task.retainedSession)) {
-        throw new TaskControlError(`任务 ${id} 当前是 ${task.summary.status},没有在跑的会话可插话`);
-      }
+    } else if (!ownerMayResume && !["running", "queued"].includes(task.summary.status)) {
+      throw new TaskControlError(`任务 ${id} 当前是 ${task.summary.status},没有在跑的会话可插话`);
     }
     // 前缀只标"谁在说话",不标"什么场景":这里是普通插话通道,单仓
     // 任务也走它。曾经无条件写"[跨仓协作 · x]",单仓插话被模型当成
     // 跨仓消息记进了交付件(spec 里出现"用户跨仓消息补充",MFC-021)。
     // 真正的跨仓同步走 /cross-repository-update,自带跨仓抬头。
     // 批注批次含平台生成的回执指令；其用户原文已在 annotations 账中，不能再冒充插话。
-    const requestId = source === "user" ? recordTaskHostInstruction(task.summary, combined, actor) : undefined;
+    const input = source === "user" ? recordTaskConversationInput(task.summary, combined, actor) : undefined;
     this.refreshOwnerInputs(task);
-    const instructionRef = requestId ? `[责任人指令编号 ${requestId}]\n` : "";
-    const delivered = (actor
+    const instructionRef = input ? `[${input.source === "message" ? "责任人指令编号" : "协作者消息编号"} ${input.id}]\n` : "";
+    const delivered = actor
       ? (actor === task.summary.luban_account
           ? `${instructionRef}[责任人 ${actor} 插话] ${combined}`
-          : `[协作者 ${actor} 插话] ${combined}`)
-      : `${instructionRef}${combined}`) + (combined.includes("[处理新交办与当前工作]")
-        ? "" : `\n\n${concurrentWorkPrompt()}`);
+          : `${instructionRef}[协作者 ${actor} 插话] ${combined}`)
+      : `${instructionRef}${combined}`;
+    if (input && task.summary.status !== "waiting_for_human" && this.isDevelopmentOwner(task, actor)) {
+      const feedback = this.options.host?.continuousReview === true && this.hasDeliveryMr(task)
+        && this.atHostDeliveryWait(task)
+        && !task.pendingOwnerMessages?.some(message => message.feedback);
+      rememberOwnerMessage(task, { id: input.id, text: delivered, ...(feedback ? { feedback: true } : {}) });
+      this.writeTaskState(task, true);
+    }
     // 「捎过去的话」只摆附言和引用名:送达用的正文里整份知识都注进去了,
     // 原样列出来是几万字的墙(用户 2026-09-02 拍板"只显示引用名")。
     const receipt = {
-      display: message || "（只引用了知识，没有附言）",
+      display: source === "review_batch" ? "已交办检视意见" : message || "（只引用了知识，没有附言）",
+      ...(source === "review_batch" ? { source } : {}),
       ...(resolved ? { references: resolved.labels } : {}),
     };
-    if (task.retainedSession && ["running", "queued"].includes(task.summary.status)) {
+    if (task.retainedSession && (["running", "queued"].includes(task.summary.status) || (ownerMayResume && task.hostActionActive && !task.prepushActive))) {
       task.pendingMainSteers = [...(task.pendingMainSteers ?? []), delivered];
+      if (input && ownerMayResume) task.summary.status = "queued";
       this.recordDeferredInterrupt(task, delivered, "mission", receipt);
       if (resolved) this.recordSteerKnowledge(task, resolved.footprints);
       this.persist(task);
@@ -11509,47 +10653,152 @@ export class TaskService {
         + ",将随下一次决定送达");
       return { ...task.summary };
     }
-    if (task.summary.status === "queued" && resolved) {
-      // 还没拿到并发槽:有专项使命(修复环)就并进同一份使命;普通新单
-      // 没有使命,压进 pendingMainSteers 由 launch 随首条 prompt 送达。
-      // 原来只认有使命的排队单,普通排队单的引用被"没有在跑的会话可插话"
-      // 拒掉——README 写的"queued 并入使命"在最常见的新单上根本不成立
-      // (2026-09-02 写排队用例时实锤)。两条路都不多起会话。
-      if (task.mission) {
-        task.mission += `\n\n${delivered}`;
-      } else {
-        task.pendingMainSteers = [...new Set([
-          ...(task.pendingMainSteers ?? []), delivered,
-        ])];
-      }
-      this.recordSteerKnowledge(task, resolved.footprints);
+    if (!ownerMayResume && (task.summary.status === "queued" || !task.driver)) {
+      // 排队和启动期间共用待送消息；工作区尚无执行者也可以先收下要求。
+      task.pendingMainSteers = [...(task.pendingMainSteers ?? []), delivered];
+      if (resolved) this.recordSteerKnowledge(task, resolved.footprints);
       this.persist(task);
       this.recordDeferredInterrupt(task, delivered, "mission", receipt);
       return { ...task.summary };
     }
-    if (ownerMayResume) {
-      // 人的新要求要有接收者。先撤回旧执行权，停净验证，再恢复主会话；
-      // 仅收到插话不取消反馈，具体目标由 Agent 读取原话后登记。
+    if (ownerMayResume && (task.prepushActive || !task.driver || (task.driver.isIdle && task.settlingDriver !== task.driver))) {
+      // 先撤回旧执行权，停净验证，再由原主会话读取原话并判断影响。
+      // 旧回合不再推进，但补充要求仍应使用原编码环境。
+      if (task.driver?.isIdle) retainIdleSession(task);
       task.controlEpoch += 1;
       const steerEpoch = task.controlEpoch;
       task.pendingMainSteers = [...(task.pendingMainSteers ?? []), delivered];
+      if (input && ["await_merge", "verifying"].includes(task.summary.status)) {
+        task.summary.status = "queued";
+        task.summary.detail = "已收到责任人的新消息，正在接续原任务";
+      }
       this.recordDeferredInterrupt(task, delivered, "mission", receipt);
       this.persist(task);
+      if (task.summary.delivery?.pipeline?.startsWith("running")) {
+        this.bypass(task, "处理消息期间观察原流水线", this.pollPipeline(task, steerEpoch, { background: true, immediately: true }));
+      }
       try {
         if (task.prepushActive) await this.stopPrePush(id, actor, false);
         if (!this.current(task, steerEpoch)) return this.project(task);
-        if (task.container || task.driver || task.assistantActive) throw new Error("旧执行者尚未确认释放，请诊断后重试");
+        if ((task.driver && !task.driver.isIdle) || task.assistantActive) throw new Error("正在交接执行会话，请稍后重试");
+        const failure = task.mergeContainerStop ? await task.mergeContainerStop
+          : task.container && !this.mainContainerWorkspaces.has(task.container)
+            ? await this.stopTaskContainer(task, "归还非主编码容器时") : undefined;
+        if (!this.current(task, steerEpoch)) return this.project(task);
+        if (failure) throw new Error(failure);
       } catch (error) {
-        if (this.current(task, steerEpoch)) this.taskHostRuntime(task, steerEpoch).fail?.(String(error));
-        return this.project(task);
+        if (!this.current(task, steerEpoch)) return this.project(task);
+        this.taskHostRuntime(task, steerEpoch).fail?.(String(error));
+        throw new TaskControlError(`补充要求已保存，恢复失败：${String(error)}`);
       }
-      this.enqueueRepair(task, task.mission ?? "", "已收到责任人的新要求，继续当前任务");
+      try { this.openOwnerMessageFeedback(task); }
+      catch { discardRetainedSession(task); } // 重建会话使用同一条已保存的消息。
+      this.queueMainSession(task, "已收到责任人的新要求，继续当前任务");
       return this.project(task);
+    }
+    if (input && ownerMayResume && ["await_merge", "verifying"].includes(task.summary.status)) {
+      task.summary.status = "running";
+      task.summary.detail = "Agent 正在处理责任人的新消息";
+      this.persist(task);
     }
     await task.driver!.steer(delivered, receipt);
     if (resolved) this.recordSteerKnowledge(task, resolved.footprints);
     this.options.log?.(`任务 ${id} 已插话(本轮工具调用结束后送达)`);
     return { ...task.summary };
+  }
+
+  async intervene(id: string, input: UnifiedInterventionRequest, actor?: string): Promise<UnifiedInterventionResult & { task: TaskSummary }> {
+    const task = this.requireTask(id);
+    return runTaskIntervention(task, input, actor, this.interventionHost(task));
+  }
+
+  private interventionHost(task: TaskState, waitForResume = false): TaskInterventionHost {
+    return {
+      annotations: () => this.annotations(task),
+      workspaceOwnedByMain: () => !this.takeoverOwnsWorkspace(task, true),
+      specialCardWaiting: () => !!task.summary.waiting
+        && (task.summary.waiting.step.startsWith("cloud_") || [MR_DESCRIPTION_STEP, HOST_PUSH_CONFIRM_STEP].includes(task.summary.waiting.step)),
+      canQueue: () => !(task.hostActionActive || task.deliveryActive || task.transportActive
+        || (waitForResume && task.summary.status === "paused")),
+      formatAnnotations: items => this.renderWorkspaceAnnotations(task, items),
+      resolveKnowledge: references => this.resolveSteerKnowledge(references),
+      recordKnowledge: footprints => this.recordSteerKnowledge(task, footprints),
+      project: () => this.project(task), persist: () => { this.persist(task, true); },
+      queueMainSession: detail => this.queueMainSession(task, detail),
+      stopPrePush: sender => this.stopPrePush(task.summary.id, sender, false),
+    };
+  }
+
+  async listTaskSkills(id: string): Promise<TaskSkillsResult> {
+    return listTaskSkills(this.requireTask(id), this.options.dataDir);
+  }
+
+  listInterventionQueue(id: string): QueuedInterventionItem[] {
+    return listInterventionQueue(this.requireTask(id));
+  }
+
+  cancelQueuedIntervention(id: string, queueId: string, actor?: string): QueuedInterventionItem[] {
+    const task = this.requireTask(id);
+    return cancelQueuedIntervention(task, queueId, actor, this.annotations(task), () => this.persist(task, true));
+  }
+
+  async promoteQueuedIntervention(id: string, queueId: string, actor?: string): Promise<QueuedInterventionItem[]> {
+    const task = this.requireTask(id);
+    return promoteQueuedIntervention(task, queueId, actor, this.interventionHost(task));
+  }
+
+  private requireTask(id: string, message = `任务 ${id} 不存在`): TaskState {
+    const task = this.tasks.get(id);
+    if (!task) throw new NotFoundError(message);
+    return task;
+  }
+
+  private isDevelopmentOwner(task: TaskState, actor?: string): boolean {
+    return !this.isRequirementAnalysis(task) && (actor ?? "本地用户") === (task.summary.luban_account ?? "本地用户");
+  }
+
+  private rememberOwnerDecision(task: TaskState, waiting: WaitingRecord): void {
+    if (waiting.continuation?.owner_message === true) {
+      rememberOwnerMessage(task, { id: waiting.waiting_id, text: renderDecision(waiting), decision: true });
+    }
+  }
+
+  private restoreOwnerMessages(task: TaskState): void {
+    const summary = task.summary;
+    const hadLegacy = Object.hasOwn(summary, "requirement_change");
+    const legacy = removeLegacyOwnerMessage(summary);
+    if (!summary.delivery?.final_mr && !["completed", "canceled"].includes(summary.status)) {
+      if (legacy) {
+        const input = new TaskHostLedger(summary).read().instructions.find(row => row.id === legacy.id);
+        const decision = !input ? task.humanGate.get(legacy.id) : undefined;
+        if (input || decision?.status === "resolved") {
+          const feedbackSource = `requirement:${legacy.version}`;
+          const opened = new FeedbackStore(join(summary.workspace, "feedback", "index.jsonl")).list()
+            .some(row => row.source === "scope" && row.source_id === feedbackSource);
+          rememberOwnerMessage(task, { id: legacy.id, text: input?.text ?? renderDecision(decision!),
+            ...(decision ? { decision: true } : {}), ...(this.hasDeliveryMr(task) ? { feedback: true } : {}),
+            ...(opened ? { feedbackSource } : {}) });
+        }
+        if (legacy.obsoleteWaiting && summary.waiting?.waiting_id === legacy.obsoleteWaiting) {
+          const card = task.humanGate.get(legacy.obsoleteWaiting);
+          if (card?.status === "waiting") {
+            task.humanGate.supersede(card.waiting_id, { stateVersion: card.state_version, notes: "原提交无需另行确认" });
+            summary.waiting = undefined;
+            if (summary.status === "waiting_for_human") summary.status = "queued";
+          }
+        }
+      }
+      if (task.pendingOwnerMessages?.length && !summary.delivery?.stalled && ["await_merge", "verifying", "running", "queued"].includes(summary.status)) {
+        summary.status = "queued";
+        summary.detail = "已恢复责任人的待处理消息，继续原任务";
+        const decision = task.pendingOwnerMessages.findLast(message => message.decision);
+        const record = decision && task.humanGate.get(decision.id);
+        if (!task.pendingResume && record?.status === "resolved") task.pendingResume = record;
+      }
+      const messages = ownerMessagesForRecovery(task);
+      task.pendingMainSteers = [...new Set([...messages, ...(task.pendingMainSteers ?? [])])];
+    }
+    if (hadLegacy || task.pendingOwnerMessages?.length) this.writeTaskState(task, true);
   }
 
   /** 延后送达的插话也要立刻落一条账。等人决定/排队时的 @ 引用不经
@@ -11605,6 +10854,26 @@ export class TaskService {
       tools: developerAssistantTools(events),
       availability: this.developerAssistantAvailability(task),
     };
+  }
+
+  private recoverDeveloperAssistantHandoff(task: TaskState) {
+    const workspace = task.summary.workspace;
+    const snapshot = readDeveloperAssistant(workspace);
+    if (task.summary.status === "failed") return snapshot;
+    if (["pausing", "paused"].includes(task.summary.status) && snapshot.state === "acquiring") return snapshot;
+    if (task.summary.status === "paused" && ["working", "running", "returning"].includes(snapshot.state)) {
+      return writeDeveloperAssistant(workspace, {
+        ...snapshot, state: "ready", error: "服务重启中断了上次操作，代码现场已保留，可以继续操作或交回。",
+      });
+    }
+    if (task.summary.status !== "paused" && snapshot.state === "ready"
+        && (snapshot.handoff?.state === "returned" || (!snapshot.handoff && task.summary.control?.last_action === "resume"))) {
+      return writeDeveloperAssistant(workspace, { ...snapshot, state: "idle", error: undefined });
+    }
+    if (["acquiring", "working", "running", "returning"].includes(snapshot.state)) {
+      return interruptDeveloperAssistant(workspace);
+    }
+    return snapshot;
   }
 
   private developerAssistantAvailability(
@@ -11680,7 +10949,7 @@ export class TaskService {
       previous = interruptDeveloperAssistant(
         workspace, "上一轮开发会话已不在运行，本条指令将重建会话");
     }
-    if (previous.state === "returning") {
+    if (previous.state === "returning" || this.developerAssistantReturns.has(task)) {
       throw new TaskControlError("开发现场正在交还主任务，请等待交还完成");
     }
 
@@ -11737,6 +11006,9 @@ export class TaskService {
       return this.developerAssistant(id);
     }
 
+    if (previous.state === "failed" && (task.driver || task.container)) {
+      throw new TaskControlError("上一次接管操作尚未确认释放资源，请重试停止当前动作或交回给 Agent");
+    }
     if (task.driver && task.container) {
       appendDeveloperAssistantMessage(workspace, "user", message, "working");
       recordTaskHostInstruction(task.summary, message, actor);
@@ -11769,6 +11041,7 @@ export class TaskService {
         availability.reason);
       return;
     }
+    this.observeDuringTakeover(task);
     let handoff: DeveloperAssistantHandoff | undefined;
     if (this.options.host && task.cwd) {
       let initial;
@@ -11794,11 +11067,7 @@ export class TaskService {
         initial,
       );
     }
-    writeDeveloperAssistant(workspace, {
-      ...previous,
-      state: "working",
-      ...(handoff ? { handoff } : {}),
-    });
+    beginDeveloperAssistantWork(workspace, previous, handoff);
     const latest = [...previous.messages].reverse()
       .find((item) => item.role === "user")?.text ?? "继续检查当前现场";
     this.launchDeveloperAssistantTurn(task, latest, false);
@@ -11815,12 +11084,16 @@ export class TaskService {
     const epoch = (task.assistantEpoch ?? 0) + 1;
     task.assistantEpoch = epoch;
     const work = this.runDeveloperAssistant(task, epoch, message, continued);
+    task.assistantStartedAt = Date.now();
     task.assistantActive = work;
     void work.catch((error) => {
       this.options.log?.(
         `任务 ${task.summary.id} 开发助手异常: ${String(error)}`);
     }).finally(() => {
-      if (task.assistantActive === work) task.assistantActive = undefined;
+      if (task.assistantActive === work) {
+        task.assistantActive = undefined;
+        task.assistantStartedAt = undefined;
+      }
     });
   }
 
@@ -11871,13 +11144,15 @@ export class TaskService {
         reviewMaterials: false,
       });
       if (!this.developerAssistantCurrent(task, epoch)) {
+        // 停止可能与容器启动同时发生。保留句柄直到 stop 成功，才能在失败时重试。
+        if (task.summary.status === "paused" && !task.container) task.container = container;
         throw new Error("开发助手启动期间任务状态已变化");
       }
       task.container = container;
 
       const agentDir = join(workspace, "pi-agent");
       mkdirSync(agentDir, { recursive: true });
-      this.hardenAgentGitBoundary(agentDir, task.cwd);
+      this.hardenAgentGitBoundary(agentDir, task.cwd, task);
       const modelBundle = this.sessionModels(task);
       writeFileSync(join(agentDir, "models.json"),
         JSON.stringify(modelBundle.json), {
@@ -11924,8 +11199,10 @@ export class TaskService {
       mkdirSync(transcriptRoot, { recursive: true });
       driver = await CloudSession.create({
         taskId: task.summary.id,
+        thinkingLevel: () => this.taskThinkingLevel(task),
         workspace: task.cwd,
         agentDir,
+        agentEngine: this.taskAgentEngine(task),
         repositoryResourceBlocks: () =>
           readResourceBlocks(this.options.dataDir),
         humanFacing: true,
@@ -12022,10 +11299,10 @@ export class TaskService {
       if (keepSession) return;
       if (driver && task.driver === driver) task.driver = undefined;
       driver?.dispose();
-      if (container && task.container === container) task.container = undefined;
       if (container) {
         try {
           await container.stop();
+          if (task.container === container) task.container = undefined;
         } catch (error) {
           const detail = `开发助手容器未能确认释放：${String(error)}`;
           if (!this.developerAssistantCurrent(task, epoch)) {
@@ -12077,6 +11354,27 @@ export class TaskService {
       throw new TaskControlError("开发助手状态已变化，请刷新任务详情");
   }
 
+  private async releaseDeveloperAssistantWriter(task: TaskState, epoch: number): Promise<string[]> {
+    const driver = task.driver;
+    const container = task.container;
+    const cleanup = await Promise.allSettled([
+      driver?.abort() ?? Promise.resolve(),
+      container?.stop() ?? Promise.resolve(),
+    ]);
+    if (cleanup[0].status === "fulfilled" && task.driver === driver) {
+      task.driver = undefined;
+      driver?.dispose();
+    }
+    if (cleanup[1].status === "fulfilled" && task.container === container) {
+      task.container = undefined;
+    }
+    this.assertDeveloperAssistantControl(task, epoch);
+    return cleanup.flatMap((result, index) =>
+      result.status === "rejected"
+        ? [`${index === 0 ? "会话中止" : "容器回收"}: ${String(result.reason)}`]
+        : []);
+  }
+
   /** 停止当前开发动作但不交还主现场。下一条消息会在同一接管上下文里
    * 懒重建会话，避免 Pi abort 后复用一个不确定的 session。 */
   async stopDeveloperAssistant(
@@ -12094,29 +11392,18 @@ export class TaskService {
         "ready");
       return this.developerAssistant(id);
     }
-    if (!["working", "running"].includes(snapshot.state)) {
+    if (!["working", "running"].includes(snapshot.state) && !(snapshot.state === "failed" && (task.driver || task.container))) {
       return this.developerAssistant(id);
     }
     const epoch = (task.assistantEpoch ?? 0) + 1;
     task.assistantEpoch = epoch;
-    const driver = task.driver;
-    const container = task.container;
-    const cleanup = await Promise.allSettled([
-      driver?.abort() ?? Promise.resolve(),
-      container?.stop() ?? Promise.resolve(),
-    ]);
-    if (cleanup[0].status === "fulfilled" && task.driver === driver) {
-      task.driver = undefined;
-      driver?.dispose();
+    const activeTurn = task.assistantActive;
+    let failures = await this.releaseDeveloperAssistantWriter(task, epoch);
+    if (!failures.length && activeTurn) {
+      await activeTurn;
+      this.assertDeveloperAssistantControl(task, epoch);
+      if (task.driver || task.container) failures = await this.releaseDeveloperAssistantWriter(task, epoch);
     }
-    if (cleanup[1].status === "fulfilled" && task.container === container) {
-      task.container = undefined;
-    }
-    this.assertDeveloperAssistantControl(task, epoch);
-    const failures = cleanup.flatMap((result, index) =>
-      result.status === "rejected"
-        ? [`${index === 0 ? "会话中止" : "容器回收"}: ${String(result.reason)}`]
-        : []);
     if (failures.length) {
       const detail = `停止当前开发动作时资源未能确认释放：${failures.join("；")}`;
       appendDeveloperAssistantMessage(
@@ -12130,6 +11417,8 @@ export class TaskService {
     return this.developerAssistant(id);
   }
 
+  private readonly developerAssistantReturns = new WeakMap<TaskState, Promise<TaskSummary>>();
+
   /** 显式退出 vibe-coding 接管：先停净旁路会话/容器，再冻结一次工作区
    * 差异并走既有内核 reconcile，最后才允许主任务重建。 */
   async returnDeveloperAssistant(
@@ -12138,6 +11427,15 @@ export class TaskService {
   ): Promise<TaskSummary> {
     const task = this.tasks.get(id);
     if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
+    const pending = this.developerAssistantReturns.get(task);
+    if (pending) return pending;
+    const work = this.returnDeveloperAssistantOnce(task, actor);
+    this.developerAssistantReturns.set(task, work);
+    try { return await work; }
+    finally { this.developerAssistantReturns.delete(task); }
+  }
+
+  private async returnDeveloperAssistantOnce(task: TaskState, actor: string): Promise<TaskSummary> {
     this.assertDeveloperAssistantControl(task);
     if (task.summary.status !== "paused") {
       throw new TaskControlError("只有已接管并暂停的主现场可以交还");
@@ -12154,27 +11452,11 @@ export class TaskService {
     writeDeveloperAssistant(task.summary.workspace, {
       ...readDeveloperAssistant(task.summary.workspace),
       state: "returning",
+      error: undefined,
     });
     const epoch = (task.assistantEpoch ?? 0) + 1;
     task.assistantEpoch = epoch;
-    const driver = task.driver;
-    const container = task.container;
-    const cleanup = await Promise.allSettled([
-      driver?.abort() ?? Promise.resolve(),
-      container?.stop() ?? Promise.resolve(),
-    ]);
-    if (cleanup[0].status === "fulfilled" && task.driver === driver) {
-      task.driver = undefined;
-      driver?.dispose();
-    }
-    if (cleanup[1].status === "fulfilled" && task.container === container) {
-      task.container = undefined;
-    }
-    this.assertDeveloperAssistantControl(task, epoch);
-    const failures = cleanup.flatMap((result, index) =>
-      result.status === "rejected"
-        ? [`${index === 0 ? "会话中止" : "容器回收"}: ${String(result.reason)}`]
-        : []);
+    const failures = await this.releaseDeveloperAssistantWriter(task, epoch);
     if (failures.length) {
       const detail = `交还前资源未能确认释放：${failures.join("；")}`;
       writeDeveloperAssistant(task.summary.workspace, {
@@ -12185,42 +11467,30 @@ export class TaskService {
       throw new TaskControlError(detail);
     }
     this.finishDeveloperAssistantHandoff(task);
-    writeDeveloperAssistant(task.summary.workspace, {
-      ...readDeveloperAssistant(task.summary.workspace),
-      state: "ready",
-    });
-    const resumed = this.resume(id, actor);
-    writeDeveloperAssistant(task.summary.workspace, {
-      ...readDeveloperAssistant(task.summary.workspace),
-      state: "idle",
-    });
-    return resumed;
+    return this.resume(task.summary.id, actor);
   }
 
   private finishDeveloperAssistantHandoff(task: TaskState): void {
     const snapshot = readDeveloperAssistant(task.summary.workspace);
-    if (!snapshot.handoff || !task.cwd
-        || snapshot.handoff.state === "returned") return;
-    try {
-      const handoff = finishDeveloperAssistantHandoff(
-        snapshot.handoff,
-        captureDeveloperAssistantWorktree(task.cwd),
-      );
-      writeDeveloperAssistant(task.summary.workspace, { ...snapshot, handoff });
-    } catch (error) {
-      const detail = `现场摘要暂时不可读，主任务恢复后会自行重新扫描：${String(error)}`;
-      writeDeveloperAssistant(task.summary.workspace, {
-        ...snapshot,
-        handoff: {
-          ...snapshot.handoff,
-          state: "changed",
-          finished_at: new Date().toISOString(),
-          paths_truncated: true,
-          derived_only: false,
-          message: detail,
-        },
-      });
+    const prior = snapshot.handoff;
+    let handoff = prior;
+    if (prior && task.cwd && prior.state !== "returned") {
+      let finished = prior;
+      // 重试同一笔交还可复用已落盘的现场，再次接手会清除结束标记。
+      if (!prior.finished_at || (prior.state !== "changed" && prior.state !== "unchanged")) {
+        try {
+          finished = finishDeveloperAssistantHandoff(prior, captureDeveloperAssistantWorktree(task.cwd));
+        } catch (error) {
+          finished = {
+            ...prior, state: "changed", finished_at: new Date().toISOString(),
+            paths_truncated: true, derived_only: false,
+            message: `现场摘要暂时不可读，主任务恢复后会自行重新扫描：${String(error)}`,
+          };
+        }
+      }
+      handoff = { ...finished, previous_publication: prior.previous_publication ?? publicationAtHandoff(task.summary.delivery) };
     }
+    writeDeveloperAssistant(task.summary.workspace, { ...snapshot, state: "ready", handoff }, true);
   }
 
   private async finishHostAction(task: TaskState, epoch = task.controlEpoch): Promise<boolean> {
@@ -12230,6 +11500,10 @@ export class TaskService {
     try { return await work; }
     finally {
       if (task.hostActionActive === work) task.hostActionActive = undefined;
+      if (this.current(task, epoch) && (task.pendingMainSteers?.length || hasSendableIntervention(task)) && !task.driver
+          && ["verifying", "await_merge"].includes(task.summary.status)) {
+        this.queueMainSession(task, "已收到补充要求，继续当前任务");
+      }
       // 长时间等待流水线或异常退出不常驻会话；短操作及人工推送决定复用。
       if (!["queued", "running", "waiting_for_human"].includes(task.summary.status)) discardRetainedSession(task);
       setImmediate(() => this.bypass(undefined, "宿主操作后续跑", this.pump()));
@@ -12237,6 +11511,7 @@ export class TaskService {
   }
 
   private async createDeliveryMr(task: TaskState, input: Parameters<typeof createMergeRequest>[0]): ReturnType<typeof createMergeRequest> {
+    if (task.mrCreateActive) return task.mrCreateActive;
     const previous = task.summary.delivery;
     const work = createMergeRequest({ ...input,
       participants: this.taskMrParticipants(task, input.repo) });
@@ -12270,6 +11545,8 @@ export class TaskService {
     if (task.assistantActive || task.mergeSettlement) throw new TaskControlError("当前正在接管或收口，请完成后再纠正单号");
     const correction: TicketCorrection = retry ?? { id: randomUUID(), old_ticket: task.summary.ticket ?? task.summary.id,
       ticket, title, actor, state: "running", can_cancel: true, message: "正在停止当前写入并保留现场", at: new Date().toISOString() };
+    assertSafeTicketSegment(correction.old_ticket);
+    if (task.cwd && !correction.cleanup_only) validateTicketCorrectionArtifacts(task.cwd, correction.old_ticket, correction.ticket);
     const path = correctionJournal(task.summary.workspace, correction.id);
     if (!existsSync(path)) writeCorrectionJson(path, { before: structuredClone(task.summary) });
     correction.state = "running";
@@ -12323,11 +11600,7 @@ export class TaskService {
 
   private async performTicketCorrection(task: TaskState, path: string): Promise<void> {
     const correction = task.summary.ticket_correction!;
-    const journal = JSON.parse(readFileSync(path, "utf8")) as {
-      before: TaskSummary; plan?: TicketRewrite; local?: boolean; remote_checked?: boolean; old_remote?: string;
-      pushed?: TaskSummary["delivery"]; mr?: { url: string; id?: string | number; participants?: MrParticipantsResult }; projected?: boolean;
-      closed?: boolean; deleted?: boolean;
-    };
+    const journal = JSON.parse(readFileSync(path, "utf8")) as TicketCorrectionJournal;
     const save = (message: string) => { correction.message = message; writeCorrectionJson(path, journal); this.persist(task); };
     if (!correction.cleanup_only) {
       await this.finishPause(task, journal.before.status);
@@ -12347,6 +11620,7 @@ export class TaskService {
     const credential = this.options.gitCredential?.(task.summary.luban_account);
     let oldDelivery = journal.before.delivery;
     let oldMr = oldDelivery?.mr_id ?? oldDelivery?.mr_url?.match(/(?:merge_requests|merge-requests)\/(\d+)/)?.[1];
+    if (cwd && !journal.projected) validateTicketCorrectionArtifacts(cwd, correction.old_ticket, correction.ticket);
     let configuredBranch = "";
     if (cwd && existsSync(join(cwd, ".mae-flow.json"))) configuredBranch = JSON.parse(readFileSync(join(cwd, ".mae-flow.json"), "utf8")).config?.["分支名"] ?? "";
     if (cwd && existsSync(join(cwd, ".git")) && configuredBranch && !journal.plan) {
@@ -12429,7 +11703,7 @@ export class TaskService {
       if (cwd) {
         if (existsSync(join(cwd, ".mae-flow.json"))) {
           if (!this.options.host) throw new Error("内核不可用，无法同步单号");
-          correctKernelTicket({ host: this.options.host, cwd, workspace: task.summary.workspace, taskId: task.summary.id,
+          correctKernelTicket({ host: { ...this.options.host, flowEngine: task.summary.flow_engine }, cwd, workspace: task.summary.workspace, taskId: task.summary.id,
             correction: { ...correction, ...plan, old_mr_id: oldMr, old_mr_url: oldDelivery?.mr_url,
               mr_id: journal.mr?.id, mr_url: journal.mr?.url } });
         }
@@ -12451,6 +11725,7 @@ export class TaskService {
       if (journal.pushed?.git_push) task.summary.delivery = { ...task.summary.delivery,
         git_push: journal.pushed.git_push, sha: journal.pushed.git_push.sha };
       if (journal.mr) task.summary.delivery = { ...task.summary.delivery, mr_url: journal.mr.url,
+        initial_mr: { url: journal.mr.url, head: journal.pushed?.git_push?.sha },
         mr_id: journal.mr.id, mr_participants: journal.mr.participants, mr_state: "opened", merged_sha: undefined };
       const oldPrepush = journal.before.delivery?.prepush;
       if (oldPrepush?.sha && plan?.sha_map[oldPrepush.sha]) {
@@ -12497,6 +11772,7 @@ export class TaskService {
     if (oldMr !== undefined && journal.mr && !journal.closed) {
       await closeMergeRequest({ platformUrl: platformUrl!, repo, mr: oldMr, credential });
       journal.closed = true;
+      correction.closed_mr_url = oldDelivery?.mr_url;
       save("旧 MR 已关闭");
     }
     if (plan && journal.old_remote && !journal.deleted) {
@@ -12533,7 +11809,7 @@ export class TaskService {
       this.continueAfterMrDescription(task, "AR 单号与描述已纠正，继续交付");
       return;
     }
-    if (before.status === "verifying") this.bypass(task, "纠正后恢复监听", this.pollPipeline(task, task.controlEpoch));
+    if (before.status === "verifying") this.bypass(task, "纠正后恢复监听", this.pollPipeline(task, task.controlEpoch, { immediately: true }));
     else if (["running", "queued", "pausing"].includes(before.status)) {
       task.summary.status = "queued"; task.resume = true;
       this.persist(task); this.queue.push(task.summary.id); this.bypass(undefined, "任务泵", this.pump());
@@ -12591,6 +11867,8 @@ export class TaskService {
       return { ...task.summary };
     }
     task.controlEpoch += 1;
+    task.summary.status = "pausing";
+    this.persist(task);
     this.removeFromQueue(id);
     await this.finishPause(task, status);
     return { ...task.summary };
@@ -12614,31 +11892,26 @@ export class TaskService {
       throw new TaskControlError(
         "开发接管会话仍占有主现场，请在右栏输入框的「我来接手」档点“交回给 Agent”");
     }
-    const beforeSummary = JSON.parse(JSON.stringify(task.summary)) as TaskSummary;
-    const beforeHandoffPrompt = task.pendingAssistantHandoff;
-    const beforePersistedStatus = task.lastPersistedStatus;
-    const beforeAppliedIntervention = task.appliedDeveloperInterventionId;
-    const beforeObsoleteWaiting = task.obsoleteDeveloperWaiting;
+    const before = {
+      summary: structuredClone(task.summary),
+      pendingAssistantHandoff: task.pendingAssistantHandoff,
+      lastPersistedStatus: task.lastPersistedStatus,
+      appliedDeveloperInterventionId: task.appliedDeveloperInterventionId,
+      obsoleteDeveloperWaiting: task.obsoleteDeveloperWaiting,
+      controlEpoch: task.controlEpoch, resume: task.resume, pendingResume: task.pendingResume,
+    };
     let intervention: UserInterventionReconciliation | undefined;
     try {
       intervention = this.prepareDeveloperAssistantReturn(task, actor);
     } catch (error) {
-      task.summary = beforeSummary;
-      task.pendingAssistantHandoff = beforeHandoffPrompt;
-      task.lastPersistedStatus = beforePersistedStatus;
-      task.appliedDeveloperInterventionId = beforeAppliedIntervention;
-      task.obsoleteDeveloperWaiting = beforeObsoleteWaiting;
+      Object.assign(task, before);
       throw error;
     }
     const persistReturn = (): void => {
       try {
-        this.persist(task, Boolean(intervention));
+        this.persist(task, Boolean(intervention || task.summary.delivery?.takeover_remote_end));
       } catch (error) {
-        task.summary = beforeSummary;
-        task.pendingAssistantHandoff = beforeHandoffPrompt;
-        task.lastPersistedStatus = beforePersistedStatus;
-        task.appliedDeveloperInterventionId = beforeAppliedIntervention;
-        task.obsoleteDeveloperWaiting = beforeObsoleteWaiting;
+        Object.assign(task, before);
         throw error;
       }
     };
@@ -12652,8 +11925,28 @@ export class TaskService {
       at: new Date().toISOString(),
       paused_from: from,
     };
-    const queuedNotes = this.annotations(task).list().filter(item => item.status === "sent"
-      && item.sent_via === "queued_decision" && !item.response);
+    const remoteEnd = task.summary.delivery?.takeover_remote_end;
+    if (remoteEnd) {
+      const obsolete = task.summary.waiting;
+      if (obsolete) {
+        task.summary.waiting = undefined;
+        task.obsoleteDeveloperWaiting = { waitingId: obsolete.waiting_id, stateVersion: obsolete.state_version };
+      }
+      task.summary.status = remoteEnd === "merged" ? "verifying" : "await_merge";
+      task.summary.detail = remoteEnd === "merged" ? "MR 已合入，正在核对交回的代码现场" : "MR 已关闭，等待重新打开";
+      persistReturn();
+      if (obsolete) this.supersedeWaitingForUserIntervention(task, obsolete);
+      markReturned();
+      this.bypass(task, "核对交回的工作区和 MR", this.settleAfterTakeover(task, remoteEnd));
+      return { ...task.summary };
+    }
+    if (from === "waiting_for_human" && !intervention?.changed
+        && this.continueRetiredPushWaiting(task, persistReturn)) {
+      markReturned();
+      return { ...task.summary };
+    }
+    const queuedNotes = this.currentAnnotationInputs(task, this.annotations(task).list()
+      .filter(item => item.status === "sent" && item.sent_via === "queued_decision" && !item.response));
     if (resumeQueuedAnnotationSubmission({ task, notes: queuedNotes, from, changed: !!intervention?.changed,
       persist: persistReturn, markReturned, run: work => this.bypass(task, "恢复修改意见", work),
       submitDecision: () => this.submitAnnotationReviewDecision(task, queuedNotes, actor),
@@ -12692,7 +11985,7 @@ export class TaskService {
       persistReturn();
       markReturned();
       this.bypass(task, "流水线轮询",
-        this.pollPipeline(task, task.controlEpoch));
+        this.pollPipeline(task, task.controlEpoch, { immediately: true }));
       return { ...task.summary };
     }
     if (task.summary.delivery?.prepush?.active_attempt && task.cwd) {
@@ -12724,7 +12017,6 @@ export class TaskService {
     task: TaskState,
     actor: string,
   ): UserInterventionReconciliation | undefined {
-    this.finishDeveloperAssistantHandoff(task);
     const snapshot = readDeveloperAssistant(task.summary.workspace);
     const handoff = snapshot.handoff;
     if (!handoff) return undefined;
@@ -12733,8 +12025,8 @@ export class TaskService {
       throw new TaskControlError("开发助手现场仍在收口，请稍后再交还主任务");
     }
     // revision / HEAD / 摘要哈希只帮助诊断，绝不作为恢复门禁。
-    // 恢复后的主 Agent 会重新执行 mae-flow current 并扫描工作区，以
-    // 内核和 Git 的最新事实继续；旧助手结论不会被当成批准或证据。
+    // 恢复时主 Agent 沿用宿主给出的最新步骤，核对受影响的文件；
+    // 旧助手结论不会被当成批准或证据。
     let reconciled = handoff.state === "blocked"
       ? {
           ...handoff,
@@ -12745,7 +12037,8 @@ export class TaskService {
     const pathSummary = summarizeDeveloperAssistantChangedPaths(
       reconciled.changed_paths ?? [],
     );
-    if (reconciled.state === "changed"
+    if (reconciled.state === "changed" && !reconciled.paths_truncated
+        && reconciled.initial.sha === reconciled.current?.sha
         && (reconciled.derived_only || pathSummary.derivedOnly)) {
       reconciled = {
         ...reconciled,
@@ -12760,15 +12053,14 @@ export class TaskService {
     const changed = reconciled.state === "changed";
     let coreReconciliation: UserInterventionReconciliation | undefined;
     if (changed && task.cwd && this.options.host) {
-      coreReconciliation = this.reconcileDeveloperAssistantWithCore(
-        task,
-        actor,
-        { ...snapshot, handoff: reconciled },
-        tools,
-      );
-      task.appliedDeveloperInterventionId = coreReconciliation.id;
-      if (coreReconciliation.changed) {
-        this.invalidateDeliveryAfterUserIntervention(task);
+      // MR 已合入时按实际提交核对是否已交付，无需先把已结束的开发步骤退回去。
+      if (task.summary.delivery?.takeover_remote_end !== "merged") {
+        coreReconciliation = this.reconcileDeveloperAssistantWithCore(
+          task, actor, { ...snapshot, handoff: reconciled }, tools,
+        );
+      }
+      if ((coreReconciliation?.changed ?? changed) && task.summary.delivery) {
+        task.summary.delivery = deliveryAfterWorkspaceChange(task.summary.delivery);
       }
     }
     const prompt = developerAssistantHandoffPrompt(
@@ -12779,6 +12071,7 @@ export class TaskService {
         .filter(Boolean).join("\n\n---\n\n");
     }
     const id = reconciled.id ?? reconciled.started_at;
+    task.appliedDeveloperInterventionId = id;
     return coreReconciliation ?? {
       id,
       changed,
@@ -12808,11 +12101,12 @@ export class TaskService {
   private markPreparedDeveloperAssistantReturned(task: TaskState): void {
     try {
       const snapshot = readDeveloperAssistant(task.summary.workspace);
-      if (!snapshot.handoff || snapshot.handoff.state === "running"
-          || snapshot.handoff.state === "returned") return;
+      if (snapshot.handoff?.state === "running" || (snapshot.handoff?.state === "returned" && snapshot.state === "idle")) return;
+      if (!snapshot.handoff && snapshot.state !== "ready") return;
       writeDeveloperAssistant(task.summary.workspace, {
-        ...snapshot,
-        handoff: markDeveloperAssistantReturned(snapshot.handoff),
+        ...snapshot, state: "idle", error: undefined,
+        handoff: snapshot.handoff && snapshot.handoff.state !== "returned"
+          ? markDeveloperAssistantReturned(snapshot.handoff) : snapshot.handoff,
       });
     } catch (error) {
       // task.json 与内核已经安全落盘。标记仅用于展示，恢复时会补做。
@@ -12854,8 +12148,8 @@ export class TaskService {
       changed_paths_total: changedPaths.total,
       paths_truncated: Boolean(
         snapshot.handoff?.paths_truncated || changedPaths.truncated),
-      derived_only: Boolean(
-        snapshot.handoff?.derived_only || changedPaths.derivedOnly),
+      // 只产生构建产物的交回已恢复原状态；此处的变更需要内核重新核对。
+      derived_only: false,
       executions: tools.filter((tool) => tool.state !== "running")
         .slice(-8).map((tool) => ({
           name: tool.name.slice(0, 80),
@@ -12913,19 +12207,6 @@ export class TaskService {
     }
   }
 
-  private invalidateDeliveryAfterUserIntervention(task: TaskState): void {
-    const delivery = task.summary.delivery;
-    if (!delivery) return;
-    task.summary.delivery = {
-      mr_url: delivery.mr_url,
-      mr_id: delivery.mr_id,
-      mr_participants: delivery.mr_participants,
-      source_branch: delivery.source_branch,
-      target_branch: delivery.target_branch,
-      mr_state: delivery.mr_state,
-    };
-  }
-
   /** 取消是不可恢复终态。先换代并落盘，再中止会话/容器；因此即使
    * 清理期间旧请求返回，读侧也会立即看到 canceled，旧回调也无权改写。 */
   async cancel(id: string, actor: string): Promise<TaskSummary> {
@@ -12961,6 +12242,7 @@ export class TaskService {
       status = task.summary.status;
     }
     task.controlEpoch += 1;
+    task.connectingDriverCancel?.();
     this.removeFromQueue(id);
     this.removePrePushBuildWaiter(task);
     task.summary.status = "canceled";
@@ -12988,7 +12270,8 @@ export class TaskService {
     const prepushAbort = task.prepushAbort;
     prepushAbort?.abort();
     const cleanup = await Promise.allSettled([
-      Promise.all([driver?.abort(), abortAuxiliarySessions(task), this.deliveryImprovements.stopTask(id)]),
+      Promise.all([driver?.abort(), abortAuxiliarySessions(task), this.deliveryImprovements.stopTask(id),
+        Promise.allSettled([...(task.inFlightHostToolOps ?? [])])]),
       container?.stop() ?? Promise.resolve(),
     ]);
     if (cleanup[0].status === "fulfilled") {
@@ -13085,6 +12368,7 @@ export class TaskService {
 
   private continuousReviewTask(task: TaskState): boolean {
     if (!task.cwd) return false;
+    if (this.isTsTaskFlow(task)) return true;
     // 只认 Agent 工作区外的宿主 capability。状态文件里的开关可被 Agent
     // 写坏，只能用于展示，绝不能把一张受保护任务降级回旧终态语义。
     return kernelHostCapabilityPresent({
@@ -13092,6 +12376,24 @@ export class TaskService {
       taskId: task.summary.id,
       cwd: task.cwd,
     });
+  }
+
+  private isTsTaskFlow(task: TaskState): boolean {
+    return task.summary.flow_engine === "ts";
+  }
+
+  private taskAgentEngine(task: TaskState): "icode" | "pi" {
+    return restoreTaskAgentEngine(task.summary, task.cwd);
+  }
+
+  private checkStageConfirmation(task: TaskState, step: "open" | "story", generation: number) {
+    return checkTsStageConfirmation(task.humanGate.all(), step, generation, actor => this.isDevelopmentOwner(task, actor));
+  }
+
+  private requirementStageGuidance(task: TaskState, state: NonNullable<ReturnType<typeof readTsFlowState>>): string {
+    const step = state.current;
+    return renderStageGuidance(state, (step === "open" || step === "story")
+      && this.checkStageConfirmation(task, step, state.rework_history?.length ?? 0).ok);
   }
 
   private activeKernelFeedback(task: TaskState): {
@@ -13103,19 +12405,18 @@ export class TaskService {
     try {
       const state = JSON.parse(readFileSync(
         join(task.cwd, ".mae-flow.json"), "utf-8"));
-      const batchId = String(state?.delivery_loop?.active_batch_id ?? "");
-      const batch = (state?.delivery_loop?.batches ?? []).find(
-        (item: any) => String(item?.batch_id ?? "") === batchId);
-      if (!batchId || !batch || !Array.isArray(batch.items)) return undefined;
+      const batch = this.activeFlowFeedbackBatch(state);
+      if (!batch || !Array.isArray(batch.items)) return undefined;
       if (!this.options.host || !trustedKernelHostFeedback({
-        host: this.options.host,
+        host: { ...this.options.host, flowEngine: task.summary.flow_engine },
         cwd: task.cwd,
         state,
       })) return undefined;
+      const deferred = this.feedbackBatchDeferrals(state);
       return {
-        batchId,
+        batchId: batch.batch_id,
         current: String(state?.current ?? ""),
-        items: batch.items.filter((item: any) => !state.delivery_loop?.deferred_feedback?.[item.id]).map((item: any) => ({
+        items: batch.items.filter((item: any) => !deferred[item.id]).map((item: any) => ({
           id: String(item?.id ?? ""),
           source_id: String(item?.source_id ?? ""),
           ...(item?.summary ? { summary: String(item.summary) } : {}),
@@ -13138,16 +12439,14 @@ export class TaskService {
     try {
       const state = verifiedState ?? JSON.parse(readFileSync(
         join(task.cwd, ".mae-flow.json"), "utf-8"));
-      const batches = Array.isArray(state?.delivery_loop?.batches)
-        ? state.delivery_loop.batches : [];
-      if (projectionOnly && !batches.length) return;
+      if (projectionOnly && !kernelFeedbackBatches(state).length) return;
       // 历史手动完成但内核仍在反馈阶段的任务不启动收据核验，避免重启
       // 为无效终态反复等待 Python。真正已有 close 事件的任务仍须核验
       // 反馈事实后补齐索引；不能把合入时遗漏的“处理中”永久封存。
       if (projectionOnly && task.summary.status === "completed"
           && (state.current !== "end" || !state.delivery_loop?.close_events?.length)) return;
       if (!verifiedState && !trustedKernelHostFeedback({
-        host: this.options.host,
+        host: { ...this.options.host, flowEngine: task.summary.flow_engine },
         cwd: task.cwd,
         state,
       })) {
@@ -13226,10 +12525,31 @@ export class TaskService {
   ): void {
     const annotations = new Map(this.annotations(task).list()
       .map((item) => [item.id, item]));
-    if (!annotations.size) return;
     const store = existingStore ?? new FeedbackStore(
       join(task.summary.workspace, "feedback", "index.jsonl"));
-    for (const record of store.list()) {
+    const records = store.list("observed");
+    const latest = new Map<string, number>();
+    const seen = new Set<string>();
+    for (const row of records) {
+      if (row.source !== "mr_discussion") continue;
+      const version = JSON.stringify([row.source_id, row.source_revision]);
+      if (seen.has(version)) continue;
+      seen.add(version);
+      latest.set(row.source_id, row.source_revision);
+    }
+    const mrNotes = distinctReviewNotes([...annotations.values()].filter(note => note.external_review || note.anchor.startsWith("MR 讨论 #")));
+    for (const record of records) {
+      if (record.source === "mr_discussion") {
+        if (endedMrFeedback(record)) continue;
+        if (latest.get(record.source_id) !== record.source_revision) {
+          store.resolve(record.id, "superseded", "同一 MR 讨论已有新版本");
+          continue;
+        }
+        const note = mrFeedbackNote(record, mrNotes, task.summary.delivery?.mr_url);
+        const resolution = resolvedWorkspaceFeedback(record, note);
+        if (resolution) store.resolve(record.id, "closed", resolution.summary);
+        continue;
+      }
       if (record.source !== "workspace" || record.status === "closed") continue;
       const annotation = annotations.get(record.source_id);
       if (!annotation) continue; // 找不到权威原件时 fail-closed，不猜已处理。
@@ -13266,9 +12586,9 @@ export class TaskService {
    * 把同一个 writer 接到新批次；否则内核已在 feedback_triage，而
    * Cloud 只会继续轮询同一张绿灯，形成没有 owner 的活锁。 */
   private dispatchPromotedFeedback(task: TaskState): boolean {
+    if (task.summary.status !== "verifying" || verificationIsObservationOnly(task)) return false;
     const active = this.activeKernelFeedback(task);
-    if (!active || active.current !== "feedback_triage"
-        || task.mission?.includes(active.batchId)) return false;
+    if (active?.current !== "feedback_triage") return false;
     const items = active.items.filter(item => !historicalPipelineFeedback(task.summary, item));
     if (!items.length) return false;
     const store = new FeedbackStore(
@@ -13284,7 +12604,7 @@ export class TaskService {
     this.enqueueRepair(task, [
       `持续检视还有 ${items.length} 条已登记反馈需要接续处理。`,
       ...summaries,
-      "沿用当前现场，先执行 current，并按内核当前反馈步骤逐条处理。",
+      "沿用当前现场和本批步骤指引逐条处理；尚未收到本批指引时再查 current。",
       "每条都要给出处理结果；确实存在多种理解时明确停下说明歧义。",
     ].join("\n"), `上一批已核验，继续处理 ${items.length} 条反馈`);
     return true;
@@ -13294,13 +12614,28 @@ export class TaskService {
     task: TaskState,
   ): KernelCompletionAttestation | undefined {
     if (!this.options.host || this.isRequirementAnalysis(task)) return undefined;
-    return this.continuousReviewTask(task)
-      ? inspectKernelDeliveryReady(
-          task.cwd, this.options.host.kernelRoot, true,
-          { workspace: task.summary.workspace, taskId: task.summary.id,
-          python: this.options.host.python })
-      : inspectKernelTaskCompletion(
-          task.cwd, this.options.host.kernelRoot, true);
+    return (this.isTsTaskFlow(task) || this.continuousReviewTask(task))
+      ? inspectKernelDeliveryReady(task.cwd, this.options.host.kernelRoot, true,
+          { workspace: task.summary.workspace, taskId: task.summary.id, flowEngine: task.summary.flow_engine,
+          expectedMr: task.summary.delivery?.final_mr ?? { url: task.summary.delivery?.mr_url, id: task.summary.delivery?.mr_id }, python: this.options.host.python })
+      : inspectKernelTaskCompletion(task.cwd, this.options.host.kernelRoot, true, { flowEngine: task.summary.flow_engine });
+  }
+
+  /** 新版本已经推到 MR，回合结束或服务重启时直接续查这个版本。 */
+  private waitForPublishedPipeline(task: TaskState, ready: KernelCompletionAttestation | undefined): boolean {
+    const delivery = task.summary.delivery;
+    if (!ready || ready.complete || (ready.kind !== "delivery_watch" && ready.kind !== "external_verify") || !ready.external_required
+        || !validPushReceipt(delivery?.git_push) || ready.head !== delivery.git_push.sha
+        || !this.hasDeliveryMr(task) || !this.effectivePlatformUrl()
+        || !(this.continuousReviewTask(task) || this.isTsTaskFlow(task))
+        || task.pendingOwnerMessages?.length
+        || delivery.stalled || delivery.mr_state === CLOSED_MR_WRITE.mr_state
+        || task.pendingMainSteers?.length || task.mission || task.driver || task.assistantActive) return false;
+    task.summary.status = "verifying";
+    task.summary.detail = `已推送 ${ready.head.slice(0, 12)}，正在查询该提交的流水线结果`;
+    if (delivery.sha !== ready.head) projectPushReceipt(task.summary, delivery.git_push);
+    task.summary.delivery!.mr_state = "验证中";
+    return true;
   }
 
   private latestKernelCloseEvent(task: TaskState): Record<string, any> | undefined {
@@ -13324,9 +12659,9 @@ export class TaskService {
       this.options.host.kernelRoot,
       true,
       this.continuousReviewTask(task)
-        ? { workspace: task.summary.workspace, taskId: task.summary.id,
-          python: this.options.host.python }
-        : undefined,
+        ? { workspace: task.summary.workspace, taskId: task.summary.id, flowEngine: task.summary.flow_engine,
+          expectedMr: task.summary.delivery?.final_mr ?? { url: task.summary.delivery?.mr_url, id: task.summary.delivery?.mr_id }, python: this.options.host.python }
+        : { flowEngine: task.summary.flow_engine },
     );
   }
 
@@ -13359,6 +12694,7 @@ export class TaskService {
     from: TaskStatus,
   ): Promise<void> {
     const epoch = task.controlEpoch;
+    task.connectingDriverCancel?.();
     const driver = task.driver;
     const container = task.container;
     const prepushAbort = task.prepushAbort;
@@ -13373,7 +12709,10 @@ export class TaskService {
     }
     prepushAbort?.abort();
     const cleanup = await Promise.allSettled([
-      Promise.all([driver?.abort(), abortAuxiliarySessions(task)]),
+      Promise.all([driver?.abort(), abortAuxiliarySessions(task),
+        // 命令可以因暂停而失败；等它们退出后，工作区才能交给下一位使用者。
+        Promise.allSettled([task.pipelineEvidenceWrite, task.transportActive, task.hostActionActive,
+          task.deliveryActive, task.prepushActive, task.branchWriteActive, task.kernelBootstrap, ...(task.inFlightHostToolOps ?? [])])]),
       container?.stop() ?? Promise.resolve(),
     ]);
     if (cleanup[0].status === "fulfilled") {
@@ -13465,11 +12804,12 @@ export class TaskService {
     refreshDependencyQueue(this.dependencyHost(), this.queue);
     while (this.runningCount < max && this.queue.length) {
       const scheduling = this.dependencyHost(); // 不跨 await 沿用上一轮收据裁决。
+      const conflictFor = createTicketConflictLookup(scheduling, this.queue);
       const readyIndex = this.queue.findIndex((queued) => {
         const candidate = this.tasks.get(queued);
         if (!candidate) return true;
         if (candidate.hostActionActive) return false;
-        return !concurrentTicketConflict(scheduling, candidate, this.queue)
+        return !conflictFor(candidate)
           && (candidate.summary.blocked_by ?? []).every((dependency) =>
             scheduling.completed(this.tasks.get(dependency)));
       });
@@ -13502,14 +12842,21 @@ export class TaskService {
 
   private finishHostPushDecision(task: TaskState, waiting: WaitingRecord): void {
     const ledger = new TaskHostLedger(task.summary);
-    const operation = ledger.read().operations.find(item => item.id === waiting.call_id || item.push_waiting_id === waiting.waiting_id);
+    const operation = this.legacyHostPushOperation(ledger, waiting);
     if (!operation || operation.input.action !== "push") throw new TaskControlError("未找到待确认的推送");
-    if (operation.state === "succeeded" || operation.state === "failed") return;
+    if (operation.state === "succeeded") return;
+    const review = this.legacyPushReviewText(task, waiting);
+    if (this.legacyPushDeferred(task, waiting, review)) {
+      this.pauseLegacyPush(task, waiting);
+      return;
+    }
+    if (operation.state === "failed") return;
     // 按明确选项裁决；备注可能是审批渠道信息，不能将其当作“先调整”。
     const selections = [...Object.values(waiting.answers ?? {}), waiting.decision];
     const accepted = selections.includes("确认推送") && !selections.includes("先调整");
     task.summary.waiting = undefined;
     if (accepted) {
+      this.releasePushDecisionAnnotations(task);
       operation.push_confirmed = true;
       ledger.update(operation);
       task.summary.status = "running";
@@ -13520,12 +12867,13 @@ export class TaskService {
       operation.state = "failed";
       operation.result = "用户要求调整本次推送";
       ledger.update(operation);
-      this.enqueueRepair(task, `用户要求调整推送，请整理后重新发起：\n${Object.values(waiting.answers ?? {}).join("\n")}\n${waiting.decision}\n${waiting.notes ?? ""}`, "按用户要求调整推送");
+      this.enqueueRepair(task, `${LEGACY_HOST_PUSH_REPAIR}\n${review}`, "按用户要求调整推送");
     }
   }
 
   private taskHostRuntime(task: TaskState, epoch = task.controlEpoch): TaskHostRuntime {
     let actionEpoch = epoch;
+    const tsFlow = this.isTsTaskFlow(task);
     const assertActive = () => {
       if (["paused", "pausing"].includes(task.summary.status)) {
         throw new TaskControlError(task.summary.status === "pausing"
@@ -13536,17 +12884,57 @@ export class TaskService {
         throw new TaskControlError("任务执行权已变化或任务已结束；旧会话不能继续执行宿主操作");
       }
     };
+    const requireIdleWorkspace = () => {
+      assertActive();
+      if (task.driver || task.containerReopen || task.mergeContainerStop
+          || task.container?.hasActiveProcesses || hasAuxiliarySessions(task)) {
+        throw new TaskControlError("工作区还有正在执行的操作，结束后再试");
+      }
+    };
     return {
-      summary: task.summary, cwd: task.cwd, dataDir: this.options.dataDir,
-      kernel: this.options.host, platformUrl: this.effectivePlatformUrl(),
+      summary: task.summary, cwd: task.cwd, dataDir: this.options.dataDir, analysisOnly: this.isRequirementAnalysis(task), tsFlow,
+      kernel: this.options.host && { ...this.options.host, flowEngine: task.summary.flow_engine }, platformUrl: this.effectivePlatformUrl(),
       credential: this.options.gitCredential?.(task.summary.luban_account),
-      mrParticipants: () => this.taskMrParticipants(task),
+      primaryRepository: task.summary.repo_url ?? this.effectiveDefaultRepo(),
+      mrParticipants: repo => this.taskMrParticipants(task, repo),
       assertActive,
       annotations: () => this.annotations(task).list(),
+      reviewWork: {
+        takeReview: async (id, revision) => {
+          const eligible = agentReviewAnnotations(this.annotations(task).list()).filter(item => !item.resolution && !item.response);
+          const item = eligible.find(row => row.id === id && (row.rework ?? 0) === revision);
+          if (!item) throw new TaskControlError("这条意见当前版本没有交给本会话处理，请核对编号和版本");
+          await this.reviewRoundArchive(task).begin([item], eligible);
+        },
+        takeMessage: id => this.reviewRoundArchive(task).takeInstruction(id),
+        resume: () => this.reviewRoundArchive(task).resumeWork(),
+      },
       decisions: () => task.humanGate.all(),
       related: () => this.list().filter(item => relatedHostTask(task.summary, item))
         .map(item => ({ id: item.id, title: item.title, status: item.status, detail: item.detail })),
       gates: () => this.fetchGates(task),
+      pipelineArtifacts: async signal => {
+        signal?.throwIfAborted();
+        const source = this.pipelineMaterialSource(task);
+        const delivery = task.summary.delivery;
+        if (!source.sha || (delivery?.sha && delivery.sha !== source.sha)) throw new TaskControlError("正在切换已推送版本，请稍后查询材料");
+        const directory = resolve(task.summary.workspace, "pipeline");
+        const refreshUnnumberedRun = !source.run_id && !delivery?.evidence_gap && !task.pipelineArtifactRead;
+        const generation = scopePipelineArtifacts(directory, source.sha, refreshUnnumberedRun, source);
+        // 人工重跑已受理、平台仍展示旧运行时，不把旧日志挂到新运行下面。
+        if (!source.run_id && previousPublicationRunId(task.summary)) {
+          return { ...source, directory, files: [], message: "平台尚未确认新流水线的编号" };
+        }
+        const read = this.mirrorPipelineArtifacts(task, 120_000, undefined, generation);
+        const files = await withRemoteReadTimeout(() => read, 120_000, signal);
+        assertActive();
+        if (!this.isCurrentPipelineMaterial(task, source) || !currentPipelineArtifactScope(directory, generation)) {
+          throw new TaskControlError("流水线或已推送版本已变化，请重新查询当前材料");
+        }
+        return { ...source, directory, files: files.slice(0, 60), total: files.length,
+          ...(!files.length ? { message: "平台暂未返回可确认属于本次流水线的材料" }
+            : files.length > 60 ? { message: "可在目录中列出其余文件，再按需读取" } : {}) };
+      },
       reviews: () => this.fetchDiscussions(task),
       activeFeedback: () => this.activeFeedbackResult(task),
       diagnostics: () => collectAgentDiagnostics({ workspace: task.summary.workspace, cwd: task.cwd,
@@ -13556,15 +12944,45 @@ export class TaskService {
       document: async (id, artifact) => {
         const related = this.tasks.get(id);
         if (!related || !relatedHostTask(task.summary, related.summary)) throw new TaskControlError("只能读取当前任务及关联模块的设计材料");
-        return readTaskHostDocument({ workspace: related.summary.workspace, root: this.artifactRoot(id), name: artifact,
-          read: name => this.annotationArtifactContentAsync(related, name) });
+        return this.readAgentDocument(related, artifact);
       },
-      reply: (id, revision, outcome, summary, evidence) => {
-        const item = this.annotations(task).list().find(row => row.id === id);
-        if (!item) throw new TaskControlError("未找到指定意见");
-        const parsed = parseWorkspaceReviewReceipts([{ annotation_id: id, revision, outcome, summary, evidence }], [item]);
+      diagramDocument: artifact => this.readAgentDocument(task, artifact),
+      reply: async (id, revision, outcome, summary, evidence) => {
+        const store = this.annotations(task);
+        const active = tsFlow ? this.activeFeedbackResult(task) : undefined;
+        const mrUrl = task.summary.delivery?.mr_url;
+        const target = tsFlow ? resolveTsFeedbackReply(id, revision, store.list(), active, mrUrl) : undefined;
+        const project = () => {
+          if (target) {
+            projectTsFeedbackReply({ ...target, active, task: task.summary, mrUrl, outcome, summary, evidence });
+            if (target.discussionId) this.writeTaskState(task, true);
+          }
+        };
+        const item = target ? target.annotation : agentReviewAnnotations(store.list()).find(row => row.id === id);
+        if (!item) {
+          if (!target) throw new TaskControlError("这条意见当前未交给本会话处理");
+          project();
+          return;
+        }
+        id = item.id;
+        const nativeTurn = task.driver instanceof ICodeCloudSession && tsFlow
+          ? (task.driver as unknown as ICodeCloudSession).currentNativeTurnRef : undefined;
+        const effectiveRevision = target?.revision ?? revision ?? (item.rework ?? 0);
+        const parsed = parseWorkspaceReviewReceipts([{ annotation_id: id, revision: effectiveRevision, outcome, summary, evidence }], [item]);
         if (parsed.errors.length) throw new TaskControlError(parsed.errors.join("；"));
-        this.annotations(task).respond(id, { revision, outcome, summary, evidence });
+        const receipt = parsed.receipts[0];
+        if (!receipt) throw new TaskControlError("未能登记指定意见");
+        if (answeredClarificationReceipt(item, receipt)) throw new TaskControlError("这条追问已经答复，请按已有答复继续处理");
+        if (fixedDocumentReceipt(item, receipt)) {
+          await this.verifyReviewDiagrams(task, [item], [receipt]);
+          assertActive();
+          const latest = agentReviewAnnotations(store.list()).find(row => row.id === id);
+          if (!latest || (latest.rework ?? 0) !== effectiveRevision) throw new TaskControlError("意见版本已变化，请核对当前意见");
+        }
+        // 防止旧文件中同一条的内容在下一次读取时覆盖工具答复。
+        this.pruneReviewReceipts(task, [id]);
+        store.respond(id, { ...receipt, evidence: receipt.evidence ?? [], ...(nativeTurn ? { fixing_native_turn: nativeTurn } : {}) });
+        project();
         this.reconcileWorkspaceFeedbackAuthority(task);
       },
       release: async (action) => {
@@ -13574,12 +12992,15 @@ export class TaskService {
         const replaceSession = action === "restart_session" || actionEpoch !== epoch;
         handoffSession(task, replaceSession);
         actionEpoch = task.controlEpoch;
-        if (hostActionStopsContainer(action, replaceSession)) {
+        if (replaceSession) {
           const failure = await this.stopTaskContainer(task, "宿主操作交接");
           if (failure) throw new TaskControlError(failure);
         }
       },
       persist: () => this.persist(task, true),
+      deliverMainMr: tsFlow && this.atHostDeliveryWait(task)
+        ? async () => { await (task.deliveryActive || this.tryDeliver(task, actionEpoch)); } : undefined,
+      createMainMr: tsFlow ? input => { requireIdleWorkspace(); return this.createDeliveryMr(task, input); } : undefined,
       mrTitle: (operation) => {
         const state = JSON.parse(readFileSync(join(task.cwd!, ".mae-flow.json"), "utf8"));
         const ticket = String(task.summary.ticket ?? state.config?.["单号"] ?? operation.branch).trim();
@@ -13596,15 +13017,19 @@ export class TaskService {
         if (task.prepushActive) { task.controlEpoch += 1; actionEpoch = task.controlEpoch; await this.stopPrePush(task.summary.id, task.summary.luban_account, false); }
       },
       recordPublishedPush: receipt => this.recordPublishedPush(task, receipt),
-      resumePipelineAfterPush: () => this.hasDeliveryMr(task) && !task.pendingMainSteers?.length && shouldVerifyCiPush(task.mission, task.summary),
-      resume: (message, target, operation) => this.enqueueRepair(task,
-        hostResumeMission(task.mission, message, target, operation, task.summary), "宿主操作已返回，继续当前目标",
-        [target ? `责任人调整后的目标：${target}。不再执行已暂缓事项。` : "",
-          message, "沿用已有上下文，只核对本次操作影响的文件或状态；不要重新阅读整个任务、重复探索或重做已完成工作。"].filter(Boolean).join("\n\n")),
+      resume: (message, target, operation) => {
+        if (task.summary.delivery?.final_mr) return;
+        task.mission = goalAfterHostOperation(task.mission, target, operation);
+        task.pendingMainSteers = [...(task.pendingMainSteers ?? []), message];
+        this.queueMainSession(task, "宿主操作已返回，继续当前目标");
+      },
       allowPush: () => this.existingMergeRequestAllowsDelivery(task, actionEpoch),
       preparePush: operation => prepareHostPush({ cwd: task.cwd, summary: task.summary,
         assertActive },
-        operation, branch => this.absorbForeignRemoteCommits(task, branch, false), async () => {
+        operation, branch => {
+          requireIdleWorkspace();
+          return this.absorbForeignRemoteCommits(task, branch, false, actionEpoch);
+        }, async () => {
           await this.syncTargetBeforePush(task, operation.target_branch!, actionEpoch);
           await this.checkCodecheckBeforePush(task, actionEpoch, operation.target_branch);
           assertActive();
@@ -13612,56 +13037,43 @@ export class TaskService {
             throw new TaskControlError(task.summary.detail ?? "无法清理平台本地目录");
           }
         }),
-      finishReviewAfterPush: operation => handoffReview({
-        eligible: () => canHandoffReview(task.mission, task.summary, operation.review_handoff)
-          && !task.pendingMainSteers?.length && !!this.effectivePlatformUrl(),
-        // 本地未提交文件不会随 push 传输，不要求为了交接清空工作区。
-        ready: async () => (await this.prePushRevision(task)).sha === operation.push_receipt?.sha,
-        stage: () => this.stageReviewReplies(task), record: () => this.recordActiveFeedbackResult(task),
-        canVerify: () => this.atHostDeliveryWait(task),
-        assertActive,
-        flush: () => this.flushReviewReplyOutbox(task),
-        complete: () => { operation.review_handoff = true; new TaskHostLedger(task.summary).update(operation); },
-        wait: healthy => {
-          task.mission = undefined;
-          task.summary.status = "verifying";
-          if (healthy) task.summary.detail = "检视修改已推送，宿主继续发送回复并验证本次提交";
-          task.summary.delivery!.loop!.state = "verifying";
-          this.persist(task); this.ensureMergeWatch(task);
-        },
-      }),
-      confirmPush: operation => confirmHostPush({
-        summary: task.summary, cwd: task.cwd, humanGate: task.humanGate,
-        accountDefault: () => this.options.pushConfirmation?.(task.summary.luban_account),
-        contribution: snapshot => this.deliveryContribution(task, snapshot),
-        pushFiles: (branch, head) => this.readPushFileList(task, branch, head),
-        persist: () => this.persist(task), notifyWaiting: () => this.notifyWaiting(task),
-      }, operation, assertActive),
-      push: async (branch, sha) => {
-        await assertNoCodecheckCommits(task.cwd!, await frozenTaskBaseline(task.cwd!));
-        return this.pushFromHost(task, branch, sha);
+      push: async (branch, sha, auxiliary) => {
+        requireIdleWorkspace();
+        const cwd = auxiliary ? taskRepositoryPath(task.cwd!, auxiliary.url, "auxiliary") : task.cwd!;
+        await assertNoCodecheckCommits(cwd, auxiliary?.base_sha ?? await frozenTaskBaseline(cwd));
+        assertActive();
+        return this.pushFromHost(task, branch, sha, auxiliary);
       },
       verify: async () => {
         if (!this.options.prepush?.enabled) throw new TaskControlError("未配置宿主验证；可在任务容器内直接运行编译和 UT");
+        requireIdleWorkspace();
         const state = JSON.parse(readFileSync(join(task.cwd!, ".mae-flow.json"), "utf8"));
         return { ready: await this.preparePush(task, state.config?.["分支名"], state.config?.["基线分支"], actionEpoch, false), prepush: task.summary.delivery?.prepush };
       },
-      watch: createdMr => this.ensureMergeWatch(task, createdMr),
+      watch: createdMr => {
+        this.ensureMergeWatch(task, createdMr);
+        if (tsFlow && !this.atHostDeliveryWait(task) && task.summary.delivery?.git_push) {
+          task.summary.delivery.pipeline_background = true;
+          this.persist(task);
+          this.bypass(task, "提前建 MR 后观察流水线", this.pollPipeline(task, actionEpoch, { background: true, immediately: true }));
+        }
+      },
       watchPush: () => {
         if (!this.effectivePlatformUrl()) return;
         if (this.needsDeliveryBeforePipeline(task)) {
           task.summary.status = "verifying";
           task.summary.detail = "代码已推送，正在接续创建 MR";
           this.persist(task);
+          this.markPublishedRequirementHandoff(task, actionEpoch, task.summary.delivery?.sha);
           setImmediate(() => this.bypass(task, "推送后创建 MR",
             this.tryDeliver(task, actionEpoch)));
           return true;
         }
         task.summary.delivery = { ...task.summary.delivery, pipeline: task.summary.delivery?.pipeline ?? "待查询", pipeline_background: true };
         this.persist(task); this.ensureMergeWatch(task);
-        this.bypass(task, "提前推送验证监听", this.pollPipeline(task, actionEpoch, true));
+        this.bypass(task, "提前推送验证监听", this.pollPipeline(task, actionEpoch, { background: true }));
       },
-      acceptPipeline: (sha, run) => this.acceptPipelineRun(task, sha, run, actionEpoch, !this.pipelineCanTakeOver(task)),
+      acceptPipeline: (sha, run, mode = "tool") => this.acceptPipelineRun(task, sha, run, actionEpoch, mode),
       syncFeedback: () => this.syncFeedbackStoreFromKernel(task),
       deferAnnotation: (id, revision, actor, reason) => { this.verifyAnnotation(task.summary.id, id, actor, false, { revision, outcome: "deferred", reason }); },
       syncBranch: async (branch, target) => {
@@ -13669,10 +13081,12 @@ export class TaskService {
         const cwd = task.cwd!;
         const currentBranch = String(runSafeWorktreeGit(cwd, ["branch", "--show-current"]).stdout).trim();
         if (currentBranch !== branch || branch === target) throw new TaskControlError("当前分支与任务绑定不符");
-        const unresolved = String(runSafeWorktreeGit(cwd, ["diff", "--name-only", "--diff-filter=U"]).stdout).trim();
-        if (unresolved) return `当前已有冲突，请先解决并 git add、git commit，再调用 sync_branch：\n${unresolved}\n保留双方必要改动，不确定业务取舍时询问责任人，不要直接选一边。`;
-        const dirty = String(runSafeWorktreeGit(cwd, ["status", "--porcelain", "--untracked-files=no"]).stdout).trim();
-        if (dirty) throw new TaskControlError("请先提交当前修改再同步；宿主不会重置或暂存覆盖你的工作");
+        const unresolved = String(runSafeWorktreeGit(cwd, ["diff", "--name-only", "--diff-filter=U"],
+          { configs: [["diff.autoRefreshIndex", "false"]] }).stdout).trim();
+        if (unresolved) return `以下文件仍有合并冲突：\n${unresolved}\n请保留双方必要改动，解决后 git add、git commit。业务取舍不明确时询问责任人。`;
+        const staged = runSafeWorktreeGit(cwd, ["diff", "--cached", "--quiet"]);
+        if (staged.status !== 0) throw new TaskControlError("请先核对暂存区并提交或取消暂存，再同步分支");
+        requireIdleWorkspace();
         let result = "";
         for (const ref of [branch, target]) {
           let prepared = false;
@@ -13682,22 +13096,72 @@ export class TaskService {
             ready: (message) => { prepared = true; result = message; },
           });
           if (!prepared) throw new TaskControlError(task.summary.detail || "分支同步未完成");
-          if (String(runSafeWorktreeGit(cwd, ["diff", "--name-only", "--diff-filter=U"]).stdout).trim()) return result;
+          if (String(runSafeWorktreeGit(cwd, ["ls-files", "--unmerged"]).stdout).trim()) return result;
         }
-        return `${result}\n已同步远端任务分支与目标分支。继续原目标；执行受影响的编译与 UT（C++ 按项目约定执行 UT 编译），确认双方行为后再请求 push，更新原 MR。不要把旧 SHA 的验证结果当成本次验证。`;
+        return `${result}\n已同步远端任务分支与目标分支。继续原目标，按同步影响选择编译与 UT；需要发布时请求 push 更新原 MR。新提交的流水线结果按实际运行记录核对。`;
       },
-      cloneReference: async url => {
-        const sandbox = this.prepareHostGitSandbox(this.options.gitCredential?.(task.summary.luban_account));
-        try { return await this.cloneRepo(join(task.cwd!, ".mae-flow-work", "reference-repos"), sandbox,
-          undefined, url, undefined, createHash("sha256").update(url).digest("hex").slice(0, 16), true); }
-        finally { this.cleanupHostGitCredential(sandbox); }
+      pullRepository: async (url, mode, signal) => {
+        if (!task.cwd) throw new TaskControlError("任务没有代码工作区");
+        const identity = this.options.gitCredential?.(task.summary.luban_account);
+        return prepareTaskRepository({
+          url, mode, signal, assertActive, cwd: task.cwd, summary: task.summary,
+          main: task.summary.repo_url ?? this.effectiveDefaultRepo(),
+          sandbox: new HostGitSandbox(this.options.dataDir, this.options.log), identity,
+          clone: sandbox => this.cloneRepo(sandbox.dir, sandbox, mode === "auxiliary" ? identity : undefined,
+            url, undefined, "checkout", true, false, { signal }),
+          repairOwnership: target => repairContainerCloneOwnership({ workspace: task.cwd!, dir: target, user: this.options.isolation?.user }),
+          persist: () => this.persist(task, true),
+        });
       },
       collaborate: text => this.publishCrossRepositoryUpdate(task.summary.id, task.summary.luban_account ?? "本地用户", text),
     };
   }
 
+  private async prepareAnalysisCheckouts(task: TaskState, epoch: number, root: string,
+    repositories: string[], offset = 0, commit?: () => void): Promise<boolean> {
+    const identity = this.options.gitCredential?.(task.summary.luban_account);
+    const sandbox = identity ? this.prepareHostGitSandbox(identity) : undefined;
+    try {
+      const options = { root, agentDir: join(task.summary.workspace, "pi-agent"), log: this.options.log,
+        entries: repositories.map((url, index) => ({ url, name: analysisRepositoryName(url, offset + index) })),
+        active: () => this.current(task, epoch),
+        clone: (staging: string, entry: { url: string; name: string }) =>
+          this.cloneRepo(staging, sandbox, identity, entry.url, task.summary.baseline, entry.name, true),
+      };
+      if (!commit) return await prepareAnalysisRepositories(options, task.summary.ticket ?? task.summary.id);
+      await appendAnalysisRepositories(options, commit);
+      return true;
+    } finally { this.cleanupHostGitCredential(sandbox); }
+  }
+
+  private async applyAnalysisRepositoryDecision(task: TaskState, waiting: WaitingRecord): Promise<void> {
+    const epoch = task.controlEpoch;
+    const current = task.summary.repositories ?? [];
+    const additions = pendingAnalysisRepositories(current, analysisRepositoryDecision(waiting));
+    if (additions.length) {
+      if (this.options.host?.repoPinned) throw new TaskControlError("本部署使用固定代码仓");
+      if (!this.isRequirementAnalysis(task) || !task.cwd || task.summary.requirement_graph?.stage === "confirmed") {
+        throw new TaskControlError("当前任务已离开需求分析，不能补充候选仓");
+      }
+      // 新仓需要新的只读挂载；保持 Pi 会话，下次 Bash 再创建容器。
+      if (task.containerReopen) await task.containerReopen;
+      const stopFailure = await this.stopTaskContainer(task, "补充代码仓时");
+      if (stopFailure) throw new TaskControlError(stopFailure);
+      const graph = task.summary.requirement_graph;
+      await this.prepareAnalysisCheckouts(task, epoch, task.cwd, additions, current.length, () => {
+        task.summary.repositories = [...current, ...additions];
+        if (graph) task.summary.requirement_graph = { ...graph, projection_state: "pending", projection_error: undefined };
+        try { this.persist(task, true); }
+        catch (error) { task.summary.repositories = current; task.summary.requirement_graph = graph; throw error; }
+      });
+    }
+    if (this.current(task, epoch)) this.continueAgentAfterDecision(task, waiting);
+  }
+
   private async launch(task: TaskState, epoch: number): Promise<void> {
     const { workspace } = task.summary;
+    const incoming = () => [...new Set([...ownerMessagesForRecovery(task), ...(task.pendingMainSteers ?? [])])];
+    const unsaid = task.resume ? undeliveredInterrupts(workspace, incoming()) : [];
     try {
       const agentDir = join(workspace, "pi-agent");
       mkdirSync(agentDir, { recursive: true });
@@ -13727,8 +13191,7 @@ export class TaskService {
       // 不能把重建会话跑进任务根目录(实测:内核找不到
       // 状态文件,messages 报"未初始化")。
       const savedCwd = this.options.host ? recoverTaskCwd(task.summary, workspace, task.cwd) : task.cwd;
-      const requirementAnalysis = this.isRequirementAnalysis(task);
-      const analysisOnly = requirementAnalysis;
+      const analysisOnly = this.isRequirementAnalysis(task);
       // 仓库复用取决于实际现场，queued 恢复的会话标志不能触发重复 clone。
       const resuming = !!savedCwd && savedCwd !== workspace && existsSync(savedCwd);
       let cwd = workspace;
@@ -13740,6 +13203,8 @@ export class TaskService {
         requirementPath,
       );
       let hostHooks;
+      let guardNativeRead = false;
+      let useTsFlow = false;
       let repositorySkillPaths: string[] = [];
       let loadedRepositorySkillNames: string[] = [];
       let repositorySkillResources: Array<KnowledgeResourceRef & {
@@ -13752,34 +13217,17 @@ export class TaskService {
       let knowledgeMaterialized = false;
       let activeWorkflowProfile = task.summary.workflow_profile;
       let workflowProfileMaterialized = !activeWorkflowProfile;
-      let promptSteerCount = 0;
       task.cwd = savedCwd ?? cwd;
       if (this.options.host && analysisOnly) {
         const analysisRoot = resuming ? savedCwd! : join(workspace, "repositories");
-        if (!resuming) {
-          mkdirSync(analysisRoot, { recursive: true });
-          const prepared = gitIdentity
-            ? this.prepareHostGitSandbox(gitIdentity) : undefined;
-          try {
-            // for...of 而不是 forEach:cloneRepo 已异步,forEach 不等
-            // async 回调,凭据会在克隆进行中被 finally 清掉。
-            const repositories = task.summary.repositories ?? [];
-            for (const [index, repository] of repositories.entries()) {
-              // readonly:分析现场推送硬禁用(没有内核门禁兜底,禁令
-              // 不能只写在 prompt 里)。
-              await this.cloneRepo(analysisRoot, prepared, gitIdentity,
-                repository, task.summary.baseline,
-                `${index + 1}-${basename(repository).replace(/\.git$/, "") || "repo"}`,
-                true);
-            }
-          } finally {
-            this.cleanupHostGitCredential(prepared);
-          }
-          const ticket = task.summary.ticket ?? task.summary.id;
-          const artifactDir = join(analysisRoot, ".mae-flow-work", ticket);
-          mkdirSync(artifactDir, { recursive: true });
-          writeFileSync(join(artifactDir, ".ticket-id"), `${ticket}\n`);
+        const repositories = task.summary.repositories ?? [];
+        const repositoryNames = repositories.map(analysisRepositoryName);
+        const incomplete = "候选仓未准备完整，已保留原目录，尚未启动分析";
+        if (resuming && !existsSync(join(analysisRoot, ".mae-flow-work"))
+            && repositoryNames.some(name => !existsSync(join(analysisRoot, name)))) {
+          throw new Error(incomplete);
         }
+        if (!resuming && !await this.prepareAnalysisCheckouts(task, epoch, analysisRoot, repositories)) return;
         cwd = analysisRoot;
         task.cwd = cwd;
         materializeRequirementAssets(
@@ -13793,17 +13241,10 @@ export class TaskService {
           cwd, task.summary.requirement, task.summary.requirement_document);
         // 恢复旧分析现场时也清除曾经持久化的 helper；每个仓仍可正常
         // fetch/read，但 pushurl 固定为不可写地址。
-        (task.summary.repositories ?? []).forEach((repository, index) => {
-          const repoDir = join(analysisRoot,
-            `${index + 1}-${basename(repository).replace(/\.git$/, "") || "repo"}`);
-          this.hardenAgentGitBoundary(agentDir, repoDir);
-        });
-        const bindings = (task.summary.repositories ?? []).map(
-          (repository, index) => ({
-            repository,
-            workspace: join(analysisRoot,
-              `${index + 1}-${basename(repository).replace(/\.git$/, "") || "repo"}`),
-          }));
+        for (const name of repositoryNames) this.hardenAgentGitBoundary(agentDir, join(analysisRoot, name), task);
+        const bindings = repositories.map((repository, index) => ({
+          repository, workspace: join(analysisRoot, repositoryNames[index]),
+        }));
         const materialized = materializeRepositorySkills({
           selected: task.summary.repository_skills,
           bindings,
@@ -13834,21 +13275,22 @@ export class TaskService {
           prompt = [
             prompt,
             "服务重启后继续需求理解；已有分析产物和代码现场都在，"
-              + "不要从头推翻，先读取现有 Chain 文档并继续。",
+              + "先读取已有澄清记录和方案，沿用已确认的结论。",
             task.pendingResume
               ? "用户对上一个检视问题的答复如下，连同批注一起处理：\n\n"
                 + renderDecision(task.pendingResume)
               : "",
-            undeliveredInterrupts(workspace).length
+            unsaid.length
               ? "重启前用户还补充了：\n\n"
-                + undeliveredInterrupts(workspace).join("\n\n")
+                + unsaid.join("\n\n")
               : "",
           ].filter(Boolean).join("\n\n");
         }
       } else if (this.options.host) {
         if (resuming) {
           cwd = savedCwd!;
-          await applyGitCommitIdentity(cwd, gitIdentity);
+          try { await applyGitCommitIdentity(cwd, gitIdentity); }
+          finally { this.repairTaskGitOwnership(task, cwd, true); }
         } else {
           const prepared = gitIdentity
             ? this.prepareHostGitSandbox(gitIdentity) : undefined;
@@ -13871,8 +13313,19 @@ export class TaskService {
         requirementPath = materializeRequirementDocument(
           cwd, task.summary.requirement, task.summary.requirement_document,
           Boolean(task.summary.parent_task_id) || isMainTaskDelivery(task.summary));
-        this.hardenAgentGitBoundary(agentDir, cwd);
+        this.hardenAgentGitBoundary(agentDir, cwd, task);
         let deliveryUnitReady = false;
+        let missingDeliveryDocuments: string[] = [];
+        const parent = task.summary.parent_task_id ? this.tasks.get(task.summary.parent_task_id) : undefined;
+        const storyOwner = parent ?? (!this.isTsTaskFlow(task) && isMainTaskDelivery(task.summary) ? task : undefined);
+        if (storyOwner?.summary.requirement_graph?.source_document === "story.md") {
+          try {
+            const published = readCurrentStory(storyOwner.summary.workspace);
+            if (published) publishDeliveryDocument(workspace, DELIVERY_CHAIN, published, cwd);
+          } catch (error) {
+            this.options.log?.(`任务 ${task.summary.id} 未能同步最新发布的设计，保留当前工作稿：${error}`);
+          }
+        }
         try {
           hasDependencyHandoff = await this.materializeDependencyHandoff(task, cwd);
         } catch (cause) {
@@ -14020,23 +13473,11 @@ export class TaskService {
           if (lane) order["交付方式"] = lane;
           // 子任务的任务书是执行入口；整体方案负责依赖上下文，原始需求
           // 只负责按需补充业务背景与验收语义。
-          // 三份文件都在 Agent 看见代码前由宿主定格，不能再把任务书
-          // 拼到几十万字原文末尾碰运气。旧子任务若只有 Chain，仍保留
-          // 原有入口，重启迁移会尽力补齐任务书。
-          const planSource = join(workspace, DELIVERY_CHAIN_SOURCE);
-          const unitSource = join(workspace, DELIVERY_UNIT_SOURCE);
-          if (existsSync(planSource)) {
-            materializeDeliveryDocument(cwd, AGENT_DELIVERY_CHAIN,
-              readFileSync(planSource, "utf-8"));
-            order["需求文档"] = AGENT_DELIVERY_CHAIN;
-          }
-          if (existsSync(unitSource)) {
-            materializeDeliveryDocument(cwd, AGENT_DELIVERY_UNIT,
-              [dependencyScheduleContext(task.summary), readFileSync(unitSource, "utf-8")].filter(Boolean).join("\n\n"));
-            order["需求文档"] = AGENT_DELIVERY_UNIT;
-            deliveryUnitReady = existsSync(planSource)
-              && Boolean(requirementPath);
-          }
+          const plan = prepareDeliveryDocument(workspace, cwd, DELIVERY_CHAIN);
+          const unit = prepareDeliveryDocument(workspace, cwd, DELIVERY_UNIT);
+          if (unit || plan) order["需求文档"] = unit?.name ?? plan?.name;
+          deliveryUnitReady = Boolean(unit && plan && requirementPath);
+          missingDeliveryDocuments = [unit, plan].flatMap(document => document?.missing ? [document.name] : []);
           writeFileSync(join(cwd, ".mae-flow-order.json"),
             JSON.stringify(order, null, 2) + "\n");
           // 平台的现场文件不该混进交付提交:登记进 .git/info/exclude
@@ -14051,8 +13492,7 @@ export class TaskService {
             // 修复 Agent 为了收干净工作区,把它提交进了**用户的 .gitignore**
             // 并随 MR 推走,平台关切污染了用户仓)。
             const missing = [
-              ".mae-flow-order.json", AGENT_DELIVERY_CHAIN,
-              AGENT_DELIVERY_UNIT,
+              ".mae-flow-order.json", ...DELIVERY_DOCUMENTS.flatMap(doc => [doc.working, `${doc.working}.*.tmp`]),
               ".mae-flow-dependencies.md", ".mae-flow-issue.md",
               AGENT_REQUIREMENT_DOCUMENT,
               ...FLOW_RUNTIME_LOCAL_EXCLUDES,
@@ -14069,18 +13509,7 @@ export class TaskService {
           this.options.log?.(
             `[order] 下单事实写入失败(fail-open,退回 prompt 转述): ${cause}`);
         }
-        const kernel = new KernelHost({
-          kernelRoot: this.options.host.kernelRoot,
-          workspace: cwd,
-          fileAccessRoot: workspace,
-          transcriptPath,
-          taskId: task.summary.id,
-          python: this.options.host.python,
-          log: this.options.log,
-        });
-        // 首条 prompt = 需求 + 内核自己的开工引导(转发壳/init 指引),
-        // 不由云端复述内核该说的话。重启后的 sessionstart 对内核是
-        // 常态(老宿主重启会话同款),ACTIVE 状态下引导即当前步指引。
+        useTsFlow = this.isTsTaskFlow(task);
         const originalRequirementContext = requirementContext(
           task.summary.requirement,
           task.summary.requirement_document,
@@ -14088,18 +13517,28 @@ export class TaskService {
         );
         const inheritedRequirement = deliveryUnitReady ? [
           mainTaskDeliveryContext(task.summary, cwd),
-          "【当前交付单元 · 必读顺序】先完整读取 .mae-flow-unit.md。"
-            + "它是当前任务的任务书和范围边界；然后读取"
-            + " .mae-flow-chain.md 理解上下游，最后按需查阅"
+          `【开发任务说明 · 阅读顺序】先完整读取 ${DELIVERY_UNIT.working}。`
+            + "它说明本任务的职责和范围；然后读取"
+            + ` ${DELIVERY_CHAIN.working} 阅读需求设计、了解上下游，最后按需查阅`
             + " .mae-flow-requirement.md 核对用户原始需求。"
-            + "后两份是背景与约束参考，不得据此擅自扩大当前单元范围。"
-            + "三者冲突或任务书不足以落地时，明确指出冲突并停下来询问，"
+            + "后两份是背景与约束参考，不得据此擅自扩大本任务范围。"
+            + "三者冲突或开发任务说明不足以落地时，明确指出冲突并停下来询问，"
             + "不要猜。",
+          "也可用 task_document 按相同工作文件名读取任务书和需求设计。",
+          parent && this.hasPublishedOverallStory(parent)
+            ? `要核对父任务最新发布的设计，可用 task_document 读取任务 ${parent.summary.id} 的 ${OVERALL_STORY_ARTIFACT}。` : "",
           originalRequirementContext,
-        ].join("\n\n") : originalRequirementContext;
-        const requirementForAgent = continuationInstructions(task.summary)
-          ? `${continuationInstructions(task.summary)}\n\n以下是历史背景材料：\n${inheritedRequirement}`
-          : inheritedRequirement;
+        ].filter(Boolean).join("\n\n") : [
+          mainTaskDeliveryContext(task.summary, cwd),
+          originalRequirementContext,
+        ].filter(Boolean).join("\n\n");
+        const requirementForAgent = [
+          missingDeliveryDocuments.length
+            ? `工作区缺少曾经派发的 ${missingDeliveryDocuments.join("、")}。请核对当前要求和已有修改，补齐仍需使用的文档。` : "",
+          continuationInstructions(task.summary)
+            ? `${continuationInstructions(task.summary)}\n\n以下是历史背景材料：\n${inheritedRequirement}`
+            : inheritedRequirement,
+        ].filter(Boolean).join("\n\n");
         const repairKernelOwnership = () => {
           if (!this.options.isolation) return;
           repairContainerKernelOwnership({
@@ -14110,37 +13549,98 @@ export class TaskService {
         // Cloud 已经明确创建了交付任务：宿主先机械 init/current，再让
         // 模型入场。检视/流水线/冲突返工必须在此之前由可信宿主执行
         // feedback-open；bootstrap 永远不从 terminal 重开配置单。
-        const bootstrap = kernel.bootstrapManaged(requirementForAgent);
-        task.kernelBootstrap = bootstrap;
+        this.syncWorkspaceReviewResolutions(task);
+        this.openOwnerMessageFeedback(task);
         let guidance: string;
-        try { guidance = await bootstrap; }
-        finally { if (task.kernelBootstrap === bootstrap) task.kernelBootstrap = undefined; }
-        repairKernelOwnership();
+        if (useTsFlow) {
+          const tsUtMethod = task.summary.ut_generation_method
+            || availableUtGenerationMethod([
+              ...(task.summary.team_skills ?? []).map((skill) => skill.name),
+              ...loadedRepositorySkillNames,
+            ]);
+          const tsBoot = await trackTaskHostToolWrite(task, () => bootstrapTsRequirementFlow({
+            gitCheckout: this.options.isolation ? async (branch, create) => {
+              task.containerWorkspace = cwd;
+              const container = await this.activeTaskContainer(task);
+              if (!this.current(task, epoch)) throw new TaskControlError("任务已暂停，停止切换工作分支");
+              const args = tsBranchCheckoutArgs(branch, create).map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(" ");
+              const result = await container.exec(`git -c core.hooksPath=/dev/null -c core.fsmonitor=false ${args}`, cwd,
+                { onData: () => {}, timeout: 60 });
+              if (result.exitCode !== 0) throw new TaskControlError("任务容器未能切换到工作分支");
+              if (!this.current(task, epoch)) throw new TaskControlError("任务已暂停，停止准备交付");
+            } : undefined,
+            cwd,
+            taskId: task.summary.id,
+            afterGitWrite: this.taskGitWorktreeHandoff(task, cwd),
+            ticket: task.summary.ticket,
+            badge: gitIdentity?.username ?? task.summary.luban_account ?? "dev",
+            baseline: task.summary.baseline ?? "main",
+            requirementDoc: requirementPath ?? AGENT_REQUIREMENT_DOCUMENT,
+            utGenerationMethod: tsUtMethod,
+            executionContract: {
+              ...CLOUD_EXECUTION_CONTRACT,
+              continuous_review: this.options.host?.continuousReview === true,
+            },
+          }));
+          this.options.log?.(
+            `[ts-flow] 任务 ${task.summary.id} 已就绪（step=${tsBoot.state.current}，${tsBoot.branchNote}）`,
+          );
+          task.progressPulse = undefined;
+          guidance = this.requirementStageGuidance(task, tsBoot.state);
+          repairKernelOwnership();
+        } else {
+          const kernel = new KernelHost({
+            kernelRoot: this.options.host.kernelRoot,
+            workspace: cwd,
+            fileAccessRoot: workspace,
+            transcriptPath,
+            taskId: task.summary.id,
+            python: this.options.host.python,
+            log: this.options.log,
+          });
+          // Cloud 已经明确创建了交付任务：宿主先机械 init/current，再让
+          // 模型入场。检视/流水线/冲突返工必须在此之前由可信宿主执行
+          // feedback-open；bootstrap 永远不从 terminal 重开配置单。
+          const bootstrap = kernel.bootstrapManaged(requirementForAgent);
+          task.kernelBootstrap = bootstrap;
+          try { guidance = await bootstrap; }
+          finally { if (task.kernelBootstrap === bootstrap) task.kernelBootstrap = undefined; }
+          repairKernelOwnership();
+          if (!this.current(task, epoch)) return;
+          guardNativeRead = kernel.canUseCloudReadGuard();
+          hostHooks = {
+            preTool: async (event) => {
+              if (guardNativeRead && kernel.isOrdinaryRead(event)) return undefined;
+              const result = await kernel.preTool(event);
+              repairKernelOwnership();
+              return result;
+            },
+            postTool: async (event) => {
+              if (guardNativeRead && kernel.isOrdinaryRead(event) && kernel.hasCurrentPanel()) return undefined;
+              const result = await kernel.postTool(event);
+              repairKernelOwnership();
+              return result;
+            },
+            flush: kernel.flush.bind(kernel),
+          };
+        }
         if (!this.current(task, epoch)) return;
         prompt = guidance
           ? `${requirementForAgent}\n\n${guidance}`
           : requirementForAgent;
         if (resuming) {
-          // 重启期间收到的决定,正文必须随重建会话一起给模型。
-          //
-          // 踩过的坑(用户实测):批注随决定提交后,模型回来说"你上次点了
-          // 需要调整代码,但具体意见没有落盘"。查下来是真的:injectDecision
-          // 只把答复写进事件日志/transcript(我们的账)并经 posttooluse 交给
-          // 内核,而内核那条通道只认结构化选项;`messages` 看的是
-          // UserPromptSubmit 捕获的普通用户消息,工具答复的正文不在里面。
-          // 重建会话又没有挂起的工具调用可 resolve——于是选项到了、理由丢了,
-          // 模型只能空手回来再问一遍。用户的话必须由我们自己送到。
           const answered = task.pendingResume
             ? renderDecision(task.pendingResume) : "";
-          const unsaid = undeliveredInterrupts(workspace);
           const continuingFeedback = Boolean(
             task.mission && task.summary.delivery?.mr_url);
           prompt = [
             requirementForAgent,
             guidance,
             "执行会话继续，原上下文是否恢复以宿主的会话恢复说明为准。" +
-            "流程真相以内核状态为准。执行 current 核对当前步骤，不重做已经完成的工作;" +
-            "已登记的用户答复直接沿用(执行 messages 查看)，仍待答复的问题保留;" +
+            "沿用宿主已给的当前步骤指引和用户答复，保留仍待答复的问题。" +
+            (useTsFlow
+              ? "继续当前阶段工作，完成后调用 advance_stage 推进。"
+              : "收到会话恢复指令时先按它对齐内核；其他情况下，只有步骤指引或关键答复缺失、与现场冲突时，才按需核对 current 或 messages。") +
             (continuingFeedback
               ? "不要重复提问;沿用现有现场完成本轮反馈并交还宿主验证。"
               : "不要重复提问;继续推进首次交付流程。"),
@@ -14154,19 +13654,6 @@ export class TaskService {
               : "",
           ].filter(Boolean).join("\n\n");
         }
-        hostHooks = {
-          preTool: async (event) => {
-            const result = await kernel.preTool(event);
-            repairKernelOwnership();
-            return result;
-          },
-          postTool: async (event) => {
-            const result = await kernel.postTool(event);
-            repairKernelOwnership();
-            return result;
-          },
-          flush: kernel.flush.bind(kernel),
-        };
       } else if (resuming || task.resume) {
         // 非内核模式(演练/测试)同样不许丢话:重建会话没有挂起的工具
         // 调用可 resolve,决定正文只能由这条 prompt 送到模型眼前。
@@ -14180,9 +13667,9 @@ export class TaskService {
             ? "用户对上一个问题的答复原文如下,按它继续,不要再问一遍:\n\n"
               + renderDecision(task.pendingResume)
             : "",
-          ...(undeliveredInterrupts(workspace).length
+          ...(unsaid.length
             ? ["重启前用户还插话说了下面这些,一并按它办:\n\n"
-               + undeliveredInterrupts(workspace).join("\n\n")]
+               + unsaid.join("\n\n")]
             : []),
         ].filter(Boolean).join("\n\n");
       }
@@ -14219,22 +13706,26 @@ export class TaskService {
           ...loadedRepositorySkillNames,
         ]);
         task.summary.ut_generation_method = utGenerationMethod;
-        prompt = `${prompt}\n\nCloud 执行契约(宿主事实):你的 Bash 在隔离容器中执行,`
-          + `容器里可以自由编译、运行单测来验证自己的改动——有构建链就`
-          + `尽管用,没有就如实说明留给流水线,不要为编译环境卡住。`
-          + `你可以自主编译和运行 UT，无需等待审批；编译和 UT 应在编码过程中按改动影响及时执行，复用仍有效的验证，`
-          + `不要等最终交付。平台保留基线预热，但交付前不会自动补跑 Build-Fix；`
-          + `需要独立验证时才主动调用 retry_verification。记录命令、范围、版本和结果，`
-          + `改动影响已有结论时补验；未执行、失败或环境缺失如实说明。`
-          + `基线预热、本次改动的 UT、按需 Build-Fix 和绑定 SHA 的权威流水线结果分别如实记录,`
-          + `不能互相冒充;反馈最终处置由责任人决定。可用的 UT 编写方式是「${utGenerationMethod}」,`
-          + `写测试前先按它读取对应 skill 或仓内写法。不要编造命令、结果、`
-          + `数量或绿灯。代码提交用任务容器的 Git;已有任务授权内可随时用`
-          + `task_control push/create_mr 阶段性发布,无需先修完所有旧问题。`
-          + `验证可用 retry_verification,流水线用 task_pipeline;缺少能力如实说明。`
-          + `宿主工具 queued 后结束本轮,由 Cloud 执行并把真实结果带回原会话；不需要重新开工或全量检查现场。`
-          + `不要读取或索要 Git 令牌。较新的责任人要求优先,明确不再处理的`
-          + `反馈逐条 defer_feedback;保留失败事实,不把暂缓或推送当成验证通过。`;
+        if (useTsFlow) {
+          prompt = `${prompt}\n\n执行约定：按需本地编译/跑单测并如实记录结果（UT=${utGenerationMethod}）；`
+            + `只提交业务改动，勿提交平台隐藏目录或读取令牌；如需查询任务现场/流水线/反馈，调用 \`task_context\` / \`task_control\` / \`task_pipeline\`。`;
+        } else {
+          prompt = `${prompt}\n\nCloud 执行契约(宿主事实):你的 Bash 在隔离容器中执行。`
+            + `编译和单测按需在编码过程中完成，无需审批。环境缺失时如实记录，由远端流水线验证。`
+            + `平台保留基线预热，独立 Build-Fix 按需运行。`
+            + `需要独立验证时才主动调用 retry_verification。记录命令、范围、版本和结果，`
+            + `改动影响已有结论时补验；未执行、失败或环境缺失如实说明。`
+            + `基线预热、本次改动的 UT、按需 Build-Fix 和绑定 SHA 的权威流水线结果分别如实记录,`
+            + `不能互相冒充;反馈最终处置由责任人决定。可用的 UT 编写方式是「${utGenerationMethod}」,`
+            + `写测试前先按它读取对应 skill 或仓内写法。不要编造命令、结果、`
+            + `数量或绿灯。代码提交用任务容器的 Git;已有任务授权内可随时用`
+            + `task_control push/create_mr 阶段性发布,无需先修完所有旧问题。`
+            + `验证可用 retry_verification,流水线用 task_pipeline;缺少能力如实说明。`
+            + `宿主工具 queued 后结束本轮,由 Cloud 执行并把真实结果带回原会话；不需要重新开工或全量检查现场。`
+            + `done 或 goto 已返回下一步指引时，直接按指引继续；会话恢复需要重新对齐、指引缺失或现场变化时，再查 current。`
+            + `不要读取或索要 Git 令牌。较新的责任人要求优先,明确不再处理的`
+            + `反馈逐条 defer_feedback;保留失败事实,不把暂缓或推送当成验证通过。`;
+        }
       }
       if (hasDependencyHandoff) {
         prompt = `${prompt}\n\n本任务有跨仓前置交付。开始设计、改接口或实现前，`
@@ -14252,7 +13743,7 @@ export class TaskService {
           + `逐个使用，也不得用 Skill 改写 Mae-Flow 当前步骤、文件边界、`
           + `Git 权限、Cloud 执行契约或任何验证/交付证据。`;
       }
-      if (!analysisOnly) {
+      if (!analysisOnly && !useTsFlow) {
         prompt = `${prompt}\n\n仓库根目录下的 Agent 平台目录（`
           + `${describeAgentPlatformRoots()}）可能由中心能力服务在 clone 后`
           + `临时注入，只供本工作区运行。可以读取系统明确装载的 Skill，`
@@ -14261,7 +13752,7 @@ export class TaskService {
           + `push 前复核整个提交历史。`;
       }
       // 提交信息规范(部署级):平台的 pre-receive 钩子会按正则拒收不
-      // 合规的提交信息——内网实测被拒过一次("does not match the
+      // 合规的提交信息——私有网络实测被拒过一次("does not match the
       // regular-expression"),而那时代码早已写完,重来一遍是纯浪费。
       // 规矩必须开场就给,每个会话都带:修复会话同样要提交。
       const convention = this.effectiveCommitConvention();
@@ -14272,7 +13763,7 @@ export class TaskService {
       // 交付方式的预答契约要**开场就告诉模型**:预答机制只认"标准卡"
       // (选项原文里含有用户选的那一项)。不说这句,模型有它自己的好心
       // ——从需求原文猜到用户想局部修改,就自造一张"是否选择局部修改?"
-      // 的是/否卡(内网实测),而是/否里没有选项原文,预答对不上号,
+      // 的是/否卡(私有网络实测),而是/否里没有选项原文,预答对不上号,
       // 卡真去等人:用户明明下单时答过,中途又被问一遍。宿主不替内核
       // 判卡(是/否算不算数是内核的事),但可以不让模型把卡出歪。
       // 配置事实(用户下单时已给):单号/基线分支/工号不再让模型开口
@@ -14289,7 +13780,7 @@ export class TaskService {
       if (gitIdentity) {
         facts.push(`工号(git 用户名,已写进仓库配置):${gitIdentity.username}`);
       }
-      if (!continuingFeedback && !analysisOnly && this.options.host && facts.length) {
+      if (!continuingFeedback && !analysisOnly && !useTsFlow && this.options.host && facts.length) {
         prompt = `${prompt}\n\n配置事实(用户下单时已提供,配置确认直接`
           + `采用,不要再逐项询问):${facts.join(";")}。其余配置项照`
           + `内核口径取值或询问。`;
@@ -14298,70 +13789,113 @@ export class TaskService {
       // (已选定则"直接 done --choice 不出卡";旧快照没这契约则照旧
       // 举卡)。prompt 只补一句立场,具体怎么走听内核的——两种内核
       // 版本都不矛盾。唯一要钉死的是不许自造"是/否"卡:选项原文对
-      // 不上号,预答接不住,只能真去等人(内网实测)。
+      // 不上号,预答接不住,只能真去等人(私有网络实测)。
       const activeLane = task.summary.lane;
-      if (!continuingFeedback && !analysisOnly && this.options.host && activeLane) {
+      if (!continuingFeedback && !analysisOnly && !useTsFlow && this.options.host && activeLane) {
         prompt = `${prompt}\n\n交付方式用户已在下单时选定:`
           + `${activeLane}(已写入工作区下单事实,内核能读到)。`
           + `流程走到交付方式选择时**严格照内核指令执行**:内核说直接`
           + ` done --choice 就直接执行,内核要求出卡就**原样列出标准`
-          + `选项**(系统会替用户选中含「${activeLane}」的那一`
-          + `项)。禁止自造"是/否"确认卡,禁止替用户改选。`;
+          + `选项**(系统会交回下单时已选的「${activeLane}」`
+          + `)。禁止自造"是/否"确认卡,禁止替用户改选。`;
       }
-      if (task.pendingAssistantHandoff) {
-        prompt = `${prompt}\n\n${task.pendingAssistantHandoff}`;
-      }
-      if (task.pendingMainSteers?.length) {
-        promptSteerCount = task.pendingMainSteers.length;
-        prompt = `${prompt}\n\n主任务启动前或暂停前尚未读取的用户补充（按原始顺序优先处理）：\n`
-          + task.pendingMainSteers.map((text) => `- ${text}`).join("\n");
-      }
-      // 专项使命(修复环)压轴:模型最后读到的最要紧。这里只用不清——
-      // 修复会话跑一半被重启,使命要跟着 task.json 回来再喂一遍;
-      // 清账在 settle 收口处,会话真做完了才算消费掉。
       if (task.mission) prompt = `${prompt}\n\n${task.mission}`;
       prompt = [prompt, dependencyScheduleContext(task.summary)].filter(Boolean).join("\n\n");
-      prompt += `\n\n${taskHostGoal(this.taskHostRuntime(task, epoch))}`;
-      // 容器隔离:bash 进任务专属容器(工作区同路径挂载),
-      // 起不来直接抛=任务 failed——静默降级回宿主是假隔离。
+      if (!useTsFlow && !(analysisOnly && this.isTsTaskFlow(task))) {
+        prompt += `\n\n${taskHostGoal(this.taskHostRuntime(task, epoch))}`;
+      }
       if (this.options.isolation) {
-        // 工作区记在任务上:防御性重建必须挂回同一个目录，需求理解单
-        // 的 cwd 是 repositories/，普通任务则是仓库根。
-        task.containerWorkspace = cwd;
-        task.container = await this.startCodingContainer(task);
-        if (!this.current(task, epoch)) {
-          await task.container.stop().catch(() => undefined);
-          task.container = undefined;
-          return;
+        if (!this.current(task, epoch)) return;
+        if (task.container && this.mainContainerWorkspaces.get(task.container) !== cwd) {
+          throw new Error("当前容器不属于本次编码工作区");
         }
+        task.containerWorkspace = cwd;
+        const container = await this.activeTaskContainer(task);
+        if (!this.current(task, epoch)) return;
+        if (container.diagnostics?.crossRepoSearch) prompt += `\n\n任务环境：${container.diagnostics.crossRepoSearch}`;
       }
       if (await this.finishHostAction(task, epoch) || !this.current(task, epoch)) return;
       if (task.summary.parent_task_id) this.startBaselineWarmup(task, epoch);
-      task.driver = await CloudSession.create({
+      const savedEngine = savedTaskAgentEngine(task.summary, cwd);
+      let actualAgentEngine = savedEngine ?? this.taskAgentEngine(task);
+      reconcileQueuedInterventions(task, () => this.annotations(task), () => this.writeTaskState(task, true), true);
+      const observeTurn = this.reviewRoundArchive(task).mainTurnObserver(cwd);
+      const mainEventLog = new EventLog(join(workspace, "events.jsonl"), (event) => {
+        this.bypass(task, "记录工作轮改动", observeTurn(event));
+        this.bypass(task, "投影事件", this.options.projection?.appendEvent(event));
+      });
+      const tsFlowTools = useTsFlow
+        ? createRequirementFlowTools({
+            cwd, workspace, taskId: task.summary.id,
+            afterGitWrite: this.taskGitWorktreeHandoff(task, cwd, true),
+            assertActive: () => {
+              if (!this.current(task, epoch) || this.takeoverOwnsWorkspace(task, true)) throw new TaskControlError("会话已暂停或交接，停止推进阶段");
+            },
+            trackWrite: work => trackTaskHostToolWrite(task, work),
+            checkStageConfirmation: (step, generation) => this.checkStageConfirmation(task, step, generation),
+            onStageAdvanced: (_state, _from, to) => {
+              task.progressPulse = undefined;
+              task.pendingStageTurn = (to === "open" || to === "story" || to === "build") ? to : undefined;
+            },
+          })
+        : [];
+      const containerTools = this.options.isolation ? createTaskContainerTools({ task: task.summary, cwd, analysis: analysisOnly,
+        container: () => this.activeTaskContainer(task), assertActive: () => {
+          if (!this.current(task, epoch) || this.takeoverOwnsWorkspace(task, true)) throw new TaskControlError("会话已暂停或交接，无法使用任务容器");
+        } }) : [];
+      const driver = await trackTaskHostToolWrite(task, () => CloudSession.create({
         taskId: task.summary.id,
+        thinkingLevel: () => this.taskThinkingLevel(task),
         workspace: cwd,
         agentDir,
-        additionalSystemInstructions: [COMMIT_CONTENT_GUIDANCE],
+        additionalSystemInstructions: [COMMIT_CONTENT_GUIDANCE, ...(!analysisOnly ? [OWNER_MESSAGE_GUIDANCE] : [])],
+        requirementWorkflow: true,
+        tsRequirementFlow: useTsFlow || (analysisOnly && this.isTsTaskFlow(task)),
+        interventions: {
+          isCurrent: () => this.current(task, epoch) && !this.takeoverOwnsWorkspace(task, true),
+          list: () => this.current(task, epoch)
+            ? reconcileQueuedInterventions(task, () => this.annotations(task), () => this.persist(task, true)) : [],
+          consume: ids => consumeQueuedInterventions(task, ids, this.annotations(task), () => this.persist(task, true)),
+          saveAttempts: attempts => saveICodeInterventionAttempts(task, attempts, () => this.writeTaskState(task, true)),
+        },
+        agentEngine: actualAgentEngine, icodeAgentDir: join(workspace, "agent"),
+        preserveMainSession: Boolean(savedEngine),
+        failClosedShell: Boolean(this.options.host), taskRootWorkspace: workspace,
+        onCreating: handle => {
+          task.connectingDriverCancel = handle.cancel;
+          if (!this.current(task, epoch)) handle.cancel();
+        },
+        onICodeFallback: () => { actualAgentEngine = "pi"; },
+        managedRequirementWorkflow: Boolean(this.options.host && !analysisOnly),
+        guardNativeRead: guardNativeRead || (analysisOnly && Boolean(this.options.host)),
         repositoryResourceBlocks: () =>
           readResourceBlocks(this.options.dataDir),
-        // 任务记忆：检索工具与每轮临时上下文，故障不阻塞模型。
+        // 任务记忆随需求、步骤或失败变化在后台检索，也可以主动查询。
         // 拆分提议:只给单仓直接开发的主任务。
-        extraTools: [...(this.memoryTools(task) ?? []), ...this.splitTools(task), ...createTaskHostTools(this.taskHostRuntime(task, epoch))],
+        extraTools: [...(this.memoryTools(task) ?? []), ...this.splitTools(task),
+          ...containerTools, ...tsFlowTools, ...(analysisOnly && this.isTsTaskFlow(task) ? [createTsAnalysisOutputTool(cwd, task.summary.ticket ?? task.summary.id, () => {
+            if (!this.current(task, epoch) || this.takeoverOwnsWorkspace(task, true)) throw new TaskControlError("会话已暂停或交接，停止保存分析材料");
+          })] : []),
+          ...createTaskHostTools(this.taskHostRuntime(task, epoch)),
+          ...(analysisOnly && this.options.host && !this.options.host.repoPinned ? [createAnalysisRepositoryTool(task, () => this.current(task, epoch)
+            && task.summary.requirement_graph?.stage !== "confirmed")] : [])],
         componentKnowledge: this.componentKnowledge(task),
-        memoryContext: () => this.taskMemoryContext(task),
+        memoryContext: () => this.taskMemoryContext(task, "on-change"),
         componentAnalysisContext: () => this.componentAnalysisContext(task),
         // 分析卡上残留的 repo-N 序号机械换成仓库名(prompt 已按名称呼,
         // 这是第二道)。编码会话没有序号清单,不挂。
         humanizeQuestionText: analysisOnly
-          ? (text) => humanizeRepositoryIds(text, this.analysisRepositoryNames(task))
+          ? (text) => humanizeRepositoryIds(text, analysisRepositoryNames(task.summary.repositories))
           : undefined,
-        // 举卡前核对(2026-09-05):检视意见没处理完不许举确认卡,只放行
-        // 合规的澄清卡;拦下的话作为工具错误回给模型,原会话继续。
-        prepareHumanQuestion: (input) => reviewDecisionContract(requirementDecisionContract(input, this.isRequirementAnalysis(task)), stepChoiceEffects(this.options.host?.kernelRoot, this.reviewContractStep(task, undefined))).question,
-        beforeHumanQuestion: (input) => this.beforeReviewQuestion(task, input),
+        prepareHumanQuestion: input => {
+          const state = useTsFlow ? readTsFlowState(task.cwd) : undefined;
+          const question = state ? prepareTsStageQuestion(state, input) : input;
+          return this.taskReviewContract(task, question, this.reviewChoiceEffects(task, question)).question;
+        },
+        beforeHumanQuestion: (input, callId) => this.beforeReviewQuestion(task, input, callId),
         humanFacing: true,
         // 宿主级 skill:<数据目录>/skills 放一次,每个任务都带
-        // (团队的 UT 写法指南在内网,老宿主靠手动集成进子 agent)。
+        // (团队的 UT 写法指南在私有网络,老宿主靠手动集成进子 agent)。
         hostSkillsDir: taskHostSkillsDir(this.options.dataDir, task.summary),
         knowledgeModuleDataDir: this.options.dataDir,
         knowledgeContext: task.summary.host_skills_pinned ? undefined : {
@@ -14375,10 +13909,9 @@ export class TaskService {
         repositorySkillResources,
         businessModuleKnowledge,
         knowledgeTrace: this.knowledgeTrace(task, cwd),
-        currentStep: () => this.currentStepLabel(task),
-        // 上下文撑爆时自愈压缩用的锚:与主动压缩同一个内核现场,
-        // 摘要围绕"当前步骤+已确认配置"组织,不由云端编造。
-        compactAnchor: () => this.kernelAnchor(task),
+        currentStep: (expectedStep) => this.currentStepLabel(task, expectedStep),
+        compactAnchor: useTsFlow ? undefined : () => this.kernelAnchor(task),
+        progressiveBashCompaction: !useTsFlow && !analysisOnly,
         onTokenUsage: (sample) => this.recordTaskTokenUsage(task, sample),
         vision: this.taskVision(task),
         // 任务级选择 > 解析咽喉(设置层默认 > 部署默认);任务级的记在
@@ -14387,18 +13920,14 @@ export class TaskService {
         // (ADR-0068,承 Beta 旧例)。
         provider: modelBundle.choice?.provider ?? this.options.provider,
         model: modelBundle.choice?.model ?? this.options.model,
-        eventLog: new EventLog(
-          join(workspace, "events.jsonl"),
-          (event) => this.bypass(
-            task, "投影事件", this.options.projection?.appendEvent(event))),
+        eventLog: mainEventLog,
         transcript: new TranscriptStore(transcriptPath, "main"),
-        resumeSession: task.resume === true && (resuming || !this.options.host),
+        resumeSession: task.resume === true && (resuming || !this.options.host || Boolean(savedEngine)),
         gate: new GateService({
           contract: analysisOnly
             ? createRequirementAnalysisGateContract(
                 cwd,
-                join(cwd, ".mae-flow-work", task.summary.ticket
-                  ?? task.summary.id),
+                join(cwd, ".mae-flow-work", assertSafeTicketSegment(task.summary.ticket ?? task.summary.id)),
                 this.options.contract, this.reviewReceiptsPath(task),
               )
             : this.options.contract,
@@ -14408,84 +13937,95 @@ export class TaskService {
           cwd,
           log: this.options.log,
           failClosed: Boolean(this.options.host),
+          managedFeedbackReceipts: Boolean((useTsFlow || this.options.host?.continuousReview) && !analysisOnly),
         }),
         humanGate: task.humanGate,
         hostHooks: withLiveReviewReceipts(hostHooks, {
           current: () => this.current(task, epoch),
           list: () => this.annotations(task).list(),
+          files: [join(workspace, "annotations.jsonl"), this.reviewReceiptsPath(task)],
+          batch: () => {
+            const loop = task.summary.delivery?.loop;
+            return loop?.review_source === "workspace" ? loop.workspace_review_annotation_ids : undefined;
+          },
           consume: () => this.consumeReviewProcessingReceipts(task),
           log: (message) => this.options.log?.(`任务 ${task.summary.id} 运行中回执：${message}`),
         }),
         bashOperations: task.container
           ? {
-              // 不锁死开场那个容器实例:等人期间它会被释放,这里必须
-              // 每次现取,取不到就现开(开不起来照样抛,不回宿主)。
-              exec: async (command, dir, execOptions) =>
-                (await this.activeTaskContainer(task))
-                  .exec(command, dir, execOptions),
+              exec: async (command, dir, execOptions) => {
+                if (!this.current(task, epoch)) throw new TaskControlError("编码会话已交接");
+                const container = await this.activeTaskContainer(task);
+                if (!this.current(task, epoch)) throw new TaskControlError("编码会话已交接");
+                return container.exec(command, dir, execOptions);
+              },
+            }
+          : undefined,
+        containerExec: task.container?.name
+          ? {
+              containerName: task.container.name,
+              user: this.options.isolation?.user,
             }
           : undefined,
         afterFileMutation: this.options.isolation
           ? (path) => {
             repairTaskAgentFileOwnership({
               workspace, cwd, path,
-              feedbackResult: this.activeFeedbackResult(task)?.path,
               user: this.options.isolation?.user,
             });
           }
           : undefined,
         log: this.options.log,
-      });
+      }).finally(() => { task.connectingDriverCancel = undefined; }));
       if (!this.current(task, epoch)) {
-        task.driver.dispose();
-        task.driver = undefined;
-        await (task.container?.stop() ?? Promise.resolve())
-          .catch(() => undefined);
-        task.container = undefined;
+        driver.dispose();
         return;
       }
+      task.driver = driver;
+      task.summary.main_agent_engine = actualAgentEngine;
+      this.writeTaskState(task, true);
       if (task.summary.status === "pausing") {
         await this.finishPause(task, "running");
         return;
       }
       if (!task.summary.parent_task_id) this.startBaselineWarmup(task, epoch);
-      // 重建会话:恢复期收到的决定先补登记(tool_result 与崩溃前的
-      // tool_use 行 join,答案进内核台账),再从内核 current 续跑。
-      // 内核模式下克隆丢失=现场没了,决定无处可注,只能从头来。
       const rebuild = task.resume === true
         && (resuming || !this.options.host);
       const pending = task.pendingResume;
       task.resume = false;
       task.pendingResume = undefined;
-      if (rebuild && pending) {
-        task.driver.injectDecision(pending);
-      } else if (pending) {
+      if (pending && pending.step !== CLOUD_REQUIREMENT_PLAN_REVIEW_STEP && rebuild) {
+        const reminder = task.driver.injectDecision(pending);
+        if (reminder) prompt += `\n\n${reminder}`;
+      } else if (pending && !rebuild) {
         this.options.log?.(
           `任务 ${task.summary.id} 工作区丢失,决定无法回注,从头执行`);
       }
       if (pending) this.persist(task);
-      // 持久化使命可能来自旧版本；开场再次下发当前唯一回执地址。
+      // 恢复旧会话时也给出当前的逐条答复方式。
       const pendingReviews = pendingReviewProcessing(this.annotations(task).list());
-      if (pendingReviews.length) prompt += `\n\n${this.reviewReceiptInstructionsFor(task, pendingReviews)}`;
+      if (pendingReviews.length && !this.isTsTaskFlow(task)) prompt += `\n\n${this.reviewReceiptInstructionsFor(task, pendingReviews)}`;
       if (task.summary.delivery?.git_push?.sha) scopePipelineArtifacts(join(workspace, "pipeline"), task.summary.delivery.git_push.sha);
-      prompt += `\n\n${taskAgentMaterialInstructions(workspace)}`;
+      prompt += `\n\n${taskAgentMaterialInstructions(workspace, { tsFlow: this.isTsTaskFlow(task) })}`;
       prompt += `\n\n${this.activeFeedbackReceiptInstructions(task)}`;
+      // 工作区和会话准备完毕再取待送消息，包含启动期间新到的插话和检视意见。
+      if (task.pendingAssistantHandoff) {
+        prompt = `${prompt}\n\n${task.pendingAssistantHandoff}`;
+      }
+      const queuedMessages = [...new Set([...ownerMessagesForRecovery(task, pending?.waiting_id), ...(task.pendingMainSteers ?? [])])];
+      if (queuedMessages.length) {
+        prompt = `${prompt}\n\n主任务尚未收到的消息和工具结果（保留原始顺序与来源）：\n`
+          + queuedMessages.map((text) => `- ${text}`).join("\n");
+      }
       const turn = rebuild
         ? task.driver.startResume(prompt)
         : task.driver.start(prompt);
-      // prompt 构造之后、driver 就绪之前仍可能收到人工检视。构造前已有
-      // 的内容已经随 prompt 送达；窗口内新到的内容在同一只 Agent 上
-      // steer，不能因为启动竞态再开第二只会话抢工作区。
-      const lateSteers = (task.pendingMainSteers ?? []).slice(promptSteerCount);
       // start/startResume 已同步把 prompt 交给会话；到这里才消费一次性
       // 交还摘要。若此前进程退出，task.json 仍保留它，下次不会丢。
       if (task.pendingAssistantHandoff || task.pendingMainSteers?.length) {
         task.pendingAssistantHandoff = undefined;
         task.pendingMainSteers = undefined;
         this.writeTaskState(task);
-      }
-      for (const message of lateSteers) {
-        await task.driver.steer(message);
       }
       await this.settle(task, turn, epoch);
     } catch (error) {
@@ -14535,7 +14075,7 @@ export class TaskService {
 
   /** 外部验证的自愈预算:第一次挂起时开表,之后每次续命都对表。
    *
-   * 为什么要有:等待点上的每一次挂起都可能是暂时的(内网 push 504、
+   * 为什么要有:等待点上的每一次挂起都可能是暂时的(私有网络 push 504、
    * MR 网关抖、内核登记撞上并发),值得自己再试;但"再试"没有尽头就
    * 是死等——本仓的红线写死了凡等待必须带预算。预算沿用轮询那一档
    * (默认 30 分钟),不另立旋钮。 */
@@ -14656,8 +14196,9 @@ export class TaskService {
     }
     if (task.deliveryRecoveryActive) return;
     task.deliveryRecoveryActive = true;
-    const delay = recoveryDelayMs(
-      this.options.settings?.runtime() ?? {}, this.options.delivery);
+    const delay = task.recoveryGateRetry?.epoch === epoch
+      ? Math.max(0, task.recoveryGateRetry.nextAt - Date.now())
+      : recoveryDelayMs(this.options.settings?.runtime() ?? {}, this.options.delivery);
     const timer = setTimeout(() => {
       task.deliveryRecoveryActive = false;
       this.bypass(task, "交付自愈重试", this.runDeliveryRecovery(task, epoch));
@@ -14684,9 +14225,7 @@ export class TaskService {
       }
       return;
     }
-    // 因"内核暂时不可用"挂起的,先把没登记成的逐条回执补上再交付:回执
-    // 材料在工作区文件里,登记按结果摘要幂等,不需要再叫 Agent。仍不可用
-    // 就在预算内续等;换成别的原因(回执本身不合格)才如实停下叫人。
+    // 内核恢复后，结果已齐就直接登记。缺失或可补正时，把具体问题交回修复会话。
     if (heldForKernelUnavailable(task.summary.delivery?.waiting_on)) {
       const failure = this.recordActiveFeedbackResult(task);
       if (failure) {
@@ -14698,22 +14237,32 @@ export class TaskService {
         if (route.kind === "hold") {
           this.holdExternalVerification(task, failure);
           this.scheduleDeliveryRecovery(task, epoch);
-        } else if (route.kind === "dispatch") {
-          // 这批还没人处理过(派单和重启撞上了),不是回执不合格:重新派给
-          // 修复会话,不能拿"Agent 没有留下回执"把任务停在这儿等人。派单后
-          // 状态转 queued,recoveryStillNeeded 不再成立,不会自旋。
-          this.enqueueRepair(task,
-            "本批持续检视反馈还没有被处理过：上一次派单被中断，现场已恢复。"
-            + "请按下面的反馈清单逐条处理，并写出机器可核对的逐条回执。",
-            "反馈批次尚未处理，已重新派给修复会话");
+        } else if (route.kind === "dispatch" || route.kind === "repair") {
+          const batch = this.activeFeedbackResult(task);
+          if (batch && this.claimFeedbackReceiptRepair(task, batch.batchId, failure)) {
+            this.enqueueRepair(task, this.feedbackReceiptRepairPrompt(failure),
+              "正在接续已有现场并补齐逐条反馈回执");
+          } else {
+            this.markVerificationStalled(task, failure,
+              route.kind === "dispatch" ? "evidence_missing" : "evidence_invalid");
+          }
         } else {
           this.markVerificationStalled(task, failure, route.stall_class);
         }
         return;
       }
+      if (task.pendingOwnerMessages?.length) {
+        task.pendingMainSteers = [...new Set([...(task.pendingMainSteers ?? []), ...ownerMessagesForRecovery(task)])];
+        this.queueMainSession(task, "反馈结果已恢复，继续当前任务");
+        return;
+      }
     }
     if (Date.now() >= this.verificationDeadline(task)) {
       this.markVerificationStalled(task, this.stallReason(task), "infrastructure");
+      return;
+    }
+    if (task.recoveryGateRetry?.epoch === epoch && Date.now() < task.recoveryGateRetry.nextAt) {
+      this.scheduleDeliveryRecovery(task, epoch);
       return;
     }
     await this.tryDeliver(task, epoch);
@@ -14758,93 +14307,87 @@ export class TaskService {
     epoch: number,
     stale: boolean,
   ): void {
-    if (task.evidenceRetryActive) return;
-    if (task.summary.delivery?.stalled) return;
-    // 核销重试也吃同一份预算:平台把某个 job 报成 skipped/manual 时
-    // 它永远不会变绿,原来会每 10 秒拉一个内核子进程一直转到天荒地老。
-    if (Date.now() >= this.verificationDeadline(task)) {
+    const scope = publicationScope(task.summary);
+    const stillCurrent = () => {
+      const delivery = task.summary.delivery;
+      return !verificationIsObservationOnly(task) && samePublication(scope, publicationScope(task.summary))
+        && !delivery?.stalled && (!delivery?.git_push || delivery.git_push.sha === sha)
+        && evidenceRetryStillValid({
+          current: this.current(task, epoch),
+          status: task.summary.status,
+          sha: delivery?.sha,
+          expectedSha: sha,
+          pipeline: delivery?.pipeline,
+          stale,
+        });
+    };
+    if (!stillCurrent()) return;
+    const before = task.summary.delivery?.verify_deadline;
+    const pending = task.evidenceRetryActive;
+    if (pending?.sha === sha && samePublication(pending.scope, scope) && pending.epoch === epoch
+        && pending.deadline === before && pending.stale === stale) return;
+    clearTimeout(pending?.timer);
+    task.evidenceRetryActive = undefined;
+    const deadline = this.verificationDeadline(task);
+    const expected = task.summary.delivery?.verify_deadline;
+    const canRetry = () => {
+      if (!stillCurrent() || task.summary.delivery?.verify_deadline !== expected) return false;
+      if (Date.now() < deadline) return true;
       this.markVerificationStalled(task, this.stallReason(task), "evidence_missing");
-      return;
-    }
-    task.evidenceRetryActive = true;
-    const delay = recoveryDelayMs(
-      this.options.settings?.runtime() ?? {}, this.options.delivery);
+      return false;
+    };
+    if (!canRetry()) return;
+    if (before !== expected) this.persist(task);
+    const delay = Math.min(deadline - Date.now(), recoveryDelayMs(
+      this.options.settings?.runtime() ?? {}, this.options.delivery));
     const timer = setTimeout(() => {
-      task.evidenceRetryActive = false;
-      if (!evidenceRetryStillValid({
-        current: this.current(task, epoch),
-        status: task.summary.status,
-        sha: task.summary.delivery?.sha,
-        expectedSha: sha,
-        pipeline: task.summary.delivery?.pipeline,
-        stale,
-      })) return;
+      if (task.evidenceRetryActive?.timer !== timer) return;
+      task.evidenceRetryActive = undefined;
+      if (!canRetry()) return;
       this.bypass(task, "流水线证据自动重试", stale
         ? this.tryDeliver(task, epoch)
-        : this.retryPipelineEvidence(task, sha, epoch));
+        : this.retryPipelineEvidence(task, sha, epoch, deadline, canRetry));
     }, delay);
     timer.unref();
+    task.evidenceRetryActive = { scope, sha, epoch, deadline: expected, stale, timer };
   }
 
-  /** 同 SHA 只查已有 run 并重做 record，绝不 POST trigger。查询短暂失败
-   * 时仍可用上次已落袋的整体状态重试登记。 */
+  /** 重新登记前，按正常监听的规则读取本次提交的最新流水线。 */
   private async retryPipelineEvidence(
     task: TaskState,
     sha: string,
     epoch: number,
+    deadline: number,
+    canRetry: () => boolean,
   ): Promise<void> {
-    if (!this.current(task, epoch)
-        || task.summary.status !== "verifying"
-        || task.summary.delivery?.sha !== sha) return;
-    let status: "success" | "failed" = "success";
-    let checks = task.summary.delivery.checks;
-    let log = "";
+    const platformUrl = this.effectivePlatformUrl();
+    const unchanged = unchangedPipelineFacts(task.summary);
+    const stillReadingSameRun = () => unchanged() && canRetry();
+    let observation: Awaited<ReturnType<typeof readTaskPipelineRun>>;
     try {
-      const repo = encodeURIComponent(
-        task.summary.repo_url ?? this.effectiveDefaultRepo() ?? "");
-      const mrId = task.summary.delivery?.mr_id;
-      const result = await fetch(
-        `${this.effectivePlatformUrl()}/pipeline/status`
-        + `?sha=${sha}&repo=${repo}`
-        + (mrId !== undefined
-          ? `&mr=${encodeURIComponent(String(mrId))}` : ""),
-        { headers: this.platformIdentity(task) }).then((r) => readJson(r));
-      if (!this.current(task, epoch)
-          || task.summary.status !== "verifying") return;
-      // 与主轮询同一道防过期结果核验:重试登记也不许拿别的提交的灯凑数。
-      const allRuns = Array.isArray(result.runs) ? result.runs : [];
-      const latestRuns = allRuns.length ? [allRuns.at(-1)!] : [];
-      const terminal = selectTerminalRun<Record<string, unknown> & {
-        status?: string; sha?: string; is_valid?: boolean;
-      }>(latestRuns, sha).run;
-      if (allRuns.length && !terminal) {
-        // 查询成功且最新 run 明确尚未形成可接收终态时，不能回退复用
-        // 上一次 success；把任务重新交给常规轮询，等这次最新 run。
-        task.summary.delivery = {
-          ...task.summary.delivery,
-          pipeline: "running",
-          skipped: undefined,
-        };
-        this.persist(task);
-        this.bypass(task, "流水线轮询", this.pollPipeline(task, epoch));
-        return;
-      }
-      if (terminal) {
-        status = terminal.status === "failed" ? "failed" : "success";
-        checks = parsePipelineChecks(terminal.checks);
-        log = String(terminal.log ?? "");
-        task.summary.delivery = {
-          ...task.summary.delivery,
-          pipeline: status,
-          skipped: undefined,
-          ...(checks !== undefined ? { checks } : {}),
-        };
-      }
+      if (!platformUrl) throw new Error("尚未配置流水线平台");
+      observation = await readTaskPipelineRun({
+        platformUrl, sha, repo: task.summary.repo_url ?? this.effectiveDefaultRepo(),
+        mr: deliveryMrIid(task.summary.delivery),
+        credential: this.options.gitCredential?.(task.summary.luban_account),
+        timeoutMs: Math.min(30_000, deadline - Date.now()),
+      });
     } catch (error) {
-      this.options.log?.(
-        `任务 ${task.summary.id} 流水线证据刷新失败(仍重试登记): ${String(error)}`);
+      if (!stillReadingSameRun()) return;
+      this.options.log?.(`任务 ${task.summary.id} 刷新流水线结果失败，将在原期限内重试：${String(error)}`);
+      this.schedulePipelineEvidenceRetry(task, sha, epoch, false);
+      return;
     }
-    await this.pipelineVerdict(task, sha, status, log, checks, epoch);
+    if (!stillReadingSameRun()) return;
+    const run = reconcilePublicationRun(task.summary, observation.run, observation.observeOnly);
+    task.summary.delivery = { ...task.summary.delivery, ...pipelineObservation(task.summary.delivery, run), skipped: undefined };
+    if (!run || run.status === "running") {
+      this.persist(task);
+      this.bypass(task, "流水线轮询", this.pollPipeline(task, epoch));
+      return;
+    }
+    await this.pipelineVerdict(task, sha, run.status, run.log ?? "", run.checks, epoch,
+      run.status === "success" ? { deadline, canRetry } : undefined);
   }
 
   /** 读取真正准备传输的 Git 提交。git push 只传 HEAD 可达对象，工作区
@@ -14941,125 +14484,17 @@ export class TaskService {
     before: PrePushRevision,
     invalid: CommitSubjectRecord[],
   ): Promise<{ after: PrePushRevision; repaired: string[]; tree: string }> {
-    if (!task.cwd) throw new CommitMessagePolicyError("任务代码现场不可用，无法修正提交说明");
-    const git = (
-      args: string[],
-      commitIdentity?: SafeGitCommitIdentity,
-    ) => runSafeWorktreeGitAsync(task.cwd!, args, {
-      timeoutMs: 60_000,
-      ...(commitIdentity ? { commitIdentity } : {}),
-    });
-    const branch = await git(["symbolic-ref", "-q", "HEAD"]);
-    const branchRef = String(branch.stdout ?? "").trim();
-    if (branch.status !== 0 || !branchRef.startsWith("refs/heads/")) {
-      throw new CommitMessagePolicyError(
-        "当前代码现场不在任务分支上，系统不会自动改写 detached HEAD");
-    }
-    const range = await this.taskUnpushedRevisionArgs(task, before.sha);
-    const revisions = await git(["rev-list", "--reverse", "--topo-order", ...range]);
-    const commits = String(revisions.stdout ?? "").trim().split(/\s+/).filter(Boolean);
-    if (revisions.status !== 0 || !commits.length) {
-      throw new CommitMessagePolicyError(
-        `读取待修正提交历史失败：${String(
-          revisions.stderr || revisions.error || "没有找到未推送提交").trim().slice(0, 240)}`);
-    }
-    const pending = new Set(commits);
-    if (invalid.some((item) => !pending.has(item.sha))) {
-      throw new CommitMessagePolicyError(
-        "待修正提交已不属于当前未推送历史，现场可能刚发生变化，请重新尝试");
-    }
-    const oldTreeResult = await git(["rev-parse", `${before.sha}^{tree}`]);
-    const oldTree = String(oldTreeResult.stdout ?? "").trim();
-    if (oldTreeResult.status !== 0 || !oldTree) {
-      throw new CommitMessagePolicyError("读取提交内容指纹失败，未自动修正提交说明");
-    }
-
-    const invalidBySha = new Map(invalid.map((item) => [item.sha, item]));
-    const rewritten = new Map<string, string>();
-    const repaired: string[] = [];
-    for (const sha of commits) {
-      const metadata = await git(["show", "-s",
-        "--format=%T%x00%P%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B",
-        sha]);
-      if (metadata.status !== 0) {
-        throw new CommitMessagePolicyError(
-          `读取提交 ${sha.slice(0, 12)} 元数据失败：${String(
-            metadata.stderr || metadata.error || "未知 Git 错误").trim().slice(0, 200)}`);
-      }
-      const fields = String(metadata.stdout ?? "").split("\0");
-      if (fields.length < 9) {
-        throw new CommitMessagePolicyError(
-          `提交 ${sha.slice(0, 12)} 的元数据不完整，未改写历史`);
-      }
-      const [tree, parentsText, authorName, authorEmail, authorDate,
-        committerName, committerEmail, committerDate] = fields;
-      const parents = parentsText.trim().split(/\s+/).filter(Boolean);
-      const mappedParents = parents.map((parent) => rewritten.get(parent) ?? parent);
-      const bad = invalidBySha.get(sha);
-      const parentChanged = mappedParents.some((parent, index) => parent !== parents[index]);
-      if (!bad && !parentChanged) {
-        rewritten.set(sha, sha);
-        continue;
-      }
-      const originalMessage = fields.slice(8).join("\0").replace(/\n+$/, "");
-      let message = originalMessage;
-      if (bad) {
-        const subject = repairedPlatformCommitSubject(
-          task.summary.ticket ?? task.summary.id, bad.subject);
-        const lineBreak = originalMessage.indexOf("\n");
-        const body = lineBreak >= 0 ? originalMessage.slice(lineBreak + 1) : "";
-        message = `${subject}${body ? `\n${body}` : ""}`;
-        repaired.push(`${sha.slice(0, 12)}「${bad.subject}」→「${subject}」`);
-      }
-      const created = await git([
-        "commit-tree", tree,
-        ...mappedParents.flatMap((parent) => ["-p", parent]),
-        "-m", message,
-      ], {
-        authorName,
-        authorEmail,
-        authorDate,
-        committerName,
-        committerEmail,
-        committerDate,
+    const cwd = task.cwd;
+    if (!cwd) throw new CommitMessagePolicyError("任务代码现场不可用，无法修正提交说明");
+    try {
+      return await rewriteTaskCommitGraph({
+        cwd, before: before.sha, invalid, ticket: task.summary.ticket ?? task.summary.id,
+        revisionArgs: head => this.taskUnpushedRevisionArgs(task, head),
+        invalidSubjects: head => this.invalidTaskCommitSubjects(task, head),
+        readRevision: () => this.prePushRevision(task),
+        log: this.options.log,
       });
-      const nextSha = String(created.stdout ?? "").trim();
-      if (created.status !== 0 || !/^[0-9a-f]{40,64}$/i.test(nextSha)) {
-        throw new CommitMessagePolicyError(
-          `重建提交 ${sha.slice(0, 12)} 失败：${String(
-            created.stderr || created.error || "Git 未返回新提交").trim().slice(0, 200)}`);
-      }
-      rewritten.set(sha, nextSha);
-    }
-
-    const nextHead = rewritten.get(before.sha);
-    if (!nextHead || nextHead === before.sha || repaired.length !== invalid.length) {
-      throw new CommitMessagePolicyError("提交说明修正结果不完整，原分支未发生变化");
-    }
-    const nextTreeResult = await git(["rev-parse", `${nextHead}^{tree}`]);
-    const nextTree = String(nextTreeResult.stdout ?? "").trim();
-    if (nextTreeResult.status !== 0 || nextTree !== oldTree) {
-      throw new CommitMessagePolicyError(
-        "修正提交说明后的代码内容指纹发生变化，原分支未发生变化");
-    }
-    const invalidAfter = await this.invalidTaskCommitSubjects(task, nextHead);
-    if (invalidAfter.length) {
-      throw new CommitMessagePolicyError(
-        `修正后仍有 ${invalidAfter.length} 条提交说明不合规，原分支未发生变化`,
-        invalidAfter);
-    }
-    const updated = await git(["update-ref", branchRef, nextHead, before.sha]);
-    if (updated.status !== 0) {
-      throw new CommitMessagePolicyError(
-        `任务分支在修正期间发生变化，未覆盖新现场：${String(
-          updated.stderr || updated.error || "Git 拒绝原子更新").trim().slice(0, 200)}`);
-    }
-    const after = await this.prePushRevision(task);
-    if (after.sha !== nextHead) {
-      throw new CommitMessagePolicyError("提交说明已重建但任务分支未指向新提交，请人工检查现场");
-    }
-    await preserveGitAiNotes(task.cwd!, rewritten, this.options.log);
-    return { after, repaired, tree: oldTree };
+    } finally { this.repairTaskGitOwnership(task, cwd); }
   }
 
   /**
@@ -15119,17 +14554,19 @@ export class TaskService {
   }
 
   /** 脏路径清单(空数组=clean)。为什么要路径不只要布尔(2026-08-25
-   * 内网事故复盘):构建在同挂载工作区里落产物时,"工作区仍有未提交
+   * 私有网络事故复盘):构建在同挂载工作区里落产物时,"工作区仍有未提交
    * 业务改动"这句既没告诉模型该核对什么,也没告诉人有哪些本地现场,
    * 每一轮验证都在同一处失败还说不出原因。git 读不到时返回哨兵行——
    * 判 dirty 并把原因说出来,不许把"读不到"伪装成"干净"。 */
-  private async prePushDirtyPaths(task: TaskState): Promise<string[]> {
-    if (!task.cwd) return ["(任务没有代码工作区)"];
+  private async prePushDirtyPaths(task: TaskState, cwd = task.cwd): Promise<string[]> {
+    if (!cwd) return ["(任务没有代码工作区)"];
     const status = await runSafeWorktreeGitAsync(
-      task.cwd, [
+      cwd, [
         "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", ".",
-        ":(exclude).mae-flow.json", ":(exclude).mae-flow-*",
-        ":(exclude).mae-flow-work/**", ":(exclude).codecheckcli/**",
+        // 隔离的 Git 视图不读取仓库的 info/exclude，显式沿用平台的本地文件范围。
+        ...FLOW_RUNTIME_LOCAL_EXCLUDES.map(path =>
+          `:(exclude)${path.endsWith("/") ? `${path}**` : path}`),
+        ":(exclude).mae-flow-*",
         ...AGENT_PLATFORM_PATHSPECS,
       ], { timeoutMs: 30_000 });
     if (status.status !== 0) {
@@ -15315,7 +14752,7 @@ export class TaskService {
     if (!task.cwd) throw new Error("Build-Fix 缺少代码工作区");
     if (task.driver) throw new Error("已有 Agent 会话在运行，不能启动 Build-Fix");
     // 平台目录继续本地忽略；同时清理旧版本按文件勾选写入的永久 ignore。
-    this.registerAgentPlatformLocalExcludes(task.cwd);
+    this.registerAgentPlatformLocalExcludes(task.cwd, [], task);
     this.refreshOwnerInputs(task);
     const isolation = this.options.isolation;
     if (!isolation) {
@@ -15345,7 +14782,7 @@ export class TaskService {
 
     const agentDir = join(task.summary.workspace, "pi-agent");
     mkdirSync(agentDir, { recursive: true });
-    this.hardenAgentGitBoundary(agentDir, task.cwd);
+    this.hardenAgentGitBoundary(agentDir, task.cwd, task);
     // build-notes 的目录由宿主预建:安全层只放行那一个文件,mkdir
     // .mae-flow-work 本身会被拦——使命让写、闸不让建目录,Agent 没出路。
     mkdirSync(join(task.cwd, ".mae-flow-work"), { recursive: true });
@@ -15403,7 +14840,7 @@ export class TaskService {
       // ownership 复验并清掉同名残留；round/SHA 只进 label 与收据。
       name: `mfc-${instance}-${task.summary.id}-prepush`,
       log: this.options.log,
-      volumes: mounts.volumes,
+      volumes: [...mounts.volumes, ...taskReadOnlyContainerMounts(task.summary, task.cwd, false)],
       limits: {
         memory: isolation.memory,
         cpus: isolation.cpus,
@@ -15478,6 +14915,7 @@ export class TaskService {
     // mutationGeneration 补上。使命已经禁止用 shell 文本替换伪装修改，
     // Bash 修改最终 commit 后 tree 也会自然变化。
     let mutationGeneration = 0;
+    const noteMutation = (path: string) => { if (!/(?:^|[\\/])\.mae-flow-work(?:[\\/]|$)/.test(path)) mutationGeneration += 1; };
     const codeContentIdentity = async (): Promise<string> => {
       // 护栏自己的版本探针不能占用容器执行通道：容器故障/超时应该精确
       // 归到用户真正发出的构建命令，而不是先打中一条额外的内部命令。
@@ -15548,12 +14986,22 @@ export class TaskService {
           message: preflight.detail,
         });
       }
-      await applyGitCommitIdentity(task.cwd, this.options.gitCredential?.(task.summary.luban_account));
+      try { await applyGitCommitIdentity(task.cwd, this.options.gitCredential?.(task.summary.luban_account)); }
+      finally { this.repairTaskGitOwnership(task, task.cwd); }
       driver = await CloudSession.create({
         taskId: `${task.summary.id}:prepush:${request.round}`,
+        agentEngine: this.taskAgentEngine(task),
+        thinkingLevel: () => this.taskThinkingLevel(task),
         componentKnowledge: this.componentKnowledge(task),
         componentAnalysisContext: () => this.componentAnalysisContext(task),
-        extraTools: this.memoryTools(task)?.filter((tool: any) => tool.name === "knowledge"),
+        extraTools: [...(this.memoryTools(task)?.filter((tool: any) => tool.name === "knowledge") ?? []),
+          ...createTaskContainerTools({ task: task.summary, cwd: task.cwd, analysis: false, assertActive: () => {
+            if (abortController.signal.aborted) throw new TaskControlError("Build-Fix 已停止");
+          }, container: async () => ({
+            exec: (command, cwd, options) => commands.run(() => container.exec(command, cwd, {
+              ...options, signal: abortController.signal, timeout: prePushCommandTimeoutSeconds(command, options.timeout, executionBudget),
+            })),
+          }) })],
         workspace: task.cwd,
         agentDir,
         additionalSystemInstructions: [COMMIT_CONTENT_GUIDANCE],
@@ -15668,10 +15116,9 @@ export class TaskService {
             }
           },
         },
+        onContainerFileMutation: noteMutation,
         afterFileMutation: (path) => {
-          if (!/(?:^|[\\/])\.mae-flow-work(?:[\\/]|$)/.test(path)) {
-            mutationGeneration += 1;
-          }
+          noteMutation(path);
           repairContainerMutationOwnership({
             workspace: task.cwd!,
             path,
@@ -15917,8 +15364,8 @@ export class TaskService {
           this.enqueueRepair(task, [
             "Build-Fix 已完成有限自修，但仍有可定位的代码问题。",
             state.message,
-            "该问题已作为当前任务的反馈批次登记。先执行 current，依据本轮",
-            "Build-Fix 事件与收据继续修复；始终沿用当前代码现场和交付对象。",
+            "该问题已作为当前任务的反馈批次登记。沿用本批步骤指引；尚未收到本批指引时再查 current。",
+            "依据本轮 Build-Fix 事件与收据继续修复，沿用当前代码现场和交付对象。",
           ].join("\n"), "Build-Fix 反馈已进入持续检视，正在继续修复");
           return false;
         } catch (error) {
@@ -16135,7 +15582,7 @@ export class TaskService {
     let historicalPushes: string[] = [];
     try {
       historicalPushes = new TaskHostLedger(task.summary).read().operations
-        .slice().reverse().flatMap(op => op.push_receipt ? [op.push_receipt.sha] : []);
+        .slice().reverse().flatMap(op => !op.repo_url && op.push_receipt ? [op.push_receipt.sha] : []);
     } catch { /* 浏览不因历史台账不可读而阻塞，全量仍可用。 */ }
     const latestPush = pushed?.sha ?? historicalPushes[0];
     const preferred = latestPush
@@ -16187,136 +15634,6 @@ export class TaskService {
       ...(agentNote ? { agent_note: agentNote } : {}),
       ...(verification ? { verification } : {}),
     };
-  }
-
-  /** 最终过目与人工意见复检遵守任务设置；历史文件清单不另设推送限制。 */
-  private pushReviewPolicy(task: TaskState): PushReviewPolicy {
-    const loop = task.summary.delivery?.loop;
-    return pushReviewPolicyFor({
-      reviewSource: loop?.review_source,
-      workspaceRecheckRequired: loop?.workspace_review_recheck_required,
-      unresolvedAnnotations: this.unresolvedAnnotations(task).length,
-      taskSetting: task.summary.push_confirmation,
-      accountDefault: () =>
-        this.options.pushConfirmation?.(task.summary.luban_account),
-    });
-  }
-
-  private async pushConfirmationSatisfied(
-    task: TaskState,
-    branch: string,
-    force = false,
-  ): Promise<boolean> {
-    const loop = task.summary.delivery?.loop;
-    const policy = this.pushReviewPolicy(task);
-    const { recheckRequired } = policy;
-    // 人工意见仍按原有复检处理，普通最终过目服从个人设置。
-    const required = force || policy.required;
-    if (!task.cwd) return true;
-    if (!await this.existingMergeRequestAllowsDelivery(task, task.controlEpoch)) return false;
-    if (!required) return true;
-    const snapshot = await deliveryChangeSnapshot(task.cwd);
-    if (!snapshot?.baseline) {
-      this.markVerificationStalled(task,
-        "开启了 push 前人工确认，但任务基线不可读，无法展示待推送的改动", "contract");
-      return false;
-    }
-    // 已推送的 SHA 直接核对 MR/流水线；未推送版本沿用既有人工决定。
-    if (task.summary.delivery?.git_push?.sha === snapshot.head) return true;
-    // 最终卡出现之前,所有已提交意见必须处理完成(2026-09-05):还没处理完
-    // 就先不举卡,让 Agent 接着处理;派过一轮仍未完成才按现状举卡。
-    const reviewGap = await this.reviewProcessingGap(task);
-    if (reviewGap.pending.length
-        && this.dispatchReviewProcessing(task, reviewGap.pending) !== "exhausted") {
-      return false;
-    }
-    const contribution = await this.deliveryContribution(task, snapshot);
-    const committed = contribution.paths;
-    const selection = task.summary.delivery_selection;
-    const decisions = task.humanGate.resolved();
-    if (!recheckRequired && hasPushApproval(selection, decisions)) return true;
-    const cycleToken = recheckRequired ? loop?.review_ids : latestPushDecision(decisions)?.waiting_id;
-    const callId = pushReviewCallId({
-      head: snapshot.head,
-      paths: committed,
-    }, cycleToken);
-    const waiting = task.summary.waiting;
-    if (waiting?.step === CLOUD_PUSH_CONFIRM_STEP) {
-      if (waiting.call_id === callId || samePaths(
-        normalizedDeliveryPaths(task.summary.delivery?.push_review?.committed_paths ?? []), committed)) return false; // 同范围旧版本卡也继续等原回答
-      task.humanGate.supersede(waiting.waiting_id, {
-        stateVersion: waiting.state_version,
-        notes: "待确认的改动已更新，展示当前提交内容",
-      });
-    }
-    const extras = snapshot.workspace_paths
-      .filter((path) => !committed.includes(path));
-    // HEAD 和文件集合用于展示；文件增减不会作废已有推送决定。
-    const reviewAnnotationIds = new Set(
-      loop?.workspace_review_annotation_ids ?? []);
-    const reviewItems = recheckRequired
-      ? this.annotations(task).list().filter((item) =>
-          reviewAnnotationIds.has(item.id))
-      : [];
-    const pendingReviewItems = reviewItems.filter((item) =>
-      item.status === "draft" || item.status === "sent");
-    const pushReview = await this.buildPushReviewPresentation(
-      task, snapshot, recheckRequired);
-    task.summary.delivery = {
-      ...task.summary.delivery,
-      push_review: pushReview,
-    };
-    const manifest = await this.readPushFileList(task, branch, snapshot.head);
-    const files = manifest.files;
-    const reviewContext = recheckRequired ? [
-      "**这是人工意见修改后的复检，不是按 push 次数重复询问。**",
-      reviewItems.length
-        ? `本轮关联 ${reviewItems.length} 条检视意见，目前还有 ${pendingReviewItems.length} 条待责任人逐条处置。`
-        : "本轮是整体检视意见返工，请在最终代码上确认修改结果。",
-      ...(pendingReviewItems.length ? [
-        "任务责任人请核对回执及最新材料，逐条确认处置结果；任务责任人的“确认推送”不能代替逐条处置。",
-      ] : ["逐条意见已经闭环，任务责任人可确认本次最终代码并推送。"]),
-    ] : [];
-    const context = [
-      "**请检视当前已提交的改动。确认后将推送并创建或更新 MR。**",
-      ...(task.summary.delivery?.codecheck ? [`CodeCheck 自查：${task.summary.delivery.codecheck.summary}`] : []),
-      `**${pushReview.title}：${pushReview.file_count} 个文件，+${pushReview.additions} / -${pushReview.deletions}。**`,
-      ...reviewContext,
-      // 名字必须与界面一字不差:页签叫「交付材料」、按钮叫「工作区
-      // 变更」。此前写「检视材料 → 本任务变更」,界面上根本没有这两个
-      // 词,新人在唯一的人审闸口满屏找不到入口(2026-08-30 审计)。
-      "完整代码变化在「交付材料 → 工作区变更」逐文件查看;发现问题可在"
-      + "代码行上留批注,选「需要调整代码」让 Agent 修改。",
-      "推送当前已提交的改动；发现问题可提出检视意见。" + PUSH_SCOPE_GUIDANCE,
-      "",
-      `提交分支：${branch} → ${task.summary.delivery?.target_branch ?? task.summary.baseline ?? "目标分支"}`,
-      files ? deliveryFileList(files) : manifest.unavailable_reason ?? "本次推送清单暂不可读",
-      ...(extras.length ? [
-        `另有 ${extras.length} 个工作区文件不在本次提交中(未跟踪/未暂存),`
-        + "不会被推送。"] : []),
-    ].join("\n");
-    task.summary.waiting = task.humanGate.createWaiting({
-      taskId: task.summary.id,
-      step: CLOUD_PUSH_CONFIRM_STEP,
-      callId,
-      questionInput: { questions: [{
-        question: `请检视本次待推送代码(${files ? `${files.length} 个文件 → ` : ""}${branch})，是否推送？`,
-        options: [PUSH_CONFIRM_ACCEPT, PUSH_CONFIRM_REWORK],
-      }], push_file_list: manifest, ...(files ? { delivery_files: files } : {}) },
-      context,
-    });
-    task.summary.status = "waiting_for_human";
-    task.summary.detail = pushWaitingDetail(
-      recheckRequired, pendingReviewItems.length);
-    this.persist(task);
-    if (recheckRequired) {
-      this.notifyWorkspaceReviewReady(task, snapshot.head);
-    } else {
-      this.notifyWaiting(task);
-    }
-    this.options.log?.(
-      `任务 ${task.summary.id} push 前确认卡已生成(HEAD ${snapshot.head.slice(0, 12)})`);
-    return false;
   }
 
   /** MFC-036:交付历史必须生长在任务定格基线之上。Agent 整理清单时
@@ -16375,34 +15692,36 @@ export class TaskService {
       return stall(`提交历史已脱离任务定格基线 ${frozen.slice(0, 7)},而分支上`
         + "还有别人直接推的提交;平台不改写别人的历史,请人工确认现场。");
     }
-    const replay = await git(["commit-tree", `${head}^{tree}`, "-p", frozen,
-      "-m", cloudCommitSubject(task.summary.ticket ?? task.summary.id, "fix",
-        "按任务定格基线重放净改动——历史重排已被平台整理")]);
-    const replayed = String(replay.stdout ?? "").trim();
-    if (replay.status !== 0 || !replayed) {
-      return stall(`按定格基线重放净改动失败:${String(
-        replay.stderr || replay.error || "").trim().slice(0, 200)}`);
-    }
-    const moved = await git(["reset", "--soft", replayed]);
-    if (moved.status !== 0) {
-      return stall(`按定格基线重放后切换 HEAD 失败:${String(
-        moved.stderr || moved.error || "").trim().slice(0, 200)}`);
-    }
-    // 重放合同:树逐字节一致 + 基线恢复为祖先。任一不成立都回到原 HEAD
-    // 如实停下,绝不带着可疑历史继续交付。
-    const sameTree = await git(["diff", "--quiet", head, "HEAD"]);
-    const nowAncestor = await git(["merge-base", "--is-ancestor",
-      frozen, "HEAD"]);
-    if (sameTree.status !== 0 || nowAncestor.status !== 0) {
-      await git(["reset", "--soft", head]);
-      return stall("按定格基线重放后复核未通过(树不一致或祖先关系仍断);"
-        + "已回到原 HEAD 停下,请人工确认。");
-    }
-    await preserveGitAiNotes(task.cwd!, new Map([[head, replayed]]), this.options.log);
-    this.options.log?.(`任务 ${task.summary.id} 提交历史曾脱离定格基线 ${
-      frozen.slice(0, 7)},已机械重放净改动(${head.slice(0, 7)} → ${
-      replayed.slice(0, 7)}),树内容未变。`);
-    return "repaired";
+    try {
+      const replay = await git(["commit-tree", `${head}^{tree}`, "-p", frozen,
+        "-m", cloudCommitSubject(task.summary.ticket ?? task.summary.id, "fix",
+          "按任务定格基线重放净改动——历史重排已被平台整理")]);
+      const replayed = String(replay.stdout ?? "").trim();
+      if (replay.status !== 0 || !replayed) {
+        return stall(`按定格基线重放净改动失败:${String(
+          replay.stderr || replay.error || "").trim().slice(0, 200)}`);
+      }
+      const moved = await git(["reset", "--soft", replayed]);
+      if (moved.status !== 0) {
+        return stall(`按定格基线重放后切换 HEAD 失败:${String(
+          moved.stderr || moved.error || "").trim().slice(0, 200)}`);
+      }
+      // 重放合同:树逐字节一致 + 基线恢复为祖先。任一不成立都回到原 HEAD
+      // 如实停下,绝不带着可疑历史继续交付。
+      const sameTree = await git(["diff", "--quiet", head, "HEAD"]);
+      const nowAncestor = await git(["merge-base", "--is-ancestor",
+        frozen, "HEAD"]);
+      if (sameTree.status !== 0 || nowAncestor.status !== 0) {
+        await git(["reset", "--soft", head]);
+        return stall("按定格基线重放后复核未通过(树不一致或祖先关系仍断);"
+          + "已回到原 HEAD 停下,请人工确认。");
+      }
+      await preserveGitAiNotes(cwd, new Map([[head, replayed]]), this.options.log);
+      this.options.log?.(`任务 ${task.summary.id} 提交历史曾脱离定格基线 ${
+        frozen.slice(0, 7)},已机械重放净改动(${head.slice(0, 7)} → ${
+        replayed.slice(0, 7)}),树内容未变。`);
+      return "repaired";
+    } finally { this.repairTaskGitOwnership(task, cwd); }
   }
 
   /** 兼容旧调用点：目录提示不再作为推送门禁。 */
@@ -16427,7 +15746,7 @@ export class TaskService {
   ): Promise<"unchanged" | "changed" | "blocked"> {
     if (!task.cwd) return "unchanged";
     const cwd = task.cwd;
-    this.registerAgentPlatformLocalExcludes(cwd);
+    this.registerAgentPlatformLocalExcludes(cwd, [], task);
     const snapshot = await deliveryChangeSnapshot(cwd);
     if (!snapshot?.baseline) return "unchanged";
     let contribution: { paths: string[]; base_sha: string };
@@ -16533,9 +15852,11 @@ export class TaskService {
       task.summary.delivery = { ...task.summary.delivery, skipped: detail };
       this.persist(task);
       return "blocked";
+    } finally {
+      this.repairTaskGitOwnership(task, cwd);
     }
 
-    this.registerAgentPlatformLocalExcludes(cwd);
+    this.registerAgentPlatformLocalExcludes(cwd, [], task);
     this.options.log?.(
       `任务 ${task.summary.id} 已移除提交历史中的平台本地目录：${
         describeDirtyPaths([...new Set([...platformPaths, ...platformHistory])])}`);
@@ -16577,10 +15898,27 @@ export class TaskService {
         businessModuleIds: (task.summary.business_modules ?? []).map(module => module.id),
       },
       base: await frozenTaskBaseline(task.cwd),
-      target: task.summary.delivery?.target_branch ?? target,
+      target: target ?? task.summary.delivery?.target_branch,
       ticket: task.summary.ticket,
       commitConvention: this.effectiveCommitConvention(),
       log: this.options.log,
+      onProgress: (text, recordEvent) => {
+        if (!this.current(task, epoch)) return;
+        try {
+          task.summary.detail = text;
+          if (recordEvent) {
+            const driver = task.driver ?? task.retainedSession?.driver;
+            if (driver) driver.noteCodecheckProgress(text);
+            else {
+              const log = new EventLog(this.eventLogPath(task.summary.id), event => this.bypass(
+                task, "记录 CodeCheck 进度", this.options.projection?.appendEvent(event)));
+              log.append({ eventId: log.lastEventId() + 1, taskId: task.summary.id, sessionId: "codecheck",
+                ts: new Date().toISOString(), kind: "codecheck_progress", payload: { text } });
+            }
+          }
+          this.persist(task);
+        } catch (error) { this.options.log?.(`任务 ${task.summary.id} 记录 CodeCheck 进度失败：${String(error)}`); }
+      },
       run: this.options.codecheck?.runner ?? (async request => {
         if (!this.options.isolation) throw new Error("CodeCheck 需要任务执行容器，未回退到宿主运行");
         if (!this.current(task, epoch)) throw new TaskControlError("任务已停止");
@@ -16592,10 +15930,10 @@ export class TaskService {
         const models = this.sessionModels(task);
         writeFileSync(join(agentDir, "models.json"), JSON.stringify(models.json));
         repairContainerMutationOwnership({ workspace: task.cwd!, path: join(request.repo, ".codecheckcli"), user: this.options.isolation?.user, recursive: true });
-        task.summary.detail = "正在执行上传的 CodeCheck Skill，完成后继续推送";
-        this.persist(task);
         return runCodecheckSkillSession(task, request, {
           taskId: `${task.summary.id}:codecheck`, workspace: task.cwd!, agentDir,
+          agentEngine: this.taskAgentEngine(task),
+          thinkingLevel: () => this.taskThinkingLevel(task),
           provider: models.choice?.provider ?? this.options.provider,
           model: models.choice?.model ?? this.options.model,
           eventLog: new EventLog(join(task.summary.workspace, "codecheck", "events.jsonl")),
@@ -16626,8 +15964,8 @@ export class TaskService {
    * 交付失败不吞:原因写进 summary.delivery,任务保持 completed。 */
   private recordPublishedPush(task: TaskState, receipt: NonNullable<NonNullable<TaskSummary["delivery"]>["git_push"]>): void {
     recordDeliveryPublication(task.summary, task.cwd, receipt.sha);
-    if (this.options.host && task.cwd && this.continuousReviewTask(task)) recordKernelPublishedPush({
-      host: this.options.host, cwd: task.cwd, workspace: task.summary.workspace, taskId: task.summary.id, receipt });
+    if (this.options.host && task.cwd && (this.isTsTaskFlow(task) || this.continuousReviewTask(task))) recordKernelPublishedPush({
+      host: { ...this.options.host, flowEngine: task.summary.flow_engine }, cwd: task.cwd, workspace: task.summary.workspace, taskId: task.summary.id, receipt });
     this.syncFeedbackStoreFromKernel(task, true);
   }
 
@@ -16635,10 +15973,15 @@ export class TaskService {
     task: TaskState,
     epoch: number,
   ): Promise<"review_reply_blocked" | undefined> {
-    if (task.deliveryActive) return;
-    task.deliveryActive = true;
-    try { return await this.performDelivery(task, epoch); }
-    finally { task.deliveryActive = false; }
+    if (task.deliveryActive || task.pendingOwnerMessages?.length || task.summary.waiting?.step === MR_DESCRIPTION_STEP) return;
+    const work = Promise.resolve().then(() => this.performDelivery(task, epoch));
+    task.deliveryActive = work;
+    try { return await work; }
+    finally {
+      if (task.deliveryActive === work) task.deliveryActive = false;
+      if (this.current(task, epoch) && hasSendableIntervention(task) && !task.driver && !task.hostActionActive
+          && ["verifying", "await_merge", "running"].includes(task.summary.status)) this.queueMainSession(task, "继续处理已收到的消息");
+    }
   }
 
   private async performDelivery(
@@ -16719,7 +16062,7 @@ export class TaskService {
       // 后面的范围整理、推送确认全都绑 HEAD,接续换了 HEAD
       // 就得整条链重来一遍(task-40 实锤:不接续只会拿同一个 SHA 撞
       // non-fast-forward 一百多次)。
-      if (await this.absorbForeignRemoteCommits(task, branch) === "blocked") {
+      if (await this.absorbForeignRemoteCommits(task, branch, true, epoch) === "blocked") {
         return;
       }
       if (!this.current(task, epoch)) return;
@@ -16730,8 +16073,8 @@ export class TaskService {
         const conflicts = runSafeWorktreeGit(task.cwd, ["diff", "--name-only", "--diff-filter=U"]);
         // 网络或凭据故障沿用交付恢复；只有真实代码冲突才唤醒 Agent。
         if (conflicts.status !== 0 || !String(conflicts.stdout ?? "").trim()) throw error;
-        this.enqueueRepair(task, [task.mission, String(error)].filter(Boolean).join("\n\n"),
-          "推送前分支同步未完成，继续处理后再推送");
+        task.pendingMainSteers = [...(task.pendingMainSteers ?? []), String(error)];
+        this.queueMainSession(task, "推送前分支同步未完成，继续处理后再推送");
         return;
       }
       // 定格基线祖先门禁必须走在一切交付动作(范围整理/推送)
@@ -16741,7 +16084,7 @@ export class TaskService {
       if (baselineGate === "blocked") return;
       // 清理历史目录限制卡，继续现有验证和交付确认。
       if (!await this.deliveryScopeAllowsPush(task)) return;
-      await this.checkCodecheckBeforePush(task, epoch, baseline);
+      await this.checkCodecheckBeforePush(task, epoch, task.summary.delivery?.target_branch ?? baseline);
       if (!this.current(task, epoch)) return;
       // 平台注入目录不能发布；业务文件按本轮需求修复，不受旧勾选限制。
       if (await this.reconcileDeliveryPlatformBoundary(task) === "blocked") return;
@@ -16757,26 +16100,6 @@ export class TaskService {
         this.persist(task);
       }
       if (!this.current(task, epoch)) return;
-      // 平台检视回复必须在已有按需验证以及交付范围机械整理全部收敛后
-      // 才绑定最终 HEAD 入 outbox。此前在普通 Agent 收口时就入队，
-      // prepush 若继续修码产生新提交，回复会错误地借后一个 SHA 发送。
-      if (task.summary.delivery?.loop?.kind === "review"
-          && task.summary.delivery.loop.review_source === "platform") {
-        const staged = await this.stageReviewReplies(task);
-        if (!staged.ok) {
-          const loop = task.summary.delivery.loop;
-          loop.state = "halted";
-          loop.diagnosis = staged.detail;
-          task.summary.status = "verifying";
-          task.summary.detail = staged.detail ?? "MR 逐条回复不完整";
-          task.summary.delivery.stalled = task.summary.detail;
-          task.summary.delivery.stall_class = "evidence_invalid";
-          this.persist(task);
-          this.notifyRepairStopped(task);
-          return "review_reply_blocked";
-        }
-        if (!this.current(task, epoch)) return;
-      }
       // 从这里开始才需要外部交付平台。prepush 已经有明确收口，不会因
       // 平台配置在部署窗口暂缺而留下“准备中但没有 owner”的僵尸状态。
       if (!platformUrl || !this.options.host) {
@@ -16792,24 +16115,16 @@ export class TaskService {
         }
         return;
       }
-      // 传输绑定当前 HEAD，避免推送期间并发改写造成发布事实记错；
-      // 这个 SHA 检查不用于作废已有推送确认。
+      // 推送和流水线验证均绑定当前提交，保留远端核对。
       const observedRevision = await this.prePushRevision(task);
       let expectedPushSha = observedRevision.sha;
-      if (!await this.pushConfirmationSatisfied(task, branch)) return;
-      const existingPushReceipt = task.summary.delivery?.git_push?.sha
-        === expectedPushSha ? task.summary.delivery.git_push : undefined;
+      if (!await this.existingMergeRequestAllowsDelivery(task, epoch)) return;
+      const previousPush = task.summary.delivery?.git_push;
+      const existingPushReceipt = previousPush?.sha === expectedPushSha
+        && previousPush.ref === `refs/heads/${branch}`
+        && receiptTargetsRepository(previousPush.url, task.summary.repo_url ?? this.effectiveDefaultRepo())
+        ? previousPush : undefined;
       const arTicket = String(task.summary.ticket ?? state?.config?.["单号"] ?? branch).trim();
-      const mrDescription = savedMrDescription(task.humanGate, task.summary.id, arTicket);
-      if (!mrDescription && !task.summary.delivery?.mr_url
-          && task.summary.delivery?.mr_id === undefined) {
-        task.summary.waiting = askMrDescription(task.humanGate, task.summary.id, arTicket);
-        task.summary.status = "waiting_for_human";
-        task.summary.detail = "创建 MR 前，请填写 AR 单对应的准确描述";
-        this.persist(task);
-        this.notifyWaiting(task);
-        return;
-      }
       // 推送前最后一道基线复核:Build-Fix/确认期间若历史又被改写,
       // 只如实停下(fail-closed),不在这个时点做任何机械改写。
       if (!existingPushReceipt
@@ -16825,30 +16140,44 @@ export class TaskService {
       const pushReceipt = existingPushReceipt ?? await pushWithFreshBranch(async () => {
         if (!await this.existingMergeRequestAllowsDelivery(task, epoch)) return undefined;
         await assertNoCodecheckCommits(task.cwd!, await frozenTaskBaseline(task.cwd!));
+        if (!this.current(task, epoch)) return undefined;
         return this.pushFromHost(task, branch, expectedPushSha);
       }, async () => {
         if (!await this.existingMergeRequestAllowsDelivery(task, epoch)) return false;
-        if (await this.absorbForeignRemoteCommits(task, branch) === "blocked") return false;
+        if (await this.absorbForeignRemoteCommits(task, branch, true, epoch) === "blocked") return false;
         await this.syncTargetBeforePush(task, task.summary.delivery?.target_branch ?? baseline, epoch);
-        await this.checkCodecheckBeforePush(task, epoch, baseline);
+        await this.checkCodecheckBeforePush(task, epoch, task.summary.delivery?.target_branch ?? baseline);
         if (!this.current(task, epoch) || await this.reconcileDeliveryPlatformBoundary(task) === "blocked") return false;
         if (await this.reconcileFrozenBaselineAncestry(task, false) === "blocked") return false;
-        if (task.summary.delivery?.loop?.kind === "review" && task.summary.delivery.loop.review_source === "platform") {
-          const staged = await this.stageReviewReplies(task);
-          if (!staged.ok) { this.markVerificationStalled(task, staged.detail ?? "检视回复尚未准备好", "evidence_invalid"); return false; }
-        }
         expectedPushSha = (await this.prePushRevision(task)).sha;
         return this.current(task, epoch);
       });
       if (!pushReceipt) return;
       const sha = pushReceipt.sha;
+      if (!this.current(task, epoch)) {
+        if (!existingPushReceipt) {
+          const log = new EventLog(this.eventLogPath(task.summary.id), event => this.bypass(
+            task, "记录已结束交付的推送收据", this.options.projection?.appendEvent(event)));
+          log.append({ eventId: log.lastEventId() + 1, taskId: task.summary.id, sessionId: "main",
+            ts: new Date().toISOString(), kind: "git_push_receipt", payload: { ...pushReceipt } });
+        }
+        return;
+      }
       projectPushReceipt(task.summary, pushReceipt);
       // push 已经发生就先落账；即使随后 MR/流水线接口抖动，恢复时也能
       // 复核同一 SHA，不会把传输事实误当成 Agent 自述。
       this.persist(task);
-      scopePipelineArtifacts(join(task.summary.workspace, "pipeline"), pushReceipt.sha);
+      scopePipelineArtifacts(join(task.summary.workspace, "pipeline"), pushReceipt.sha, manualPipelineRetry);
       this.recordPublishedPush(task, pushReceipt);
       if (!this.current(task, epoch)) return;
+      const reviewLoop = task.summary.delivery?.loop;
+      if (this.isTsTaskFlow(task) || (reviewLoop?.kind === "review" && reviewLoop.review_source === "platform")) {
+        const staged = await this.stageReviewReplies(task, sha);
+        if (!this.current(task, epoch)) return;
+        if (reviewLoop) reviewLoop.diagnosis = staged.ok ? undefined : staged.detail;
+        if (staged.detail) this.options.log?.(`任务 ${task.summary.id} MR 回复尚未准备好：${staged.detail}`);
+        this.persist(task);
+      }
       // 检视回复只能在对应代码可从远端看见后发送。部分失败保留在
       // outbox，后续监控/重启继续；不重派 Agent、不删除失败项。
       if (!await this.flushReviewReplyOutbox(task)) {
@@ -16856,145 +16185,115 @@ export class TaskService {
         return "review_reply_blocked";
       }
       if (!this.current(task, epoch)) return;
-      // 修复回程的岔路:SHA 没变说明本轮没有新代码(检视修复只回复
-      // 不改码、或修复会话判断无需改动)。这时**绝不再触发流水线**
-      // ——远端每跑一条流水线都是钱,同 SHA 重跑还是同一个结果。
-      // 上一轮绿 → 直接回门禁监控;上一轮红 → 重新分类裁决
-      // (检视清了之后可能轮到 CI 修,brake 按类各管各的)。
-      if (previous?.sha === sha && previous.pipeline && previous.mr_url) {
-        if (previous.pipeline === "success") {
-          // 同 SHA 的总体绿灯只复用事实，不复用结论。进程可能上次死在
-          // 内核登记前也可能进程退出；重新核销但绝不重跑同 SHA 流水线。
+      const published = task.summary.delivery!;
+      const reuseMr = this.hasDeliveryMr(task)
+        && (!published.source_branch || published.source_branch === branch)
+        && (!published.target_branch || published.target_branch === baseline);
+      if (reuseMr && existingPushReceipt && published.sha === sha && published.pipeline
+          && (!published.pipeline_trigger || samePublication(published.pipeline_trigger, publicationScope(task.summary)))) {
+        const passed = published.pipeline === "success";
+        const observedRun = passed || published.pipeline.startsWith("failed") || published.pipeline.startsWith("running");
+        const waiting = published.pipeline === "not_found" || published.pipeline === "查询失败，正在重试";
+        // 后台只查过且没有查到运行。正式交付需先查再按需触发；旧正式等待继续观察。
+        if (observedRun || (waiting && published.pipeline_background !== true)) {
           task.summary.status = "verifying";
-          await this.pipelineVerdict(task, sha, "success", "",
-            previous.checks, epoch);
-          return;
-        }
-        if (previous.pipeline.startsWith("failed")) {
-          // 老路径里状态由触发块扳到 verifying,这条岔路必须自己扳——
-          // 不扳的话 settle 会把还红着的任务误收成 completed(实测)。
-          task.summary.status = "verifying";
-          await this.pipelineVerdict(task, sha, "failed",
-            previous.loop?.failure ?? "", previous.checks, epoch);
-          return;
-        }
-        if (previous.pipeline.startsWith("running") || previous.pipeline === "not_found"
-            || previous.pipeline === "查询失败，正在重试") {
-          // 同 SHA 上次还挂着"运行中"(含预算耗尽/拒过期结果注记):流水线
-          // 大概率仍在远端跑或早已出结果只是没人盯。跌进下面的触发块
-          // 就是重建 MR + 同 SHA 重触发——远端每条流水线都是钱。
-          // 唯一正确动作:带新预算续轮,已终态的第一轮查询就能收口。
-          task.summary.status = "verifying";
+          published.pipeline_background = false;
           this.persist(task);
-          this.bypass(task, "流水线轮询", this.pollPipeline(task, epoch));
+          if (passed) {
+            await this.pipelineVerdict(task, sha, "success", "", published.checks, epoch);
+          } else {
+            // 旧修复轮的报错可能属于上一次提交。实际失败详情随本次流水线一起读取。
+            this.bypass(task, "流水线轮询", this.pollPipeline(task, epoch, { immediately: true }));
+          }
           return;
         }
       }
-      // 外部动作台账(§11):请求先落一行(带幂等键),结果回来再补
-      // 结果侧——恢复时"先查远端真实状态"就有底账可对。纯旁路。
       const ledger = (action: Omit<ExternalAction, "taskId">) =>
         this.bypass(task, "投影动作", this.options.projection?.recordAction(
           { taskId: task.summary.id, ...action }));
-      const mrRequest = {
-        // 任务级仓进了场,适配层必须知道这单落在哪个仓——
-        // repo 字段随 MR/流水线请求走,假件(单仓)忽略它无害。
-        repo: task.summary.repo_url ?? this.effectiveDefaultRepo(),
-        source_branch: branch,
-        target_branch: baseline,
-        // AR 描述是合入标题契约，不能再拼单号或编译状态后缀。
-        // 已有 MR 只复用，不要求补填或改写其远端标题。
-        title: mrDescription ?? task.summary.title ?? taskTitle(task.summary.requirement),
-        // E2E 单号关联(内网诉求 2026-08-19):单号只拼进 title 平台看
-        // 不见,要走 codehub-cli 的 --e2e-issues 才可追踪。取值优先
-        // **用户下单填的需求号**(用户拍板"直接关联开始填入的那个"),
-        // 回落内核配置确认的定稿(老单/无表单形态);REQ/DTS 都走这个
-        // 参数,平台不区分类型(toolkit 源码里两类混传)。字段名跟
-        // 内网 adapter.json 已定的 {dts_no} 占位符,不折腾他们返工。
-        dts_no: task.summary.ticket
-          ?? String(state?.config?.["单号"] ?? ""),
-      };
-      const mrKey = `mr:${branch}->${baseline}`;
-      const mrStarted = new Date().toISOString();
-      ledger({ idemKey: mrKey, kind: "mr_create", request: mrRequest,
-               sha, startedAt: mrStarted });
-      // MR 创建走公共客户端(与问题流共用同一格式):适配层负责
-      // codehub CLI、单号关联与输出抽取,这里只递身份与事实。
-      const mr = await this.createDeliveryMr(task, {
-        platformUrl,
-        repo: mrRequest.repo ?? pushReceipt.url ?? undefined,
-        sourceBranch: branch,
-        targetBranch: baseline,
-        title: mrRequest.title,
-        ...(mrRequest.dts_no ? { dtsNo: mrRequest.dts_no } : {}),
-        credential: this.options.gitCredential?.(task.summary.luban_account),
-      });
-      if (!this.current(task, epoch)) return;
-      ledger({ idemKey: mrKey, kind: "mr_create", request: mrRequest,
-               sha, startedAt: mrStarted,
-               // 入账用平台的原始响应,不是抽剩的 url/id:台账是恢复时
-               // "先查远端真实状态"的底账,裁字段等于自断证据。
-               result: mr.raw,
-               finishedAt: new Date().toISOString() });
-      // MR 一创建就落盘并监听，不能等流水线请求成功，更不能等到绿灯。
-      const initial = captureOriginalMr(task.summary, mr.url, sha);
-      task.summary.delivery = { ...task.summary.delivery, initial_mr: initial,
-        mr_url: mr.url, mr_id: mr.id, mr_participants: mr.participants, source_branch: branch,
-        target_branch: baseline, git_push: pushReceipt };
+      const repo = task.summary.repo_url ?? this.effectiveDefaultRepo();
+      const mrDescription = savedMrDescription(task.humanGate, task.summary.id, arTicket);
+      if (!reuseMr && !mrDescription) {
+        task.summary.waiting = askMrDescription(task.humanGate, task.summary.id, arTicket);
+        task.summary.status = "waiting_for_human";
+        task.summary.detail = "代码已推送至远端分支；首次创建 MR 前，请填写 MR 标题";
+        this.persist(task); this.notifyWaiting(task);
+        return;
+      }
+      if (!reuseMr) {
+        const mrRequest = {
+          // 任务级仓进了场,适配层必须知道这单落在哪个仓——
+          // repo 字段随 MR/流水线请求走,假件(单仓)忽略它无害。
+          repo,
+          source_branch: branch,
+          target_branch: baseline,
+          // AR 描述是合入标题契约，不能再拼单号或编译状态后缀。
+          title: mrDescription ?? task.summary.title ?? taskTitle(task.summary.requirement),
+          // E2E 单号关联(私有网络诉求 2026-08-19):单号只拼进 title 平台看
+          // 不见,要走 codehub-cli 的 --e2e-issues 才可追踪。取值优先
+          // **用户下单填的需求号**(用户拍板"直接关联开始填入的那个"),
+          // 回落内核配置确认的定稿(老单/无表单形态);REQ/DTS 都走这个
+          // 参数,平台不区分类型(toolkit 源码里两类混传)。字段名跟
+          // 私有网络 adapter.json 已定的 {dts_no} 占位符,不折腾他们返工。
+          dts_no: task.summary.ticket
+            ?? String(state?.config?.["单号"] ?? ""),
+        };
+        const mrKey = `mr:${branch}->${baseline}`;
+        const mrStarted = new Date().toISOString();
+        ledger({ idemKey: mrKey, kind: "mr_create", request: mrRequest,
+                 sha, startedAt: mrStarted });
+        // MR 创建走公共客户端(与问题流共用同一格式):适配层负责
+        // codehub CLI、单号关联与输出抽取,这里只递身份与事实。
+        const mr = await this.createDeliveryMr(task, {
+          platformUrl,
+          repo: repo ?? pushReceipt.url ?? undefined,
+          sourceBranch: branch,
+          targetBranch: baseline,
+          title: mrRequest.title,
+          ...(mrRequest.dts_no ? { dtsNo: mrRequest.dts_no } : {}),
+          credential: this.options.gitCredential?.(task.summary.luban_account),
+        });
+        if (!this.current(task, epoch)) return;
+        ledger({ idemKey: mrKey, kind: "mr_create", request: mrRequest,
+                 sha, startedAt: mrStarted,
+                 // 入账用平台的原始响应,不是抽剩的 url/id:台账是恢复时
+                 // "先查远端真实状态"的底账,裁字段等于自断证据。
+                 result: mr.raw,
+                 finishedAt: new Date().toISOString() });
+        task.summary.delivery = { ...task.summary.delivery, initial_mr: captureOriginalMr(task.summary, mr.url, sha),
+          mr_url: mr.url, mr_id: mr.id, mr_participants: mr.participants };
+      } else if (published.mr_url) {
+        published.initial_mr = captureOriginalMr(task.summary, published.mr_url, sha);
+      }
+      task.summary.delivery = { ...task.summary.delivery, source_branch: branch,
+        target_branch: baseline, git_push: pushReceipt, mr_state: "验证中" };
       this.persist(task);
-      this.ensureMergeWatch(task, !previous?.mr_url);
+      this.ensureMergeWatch(task, !reuseMr);
       this.deliveryExperiences.capture(task);
       const runKey = `pipeline:${sha}`;
-      if (existingPushReceipt && !manualPipelineRetry) {
-        const observed = await getPipelineStatus({ platformUrl, sha, repo: mrRequest.repo,
-          mr: mr.id === undefined ? undefined : String(mr.id), credential: this.options.gitCredential?.(task.summary.luban_account) });
-        if (!this.current(task, epoch)) return;
-        const known = observedPipelineRun(sha, observed);
-        if (known || new TaskHostLedger(task.summary).read().operations.some(op => op.sha === sha && op.trigger_started)) {
-          await this.acceptPipelineRun(task, sha, known, epoch); return;
-        }
-      }
+      const legacyTrigger = !task.summary.delivery.pipeline_trigger
+        && new TaskHostLedger(task.summary).read().operations.some(op =>
+          !op.repo_url && op.sha === sha && op.trigger_started
+            && (!op.pipeline_scope || samePublication(op.pipeline_scope, publicationScope(task.summary))));
       const runStarted = new Date().toISOString();
-      const runRequest = { sha, repo: mrRequest.repo };
-      ledger({ idemKey: runKey, kind: "pipeline_trigger",
-               request: runRequest, sha, startedAt: runStarted });
-      const run = await triggerPipeline({ platformUrl, sha, repo: mrRequest.repo,
-        mr: mr.id === undefined ? undefined : String(mr.id), credential: this.options.gitCredential?.(task.summary.luban_account) });
+      const runRequest = { sha, repo };
+      const acceptedRun = await requestPublishedPipeline({
+        summary: task.summary,
+        call: { platformUrl, sha, repo, mr: deliveryMrIid(task.summary.delivery),
+          credential: this.options.gitCredential?.(task.summary.luban_account) },
+        mode: manualPipelineRetry ? "rerun" : legacyTrigger ? "observe" : existingPushReceipt ? "ensure" : "start",
+        assertActive: () => { if (!this.current(task, epoch)) throw new TaskControlError("交付执行权已变化"); },
+        persist: () => this.persist(task, true),
+        beforeTrigger: () => ledger({ idemKey: runKey, kind: "pipeline_trigger", request: runRequest, sha, startedAt: runStarted }),
+        onTriggered: result => ledger({ idemKey: runKey, kind: "pipeline_trigger", request: runRequest, sha,
+          startedAt: runStarted, result: { ...result }, finishedAt: new Date().toISOString() }),
+      });
       if (!this.current(task, epoch)) return;
-      const acceptedRun = observedPipelineRun(sha, run);
-      const checks = acceptedRun?.checks;
-      ledger({ idemKey: runKey, kind: "pipeline_trigger",
-               request: runRequest, sha, startedAt: runStarted, result: { ...run },
-               finishedAt: new Date().toISOString() });
-      task.summary.delivery = {
-        ...(task.summary.delivery?.loop
-          ? { loop: task.summary.delivery.loop } : {}),
-        ...(task.summary.delivery?.prepush
-          ? { prepush: task.summary.delivery.prepush } : {}),
-        ...(task.summary.delivery?.codecheck
-          ? { codecheck: task.summary.delivery.codecheck } : {}),
-        // 外来提交是**分支**的既成事实,不是这一轮的过程状态:这份台账
-        // 一丢,下一轮的重组锚就会退回更老的 SHA,把人推的提交抹掉。
-        ...(task.summary.delivery?.foreign_commits
-          ? { foreign_commits: task.summary.delivery.foreign_commits } : {}),
-        last_push_base_sha: task.summary.delivery?.last_push_base_sha,
-        git_push: pushReceipt,
-        initial_mr: task.summary.delivery?.initial_mr,
-        mr_url: mr.url,
-        mr_participants: mr.participants,
-        // 平台给了 MR 标识就记下:门禁/讨论查询要带回去(假件给 id,
-        // codehubcli 给 iid;没有也不碍事,适配层还能按分支对查)。
-        ...(mr.id !== undefined ? { mr_id: mr.id } : {}),
-        source_branch: branch,
-        target_branch: baseline,
-        mr_state: "验证中",
-        pipeline: run.status,
-        ...(checks !== undefined ? { checks } : {}),
-        sha,
-      };
       await this.acceptPipelineRun(task, sha, acceptedRun, epoch);
     } catch (error) {
       if (!this.current(task, epoch)) return;
       // 嵌套的 "Error: Error: …" 前缀对人是噪声,剥掉再进卡片/日志。
+      if (error instanceof StaleTaskPublicationError || error instanceof MergeWorktreeBlockedError) return;
       if (error instanceof CodecheckArtifactCommitError) {
         this.markVerificationStalled(task, error.message, "contract"); return;
       }
@@ -17002,6 +16301,11 @@ export class TaskService {
         this.markVerificationStalled(task, error.message, "safety"); return;
       }
       const rawCause = String(error).replace(/^(Error:\s*)+/, "");
+      const conflict = ownerDecisionConflict(error);
+      if (conflict) {
+        this.markVerificationStalled(task, conflict, "safety");
+        return;
+      }
       const cause = userFacingDeliveryFailure(error);
       if (cause !== rawCause) {
         this.options.log?.(`任务 ${task.summary.id} 交付原始异常:${rawCause}`);
@@ -17052,12 +16356,27 @@ export class TaskService {
     this.options.log?.(`任务 ${task.summary.id} ${reason}`);
   }
 
-  /** 提前发布不是交付收口。只有内核交接或纯 CI 修复完成，且没有新插话时才接管。 */
+  private takeoverOwnsWorkspace(task: TaskState, checkHandoff = false): boolean {
+    if (!checkHandoff && !["paused", "pausing"].includes(task.summary.status)) return false;
+    const snapshot = readDeveloperAssistant(task.summary.workspace);
+    return Boolean(task.assistantActive || (snapshot.state === "failed" && (task.driver || task.container))
+      || ["acquiring", "working", "ready", "returning", "running"].includes(snapshot.state)
+      || snapshot.handoff && snapshot.handoff.state !== "returned");
+  }
+
+  private observeDuringTakeover(task: TaskState): void {
+    this.ensureMergeWatch(task);
+    if (task.summary.delivery?.takeover_remote_end || !validPushReceipt(task.summary.delivery?.git_push)) return;
+    this.bypass(task, "接管期间查询已推送提交", this.pollPipeline(task, task.controlEpoch, { background: true, immediately: true }));
+  }
+
+  /** Agent 结束当前工作并到达交付等待点后，流水线才可推进任务。 */
+  private readyToHandOffDelivery(task: TaskState): boolean {
+    return !verificationIsObservationOnly(task) && this.atHostDeliveryWait(task);
+  }
+
   private pipelineCanTakeOver(task: TaskState): boolean {
-    return this.hasDeliveryMr(task)
-      && !task.pendingMainSteers?.length && !task.driver
-      && (shouldVerifyCiPush(task.mission, task.summary)
-        || (!task.mission && this.atHostDeliveryWait(task)));
+    return this.hasDeliveryMr(task) && this.readyToHandOffDelivery(task);
   }
 
   private hasDeliveryMr(task: TaskState): boolean {
@@ -17067,24 +16386,44 @@ export class TaskService {
 
   /** 未建 MR 时交付入口负责推送/建 MR；编码中的提前验证仍归原会话。 */
   private needsDeliveryBeforePipeline(task: TaskState): boolean {
-    return !this.hasDeliveryMr(task)
-      && !task.driver && !task.mission && !task.pendingMainSteers?.length
-      && this.atHostDeliveryWait(task);
+    return !this.hasDeliveryMr(task) && this.readyToHandOffDelivery(task);
   }
 
   /** 同一份远端事实有两种用途：编码期间供参考，交付期间驱动裁决。 */
-  private async acceptPipelineRun(task: TaskState, sha: string, response: PipelineRun | undefined,
-    epoch: number, background = false): Promise<boolean> {
-    if (!this.current(task, epoch)) return true;
+  private async acceptPipelineRun(task: TaskState, sha: string, response: PipelineObservation,
+    epoch: number, source: "delivery" | "tool" | "observe" = "delivery"): Promise<boolean> {
+    const scope = publicationScope(task.summary);
+    const current = () => this.current(task, epoch) && scope.sha === sha
+      && samePublication(scope, publicationScope(task.summary)) && !task.summary.delivery?.takeover_remote_end;
+    if (!current()) return true;
+    let background = source === "observe" || (source === "tool" && !this.pipelineCanTakeOver(task));
+    // 工具返回时 Agent 可能还要改码。正式交付已接过本轮，即使检视回复待补，已推送的提交也可验证。
+    if (source === "tool" && !background && task.retainedSession && task.summary.delivery?.git_push?.sha === sha) {
+      const unchanged = unchangedPipelineFacts(task.summary);
+      const reason = await this.mergeWorkspaceHoldReason(task, sha);
+      if (!current()) return true;
+      if (!unchanged()) response = recordedPipelineRun(task.summary.delivery, sha) ?? "unavailable";
+      if (reason || !this.pipelineCanTakeOver(task)) {
+        this.options.log?.(`任务 ${task.summary.id} 保留编码会话：${reason ?? "收到新的补充要求"}`);
+        background = true;
+      }
+    }
+    background ||= verificationIsObservationOnly(task) || task.summary.waiting?.step === MR_DESCRIPTION_STEP;
     const run = projectPipelineRun(task, sha, response, background);
     this.persist(task);
+    if (!background) this.markPublishedRequirementHandoff(task, epoch, sha);
     this.ensureMergeWatch(task);
-    if (background || !run || run.status === "running") this.bypass(task, "流水线轮询", this.pollPipeline(task, epoch, background));
+    if (background || !run || run.status === "running") this.bypass(task, "流水线轮询", this.pollPipeline(task, epoch, { background }));
     else await this.pipelineVerdict(task, sha, run.status, run.log ?? "", run.checks, epoch);
-    return !background;
+    return !background && !task.pendingMainSteers?.length;
   }
 
-  private async pollPipeline(task: TaskState, epoch: number, background = false): Promise<void> {
+  private async pollPipeline(task: TaskState, epoch: number, options: {
+    background?: boolean;
+    immediately?: boolean;
+  } = {}): Promise<void> {
+    const { immediately } = options;
+    const background = options.background || verificationIsObservationOnly(task) || task.summary.waiting?.step === MR_DESCRIPTION_STEP;
     if (this.needsDeliveryBeforePipeline(task)) {
       if (!background && task.summary.status === "verifying") await this.tryDeliver(task, epoch);
       return;
@@ -17094,58 +16433,93 @@ export class TaskService {
     const sha = task.summary.delivery?.sha, platformUrl = this.effectivePlatformUrl();
     if (!platformUrl || !sha) return;
     // 提前验证按任务/SHA 存活；正式验证仍服从会话代际，二者共用单一监听槽。
-    const owner = background ? -1 : epoch;
-    if (task.pipelinePollSha === sha && task.pipelinePollEpoch === owner) return;
-    task.pipelinePollSha = sha; task.pipelinePollEpoch = owner;
+    const scope = publicationScope(task.summary);
+    const watcher = { scope, epoch: background ? undefined : epoch };
+    const active = task.pipelinePoll;
+    if (scope.sha !== sha || (active && samePublication(active.scope, scope)
+        && (active.epoch === watcher.epoch || (background && active.epoch === task.controlEpoch)))) return;
+    task.pipelinePoll = watcher;
+    task.pipelineQueryRetry = undefined;
     const current = () => !this.shuttingDown && this.tasks.get(task.summary.id) === task
       && !["completed", "canceled"].includes(task.summary.status)
-      && task.summary.delivery?.sha === sha && task.pipelinePollSha === sha && task.pipelinePollEpoch === owner
+      && !task.summary.delivery?.final_mr && !task.summary.delivery?.takeover_remote_end
+      && !ticketCorrectionBlocks(task.summary.ticket_correction)
+      && task.summary.delivery?.sha === sha && task.pipelinePoll === watcher
+      && samePublication(scope, publicationScope(task.summary))
       && !this.needsDeliveryBeforePipeline(task)
       && (background || this.hasDeliveryMr(task))
       && (background || (this.current(task, epoch) && task.summary.status === "verifying"
-        && !task.summary.delivery?.stalled));
-    const waitingForRun = (reason: string): boolean => {
-      if (background || !current()) return false;
-      const before = task.summary.delivery?.verify_deadline;
-      const deadline = this.verificationDeadline(task);
-      if (task.summary.delivery?.verify_deadline !== before) this.persist(task);
-      if (Date.now() < deadline) return false;
+        && !verificationIsObservationOnly(task) && !task.summary.delivery?.stalled));
+    // 同一提交从开始查询到流水线结束共用一个期限，重启或连续 running 都不续期。
+    const deadline = background ? undefined : this.verificationDeadline(task);
+    if (!background) this.persist(task);
+    const timedOut = (reason: string): boolean => {
+      if (deadline === undefined || Date.now() < deadline || !current()) return false;
       this.markVerificationStalled(task, reason, "infrastructure");
       return true;
     };
     try {
       await watchTaskPipeline({
         call: () => ({ platformUrl, sha, repo: task.summary.repo_url ?? this.effectiveDefaultRepo(),
-          mr: task.summary.delivery?.mr_id === undefined ? undefined : String(task.summary.delivery.mr_id),
+          mr: deliveryMrIid(task.summary.delivery),
           credential: this.options.gitCredential?.(task.summary.luban_account) }),
+        summary: task.summary,
         interval: (this.options.settings?.runtime().poll_interval_s ?? ((this.options.delivery?.pollIntervalMs ?? 30_000) / 1000)) * 1000,
+        immediately,
         current,
-        observed: async run => {
+        deadline,
+        observed: async observation => {
+          const run = reconcilePublicationRun(task.summary, observation.run, observation.observeOnly);
+          task.pipelineQueryRetry = undefined;
           // 旁路永不抢交付：正式入口核对 HEAD、范围和 MR 后会接管监听槽。
-          const canSettle = !background && task.summary.status === "verifying";
-          task.summary.delivery = { ...task.summary.delivery, pipeline: run?.status ?? "not_found", checks: run?.checks,
+          const canSettle = deadline !== undefined && task.summary.status === "verifying"
+            && !verificationIsObservationOnly(task);
+          task.summary.delivery = { ...task.summary.delivery, ...pipelineObservation(task.summary.delivery, run),
             ...(!background && run ? { skipped: undefined } : {}) };
-          if (!background && run) task.summary.delivery.verify_deadline = undefined;
+          if (canSettle && (!run || run.status === "running")) {
+            const shortSha = sha.slice(0, 12);
+            const check = run?.checks?.find(check => check.status === "running");
+            const phase = check?.stage || check?.job || check?.dimension;
+            const previousRunId = !run && previousPublicationRunId(task.summary);
+            const status = run ? `流水线运行中${phase ? `（${phase}）` : ""}，收据尚未生成`
+              : previousRunId ? "尚未查到本次重跑的新流水线" : "尚未查到有效流水线";
+            if (timedOut(run ? `提交 ${shortSha} 的${status}，等待超时，请查看平台流水线`
+              : previousRunId ? `提交 ${shortSha} 在等待期限内未出现本次重跑的新流水线（上一轮编号 ${previousRunId}），请确认平台是否启动了新运行`
+                : `流水线收据缺失：在等待期限内仍未找到提交 ${shortSha} 的有效流水线，请检查平台触发与查询配置`)) return true;
+            const minutes = Math.max(1, Math.ceil((deadline - Date.now()) / 60_000));
+            task.summary.detail = task.summary.delivery.waiting_on = `提交 ${shortSha} ${status}，最多再等 ${minutes} 分钟`;
+          } else if (canSettle) {
+            task.summary.delivery.verify_deadline = undefined;
+            task.summary.delivery.waiting_on = undefined;
+          }
           this.persist(task);
-          if (!run && waitingForRun(
-            `已创建 MR，但在等待期限内仍未找到提交 ${sha.slice(0, 8)} 的有效流水线；请检查平台触发与查询配置`)) return true;
           if (run && run.status !== "running" && canSettle) {
-            await this.pipelineVerdict(task, sha, run.status, run.log ?? "", run.checks, task.controlEpoch);
+            await this.pipelineVerdict(task, sha, run.status, run.log ?? "", run.checks, epoch);
             return true;
           }
-          return false;
+          return Boolean(background && run && run.status !== "running" && task.summary.status === "paused");
         },
-        unavailable: error => {
-          task.summary.delivery = { ...task.summary.delivery, pipeline: "查询失败，正在重试" };
-          this.persist(task);
-          this.options.log?.(`任务 ${task.summary.id} 流水线查询失败(继续轮): ${String(error)}`);
-          return waitingForRun(
+        unavailable: (error, retry) => {
+          if (!background) task.pipelineQueryRetry = retry;
+          const observation = pipelineObservation(task.summary.delivery, "unavailable");
+          if (task.summary.delivery?.pipeline !== observation.pipeline) {
+            task.summary.delivery = { ...task.summary.delivery, ...observation };
+            this.persist(task);
+          }
+          this.options.log?.(`任务 ${task.summary.id} 流水线查询失败：${String(error)}`);
+          return timedOut(
             `提交 ${sha.slice(0, 8)} 的流水线持续查询失败：${String(error).slice(0, 180)}`);
         },
       });
     } finally {
-      if (task.pipelinePollSha === sha && task.pipelinePollEpoch === owner) {
-        task.pipelinePollSha = undefined; task.pipelinePollEpoch = undefined;
+      if (task.pipelinePoll === watcher) {
+        task.pipelinePoll = undefined;
+        task.pipelineQueryRetry = undefined;
+        const next = publicationScope(task.summary);
+        if (background && this.current(task, task.controlEpoch) && next.mr && scope.mr !== next.mr
+            && sameBranchCommit(scope, next) && !task.summary.delivery?.takeover_remote_end) {
+          this.bypass(task, "查询当前 MR 的流水线", this.pollPipeline(task, task.controlEpoch, { background: true, immediately: true }));
+        }
       }
     }
   }
@@ -17165,7 +16539,7 @@ export class TaskService {
       if (JSON.parse(readFileSync(join(task.cwd, ".mae-flow.json"), "utf8")).current !== "build") return false;
     } catch { return false; }
     const assistant = readDeveloperAssistant(summary.workspace);
-    if (["acquiring", "working", "ready", "returning", "running"].includes(assistant.state)
+    if (["acquiring", "working", "ready", "returning", "running", "interrupted"].includes(assistant.state)
         || (assistant.handoff && assistant.handoff.state !== "returned")) return false;
     task.mission = [task.mission,
       "服务升级已修正提前推送后的等待指引。保留已有代码、提交、推送收据和用户决定，从 current 继续当前任务。"
@@ -17187,31 +16561,16 @@ export class TaskService {
         || !task.summary.delivery.pipeline || this.pipelineCanTakeOver(task)) return false;
     try { if (!JSON.parse(readFileSync(join(task.cwd, ".mae-flow.json"), "utf8")).current) return false; } catch { return false; }
     if (task.summary.delivery.pipeline_background === false && !task.mission && !task.pendingMainSteers?.length) return false;
-    this.bypass(task, "提前验证监听恢复", this.pollPipeline(task, task.controlEpoch, true));
+    this.bypass(task, "提前验证监听恢复", this.pollPipeline(task, task.controlEpoch, { background: true, immediately: true }));
     if (task.summary.status !== "verifying" || task.summary.waiting?.status === "waiting"
         || task.summary.delivery.stalled) return false;
     task.summary.delivery.pipeline_background = true;
-    this.enqueueRepair(task, task.mission || "从当前内核步骤继续，优先读取责任人最新决定并同步文档、实现和 UT；提前推送不表示当前工作已完成。",
-      "已恢复当前工作；已推送提交的流水线继续监听");
+    this.queueMainSession(task, "已恢复当前工作；已推送提交的流水线继续监听");
     return true;
   }
 
-  /**
-   * 流水线终态裁决点(小状态机)——"流水线直至全绿是最终目标"(用户拍板)。
-   *
-   * 两个入口(触发即终态 / 轮询收敛到终态)都汇到这里,转移规则:
-   *   绿 → 内核按 execution_contract 核销 COMPILE/UT/CODECHECK，只有
-   *       PASS 才 loop.state=green + await_merge；typed checks 是可选的
-   *       诊断增强，明确 pending/failed/过期仍 verifying/RED;
-   *   红 → 同一 SHA 修过一轮又红 = 修复会话没产生新提交 → halted,
-   *       会话的收口发言当诊断带给人(它判了"改代码解决不了");
-   *       修复轮预算(可配手刹,默认 20)耗尽 → exhausted 请人工;
-   *       否则派专职修复会话:使命=分诊后按类修绿(可派专职子 agent),
-   *       任务重入队,修完 settle→tryDeliver 自然触发新 SHA 的新流水线
-   *       ——环由现有机械闭合,这里只记账和扳道岔。
-   * 常规收口通知仍归两个调用方;halted/exhausted 例外,在这儿主动
-   * 喊人(带独立幂等键)——轮询路径收敛到停机时没有别的收口点。
-   */
+  /** 触发和轮询共用当前提交的流水线结果。通过后核对内核的交付记录，
+   * 失败时保留本次证据，依责任人的决定和现有修复预算安排后续工作。 */
   private async pipelineVerdict(
     task: TaskState,
     sha: string,
@@ -17219,15 +16578,42 @@ export class TaskService {
     log: string,
     checks: PipelineCheck[] | undefined,
     epoch: number,
+    retry?: { deadline: number; canRetry: () => boolean },
   ): Promise<void> {
-    if (!this.current(task, epoch)) return;
-    const delivery = task.summary.delivery;
-    if (!delivery) return;
-    if (delivery.sha !== sha || (delivery.git_push && delivery.git_push.sha !== sha)) return;
-    // 红绿结果都先核对版本，过期红灯也只能重验，不能派发修复旧代码。
-    const attestation = await this.recordPipelineEvidence(task, sha, status, checks);
-    if (!this.current(task, epoch) || task.summary.delivery?.sha !== sha
-        || (task.summary.delivery.git_push && task.summary.delivery.git_push.sha !== sha)) return;
+    const key = JSON.stringify([epoch, publicationScope(task.summary), task.summary.delivery?.pipeline_run_id,
+      sha, status, checks, log]);
+    if (task.pipelineVerdictWork?.key === key) return task.pipelineVerdictWork.done;
+    const done = this.applyPipelineVerdict(task, sha, status, log, checks, epoch, retry);
+    task.pipelineVerdictWork = { key, done };
+    try { await done; }
+    finally { if (task.pipelineVerdictWork?.done === done) task.pipelineVerdictWork = undefined; }
+  }
+
+  private async applyPipelineVerdict(
+    task: TaskState,
+    sha: string,
+    status: "success" | "failed",
+    log: string,
+    checks: PipelineCheck[] | undefined,
+    epoch: number,
+    retry?: { deadline: number; canRetry: () => boolean },
+  ): Promise<void> {
+    const owner = verificationOwner(task, sha);
+    const ownsVerdict = () => this.current(task, epoch) && owner();
+    while (task.pipelineEvidenceWrite && ownsVerdict()) await task.pipelineEvidenceWrite;
+    if (!ownsVerdict()) return;
+    const write = this.recordPipelineEvidence(task, sha, status, checks, retry?.deadline, ownsVerdict);
+    task.pipelineEvidenceWrite = write;
+    const attestation = await write.finally(() => {
+      if (task.pipelineEvidenceWrite === write) task.pipelineEvidenceWrite = undefined;
+    });
+    if (!ownsVerdict() || task.summary.waiting?.step === MR_DESCRIPTION_STEP) return;
+    if (attestation && "conflict" in attestation) {
+      this.markVerificationStalled(task, attestation.conflict, "safety");
+      return;
+    }
+    const delivery = task.summary.delivery!;
+    if (!attestation && retry && !retry.canRetry()) return;
     if (status === "success" || attestation?.verdict === "STALE") {
       // 平台总体 success 绑定精确 SHA，且 execution_contract 已声明该
       // 权威流水线覆盖三项时可以聚合核销。typed checks 若存在则提供更
@@ -17297,7 +16683,7 @@ export class TaskService {
       delivery.mr_state = "等待合入";
       delivery.waiting_on = undefined;
       task.summary.status = "await_merge";
-      task.summary.detail = "编译、UT 运行与 CodeCheck 均已由权威流水线核销";
+      task.summary.detail = "当前提交的流水线已通过，等待合入";
       this.persist(task);
       this.ensureMergeWatch(task);
       return;
@@ -17314,45 +16700,108 @@ export class TaskService {
     log: string,
     epoch: number,
   ): Promise<void> {
-    if (!this.current(task, epoch)) return;
-    const delivery = task.summary.delivery;
-    if (!delivery) return;
+    const owner = verificationOwner(task, sha);
+    if (!this.current(task, epoch) || !owner()) return;
+    const delivery = task.summary.delivery!;
     task.summary.status = "verifying";
     delivery.mr_state = "验证中";
     delivery.waiting_on = undefined;
     // 三层覆盖:任务 > 设置 > 部署；全部缺席用平台兜底 20，0 = 关。
     // CI 按配置预算收敛；未推送不代表会话已完成或放弃。
     const max = this.repairBudget(task);
-    // repairRounds=0 = 关掉修复环:保持旧语义(红灯留痕请人工),不记环账。
-    if (max === 0 && !delivery.loop) {
-      this.persist(task);
+    if (max === 0) {
+      this.retainBlockedCiRepair(task, sha, max);
       return;
     }
-    // 失败先分类再派单(检视>冲突>CI,同时多项只修最高优先级那一路)。
-    // 门禁不可得(平台不支持/查询失败)时按 CI 处理——正是旧语义。
     const view = await this.fetchGates(task);
-    if (!this.current(task, epoch)) return;
+    if (!this.current(task, epoch) || !owner()) return;
     if (view?.mrState === "merged" || view?.mrState === "closed") {
       await this.settleMergeState(task, view.mrState, view.sourceSha);
       return;
     }
-    const sorted = view
-      ? classifyGates(view.gates) : { repairs: [], waiting: [] };
-    // 按优先级顺序找第一条派得出去的路。检视"已回复等检视人确认"
-    // 不占路(报告 D3:平台不代人 resolve,红着只是没人点)——落到
-    // 下一优先级继续,别让等人把 CI 修复堵死。
-    for (const candidate of sorted.repairs) {
-      if (candidate.kind === "conflict") {
-        if (await this.dispatchConflictRepair(task, sha, max, epoch)) return;
-        continue;
-      }
-      await this.dispatchCiRepair(task, sha,
-        log || (candidate.gate.detail ?? ""), max, epoch);
+    const drift = sourceShaDrift(sha, view?.sourceSha);
+    if (drift.drifted) {
+      this.markVerificationStalled(task, openMrDriftReason(drift.observed, drift.verified), "safety");
       return;
     }
-    // 没有可派的修复路(门禁不可得,或可修门禁都在等人):按旧语义
-    // 走 CI 修复——流水线红是事实，继续修复仍受配置预算约束。
-    await this.dispatchCiRepair(task, sha, log, max, epoch);
+    const { repairs } = classifyGates(view?.gates ?? []);
+    await this.dispatchGateRepairs(task, repairs, sha, max, epoch, log);
+  }
+
+  /** 门禁监听、正在工作的 Agent 和流水线回调都服从当前的自动修复范围。 */
+  private ciRepairRestriction(task: TaskState, sha: string, max?: number, continuingRound = false) {
+    const delivery = task.summary.delivery!;
+    const limit = Math.min(this.repairBudget(task), max ?? Infinity, delivery.loop?.max ?? Infinity);
+    if (limit === 0) return { kind: "disabled", detail: "自动修复已关闭，请人工处理流水线红灯。" } as const;
+    if (deferredPipeline(this.taskHostRuntime(task), sha)) return {
+      kind: "deferred", detail: "责任人已暂缓这批流水线反馈的自动修复，失败事实保留",
+    } as const;
+    if (onlyUnfixableToolFailures(delivery.checks, this.options.delivery?.unfixableTools)) return {
+      kind: "platform", detail: "CODECHECK 红灯全部来自不可自动修复的工具，请在平台上处理或豁免告警后重跑流水线。",
+    } as const;
+    const used = delivery.loop?.round ?? 0;
+    if (continuingRound ? used > limit : used >= limit) return {
+      kind: "exhausted", detail: `${limit} 轮修复预算用完,流水线仍红,请人工`,
+    } as const;
+  }
+
+  private retainBlockedCiRepair(task: TaskState, sha: string, max?: number): boolean {
+    const restriction = this.ciRepairRestriction(task, sha, max);
+    if (!restriction) return false;
+    const delivery = task.summary.delivery!;
+    const { kind, detail } = restriction;
+    const changed = delivery.waiting_on !== detail;
+    const gap = delivery.evidence_gap;
+    const wasRetrying = gap?.sha === sha && gap.state === "retrying";
+    if (!changed && !wasRetrying && (kind !== "exhausted" || delivery.loop?.state === "exhausted")
+        && task.summary.detail?.startsWith(detail)) return true;
+    if (wasRetrying) {
+      gap.state = "waiting_human";
+      gap.retry_deadline = undefined;
+    }
+    if (kind === "exhausted" && delivery.loop) {
+      delivery.loop.state = "exhausted";
+      if (task.lastReply?.trim()) delivery.loop.diagnosis = task.lastReply.trim().slice(0, 2000);
+      delivery.pipeline = `failed(${detail})`;
+    } else if (kind === "platform") {
+      delivery.pipeline = "failed(仅剩不可自动修复工具的告警,等人处理)";
+    }
+    delivery.waiting_on = detail;
+    task.summary.detail = detail + (kind === "exhausted" && delivery.loop?.diagnosis
+      ? `；最近会话记录：${delivery.loop.diagnosis.slice(0, 600)}` : "");
+    this.persist(task);
+    if (changed && (kind === "platform" || kind === "exhausted")) this.notifyRepairStopped(task);
+    return true;
+  }
+
+  /** 同一版本的 MR 和流水线共用一个处理者。Git 有真实冲突时把其他失败一并交给它。 */
+  private async dispatchGateRepairs(task: TaskState, repairs: GateRepair[], sha: string,
+    max: number | undefined, epoch: number, pipelineFailure?: string): Promise<boolean> {
+    const owner = verificationOwner(task, sha);
+    if (!this.current(task, epoch) || !owner()) return false;
+    while (task.branchWriteActive) {
+      await Promise.allSettled([task.branchWriteActive]);
+      if (!this.current(task, epoch) || !owner()) return true;
+    }
+    if (this.repairBudget(task) === 0 || max === 0) {
+      this.retainBlockedCiRepair(task, sha, 0);
+      return true;
+    }
+    const restriction = this.ciRepairRestriction(task, sha, max);
+    const repairsAllowed = restriction ? repairs.filter(item => item.kind === "conflict") : repairs;
+    const facts = gateRepairFacts(repairsAllowed);
+    if (repairsAllowed.length) task.gateNotice = this.gateNoticeFor(task, sha, repairsAllowed);
+    if (repairsAllowed.some(item => item.kind === "conflict")) {
+      const context = [facts, restriction ? undefined : pipelineFailure].filter(Boolean).join("\n");
+      if (await this.dispatchConflictRepair(task, sha, max, epoch, undefined, context) || !owner()) return true;
+    }
+    const checks = repairsAllowed.filter(item => item.kind === "ci");
+    if (!checks.length && pipelineFailure === undefined) {
+      return repairs.some(item => item.kind === "ci") && this.retainBlockedCiRepair(task, sha, max);
+    }
+    await this.dispatchCiRepair(task, sha, pipelineFailure || checks.map(item => item.gate.detail).filter(Boolean).join("\n"),
+      max, epoch, facts);
+    return true;
   }
 
   private pipelineArtifactTexts(
@@ -17378,36 +16827,41 @@ export class TaskService {
       ?? this.options.delivery?.pollTimeoutMs ?? 30 * 60_000;
   }
 
-  private repairEvidenceDelayMs(waitingHuman: boolean): number {
-    void waitingHuman;
-    // 重采 artifacts 比查状态重得多，且 token 可能由外部 5
-    // 分钟刷新脚本维护。单次调用立即刷新/重试一次；仍不可用
-    // 则退出当前请求，由这个定时器每 3 分钟发起新一轮。
-    return Math.max(50,
-      this.options.delivery?.evidenceRetryMs ?? 3 * 60_000);
-  }
-
   private scheduleRepairEvidenceRetry(
     task: TaskState,
     sha: string,
     log: string,
     max: number | undefined,
     epoch: number,
-    waitingHuman: boolean,
   ): void {
-    if (task.repairEvidenceRetryActive) return;
-    task.repairEvidenceRetryActive = true;
+    const delivery = task.summary.delivery;
+    const gap = delivery?.evidence_gap;
+    if (!delivery || gap?.sha !== sha) return;
+    const expectedDeadline = gap.retry_deadline;
+    const source = this.pipelineMaterialSource(task);
+    const previous = task.repairEvidenceRetryActive;
+    if (previous?.delivery === delivery && previous.epoch === epoch && previous.gap === gap
+        && previous.deadline === expectedDeadline) return;
+    clearTimeout(previous?.timer);
+    const interval = Math.max(50, this.options.delivery?.evidenceRetryMs ?? 3 * 60_000);
+    const deadline = Date.parse(expectedDeadline ?? "");
+    const delay = gap.state === "retrying" && Number.isFinite(deadline)
+      ? Math.min(interval, Math.max(0, deadline - Date.now())) : interval;
     const timer = setTimeout(() => {
-      task.repairEvidenceRetryActive = false;
+      if (task.repairEvidenceRetryActive?.timer !== timer) return;
+      task.repairEvidenceRetryActive = undefined;
       if (!this.current(task, epoch)
           || task.summary.status !== "verifying"
-          || task.summary.delivery?.sha !== sha
-          || !task.summary.delivery?.pipeline?.startsWith("failed")
-          || task.summary.delivery?.loop?.state === "repairing") return;
+          || task.summary.delivery?.evidence_gap !== gap
+          || gap.retry_deadline !== expectedDeadline
+          || task.summary.delivery.sha !== sha || !this.isCurrentPipelineMaterial(task, source)
+          || !task.summary.delivery.pipeline?.startsWith("failed")
+          || task.summary.delivery.loop?.state === "repairing") return;
       this.bypass(task, "流水线失败证据重试",
         this.dispatchCiRepair(task, sha, log, max, epoch));
-    }, this.repairEvidenceDelayMs(waitingHuman));
+    }, delay);
     timer.unref();
+    task.repairEvidenceRetryActive = { delivery, epoch, gap, deadline: expectedDeadline, timer };
   }
 
   private evidenceGapReasons(
@@ -17444,14 +16898,19 @@ export class TaskService {
       "不会把本说明本身当成流水线错误证据。",
       "",
     ].join("\n");
+    const temporary = join(dir, `.${PIPELINE_EVIDENCE_GAP_FILE}.${randomUUID()}`);
     try {
-      writeFileSync(join(dir, PIPELINE_EVIDENCE_GAP_FILE), content,
-        { mode: 0o444 });
+      const source = this.pipelineMaterialSource(task);
+      scopePipelineArtifacts(dir, source.sha, false, source);
+      writeFileSync(temporary, pipelineEvidenceMaterial(content, source), { mode: 0o444 });
+      renameSync(temporary, join(dir, PIPELINE_EVIDENCE_GAP_FILE));
     } catch (error) {
       // 这份材料是人工入口的可用性增强；落不下不能反过来改写交付
-      // 判定，通知服务与任务 waiting_on 仍是完整的降级入口。
+      // 判定，小协作平台与任务 waiting_on 仍是完整的降级入口。
       this.options.log?.(
         `任务 ${task.summary.id} 证据缺口材料写入失败: ${String(error)}`);
+    } finally {
+      try { rmSync(temporary, { force: true }); } catch { /* 临时文件清理失败不应打断取证 */ }
     }
   }
 
@@ -17485,6 +16944,108 @@ export class TaskService {
     }));
   }
 
+  /** 无论报错来自平台还是人，都交给当前会话。已有修复轮只补材料，不重新计数。 */
+  private async continueWithPipelineEvidence(task: TaskState, gap: NonNullable<TaskDeliverySummary["evidence_gap"]>, message: string): Promise<void> {
+    const delivery = task.summary.delivery;
+    if (!delivery || delivery.sha !== gap.sha || delivery.final_mr || delivery.stalled) return;
+    const loop = delivery.loop;
+    const continuingRound = gap.state === "partial" && loop?.kind === "ci" && loop.last_sha === gap.sha;
+    if (this.ciRepairRestriction(task, gap.sha, undefined, continuingRound)) return;
+    if (task.summary.status !== "verifying") {
+      if (task.mission) task.mission += "\n\n" + message;
+      if (task.summary.status === "running" && task.driver && !task.driver.isIdle) {
+        await task.driver.steer(message, { via: "pipeline_evidence" });
+      } else if (!task.mission || task.retainedSession || task.summary.status === "running") {
+        task.pendingMainSteers = [...(task.pendingMainSteers ?? []), message];
+      }
+      return;
+    }
+    delivery.waiting_on = undefined;
+    if (continuingRound) {
+      loop.state = "repairing";
+      loop.diagnosis = undefined;
+      const mission = [task.mission, `继续提交 ${gap.sha} 的第 ${loop.round} 轮修复。请从工作区的当前进度继续。`,
+        ...summarizeFailedChecks(delivery.checks), gap.failure_log, gap.gate_facts, message].filter(Boolean).join("\n\n");
+      this.enqueueRepair(task, mission, "已收到补充的流水线报错，继续当前修复轮");
+    } else {
+      const epoch = task.controlEpoch;
+      task.summary.detail = "已收到补充的流水线报错，准备开始修复";
+      setImmediate(() => {
+        if (task.summary.status === "verifying" && task.summary.delivery?.evidence_gap === gap) {
+          this.bypass(task, "补充流水线报错", this.dispatchCiRepair(task, gap.sha, gap.failure_log ?? "", this.repairBudget(task), epoch));
+        }
+      });
+    }
+  }
+
+  /** 补取只更新原修复轮的材料与提示，不能重新派发或增加轮次。 */
+  private async supplementPartialRepairEvidence(task: TaskState, epoch: number, generation?: string): Promise<void> {
+    const delivery = task.summary.delivery;
+    const gap = delivery?.evidence_gap;
+    const loop = delivery?.loop;
+    if (gap?.state !== "partial" || loop?.kind !== "ci" || !gap.retry_deadline) return;
+    const { sha } = gap;
+    const source = this.pipelineMaterialSource(task);
+    const round = loop.round;
+    const dir = join(task.summary.workspace, "pipeline");
+    const stillCurrent = () => {
+      const active = task.summary.delivery;
+      return this.current(task, epoch) && active?.sha === sha && this.isCurrentPipelineMaterial(task, source)
+        && !active.stalled && active.evidence_gap === gap && active.loop === loop
+        && loop.last_sha === sha && loop.round === round
+        && ["queued", "running", "verifying", "waiting_for_human"].includes(task.summary.status);
+    };
+    if (!stillCurrent()) return;
+    let artifacts: string[] = [];
+    const remaining = Date.parse(gap.retry_deadline) - Date.now();
+    if (remaining > 0) {
+      try { generation ??= scopePipelineArtifacts(dir, sha, false, this.pipelineMaterialSource(task)); }
+      catch (error) { this.options.log?.(`任务 ${task.summary.id} 流水线材料目录不可用：${String(error)}`); }
+      if (generation) artifacts = await this.mirrorPipelineArtifacts(task, remaining, stillCurrent, generation);
+    }
+    if (!stillCurrent() || (generation && !currentPipelineArtifactScope(dir, generation))) return;
+    const humanEvidence = gap.human_evidence?.trim() ? {
+      dimensions: gap.human_dimensions ?? gap.missing_dimensions, text: gap.human_evidence,
+    } : undefined;
+    const log = gap.failure_log ?? "";
+    const checks = task.summary.delivery?.checks;
+    const failureSummary = hasActionablePipelineSummary(log) ? log : undefined;
+    const inline = assessPipelineRepairEvidence({ checks, artifacts: [], failureSummary, humanEvidence });
+    const refreshed = assessPipelineRepairEvidence({ checks, artifacts: this.pipelineArtifactTexts(task, artifacts), failureSummary, humanEvidence });
+    const assessment = { ...refreshed,
+      availableDimensions: [...new Set([...gap.available_dimensions, ...refreshed.availableDimensions])],
+      missingDimensions: gap.missing_dimensions.filter(dimension => !refreshed.availableDimensions.includes(dimension)),
+    };
+    const added = gap.missing_dimensions.filter(dimension => refreshed.availableDimensions.includes(dimension)
+      && !inline.availableDimensions.includes(dimension));
+    const stillMissing = assessment.missingDimensions.length > 0;
+    gap.retry_deadline = undefined;
+    if (stillMissing) {
+      gap.missing_dimensions = assessment.missingDimensions;
+      gap.available_dimensions = assessment.availableDimensions;
+      gap.reasons = this.evidenceGapReasons(assessment);
+      this.writePipelineEvidenceGapMaterial(task, assessment);
+      if (!gap.notified_at) {
+        gap.notified_at = new Date().toISOString();
+        this.notifyPipelineEvidenceGap(task, assessment, true);
+      }
+    } else {
+      task.summary.delivery!.evidence_gap = undefined;
+    }
+    if (task.summary.status === "queued") {
+      task.summary.detail = stillMissing
+        ? `流水线第 ${round} 轮修复排队中，仍缺 ${assessment.missingDimensions.map(item => PIPELINE_DIMENSION_TEXT[item]).join("、")} 报错，已请人工补证`
+        : `流水线第 ${round} 轮修复排队中，失败证据已补齐`;
+    }
+    if (added.length) {
+      const message = ["[平台补充流水线报错]", `同一修复轮的补充材料位于 ${dir}。`,
+        ...added.map(dimension => `- ${PIPELINE_DIMENSION_TEXT[dimension]}：${assessment.sources[dimension]?.join("、")}`),
+      ].join("\n");
+      await this.continueWithPipelineEvidence(task, gap, message);
+    }
+    this.persist(task);
+  }
+
   /** CI 修复派单:保留轮数预算，不从交付 SHA 推断修复是否完成、
    * 分诊+定位使命。唯一会累加 round 的一路——检视/冲突是流程性
    * 问题,不许耗掉代码修复的额度。 */
@@ -17494,76 +17055,96 @@ export class TaskService {
     log: string,
     max: number | undefined,
     epoch: number,
+    gateFacts?: string,
   ): Promise<void> {
     if (!this.current(task, epoch)) return;
     const delivery = task.summary.delivery!;
     if (delivery.sha !== sha || (delivery.git_push && delivery.git_push.sha !== sha)) return;
-    if (deferredPipeline(this.taskHostRuntime(task), sha)) {
-      delivery.waiting_on = "责任人已暂缓这批流水线反馈的自动修复，失败事实保留";
-      this.persist(task);
-      return;
-    }
-    // 不可修工具前置分诊(toolkit UNFIXABLE_TOOLS 对齐):红灯全部来自
-    // SuperChecker 类工具时,修复会话改代码解决不了——不派单不烧轮,
-    // 如实挂"等人",人处理/豁免后重跑流水线即可回本环。
-    if (onlyUnfixableToolFailures(
-        delivery.checks, this.options.delivery?.unfixableTools)) {
-      delivery.pipeline = "failed(仅剩不可自动修复工具的告警,等人处理)";
-      delivery.waiting_on =
-        "CODECHECK 红灯全部来自不可自动修复的工具(部署配置的"
-        + " unfixable_tools 名单)。请在平台上处理或豁免这些告警后"
-        + "重跑流水线;修复 Agent 改代码解决不了这类问题,不派单。";
-      task.summary.detail = delivery.waiting_on;
-      this.persist(task);
-      this.notifyRepairStopped(task);
-      return;
-    }
+    if (this.retainBlockedCiRepair(task, sha, max)) return;
     const continuingSameDelivery = delivery.loop?.kind === "ci" && delivery.loop.last_sha === sha;
-    const priorLoop = delivery.loop;
-    if (priorLoop && priorLoop.max !== undefined && priorLoop.round >= priorLoop.max) {
-      const loop = priorLoop;
-      loop.state = "exhausted";
-      if (task.lastReply?.trim()) loop.diagnosis = task.lastReply.trim().slice(0, 2000);
-      delivery.pipeline = `failed(${loop.max} 轮修复预算用完,请人工)`;
-      task.summary.detail =
-        `${loop.max} 轮修复预算用完,流水线仍红,请人工` + (loop.diagnosis ? `；最近会话记录：${loop.diagnosis.slice(0, 600)}` : "");
-      this.persist(task);
-      this.notifyRepairStopped(task);
-      return;
-    }
-    // 先采证再创建/累加 loop：若红灯的具体报错全缺，根本没有派 Agent，
-    // 这一轮不能凭空扣掉修复预算。
-    const artifacts = await this.mirrorPipelineArtifacts(task);
-    if (!this.current(task, epoch) || task.summary.delivery !== delivery || delivery.sha !== sha
-        || (delivery.git_push && delivery.git_push.sha !== sha)) return;
-    const previousGap = delivery.evidence_gap?.sha === sha
-      ? delivery.evidence_gap : undefined;
-    const humanEvidence = previousGap?.human_evidence?.trim()
-      ? {
-          dimensions: previousGap.human_dimensions
-            ?? previousGap.missing_dimensions,
-          text: previousGap.human_evidence,
-        }
-      : undefined;
-    const assessment = assessPipelineRepairEvidence({
-      checks: delivery.checks,
-      artifacts: this.pipelineArtifactTexts(task, artifacts),
-      failureSummary: log,
-      humanEvidence,
+    const currentGap = () => delivery.evidence_gap?.sha === sha ? delivery.evidence_gap : undefined;
+    const humanInput = () => {
+      const gap = currentGap();
+      return gap?.human_evidence?.trim() ? {
+        dimensions: gap.human_dimensions ?? gap.missing_dimensions,
+        text: gap.human_evidence,
+      } : undefined;
+    };
+    let previousGap = currentGap();
+    gateFacts ??= previousGap?.gate_facts;
+    let humanEvidence = humanInput();
+    const actionableSummary = hasActionablePipelineSummary(log);
+    const failureSummary = actionableSummary ? log : undefined;
+    let assessment = assessPipelineRepairEvidence({
+      checks: delivery.checks, artifacts: [], failureSummary, humanEvidence,
     });
+    const pending = task.repairEvidenceRetryActive;
+    const needsArtifacts = !humanEvidence && (assessment.failedDimensions.length
+      ? !assessment.availableDimensions.length : !actionableSummary);
+    if (needsArtifacts && pending?.delivery === delivery && pending.epoch === epoch
+        && pending.gap === previousGap && pending.deadline === previousGap?.retry_deadline && !pending.timer) return;
+    clearTimeout(pending?.timer);
+    task.repairEvidenceRetryActive = undefined;
+
+    // 已知红灯但还无法定位时，从首次请求开始计时，重启续用同一个截止。
+    const budget = this.repairEvidenceBudgetMs();
+    const priorDeadline = Date.parse(previousGap?.retry_deadline ?? "");
+    const deadline = Number.isFinite(priorDeadline) ? priorDeadline : Date.now() + budget;
+    const firstRead = !previousGap || previousGap.attempts === 0;
+    const readTimeoutMs = () => Math.min(120_000,
+      previousGap?.state === "waiting_human" || (firstRead && budget === 0)
+        ? budget || 1000 : deadline - Date.now());
+    let artifacts: string[] = [];
+    let artifactGeneration: string | undefined;
+    const shouldRead = needsArtifacts && readTimeoutMs() > 0 && Boolean(this.effectivePlatformUrl());
+    if (shouldRead) {
+      if (assessment.failedDimensions.length && !previousGap) {
+        previousGap = delivery.evidence_gap = {
+          sha, state: "retrying", missing_dimensions: assessment.missingDimensions,
+          available_dimensions: [], reasons: this.evidenceGapReasons(assessment), attempts: 0,
+          failure_log: log.slice(0, 2000), retry_deadline: new Date(deadline).toISOString(),
+          gate_facts: gateFacts,
+        };
+        task.summary.status = "verifying";
+        task.summary.detail = delivery.waiting_on = "正在获取流水线具体报错，尚未派发修复";
+        this.persist(task);
+      }
+      const source = this.pipelineMaterialSource(task);
+      const owner = { delivery, epoch, gap: previousGap, deadline: previousGap?.retry_deadline };
+      task.repairEvidenceRetryActive = owner;
+      const stillCurrent = () => task.repairEvidenceRetryActive === owner && this.current(task, epoch)
+        && task.summary.delivery === delivery && currentGap() === owner.gap && delivery.sha === sha
+        && currentGap()?.retry_deadline === owner.deadline
+        && source.sha === sha && this.isCurrentPipelineMaterial(task, source);
+      try {
+        const timeout = readTimeoutMs();
+        if (timeout > 0) artifacts = await this.mirrorPipelineArtifacts(task, timeout, stillCurrent);
+        if (!stillCurrent()) return;
+      } finally {
+        if (task.repairEvidenceRetryActive === owner) task.repairEvidenceRetryActive = undefined;
+      }
+      if (this.retainBlockedCiRepair(task, sha, max)) return;
+      humanEvidence = humanInput();
+      assessment = assessPipelineRepairEvidence({ checks: delivery.checks,
+        artifacts: this.pipelineArtifactTexts(task, artifacts), failureSummary, humanEvidence });
+    } else {
+      // 即使跳过下载，同 SHA 的上次运行材料也只留在历史目录。
+      try { artifactGeneration = scopePipelineArtifacts(join(task.summary.workspace, "pipeline"), sha, true, this.pipelineMaterialSource(task)); }
+      catch (error) { this.options.log?.(`任务 ${task.summary.id} 旧流水线材料归档失败：${String(error)}`); }
+    }
+    const supplementTimeout = artifactGeneration && this.effectivePlatformUrl() && !shouldRead
+      && assessment.availableDimensions.length && assessment.missingDimensions.length ? readTimeoutMs() : 0;
+    const supplementMissing = supplementTimeout > 0;
     const hasDimensionFacts = assessment.failedDimensions.length > 0;
     if (hasDimensionFacts && assessment.missingDimensions.length) {
-      this.writePipelineEvidenceGapMaterial(task, assessment);
+      if (!supplementMissing) this.writePipelineEvidenceGapMaterial(task, assessment);
       const allMissing = assessment.availableDimensions.length === 0;
       const reasons = this.evidenceGapReasons(assessment);
       const now = Date.now();
-      const priorDeadline = previousGap?.retry_deadline
-        ? Date.parse(previousGap.retry_deadline) : NaN;
-      const deadline = Number.isFinite(priorDeadline)
-        ? priorDeadline : now + this.repairEvidenceBudgetMs();
-      const attempts = (previousGap?.attempts ?? 0) + 1;
-      if (allMissing) {
+      const attempts = (previousGap?.attempts ?? 0) + Number(shouldRead);
+      if (allMissing && !humanEvidence) {
         const waitingHuman = now >= deadline;
+        task.summary.status = "verifying";
         delivery.evidence_gap = {
           sha,
           state: waitingHuman ? "waiting_human" : "retrying",
@@ -17572,6 +17153,7 @@ export class TaskService {
           reasons,
           attempts,
           failure_log: log.slice(0, 2000),
+          gate_facts: gateFacts,
           retry_deadline: new Date(deadline).toISOString(),
           ...(previousGap?.notified_at
             ? { notified_at: previousGap.notified_at } : {}),
@@ -17597,11 +17179,10 @@ export class TaskService {
           this.notifyPipelineEvidenceGap(task, assessment, false);
         }
         this.persist(task);
-        this.scheduleRepairEvidenceRetry(
-          task, sha, log, max, epoch, waitingHuman);
+        this.scheduleRepairEvidenceRetry(task, sha, log, max, epoch);
         return;
       }
-      // 部分维度有证据：能修的马上修，缺的同时求人，不互相等待。
+      // 部分维度有证据时先修已有问题。平台未取过的材料并行补取。
       delivery.evidence_gap = {
         sha,
         state: "partial",
@@ -17610,13 +17191,15 @@ export class TaskService {
         reasons,
         attempts,
         failure_log: log.slice(0, 2000),
-        notified_at: previousGap?.notified_at ?? new Date().toISOString(),
+        gate_facts: gateFacts,
+        notified_at: previousGap?.notified_at ?? (supplementMissing ? undefined : new Date().toISOString()),
+        ...(supplementMissing ? { retry_deadline: new Date(Date.now() + supplementTimeout).toISOString() } : {}),
         ...(previousGap?.human_evidence
           ? { human_evidence: previousGap.human_evidence } : {}),
         ...(previousGap?.human_dimensions
           ? { human_dimensions: previousGap.human_dimensions } : {}),
       };
-      if (!previousGap?.notified_at) {
+      if (!supplementMissing && !previousGap?.notified_at) {
         this.notifyPipelineEvidenceGap(task, assessment, true);
       }
       delivery.waiting_on = undefined;
@@ -17652,29 +17235,14 @@ export class TaskService {
     loop.kind = "ci";
     loop.state = "repairing";
     loop.failure = log.slice(0, 2000) || "(平台未提供失败详情)";
-    // 批2 双通道:摘要进使命(下面),完整日志已在逐维度判定前落盘到
-    // 工作区外 pipeline/，让修复会话自读。
-    // 输入可信度:log 是纯链接或干脆缺席、又没有镜像材料时,修复会话
-    // 手里没有任何失败证据。内网实锤:适配层把 log 填成流水线页面链接
-    // (会话没有登录态,打不开),使命却把它包装成"失败详情(平台原文)"
-    // ——会话以为自己有输入,硬着头皮定位→修改→提交,看着专业实为
-    // 猜改,烧流水线还烧不出结论。证据缺席必须明说,行为才会从"猜改
-    // 凑提交"变成"能自证的修、不能自证的走诊断出口停下喊人"。
-    // 判据不能只认裸链接:内网真实形态是"标签 + 链接"
-    // (`FAILED stage=CodeCheck2.0 job=CodeCheck2.0  detail: https://…`),
-    // 只认裸链接的第一版正好漏掉了它要防的那个场景(2026-08-21 读进场
-    // 报告逮住)。改判"把链接抠掉之后还剩多少诊断内容":剩下的只有
-    // stage/job 标签 = 链接在替内容站岗。没有链接则不论长短都是平台
-    // 给的真内容(如 "BUILD FAILURE: 模块 x 编译失败"),不算无证据。
-    // 判据本体收口在公共 pipelineMirror.isBlindPipelineInput(问题流
-    // 也能复用同一杆秤),语义逐字保持:占位符算盲;抠链接后变短且
-    // 剩余 <120 字算盲;有镜像产物不算盲。
-    const blindInput = isBlindPipelineInput(
-      loop.failure, artifacts.length > 0);
+    // 整体摘要缺席时，逐项定位和人工原文仍可指导修复。平台链接
+    // 或占位符不作为失败详情展示。
+    const hasFailureSummary = actionableSummary || !isBlindPipelineInput(loop.failure, false);
+    const blindInput = !hasFailureSummary && !artifacts.length && !assessment.availableDimensions.length && !humanEvidence;
     const roundText = loop.max !== undefined
       ? `第 ${loop.round}/${loop.max} 轮` : `第 ${loop.round} 轮`;
     delivery.pipeline = `failed(${roundText}修复中)`;
-    // 逐项事实单独进使命(2026-08-21 内网数据逼出来的):平台的 log 详细
+    // 逐项事实单独进使命(2026-08-21 私有网络数据逼出来的):平台的 log 详细
     // 程度按维度不均——CODECHECK 给到了文件行号规则,COMPILE 只有一句
     // "构建失败=1"。只喂 log,模型会照着详细那一维修完就交,另一维照旧
     // 红,又是白烧一轮。checks 是结构化的平台事实,把失败维度点名列出,
@@ -17695,6 +17263,8 @@ export class TaskService {
       ].some((tool) => unfixableSet.has(tool.toLowerCase())));
     task.mission = [
       `当前目标是处理本轮流水线失败(${roundText}修复)；较新的责任人要求可调整目标或逐条暂缓:`,
+      PRESERVE_PIPELINE_REPAIR_BEHAVIOR,
+      ...(gateFacts ? [gateFacts] : []),
       ...(continuingSameDelivery ? [
         "- 上轮会话已结束，但交付版本尚未更新；这仍是原版本的失败记录，不是对未提交修改的新验证。先检查 git status、git diff 和未推送提交，接着完成已有修改、必要验证、commit 和 task_control push，不要重做已完成工作或覆盖现场。没有工作区改动也可能还在定位，继续依据已有证据处理。",
       ] : loop.round > 1 ? [
@@ -17714,10 +17284,10 @@ export class TaskService {
         ...structuredFailures.map((line) => `  ${line}`),
       ] : []),
       ...(assessment.missingDimensions.length ? [
-        `- 证据缺口(系统已并行求助人工):${assessment.missingDimensions
+        `- 证据缺口(${supplementMissing ? "宿主并行补取平台材料，仍缺时请人工补证" : "系统已并行求助人工"}):${assessment.missingDimensions
           .map((dimension) => PIPELINE_DIMENSION_TEXT[dimension]).join("、")}`
-          + " 红灯，但平台取证没有给出可定位原文。只修已有证据的维度，"
-          + "缺口维度不许猜改；人工补充会通过工作台批注送达。",
+          + " 红灯，当前缺少可定位原文。只修已有证据的维度，"
+          + "缺口维度不许猜改；按宿主或工作台后续补充的原文继续处理。",
         ...this.evidenceGapReasons(assessment)
           .map((reason) => `  - ${reason}`),
       ] : []),
@@ -17744,67 +17314,39 @@ export class TaskService {
         + `——把"平台未提供失败日志,适配层需补 log 原文与`
         + ` pipeline_artifacts 端点"写成诊断，通过 AskUserQuestion 举卡请求补充证据，不做猜测性提交。`,
       ] : [
-        `- 分支上提交 ${sha} 的权威流水线结果是 failed。失败详情(平台原文):`,
-        loop.failure,
+        `- 分支上提交 ${sha} 的权威流水线结果是 failed。${hasFailureSummary ? "失败详情(平台原文):" : ""}`,
+        ...(hasFailureSummary ? [loop.failure] : []),
       ]),
       ...(artifacts.length ? [
         `- 完整失败材料已镜像到 ${resolve(task.summary.workspace, "pipeline")}(仓库外,不会进提交),`
         + `分诊与定位先读它们,别只凭上面的摘要猜:`,
         ...artifacts.map((name) => `  ${resolve(task.summary.workspace, "pipeline", name)}`),
       ] : []),
-      `- 先分诊再动手:通读日志,列出本轮暴露的全部问题类别`
-      + `(编译报错/编译告警/UT 失败/UT 覆盖率不够/CodeCheck/其他),`
-      + `在本轮当前目标范围内充分修复；责任人明确暂缓的事项保留记录。`,
+      REPAIR_CROSS_REPO_SEARCH,
+      "- 按需用 task_pipeline 的 artifacts 读取同次流水线的原始报告或日志，再决定从哪里调查。",
       "- 结果表述：报告生成成功、测试执行通过、覆盖率达标是三件事，不能相互推导。"
       + "例如 Review Tips 的 CPP_UT=success 且只有 ut_json 链接，只能说明报告生成成功；"
       + "没有实际测试结果，不说 UT 通过；没有覆盖率指标及对应阈值，不说覆盖率达标。"
       + "逐项说明所有超限指标（包括 DT），未知含义保留原名与数值，不猜测试类型、失败用例数或独立根因。"
       + "编译失败也不能直接推断并行 UT 未执行；执行情况以同次流水线的实际测试报告、job 或日志为准。",
-      // 定位先于修改(Agentless 的固定管线在修 bug 上打赢自由 agent
-      // 循环):逼一句"依据"出来,是为了让定位错当场暴露——说不出
-      // 依据的定位多半是猜的,猜着改就是拿流水线当调试器。
-      `- 定位先于修改:每一类问题先落到具体文件与函数/测试用例,`
-      + `并写明定位依据(日志里的哪一行、堆栈的哪一帧、覆盖率报告的`
-      + `哪个类)。依据说不出来就说明还没定位到,继续查,不许凭猜改;`
-      + `日志指向的位置与真正的病根不一致时,以病根为准并说明推断链。`,
-      // 2026-08-25 编排瘦身后,内核在交付主流程里不再签发
-      // COMPILE/UT/CODECHECK 质量任务卡(卡只留给 standalone 工具单)。
-      // 历史教训仍然成立:原文让它"派专职子 agent",模型照做就撞死路
-      // (拿不到卡 → agent-task 被打回 → 来回空转)。修复轮里改代码
-      // 这件事由本会话自己做。
-      `- 按类分头修:编译类、UT/覆盖率类、检视类各修各的,互不搅和。`
-      + `**本轮不要找内核要 COMPILE/UT/CODECHECK 任务卡或派专职质量子`
-      + ` agent**——交付流程里没有那些卡,要了也拿不到,白烧回合。`
-      + `补测试、改代码都由你自己动手(UT 的写法照常按已装载的`
-      + ` UT skill 走);确需并行时只派不带任务卡的通用子 agent,`
-      + `并把定位到的文件与依据一并交给它,别让它从头再查。`,
-      `- 修复纪律:补覆盖率要写真测试,不许凑数骗指标;CodeCheck 修问题`
-      + `本身,不许加抑制注释糊弄;编译告警要消除,不是关闭告警。`,
-      `- 按当前目标提交成果，需要发布时调用 task_control push；不要求合并所有旧修复为一次提交。`
-      + `不要读取个人令牌或从容器直接 push；宿主负责传输并核验远端 SHA。`
-      + `别的都不要动,顺手的重构、无关的优化一律不做。`,
-      `- 诊断出口:凡不是本仓代码能修的(外部平台的配置、权限、环境、`
-      + `流水线自身的问题),那一类不要硬改碰运气;若所有问题都不可修,`
-      + `不要为了产生新 SHA 凑提交；通过 AskUserQuestion 明确举卡，说明缺什么、要去哪配、配好之后如何重跑。不要仅结束会话或不提交来表达需要人工处理。`,
-      // 插话纪律(内网实锤):一轮修复被"补文档章节"的插话整轮占满,
-      // 没碰流水线也没提交,刹车把它的文档汇报当成了诊断——人看着
-      // "自动修复已停"配一段章节标题,完全接不上。插话照办是对的
-      // (人的话优先),但收口不回到使命就是把本轮白丢。
-      `- 插话纪律:会话中途收到的插话(人的补充要求、[mae-flow] 的`
-      + `纠偏提示)照办；责任人改变目标时用 task_control 登记，不回到已暂缓的旧使命。收口如实说明流水线`
-      + `失败的定位结论收尾——本轮确实没碰流水线,就明说"本轮未处理`
-      + `流水线"及原因,不许拿无关的汇报顶替诊断。`,
-      CI_MISSION_END,
+      "- 根据报错、工作区和责任人的最新要求自行安排修复、分工、验证与提交。交付流程不签发 COMPILE/UT/CODECHECK 专项任务卡。",
+      `- ${taskTestHandoff(task.cwd)}`,
+      "- 依据实际原因修复，说明改动和验证结果。覆盖率用检验实际行为的测试补齐，保留编译和 CodeCheck 检查。",
+      "- 需要发布时调用 task_control push，由宿主管理凭据、传输并核验远端 SHA。",
+      "- 如需人工处理外部配置、权限或环境，通过 AskUserQuestion 说明具体需要什么、处理后怎样验证。无需为此制造新提交。",
+      "- 责任人调整目标或暂缓反馈时用 task_control 登记，按最新决定继续。说明本轮实际处理的失败、余项及原因。",
     ].join("\n");
     task.summary.status = "queued";
     task.summary.detail = assessment.missingDimensions.length
       ? `流水线红,${roundText}修复排队中；${assessment.missingDimensions
           .map((item) => PIPELINE_DIMENSION_TEXT[item]).join("、")}`
-        + " 的具体报错缺失，已并行求助人工"
+        + (supplementMissing ? " 的具体报错正在并行补取" : " 的具体报错缺失，已并行求助人工")
       : `流水线红,${roundText}修复排队中`;
     task.resume = true;
     this.persist(task);
     this.queue.push(task.summary.id);
+    if (supplementMissing) this.bypass(task, "并行补取流水线证据",
+      this.supplementPartialRepairEvidence(task, epoch, artifactGeneration));
     // 不能当场 pump:这里可能正处在 settle→tryDeliver 的调用链里,而
     // pump 会同步把状态置成 running,settle 随后那句"running→completed"
     // 就把修复轮当场盖掉(读代码逮住的竞态)。setImmediate 排到微任务链
@@ -17814,8 +17356,18 @@ export class TaskService {
 
   private existingMergeRequestAllowsDelivery(task: TaskState, epoch: number): Promise<boolean> {
     return remoteDeliveryAllowsProceed(this.remoteDeliveryHost(task, epoch), {
-      retry: message => this.holdWithRecovery(task, message, epoch),
-      stall: (message, kind) => this.markVerificationStalled(task, message, kind),
+      retry: (message, gateFailure) => {
+        const previous = task.recoveryGateRetry?.epoch === epoch ? task.recoveryGateRetry : undefined;
+        task.recoveryGateRetry = gateFailure ? {
+          ...nextDeliveryQueryRetry(previous, recoveryDelayMs(this.options.settings?.runtime() ?? {}, this.options.delivery),
+            this.verificationDeadline(task)), epoch,
+        } : undefined;
+        this.holdWithRecovery(task, message, epoch);
+      },
+      stall: (message, kind) => {
+        task.recoveryGateRetry = undefined;
+        this.markVerificationStalled(task, message, kind);
+      },
     });
   }
 
@@ -17824,6 +17376,7 @@ export class TaskService {
     const remaining = Date.parse(task.summary.delivery?.verify_deadline ?? "") - Date.now();
     return { summary: task.summary, cwd: task.cwd, repo: task.summary.repo_url ?? this.effectiveDefaultRepo() ?? "", platformUrl: this.effectivePlatformUrl(), headers: this.platformIdentity(task),
       readTimeoutMs: remaining > 0 ? Math.min(10_000, remaining) : 10_000,
+      gateTimeoutMs: remaining > 0 ? Math.min(30_000, remaining) : 30_000,
       current: () => this.current(task, epoch) && task.summary.delivery?.stalled === stalledAtStart, persist: () => this.persist(task),
       gates: async (mr, signal) => { let reason = "MR 状态查询失败";
         const view = mr ? await fetchMrGates({ platformUrl: this.effectivePlatformUrl(),
@@ -17831,7 +17384,9 @@ export class TaskService {
           delivery: { mr_id: mr.id, mr_url: mr.url, source_branch: mr.source_branch, target_branch: mr.target_branch },
           requireExisting: true, signal, onFailure: error => { reason = error; } })
           : await this.fetchGates(task, true, error => { reason = error; }, signal);
-        if (!view) throw new Error(reason); return view;
+        if (!view) throw new Error(reason);
+        if (this.current(task, epoch)) task.recoveryGateRetry = undefined;
+        return view;
       }, published: receipt => this.recordPublishedPush(task, receipt),
       settle: (state, sha) => this.settleMergeState(task, state, sha), watch: () => this.ensureMergeWatch(task),
       retirePushQuestion: merged => {
@@ -17960,7 +17515,9 @@ export class TaskService {
     observedSourceSha?: string,
     final?: FinalDeliveryMr,
   ): Promise<void> {
+    const scope = publicationScope(task.summary);
     while (task.mergeSettlement) await task.mergeSettlement;
+    if (!samePublication(scope, publicationScope(task.summary))) return;
     if (this.shuttingDown || this.tasks.get(task.summary.id) !== task
         || ["completed", "canceled"].includes(task.summary.status)) return;
     if (task.summary.delivery?.final_mr !== final) return;
@@ -17970,19 +17527,28 @@ export class TaskService {
     finally { if (task.mergeSettlement === settlement) task.mergeSettlement = undefined; }
   }
 
+  private async settleAfterTakeover(task: TaskState, state: "merged" | "closed"): Promise<void> {
+    if (task.summary.delivery?.takeover_remote_end !== state) return;
+    await this.settleMergeState(task, state, task.summary.delivery.merged_sha);
+    this.ensureMergeWatch(task);
+  }
+
   private async stopMrExecution(task: TaskState): Promise<string[]> {
     task.controlEpoch += 1;
     this.removeFromQueue(task.summary.id); this.removePrePushBuildWaiter(task);
     discardRetainedSession(task);
+    task.connectingDriverCancel?.();
     const driver = task.driver, container = task.container;
     const activePrepush = task.prepushActive, abort = task.prepushAbort;
     task.pendingMainSteers = [...(task.pendingMainSteers ?? []), ...(driver?.takeUndeliveredSteers?.() ?? [])];
     abort?.abort();
     const cleanup = await Promise.allSettled([
-      activePrepush?.then(() => undefined) ?? Promise.resolve(),
+      Promise.all([activePrepush, task.pipelineEvidenceWrite]),
       task.summary.delivery?.final_mr
         ? Promise.all([driver?.abort(), abortAuxiliarySessions(task), task.assistantActive, task.kernelBootstrap?.catch(() => {})])
         : driver?.abort() ?? Promise.resolve(), container?.stop() ?? Promise.resolve(),
+      // 已发出的 Git 命令可能因换代失败；等其退出后才可核对合入的 HEAD。
+      Promise.allSettled([task.transportActive, task.branchWriteActive, ...(task.inFlightHostToolOps ?? [])]),
     ]);
     if (cleanup[1].status === "fulfilled" && task.driver === driver) { task.driver = undefined; driver?.dispose(); }
     if (cleanup[2].status === "fulfilled" && task.container === container) task.container = undefined;
@@ -17991,14 +17557,47 @@ export class TaskService {
     return stopFailures(cleanup);
   }
 
+  private recordMrDuringTakeover(task: TaskState, state: "merged" | "closed", observedSourceSha?: string): boolean {
+    const delivery = task.summary.delivery!;
+    if (!this.takeoverOwnsWorkspace(task) || delivery.final_mr) return false;
+    const sha = state === "merged" ? observedSourceSha?.trim() || delivery.merged_sha : undefined;
+    if (delivery.takeover_remote_end !== state || delivery.merged_sha !== sha) {
+      delivery.takeover_remote_end = state;
+      delivery.merged_sha = sha;
+      delivery.mr_state = state === "merged" ? "已合入" : CLOSED_MR_WRITE.mr_state;
+      this.persist(task, true);
+    }
+    return true;
+  }
+
   private async applyMergeState(
     task: TaskState,
     state: "merged" | "closed",
     observedSourceSha?: string,
   ): Promise<void> {
     const delivery = task.summary.delivery!;
+    const scope = publicationScope(task.summary);
+    const changedOwner = () => this.shuttingDown || this.tasks.get(task.summary.id) !== task
+      || task.summary.status === "canceled" || !samePublication(scope, publicationScope(task.summary))
+      || this.recordMrDuringTakeover(task, state, observedSourceSha);
+    if ((state === "closed" && delivery.takeover_remote_end === "merged") || changedOwner()) return;
     if (state === "merged") {
-      const observed = observedSourceSha?.trim();
+      const observed = observedSourceSha?.trim() || (delivery.takeover_remote_end === "merged" ? delivery.merged_sha : undefined);
+      if (delivery.takeover_remote_end) {
+        if (delivery.takeover_remote_end !== "merged" || delivery.merged_sha !== observed) {
+          delivery.takeover_remote_end = "merged";
+          delivery.merged_sha = observed;
+          delivery.mr_state = "已合入";
+          this.persist(task, true);
+        }
+        const epoch = task.controlEpoch;
+        const reason = await this.mergeWorkspaceHoldReason(task);
+        if (changedOwner() || !this.current(task, epoch) || task.summary.delivery !== delivery) return;
+        if (reason) {
+          this.markVerificationStalled(task, `MR 已合入，交回的工作区已保留：${reason}。请核对未交付的改动后重试`, "safety");
+          return;
+        }
+      }
       delivery.mr_state = "已合入（内核终态待对账）";
       delivery.merged_sha = observed;
       delivery.stalled = undefined;
@@ -18009,7 +17608,7 @@ export class TaskService {
       // 合入是最终抢占事件：先让任何在途 writer 失去写状态权并停止，
       // 再核对本地提交是否已包含于合入版本，避免把未交付代码标成完成。
       const failures = await this.stopMrExecution(task);
-      if (this.shuttingDown || ["canceled"].includes(task.summary.status)) return;
+      if (changedOwner()) return;
       if (failures.length) {
         this.markVerificationStalled(task,
           `MR 已合入，但在途执行者未能确认停止：${failures.join("；")}`, "infrastructure");
@@ -18026,7 +17625,7 @@ export class TaskService {
         } catch (error) {
           this.options.log?.(`任务 ${task.summary.id} 合入版本核对失败: ${String(error)}`);
         } finally { this.cleanupHostGitCredential(sandbox); }
-        if (this.shuttingDown || ["canceled"].includes(task.summary.status)) return;
+        if (changedOwner()) return;
         if (!included) {
           this.markVerificationStalled(task,
             "平台报告的合入版本未确认包含当前本地提交，保留工作区与待推送代码，不登记任务完成；请核对 MR 归属及未交付改动", "evidence_missing");
@@ -18043,10 +17642,11 @@ export class TaskService {
         }
         try {
           closeKernelDelivery({
-            host: this.options.host!,
+            host: { ...this.options.host!, flowEngine: task.summary.flow_engine },
             cwd: task.cwd!,
             workspace: task.summary.workspace,
             taskId: task.summary.id,
+            mrUrl: delivery.final_mr?.url ?? delivery.mr_url, mrId: delivery.final_mr?.id ?? delivery.mr_id,
             sha: observed,
             eventId: `mr-merged:${task.summary.id}:${observed}`,
           });
@@ -18071,6 +17671,7 @@ export class TaskService {
       if (delivery.loop) delivery.loop.state = "merged";
       this.syncFeedbackStoreFromKernel(task, true);
       delivery.mr_state = "已合入";
+      delivery.takeover_remote_end = undefined;
       delivery.waiting_on = undefined;
       delivery.stalled = undefined;
       delivery.stall_class = undefined;
@@ -18084,6 +17685,9 @@ export class TaskService {
       const unpushedPaths = Array.isArray(closeEvent?.unpushed_local_paths)
         ? closeEvent.unpushed_local_paths.length : 0;
       task.summary.detail = delivery.final_mr ? "最终 MR 已合入，需求已交付" : mergedCompletionDetail(unpushedCommits, unpushedPaths);
+      if (!delivery.final_mr && task.pendingOwnerMessages?.length) {
+        task.summary.detail = "已有提交已合入，最新修改要求仍待处理";
+      }
       if (delivery.final_mr?.merged_at) task.summary.completed_at = delivery.final_mr.merged_at;
       if (delivery.final_mr) this.finalMrSamples.schedule(task);
       this.persist(task);
@@ -18104,7 +17708,7 @@ export class TaskService {
     }
     const changed = delivery.mr_state !== CLOSED_MR_WRITE.mr_state
       || delivery.waiting_on !== CLOSED_MR_WRITE.waiting_on;
-    const interrupted = ["running", "queued", "verifying"].includes(task.summary.status)
+    const interrupted = (delivery.takeover_remote_end === "closed" && changed) || ["running", "queued", "verifying"].includes(task.summary.status)
       || [CLOUD_PUSH_CONFIRM_STEP, HOST_PUSH_CONFIRM_STEP].includes(task.summary.waiting?.step ?? "");
     delivery.mr_state = CLOSED_MR_WRITE.mr_state;
     delivery.waiting_on = CLOSED_MR_WRITE.waiting_on;
@@ -18129,6 +17733,87 @@ export class TaskService {
     if (changed || interrupted) this.persist(task);
   }
 
+  private hasUnansweredMergeFeedback(task: TaskState): boolean {
+    const loop = task.summary.delivery?.loop;
+    if (loop?.kind === "review" && loop.review_source === "platform") {
+      const answered = new Set(loop.replied_ids?.split(","));
+      if (loop.review_ids?.split(",").some(id => id && !answered.has(id))) return true;
+    }
+    return !!pendingReviewProcessing(this.annotations(task).list()).length || !!this.activeFeedbackResult(task);
+  }
+
+  private async mergeWorkspaceHoldReason(task: TaskState, sha?: string): Promise<string | undefined> {
+    try {
+      if (this.hasUnansweredMergeFeedback(task)) {
+        return "还有已交办的反馈没有答复";
+      }
+      if (!task.cwd) return "没有可核对的代码工作区";
+      const repositories = [{ cwd: task.cwd, sha }];
+      const auxiliary = task.summary.auxiliary_repositories ?? [];
+      if (auxiliary.length) {
+        const operations = new TaskHostLedger(task.summary).read().operations;
+        for (const repo of auxiliary) {
+          const push = operations.findLast(op => op.repo_url === repo.url && op.push_receipt);
+          repositories.push({ cwd: taskRepositoryPath(task.cwd, repo.url, "auxiliary"), sha: push?.push_receipt?.sha ?? repo.base_sha });
+        }
+      }
+      for (const repo of repositories) {
+        const paths = await this.prePushDirtyPaths(task, repo.cwd);
+        if (paths.length) return `工作区有未提交改动或无法读取：${paths.slice(0, 3).join("、")}`;
+        // 仓库本身已跟踪的 Skill 或配置也可能由人修改，不能因为路径被平台用于注入而忽略。
+        const tracked = await runSafeWorktreeGitAsync(repo.cwd, ["status", "--porcelain=v1", "--untracked-files=no"], { timeoutMs: 30_000 });
+        if (tracked.status !== 0 || String(tracked.stdout).trim()) return "仍有已跟踪文件的修改，或无法核对暂存区";
+        const head = await runSafeWorktreeGitAsync(repo.cwd, ["rev-parse", "--verify", "HEAD"], { timeoutMs: 30_000 });
+        if (head.status !== 0 || (repo.sha !== undefined && String(head.stdout).trim() !== repo.sha)) return "本地 HEAD 与已知远端版本不一致";
+      }
+    } catch (error) { return `核对工作区失败：${String(error)}`; }
+  }
+
+  /** 等待合入只监控远端。仍有人使用的环境由使用者交还。 */
+  private async releaseIdleMergeContainer(task: TaskState): Promise<void> {
+    const container = task.container;
+    const driver = task.driver;
+    const epoch = task.controlEpoch;
+    const sha = task.summary.delivery?.git_push?.sha;
+    const available = () => this.current(task, epoch) && task.summary.status === "await_merge"
+      && task.container === container && task.driver === driver && !task.retainedSession
+      && task.summary.waiting?.status !== "waiting" && (!driver || (driver.isIdle && task.settlingDriver !== driver && !driver.pendingSteers().length))
+      && !task.containerReopen && !task.mergeContainerStop && !container?.hasActiveProcesses
+      && !task.assistantActive && !task.prepushActive && !task.hostActionActive && !task.deliveryActive
+      && !task.transportActive && !task.pendingMainSteers?.length && !task.mission
+      && task.summary.delivery?.sha === sha && task.summary.delivery?.git_push?.sha === sha;
+    if (!container || !sha || !available()) {
+      task.mergeIdle = undefined;
+      return;
+    }
+    const now = Date.now();
+    const previous = task.mergeIdle;
+    const idle = previous?.container === container && previous.driver === driver && previous.epoch === epoch && previous.sha === sha
+      ? previous : (task.mergeIdle = { container, driver, epoch, sha, since: now, reason: undefined });
+    if (now - Math.max(idle.since, container.lastCommandAt ?? 0) < MERGE_CONTAINER_IDLE_MS) return;
+    const reason = await this.mergeWorkspaceHoldReason(task, sha);
+    if (task.mergeIdle !== idle || !available()
+        || Date.now() - (container.lastCommandAt ?? 0) < MERGE_CONTAINER_IDLE_MS) return;
+    if (!reason && this.hasUnansweredMergeFeedback(task)) {
+      task.mergeIdle = undefined;
+      return;
+    }
+    if (reason) {
+      if (idle.reason !== reason) this.options.log?.(`任务 ${task.summary.id} 保留编码容器：${reason}`);
+      idle.reason = reason;
+      idle.since = Date.now();
+      return;
+    }
+    task.mergeIdle = undefined;
+    if (driver) {
+      task.driver = undefined;
+      driver.dispose();
+    }
+    task.mergeContainerStop = this.stopTaskContainer(task, "等待合入且工作区持续空闲时");
+    try { await task.mergeContainerStop; }
+    finally { task.mergeContainerStop = undefined; }
+  }
+
   private ensureMergeWatch(task: TaskState, createdMr = false): void {
     if (this.shuttingDown || !this.effectivePlatformUrl()
         || (process.env.MAE_FLOW_UI_FIXTURE_MODE === "1" && task.summary.ui_fixture === true)
@@ -18149,7 +17834,8 @@ export class TaskService {
         ?? this.options.delivery?.pollIntervalMs ?? 30_000;
       // 交付入口已经查过一次；后台下一拍接棒，避免立即重复请求。
       if (deferFirst) await new Promise((tick) => setTimeout(tick, interval).unref());
-      watch: while (true) {
+      let observedMr: string | undefined;
+      while (true) {
         try {
         // 合入监听属于任务生命周期，不属于某一轮 writer 的 controlEpoch。
         // 人工反馈抢占 Build-Fix 会换 epoch，但 MR 仍可能在这段时间被合入；
@@ -18159,34 +17845,61 @@ export class TaskService {
             || this.tasks.get(task.summary.id) !== task
             || ["completed", "canceled"].includes(task.summary.status)
             || (!task.summary.delivery?.final_mr && !task.summary.delivery?.mr_url && task.summary.delivery?.mr_id === undefined)) return;
+        if (task.container && task.summary.status === "await_merge") {
+          await this.releaseIdleMergeContainer(task);
+          if (this.shuttingDown || this.tasks.get(task.summary.id) !== task || !task.summary.delivery
+              || ["completed", "canceled"].includes(task.summary.status)) return;
+        }
         const final = task.summary.delivery.final_mr;
         if (final) {
+          task.mergeGateRetry = undefined;
           if (final.state === "closed" && !task.summary.delivery.stalled) return;
           await this.refreshFinalMr(task, final);
           await new Promise((tick) => setTimeout(tick, interval).unref());
           continue;
         }
+        const scope = publicationScope(task.summary);
+        const run = task.summary.delivery.pipeline_run_id;
+        const currentMr = () => !task.summary.delivery?.final_mr && samePublication(scope, publicationScope(task.summary));
         const mrKey = JSON.stringify([task.summary.delivery.mr_url, task.summary.delivery.mr_id]);
+        if (mrKey !== observedMr) task.mergeGateRetry = undefined;
+        observedMr = mrKey;
         const view = await this.fetchGates(task, true);
         if (this.shuttingDown
             || ticketCorrectionBlocks(task.summary.ticket_correction)
             || this.tasks.get(task.summary.id) !== task
             || ["completed", "canceled"].includes(task.summary.status)) return;
-        if (task.summary.delivery?.final_mr || mrKey !== JSON.stringify([task.summary.delivery?.mr_url, task.summary.delivery?.mr_id])) continue;
+        if (!currentMr()) continue;
         if (!view) {
-          // 平台暂不可得也不能永久丢掉监听；等待下一拍。timer unref，
-          // 服务退出时不会被后台监控吊住，重启恢复会重新挂环。
-          await new Promise((tick) => setTimeout(tick, interval).unref());
+          const retry = nextDeliveryQueryRetry(task.mergeGateRetry, interval);
+          task.mergeGateRetry = retry;
+          // MR can be replaced or closed by another action during the wait.
+          while (!this.shuttingDown && this.tasks.get(task.summary.id) === task
+              && !["completed", "canceled"].includes(task.summary.status) && !task.summary.delivery?.final_mr
+              && currentMr()
+              && Date.now() < retry.nextAt) {
+            const delay = Math.min(Math.max(1, interval), retry.nextAt - Date.now());
+            await new Promise((tick) => setTimeout(tick, delay).unref());
+          }
           continue;
         }
-        // 合入事实优先；运行中的冲突补充给当前会话，其他门禁在等待合入时处理。
+        task.mergeGateRetry = undefined;
+        // 合入和关闭是远端事实，可以在原会话仍在运行时发生。
         let step = nextWatchStep({
           view, status: task.summary.status,
-          verifiedSha: task.summary.delivery?.sha,
+          verifiedSha: task.summary.delivery?.sha, pipeline: task.summary.delivery?.pipeline,
         });
         if (step.kind === "settle_merged") {
           await this.settleMergeState(task, "merged", step.sourceSha);
+          if (task.summary.delivery?.takeover_remote_end === "merged" && !task.summary.delivery.merged_sha) {
+            await new Promise(tick => setTimeout(tick, interval).unref());
+            continue;
+          }
           return;
+        }
+        if (task.summary.delivery?.takeover_remote_end === "merged") {
+          await new Promise(tick => setTimeout(tick, interval).unref());
+          continue;
         }
         if (step.kind === "settle_closed") {
           await this.settleMergeState(task, "closed");
@@ -18196,29 +17909,41 @@ export class TaskService {
           const delivery = task.summary.delivery;
           const resume = task.summary.status === "await_merge" && delivery.loop?.state === "halted"
             && delivery.loop.diagnosis === CLOSED_MR_WRITE.waiting_on;
+          delivery.takeover_remote_end = undefined;
           delivery.mr_state = REOPENED_MR_WRITE.mr_state; delivery.waiting_on = undefined;
-          task.summary.detail = REOPENED_MR_WRITE.detail; this.persist(task);
+          if (!this.takeoverOwnsWorkspace(task)) task.summary.detail = REOPENED_MR_WRITE.detail;
+          this.persist(task);
+          if (this.takeoverOwnsWorkspace(task)) this.observeDuringTakeover(task);
           if (resume) {
             delivery.loop!.diagnosis = undefined;
-            this.enqueueRepair(task, task.mission ?? "MR 已重新打开，沿用原会话继续未完成的开发与交付，保留本地修改。", REOPENED_MR_WRITE.detail);
+            task.pendingMainSteers = [...(task.pendingMainSteers ?? []), "MR 已重新打开，继续当前任务。"];
+            this.queueMainSession(task, REOPENED_MR_WRITE.detail);
             continue;
           }
         }
-        if (!view.gates.some(gate => gate.name === "conflict_passed" && !gate.passed)) {
-          task.conflictNotice = undefined;
+        if (this.takeoverOwnsWorkspace(task)) {
+          await new Promise(tick => setTimeout(tick, interval).unref());
+          continue;
         }
-        if (step.kind === "repair_conflict") {
-          await this.observeActiveConflict(task, view);
-        }
+        if (run !== task.summary.delivery?.pipeline_run_id) continue;
+        const gates = view.gates;
+        const { repairs, waiting } = classifyGates(gates);
+        if (!repairs.length) task.gateNotice = undefined;
+        if (step.kind === "observe_repairs") await this.observeActiveGateFailures(task, view, repairs);
         const discussions = view.mrState === "opened"
           ? await this.fetchDiscussions(task) : undefined;
         if (this.shuttingDown || this.tasks.get(task.summary.id) !== task
             || ticketCorrectionBlocks(task.summary.ticket_correction)
             || ["completed", "canceled"].includes(task.summary.status)) return;
-        if (task.summary.delivery?.final_mr || mrKey !== JSON.stringify([task.summary.delivery?.mr_url, task.summary.delivery?.mr_id])) continue;
+        if (!currentMr() || this.takeoverOwnsWorkspace(task) || run !== task.summary.delivery?.pipeline_run_id) continue;
         if (discussions?.kind === "available") {
-          observeMrDiscussions(task.summary.workspace, view.sourceSha ?? task.summary.delivery?.sha, discussions.items);
-          importExternalReviews(this.annotations(task), { scope: task.summary.delivery?.mr_url ?? mrKey, mrUrl: task.summary.delivery?.mr_url, owner: task.summary.luban_account ?? "本地用户", items: discussions.items });
+          try { confirmMrReplyResolutions(task.summary, this.deliveryOutbox(task), discussions.items); }
+          catch (error) { this.markReviewReplyOutboxUnreadable(task, error); }
+          const open = discussions.items.filter(item => !item.resolved);
+          const observedNewVersion = observeMrDiscussions(task.summary.workspace, view.sourceSha ?? task.summary.delivery?.sha, open);
+          importStoredExternalReviews(this.annotations(task), task.summary.workspace, task.summary.delivery?.mr_url ?? mrKey,
+            task.summary.luban_account ?? "本地用户", { items: open });
+          if (observedNewVersion) this.reconcileWorkspaceFeedbackAuthority(task);
           this.bypass(task, "MR 新意见通知", notifyExternalReviews({ store: this.annotations(task), workspace: task.summary.workspace,
             scope: task.summary.delivery?.mr_url ?? mrKey, owner: task.summary.luban_account ?? "", taskId: task.summary.id,
             link: personalTaskLink(this.notificationLinkBase(), task.summary.luban_account ?? "", task.summary.id), notifier: this.options.notifier }));
@@ -18233,8 +17958,8 @@ export class TaskService {
         if (this.shuttingDown
             || ["completed", "canceled"].includes(task.summary.status)) return;
         // 查询期间用户可能接管/取消，不能沿用 await 前的派单许可。
-        step = nextWatchStep({ view, status: task.summary.status, verifiedSha: task.summary.delivery?.sha });
-        if (step.kind === "wait" || step.kind === "repair_conflict") {
+        step = nextWatchStep({ view, status: task.summary.status, verifiedSha: task.summary.delivery?.sha, pipeline: task.summary.delivery?.pipeline });
+        if (step.kind === "wait" || step.kind === "observe_repairs") {
           await new Promise((tick) => setTimeout(tick, interval).unref());
           continue;
         }
@@ -18244,9 +17969,7 @@ export class TaskService {
           continue;
         }
         // 门禁按平台事实分类；原始意见只同步批注，不合成自动修复门禁。
-        const gates = view.gates;
-        const sorted = classifyGates(gates);
-        if (discussions?.kind === "unavailable") sorted.waiting.push(`MR 检视意见查询失败，正在重试：${discussions.reason}`);
+        if (discussions?.kind === "unavailable") waiting.push(`MR 检视意见查询失败，正在重试：${discussions.reason}`);
         if (discussions?.kind === "available" && !discussions.items.length && gates.some((gate) =>
           gate.name === "resolve_discussion_passed" && gate.passed)) {
           // 关闭时别把 Agent 的逐条回复冲掉:批注与检视里的 CodeHub 意见
@@ -18256,37 +17979,20 @@ export class TaskService {
             "closed", (record) => record.resolution
               || "MR 检视门禁已由平台确认通过");
         }
-        if (sorted.repairs.length) {
-          // 绿灯后门禁又亮红:检视/冲突照常派;CI 红说明平台侧又跑了
-          // 一条流水线(目标分支动了之类),失败详情用门禁给的话。
-          // 检视"已回复等检视人确认"不派单也不停环——归入等待名单,
-          // 继续盯下一优先级和 MR 状态(报告 D3 的语义)。
+        if (repairs.length) {
           const max = this.repairBudget(task);
-          if (max === 0) {
-            // 关闭的是“自动修”，不是“持续观察”。旧实现直接 return，
-            // 任务从此再也不知道门禁恢复、MR 被关/重开或最终合入。
-            // 留在同一个监控环，只把当前红项如实交给人。
-            sorted.waiting.push(autoRepairDisabledText(sorted.repairs));
-          } else {
-            const sha = task.summary.delivery?.sha ?? "";
-            for (const candidate of sorted.repairs) {
-              if (candidate.kind === "conflict") {
-                if (await this.dispatchConflictRepair(
-                  task, sha, max, task.controlEpoch)) {
-                  await new Promise((tick) => setTimeout(tick, interval).unref());
-                  continue watch;
-                }
-                continue;
-              }
-              await this.dispatchCiRepair(task, sha,
-                candidate.gate.detail ?? "门禁 ci_state_passed 未通过",
-                max, task.controlEpoch);
-              await new Promise((tick) => setTimeout(tick, interval).unref());
-              continue watch;
-            }
+          if (max === 0) waiting.push(autoRepairDisabledText(repairs));
+          else if (await this.dispatchGateRepairs(task, repairs, task.summary.delivery?.sha ?? "", max, task.controlEpoch)) {
+            await new Promise(tick => setTimeout(tick, interval).unref());
+            continue;
           }
         }
-        const write = waitingWrite(sorted.waiting, task.summary.delivery?.mr_url);
+        if (task.summary.status !== "await_merge" || !currentMr() || this.takeoverOwnsWorkspace(task)
+            || run !== task.summary.delivery?.pipeline_run_id) continue;
+        if (repairs.some(item => item.kind === "conflict") && this.repairBudget(task) !== 0) {
+          waiting.push("等待平台刷新冲突门禁");
+        }
+        const write = waitingWrite(waiting, task.summary.delivery?.mr_url);
         if ((write.waiting_on ?? "") !== (task.summary.delivery?.waiting_on ?? "")) {
           task.summary.delivery!.waiting_on = write.waiting_on;
           task.summary.detail = write.detail;
@@ -18295,7 +18001,7 @@ export class TaskService {
           // 换了一批等待项才再响)。
           const account = task.summary.luban_account;
           if (write.notice && this.options.notifier && account
-              && sorted.waiting.some(item => item !== "等责任人处理 MR 检视意见")) {
+              && waiting.some(item => item !== "等责任人处理 MR 检视意见")) {
             this.bypass(task, "等待通知",
               this.options.notifier.notifyOutcome({
               taskId: task.summary.id,
@@ -18315,6 +18021,7 @@ export class TaskService {
         }
       }
     } finally {
+      task.mergeGateRetry = undefined;
       task.mergeWatchActive = false;
     }
   }
@@ -18333,6 +18040,40 @@ export class TaskService {
     return sha;
   }
 
+  private openOwnerMessageFeedback(task: TaskState): void {
+    const message = task.pendingOwnerMessages?.find(entry => entry.feedback);
+    if (!message || !this.atHostDeliveryWait(task) || !this.continuousReviewTask(task)) return;
+    const sourceId = ownerFeedbackSource(message);
+    if (new FeedbackStore(join(task.summary.workspace, "feedback", "index.jsonl"))
+      .list().some(row => row.source === "scope" && row.source_id === sourceId)) return;
+    this.openFeedbackBatch(task, "scope", [{
+      id: sourceId, source: "scope", source_id: sourceId, source_revision: 0, kind: "delivery_scope",
+      summary: message.text.slice(0, 1000),
+      verification: task.summary.luban_account ?? "本地用户",
+    }]);
+  }
+
+  private async resumePublishedAfterOwnerReply(task: TaskState, epoch: number): Promise<boolean> {
+    const ready = this.deliveryReadyAttestation(task), delivery = task.summary.delivery;
+    if (ready?.kind !== "delivery_watch" || !delivery || !ready.head || ready.head !== delivery.git_push?.sha
+        || ready.head !== delivery.sha || task.pendingOwnerMessages?.length || delivery.stalled
+        || delivery.mr_state === CLOSED_MR_WRITE.mr_state || !this.hasDeliveryMr(task)) return false;
+    if (ready.complete && delivery.pipeline === "success") {
+      task.summary.status = "await_merge";
+      task.summary.detail = "当前提交的流水线已通过，等待合入";
+      delivery.mr_state = "等待合入";
+    } else if (this.waitForPublishedPipeline(task, { ...ready, complete: false })) {
+      this.persist(task);
+      // 反馈结束后生命周期收据已变化。用保存的同 SHA 流水线事实重新登记，不重跑流水线。
+      if (delivery.pipeline === "success") {
+        await this.pipelineVerdict(task, ready.head, "success", "", delivery.checks, epoch);
+      } else this.bypass(task, "继续监听原提交流水线", this.pollPipeline(task, epoch, { immediately: true }));
+    } else return false;
+    this.persist(task);
+    this.ensureMergeWatch(task);
+    return true;
+  }
+
   /** 批 3 的最小正式接线：先让内核接纳这批反馈，再改变 Cloud 派单状态。
    * batch_id 只由来源版本和 HEAD 决定，服务重启/轮询重放天然幂等。 */
   private openFeedbackBatch(
@@ -18344,6 +18085,10 @@ export class TaskService {
       throw new TaskControlError("当前部署没有持续检视内核，反馈未派单");
     }
     const baseSha = this.feedbackBaseSha(task);
+    if (source === "workspace") {
+      const annotations = new Map(this.annotations(task).list().map(item => [item.id, item]));
+      items = items.filter(item => !resolvedWorkspaceFeedback(item, annotations.get(item.source_id)));
+    }
     // 生产身份固定为来源+来源对象+来源版本+观察 HEAD。调用方传入的
     // 可读 id 只用于构造 source_id；不能再让 MR 编辑或跨 HEAD 复用时
     // 覆盖旧反馈、也不能让相同 batch_id 吞掉变化后的正文。
@@ -18370,13 +18115,13 @@ export class TaskService {
     };
     // 仅供旧测试/嵌入式调用保持原契约；正式 serve 启动已经在批 2
     // fail-closed 探测并显式写入 continuousReview=true，不会走这里。
-    if (this.options.host.continuousReview !== true) return batch;
+    if (!normalizedItems.length || (this.options.host.continuousReview !== true && !this.isTsTaskFlow(task))) return batch;
     const store = new FeedbackStore(
       join(task.summary.workspace, "feedback", "index.jsonl"));
     const knownBatch = store.list().some((record) =>
       record.batch_id === batch.batch_id);
     const opened = openKernelFeedback({
-      host: this.options.host,
+      host: { ...this.options.host, flowEngine: task.summary.flow_engine },
       cwd: task.cwd,
       workspace: task.summary.workspace,
       batch,
@@ -18399,7 +18144,7 @@ export class TaskService {
         updated_at: now,
       })));
     const account = task.summary.luban_account;
-    if (!knownBatch && this.options.notifier && account) {
+    if (!knownBatch && source !== "scope" && this.options.notifier && account) {
       const labels: Record<FeedbackSource, string> = {
         workspace: "工作台批注",
         build_fix: "Build-Fix",
@@ -18437,79 +18182,97 @@ export class TaskService {
     return resolve(task.summary.workspace, "feedback", `result-${digest}.json`);
   }
 
-  private activeFeedbackResult(task: TaskState): {
-    batchId: string;
-    items: any[];
-    path: string;
-  } | undefined {
+  private activeFlowFeedbackBatch(state: Record<string, any>) {
+    const loop = state?.delivery_loop;
+    if (state?.engine === "ts") return loop?.active_batch;
+    const batchId = String(loop?.active_batch_id ?? "");
+    return batchId && Array.isArray(loop?.batches)
+      ? loop.batches.find((item: any) => String(item?.batch_id ?? "") === batchId)
+      : undefined;
+  }
+
+  private feedbackBatchDeferrals(state: Record<string, any>): Record<string, unknown> {
+    if (state?.engine === "ts") {
+      const deferred = state.delivery_loop?.active_batch?.deferred;
+      return Array.isArray(deferred) ? Object.fromEntries(deferred.map(item => [item.feedback_id, item])) : {};
+    }
+    return state?.delivery_loop?.deferred_feedback ?? {};
+  }
+
+  private feedbackResultInput(task: TaskState, batch: KernelFeedbackBatch, deferred: Record<string, unknown>): ActiveFeedbackReceipt {
+    const items = (Array.isArray(batch.items) ? batch.items : []);
+    const ignoredIds = new Set(items.filter(item => deferred[item.id]
+      || historicalPipelineFeedback(task.summary, item)).map(item => item.id));
+    return { batchId: batch.batch_id, path: this.feedbackResultPath(task, batch.batch_id),
+      items: items.filter(item => !ignoredIds.has(item.id)), ignoredIds };
+  }
+
+  private activeFeedbackResult(task: TaskState): ActiveFeedbackReceipt | undefined {
     if (!task.cwd) return undefined;
     let state: any;
     try {
       state = JSON.parse(readFileSync(
         join(task.cwd, ".mae-flow.json"), "utf-8"));
     } catch { return undefined; }
-    const batchId = String(state?.delivery_loop?.active_batch_id ?? "");
-    const batch = Array.isArray(state?.delivery_loop?.batches)
-      ? state.delivery_loop.batches.find((item: any) => item?.batch_id === batchId)
-      : undefined;
-    const deferred = taskDeferredFeedback(this.taskHostRuntime(task));
-    const items = (Array.isArray(batch?.items) ? batch.items : []).filter((item: any) => !deferred[item.id]
-      && !historicalPipelineFeedback(task.summary, item));
-    if (!batchId || batch?.result_digest || !items.length
-        || items.every((item: any) => ["workspace", "mr_discussion"]
-          .includes(String(item?.source ?? "")))) return undefined;
-    return { batchId, items, path: this.feedbackResultPath(task, batchId) };
-  }
-
-  private prepareFeedbackResultFile(
-    task: TaskState,
-    path: string,
-  ): void {
-    const directory = dirname(path);
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const directoryStat = lstatSync(directory);
-    if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) {
-      throw new TaskControlError("反馈回执目录不是宿主可信的真实目录，拒绝派单");
-    }
-    // 旧现场可能直接把任务根作为主 workspace 挂进容器。目录只开放
-    // traverse，不开放 read/write；Agent 能按平台给定文件名抵达单文件
-    // bind，却不能列目录、创建文件或删除 root:0600 的 index.jsonl。
-    chmodSync(directory, 0o711);
-    if (!existsSync(path)) {
-      writeFileSync(path, "", { encoding: "utf-8", mode: 0o600, flag: "wx" });
-    }
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      throw new TaskControlError("反馈回执目标不是宿主预创建的普通文件，拒绝派单");
-    }
-    chmodSync(path, 0o600);
-    if (this.options.isolation) {
-      prepareContainerWritableFile({
-        workspace: task.summary.workspace,
-        path,
-        user: this.options.isolation.user,
-      });
-    }
+    const batch = this.activeFlowFeedbackBatch(state);
+    if (!batch || batch.result_digest) return undefined;
+    const deferred = state.engine === "ts" ? this.feedbackBatchDeferrals(state)
+      : taskDeferredFeedback(this.taskHostRuntime(task));
+    const active = this.feedbackResultInput(task, batch, deferred);
+    if (state.engine !== "ts" && (active.items.every(item => item.source === "workspace")
+        || active.items.every(item => item.source === "mr_discussion"))) return undefined;
+    return active;
   }
 
   private activeFeedbackReceiptInstructions(task: TaskState): string {
     const active = this.activeFeedbackResult(task);
+    if (this.isTsTaskFlow(task)) return active?.items.length
+      ? "查询 task_context(view=feedback) 核对当前意见，处理后逐条调用 task_feedback_reply。"
+      : "";
     if (!active) {
       const batch = this.activeKernelFeedback(task);
       if (!batch?.items.length || !batch.items.every((item) => item.source === "mr_discussion")) return "";
-      return [
-        `把本批 MR 逐条回复写入 ${JSON.stringify(resolve(task.summary.workspace, "review_replies.md"))}。`,
-        "使用每条的 source_id（讨论 ID），不要使用反馈批次 ID。每个方括号标题单独一行，下面填写该条回复，不得追加摘要到 ID。",
-        ...batch.items.map((item) => `[${item.source_id}]\n<填写这条的回复：改了什么或为什么不改>`),
-        "重复 ID 或缺失正文不能登记；只补回复，不要重复修改或提交代码。",
-      ].join("\n\n");
+      return this.mrReplyInstructions(task, batch.items.map(item => item.source_id!));
     }
-    this.prepareFeedbackResultFile(task, active.path);
     return feedbackReceiptInstructions(active);
   }
 
+  private mrReplyInstructions(task: TaskState, discussionIds: string[]): string {
+    return [
+      `把本批 MR 逐条回复写入 ${JSON.stringify(resolve(task.summary.workspace, "review_replies.md"))}。`,
+      "使用原始讨论 ID。每个方括号标题单独一行，下一行填写回复。保留已有的有效回复。",
+      ...discussionIds.map(id => `[${id}]\n<填写这条的回复：改了什么或为什么不改>`),
+      "只补回复，不要重复修改或提交代码。",
+    ].join("\n\n");
+  }
+
+  private mrReplyDraftProblem(parsed: ReturnType<typeof parseReviewReplies>): string | undefined {
+    return [
+      parsed.duplicate_ids.length ? `MR 逐条回复的讨论 ID 重复：${parsed.duplicate_ids.join("、")}。每条只保留一份回复` : "",
+      parsed.missing_ids.length ? `MR 逐条回复不完整，缺 ${parsed.missing_ids.join("、")}。请补充对应讨论的答复` : "",
+    ].filter(Boolean).join("\n") || undefined;
+  }
+
+  private claimFeedbackReceiptRepair(task: TaskState, batchId: string, reason: string): boolean {
+    const delivery = task.summary.delivery ??= {};
+    const loop = delivery.loop ??= { round: 0, state: "repairing" };
+    if (loop.feedback_receipt_retry_for === batchId) return false;
+    loop.feedback_receipt_retry_for = batchId;
+    loop.diagnosis = reason;
+    loop.state = "repairing";
+    return true;
+  }
+
+  private feedbackReceiptRepairPrompt(reason: string): string {
+    return [
+      reason,
+      "先核对当前工作区和已登记结果。保留已做的修改和有效回执，补齐或纠正工具指出的条目。只有实际修改尚未完成时才继续修改，已提交的工作不要重复提交。",
+    ].join("\n\n");
+  }
+
   private recordActiveFeedbackResult(task: TaskState): string | undefined {
-    if (!this.options.host?.continuousReview || !task.cwd) return undefined;
+    if (!this.options.host || !task.cwd
+        || (!this.options.host.continuousReview && !this.isTsTaskFlow(task))) return undefined;
     let state: any;
     try {
       state = JSON.parse(readFileSync(
@@ -18517,16 +18280,14 @@ export class TaskService {
     } catch {
       return "内核状态不可读，无法登记逐条反馈回执";
     }
-    const loop = state?.delivery_loop;
-    const batchId = String(loop?.active_batch_id ?? "");
-    const batch = Array.isArray(loop?.batches)
-      ? loop.batches.find((item: any) => item?.batch_id === batchId) : undefined;
-    if (!batchId || !batch) return undefined;
+    const batch = this.activeFlowFeedbackBatch(state);
+    if (!batch) return undefined;
+    const batchId = String(batch.batch_id);
     // 新 SHA 已交给流水线，旧批次可保留未填回执的历史事实；不能在
     // 人的新插话/会话恢复收口时，再把旧批次派成一次补交或修复任务。
     if (batch.items?.length && batch.items.every((item: any) =>
       historicalPipelineFeedback(task.summary, item))) return undefined;
-    const host = this.options.host;
+    const host = { ...this.options.host, flowEngine: task.summary.flow_engine };
     // 内核暂时不可用 ≠ 收据缺失:前者返回以 KERNEL_UNAVAILABLE 开头的
     // 原因,调用方据此挂起自愈、不叫 Agent 补回执也不停摆。
     try {
@@ -18550,18 +18311,37 @@ export class TaskService {
       throw error;
     }
     const head = this.feedbackBaseSha(task);
-    const changed = head !== String(batch.base_sha ?? "");
     const annotations = new Map(this.annotations(task).list()
       .map((item) => [item.id, item]));
-    const deferred = taskDeferredFeedback(this.taskHostRuntime(task));
-    const batchItems = (Array.isArray(batch.items) ? batch.items : []).filter((item: any) => !deferred[item.id]);
+    const active = this.feedbackResultInput(task, batch, this.feedbackBatchDeferrals(state));
+    const store = new FeedbackStore(join(task.summary.workspace, "feedback", "index.jsonl"));
+    const mrNotes = active.items.some(item => item.source === "mr_discussion")
+      ? distinctReviewNotes([...annotations.values()]) : [];
+    const mrRecords = new Map((mrNotes.length ? store.list() : []).map(record => [record.id, record]));
+    const resolvedMirrors = active.items.flatMap(item => {
+      if (item.source !== "mr_discussion") return [];
+      const result = resolvedWorkspaceFeedback(item, mrFeedbackNote(mrRecords.get(item.id) ?? item, mrNotes, task.summary.delivery?.mr_url));
+      return result ? [result] : [];
+    });
+    const resolvedIds = new Set(resolvedMirrors.map(result => result.id));
+    const batchItems = active.items.filter(item => !resolvedIds.has(item.id));
+    const ownerFeedback = batchItems.some(item => item.source === "scope"
+      && task.pendingOwnerMessages?.some(message => message.feedback && ownerFeedbackSource(message) === item.source_id));
+    const published = task.summary.delivery?.git_push?.sha;
+    const changed = head !== String(batch.base_sha ?? "") || (ownerFeedback && !!published && head !== published);
     let results: Array<{
       id: string;
       status: "fixed" | "explained" | "needs_human" | "not_applicable";
       summary: string;
       evidence?: string;
     }>;
-    if (batchItems.every((item: any) => item?.source === "workspace")) {
+    let projected: ReturnType<typeof readTaskFeedbackReceipt> | undefined;
+    try {
+      if (state.engine === "ts" && batchItems.some(item => item.source !== "workspace")) {
+        projected = readTaskFeedbackReceipt({ ...active, items: batchItems, ignoredIds: new Set([...(active.ignoredIds ?? []), ...resolvedIds]) });
+      }
+    } catch (error) { return `无法读取本批意见的处理结果：${String(error)}`; }
+    if (!projected?.results.length && batchItems.every((item: any) => item?.source === "workspace")) {
       results = [];
       for (const item of batchItems) {
         const annotation = annotations.get(String(item.source_id ?? ""));
@@ -18580,21 +18360,18 @@ export class TaskService {
           evidence: response.evidence?.join("；") || undefined,
         });
       }
-    } else if (batchItems.every((item: any) => item?.source === "mr_discussion")) {
+    } else if ((!projected || projected.missing) && batchItems.every((item: any) => item?.source === "mr_discussion")) {
       const path = resolve(task.summary.workspace, "review_replies.md");
       let parsed: ReturnType<typeof parseReviewReplies>;
       try {
         parsed = parseReviewReplies(readFileSync(path, "utf-8"),
-          batchItems.map((item: any) => String(item.source_id ?? "")));
+          batchItems.map(item => item.source_id),
+          active.items.filter(item => item.source === "mr_discussion").map(item => item.source_id));
       } catch (error) {
         return `Agent 没有留下 MR 逐条回复：${String(error)}`;
       }
-      if (parsed.duplicate_ids.length) {
-        return `MR 逐条回复的讨论 ID 重复：${parsed.duplicate_ids.join("、")}；请为每条保留一份明确回复`;
-      }
-      if (parsed.missing_ids.length) {
-        return `MR 逐条回复缺少：${parsed.missing_ids.join("、")}`;
-      }
+      const problem = this.mrReplyDraftProblem(parsed);
+      if (problem) return problem;
       const byId = new Map(parsed.replies.map((item) => [item.id, item.body]));
       results = batchItems.map((item: any) => ({
         id: String(item.id),
@@ -18603,58 +18380,32 @@ export class TaskService {
         evidence: resolve(task.summary.workspace, "review_replies.md"),
       }));
     } else {
-      const path = this.feedbackResultPath(task, batchId);
-      let raw: any;
+      let receipt: ReturnType<typeof readTaskFeedbackReceipt>;
       try {
-        const stat = lstatSync(path);
-        if (stat.isSymbolicLink() || !stat.isFile()) {
-          throw new Error("回执不是普通文件");
-        }
-        if (stat.size > 512 * 1024) throw new Error("回执超过 512 KiB 上限");
-        raw = JSON.parse(readFileSync(path, "utf-8"));
+        receipt = projected ?? readTaskFeedbackReceipt({ ...active, items: batchItems,
+          ignoredIds: new Set([...(active.ignoredIds ?? []), ...resolvedIds]) });
       } catch (error) {
-        // 文件压根不存在 = 这批还没人处理;存在但读不动/不是 JSON = 回执
-        // 确实不合格。两者的出路不同,措辞也不能一样。
-        return (error as NodeJS.ErrnoException)?.code === "ENOENT"
-          ? `${FEEDBACK_RESULT_MISSING}（${basename(path)}）：`
-            + "本批反馈尚未被修复会话处理过"
-          : `Agent 留下的本批逐条反馈回执无法读取（${basename(path)}）：`
-            + String(error);
+        return `宿主反馈回执路径异常（${basename(active.path)}）：${String(error)}`;
       }
-      if (raw?.schema !== "mae-flow-feedback-results/1"
-          || raw?.batch_id !== batchId || !Array.isArray(raw?.results)) {
-        return "逐条反馈回执的 schema、batch_id 或 results 不正确";
+      if (receipt.missing) {
+        return `${FEEDBACK_RESULT_MISSING}（${basename(active.path)}）：本批尚未登记逐条处理结果`;
       }
-      const allowed = new Set(["fixed", "explained", "needs_human", "not_applicable"]);
-      const expected = new Set<string>(
-        batchItems.map((item: any) => String(item.id)));
-      const seen = new Set<string>();
-      results = [];
-      for (const item of raw.results) {
-        const id = String(item?.id ?? "");
-        const status = String(item?.status ?? "");
-        const summary = String(item?.summary ?? "").trim();
-        if (!id || seen.has(id) || !expected.has(id) || !allowed.has(status)
-            || !summary) {
-          return `逐条反馈回执含重复、夹带或字段不完整的条目：${id || "(空 id)"}`;
-        }
-        seen.add(id);
-        results.push({
-          id,
-          status: status as typeof results[number]["status"],
-          summary: summary.slice(0, 4000),
-          evidence: String(item?.evidence ?? "").trim().slice(0, 4000) || undefined,
-        });
+      results = receipt.results;
+      const missing = missingFeedbackResults({ ...active, items: batchItems }, results);
+      const problems = [...receipt.problems];
+      if (missing.length) problems.push(`还需登记：${missing.join("、")}`);
+      const fixed = results.filter(item => item.status === "fixed").map(item => item.id);
+      if (ownerFeedback && !changed && runSafeWorktreeGit(task.cwd, ["diff", "--quiet", "HEAD", "--"]).status !== 0) {
+        problems.push("工作区还有未提交的修改，请先核对处理结果和实际改动，再登记反馈");
       }
-      const missing = [...expected].filter((id) => !seen.has(id));
-      if (missing.length) return `逐条反馈回执缺少：${missing.join("、")}`;
-      if (!changed && results.some((item) => item.status === "fixed")) {
-        return "逐条回执声称已修复，但当前 HEAD 没有变化；请改为 explained/needs_human 或提交真实修改";
-      }
+      if (!changed && fixed.length) problems.push(
+        `${fixed.join("、")} 标为 fixed，但当前 HEAD 未变化。若修改已做好请提交；若无需修改或需要人工决定，请按实际结果重新登记`);
+      if (problems.length) return `${FEEDBACK_RESULT_INVALID}：${problems.join("；")}`;
     }
+    results.push(...resolvedMirrors);
     try {
       const record = recordKernelFeedbackResult({
-        host: this.options.host,
+        host: { ...this.options.host, flowEngine: task.summary.flow_engine },
         cwd: task.cwd,
         workspace: task.summary.workspace,
         taskId: task.summary.id,
@@ -18662,11 +18413,10 @@ export class TaskService {
         changed,
         results,
       });
-      const store = new FeedbackStore(
-        join(task.summary.workspace, "feedback", "index.jsonl"));
       for (const result of results) {
+        if (this.isTsTaskFlow(task) && !resolvedIds.has(result.id)) continue; // TS 各条状态从已保存的批次投影。
         store.resolve(result.id,
-          result.status === "needs_human" ? "needs_human"
+          resolvedIds.has(result.id) ? "closed" : result.status === "needs_human" ? "needs_human"
             : record.status === "awaiting_verification" || record.status === "needs_human"
               ? "awaiting_verification" : "closed",
           result.summary);
@@ -18739,11 +18489,12 @@ export class TaskService {
   private dispatchWorkspaceReviewRepair(
     task: TaskState,
     annotations: Annotation[],
-    rendered: string,
+    mission: string,
   ): void {
     const delivery = task.summary.delivery!;
     const max = this.repairBudget(task);
-    const previousFailure = delivery.loop?.failure;
+    const previousFailure = delivery.loop?.state === "green" ? undefined : delivery.loop?.failure;
+    const failureSha = delivery.loop?.kind === "ci" ? delivery.loop.last_sha : undefined;
     const loop = delivery.loop
       ?? (delivery.loop = { round: 0, max, state: "repairing" as const });
     loop.kind = "review";
@@ -18770,72 +18521,15 @@ export class TaskService {
     delivery.verify_deadline = undefined;
     delivery.evidence_gap = undefined;
 
-    const reviewsDir = join(task.summary.workspace, "reviews");
-    try {
-      mkdirSync(reviewsDir, { recursive: true });
-      writeFileSync(join(reviewsDir, "local-annotations.json"), JSON.stringify({
-        task_id: task.summary.id,
-        mr_url: delivery.mr_url,
-        submitted_at: new Date().toISOString(),
-        annotations,
-      }, null, 2));
-      // 本地检视没有 MR discussion 回复；残留的旧回复绝不能在本轮结束
-      // 时被误发到平台。
-      if (existsSync(resolve(task.summary.workspace, "review_replies.md")))
-        writeFileSync(resolve(task.summary.workspace, "review_replies.md"), "");
-      rmSync(this.reviewReceiptsPath(task), { force: true });
-    } catch (error) {
-      this.options.log?.(
-        `任务 ${task.summary.id} 本地检视材料落盘失败(使命正文仍可用): ${String(error)}`);
-    }
-    try {
-      this.openFeedbackBatch(task, "workspace", annotations.map((item) => ({
-        id: `workspace:${item.id}:r${item.rework ?? 0}`,
-        source: "workspace",
-        source_id: item.id,
-        source_revision: item.rework ?? 0,
-        kind: "code_review",
-        summary: String(item.note ?? "工作台检视意见").slice(0, 1000),
-        material: resolve(task.summary.workspace, "reviews", "local-annotations.json"),
-        verification: item.author || "author",
-        ...(item.file ? { file: item.file } : {}),
-        ...(item.line !== undefined ? { line: item.line } : {}),
-      })));
-    } catch (error) {
-      this.markVerificationStalled(task,
-        `工作台批注已保留，但内核未能打开持续检视批次，尚未启动 Agent：${String(error)}`,
-        stallClassForError(error, "contract"));
-      return;
-    }
     const priorPipeline = previousFailure
       ? [
-          "- 当前 MR 同时还有上一轮流水线失败。人的检视优先，但不要丢掉已知 CI 问题；两类修改合进同一次提交：",
+          `- 先前记录的流水线报错${failureSha ? `（提交 ${failureSha}）` : ""}如下。按责任人的最新要求和实际关联决定本轮处理哪些问题，修改可以分别提交。`,
           previousFailure,
+          REPAIR_CROSS_REPO_SEARCH,
           `  完整流水线材料若存在，仍在 ${resolve(task.summary.workspace, "pipeline")}；新提交会重新跑权威流水线。`,
         ]
       : [];
-    this.enqueueRepair(task, [
-      `任务责任人在工作台明确提交了 ${annotations.length} 条当前 MR 检视意见。`
-        + "按当前责任人要求逐条落实并更新原 MR；较新的要求可调整目标或逐条暂缓：",
-      rendered,
-      concurrentWorkPrompt(),
-      "- Cloud 宿主已把本批意见登记到当前任务的持续检视流程。不要 init，"
-        + "不要 exit/goto/skip；先执行 current，按当前反馈步骤继续。",
-      "- 这些不是待你猜测是否接纳的外部建议：用户点击“提交并继续修改”已经明确授权"
-        + "逐条修复。先查代码事实，要求明确就直接在 review.md 记为“修复(已确认)”并处理，"
-        + "不要再举卡重复问‘是否修复’。",
-      "- 若内核只因本轮没有重复 AskUserQuestion 而缺 ASKUSER 证据，按 current 给出的"
-        + "受控出口执行一次 accept-risk askuser，并把理由写成“用户已在工作台逐条提交修改要求”；"
-        + "这只豁免重复询问，不豁免 review.md、查证、实现、检视、提交或流水线。",
-      "- 只有意见本身确实模糊、不同理解会造成不同代码结果时才 AskUserQuestion；"
-        + "问题里必须点明歧义和不同结果，不能用泛泛的‘请确认’把工作退回用户。",
-      ...priorPipeline,
-      this.reviewReceiptInstructionsFor(task, annotations),
-      "- 本批修改、必要验证与逐条答复完成后，先按新交办工作指引核对原有结果、未决问题和已宣布未完成动作，再结束本轮；宿主会登记结果并继续交付。不要为了推进 feedback_triage 重复处理已闭环意见或重复编译；仍有实际失败或新意见则继续处理。",
-      "- 在当前 MR 分支修改必要的源码和测试，遵守仓库的 commit 指引。"
-        + "不要读取或索要个人 Git 令牌；可用 task_control push 阶段性推送到原分支、"
-        + "更新原 MR；Build-Fix 与权威流水线分别记录新 SHA 的真实结果。",
-    ].join("\n"), `收到 ${annotations.length} 条本地检视意见，正在修改当前 MR`);
+    this.enqueueRepair(task, [mission, ...priorPipeline].join("\n\n"), `收到 ${annotations.length} 条本地检视意见，正在修改当前 MR`);
   }
 
   /** 分支上的外来提交对 Agent 的披露。它们是人直接推上来的,默认可信;
@@ -18853,16 +18547,64 @@ export class TaskService {
     ].join("\n");
   }
 
-  private branchSync(task: TaskState, epoch = task.controlEpoch): TaskBranchSync {
+  private repairTaskGitOwnership(task: TaskState, repository: string, onlyIfRootOwned = false): void {
+    let detail: string;
+    try {
+      const repaired = repairContainerTaskGitOwnership({ workspace: task.summary.workspace,
+        repository, user: this.options.isolation?.user, onlyIfRootOwned });
+      if (!repaired || !onlyIfRootOwned) return;
+      detail = `已修复 Git 属主：${repository}`;
+    } catch (error) {
+      detail = `Git 属主交还失败：${repository}：${String(error)}`;
+    }
+    try { this.options.log?.(`[container-ownership] 任务 ${task.summary.id} ${detail}`); }
+    catch { /* 日志失败也保留原 Git 结果。 */ }
+  }
+
+  private checkTaskGitOwnership(task: TaskState): void {
+    const cwd = task.cwd;
+    if (!cwd || !this.options.isolation?.user || process.platform !== "linux" || process.getuid?.() !== 0) return;
+    this.repairTaskGitOwnership(task, cwd, true);
+    if (this.isRequirementAnalysis(task)) {
+      for (const [index, repo] of (task.summary.repositories ?? []).entries()) {
+        this.repairTaskGitOwnership(task, join(cwd, analysisRepositoryName(repo, index)), true);
+      }
+    }
+  }
+
+  private taskGitWorktreeHandoff(task: TaskState, repository: string, onlyIfRootOwned = false) {
+    const user = this.options.isolation?.user;
+    if (!user || process.platform !== "linux" || process.getuid?.() !== 0) return undefined;
+    return (paths: readonly string[]) => {
+      this.repairTaskGitOwnership(task, repository, onlyIfRootOwned);
+      this.repairTaskGitWorktreeOwnership(task, repository, paths);
+    };
+  }
+
+  private repairTaskGitWorktreeOwnership(task: TaskState, repository: string, paths: readonly string[]): void {
+    try {
+      repairContainerGitWorktreeOwnership({ workspace: task.summary.workspace,
+        repository, paths, user: this.options.isolation?.user });
+    } catch (error) {
+      try { this.options.log?.(`[container-ownership] 任务 ${task.summary.id} 工作区属主交还失败：${repository}：${String(error)}`); }
+      catch { /* 保留 Git 的原结果。 */ }
+    }
+  }
+
+  private branchSync(task: TaskState, epoch = task.controlEpoch, stillOwnsWork = () => true, gateFacts?: string): TaskBranchSync {
+    const stalledAtStart = task.summary.delivery?.stalled;
     return new TaskBranchSync({
       summary: task.summary, cwd: task.cwd, enabled: !!this.options.host,
       defaultRepository: () => this.effectiveDefaultRepo(), validateRepository: validateRepositoryAddress,
       credential: () => this.options.gitCredential?.(task.summary.luban_account),
       prepareGit: credential => this.prepareHostGitSandbox(credential),
       cleanupGit: sandbox => this.cleanupHostGitCredential(sandbox),
-      current: () => this.current(task, epoch), persist: () => this.persist(task),
+      repairOwnership: cwd => this.repairTaskGitOwnership(task, cwd),
+      repairWorktreeOwnership: this.options.isolation?.user && process.platform === "linux" && process.getuid?.() === 0
+        ? (cwd, paths) => this.repairTaskGitWorktreeOwnership(task, cwd, paths) : undefined,
+      current: () => this.current(task, epoch) && stillOwnsWork() && task.summary.delivery?.stalled === stalledAtStart, persist: () => this.persist(task),
       lastReply: () => task.lastReply, feedbackBaseSha: () => this.feedbackBaseSha(task),
-      enqueueRepair: (message, detail) => this.enqueueRepair(task, message, detail),
+      enqueueRepair: (message, detail) => this.enqueueRepair(task, [message, gateFacts].filter(Boolean).join("\n\n"), detail),
       stall: (message, kind) => this.markVerificationStalled(task, message, kind),
       openFeedback: items => { this.openFeedbackBatch(task, "conflict", items); },
       notifyStopped: () => this.notifyRepairStopped(task),
@@ -18870,17 +18612,39 @@ export class TaskService {
     });
   }
 
-  private absorbForeignRemoteCommits(task: TaskState, branch: string, dispatchRepair = true) {
-    return this.branchSync(task).absorb(branch, dispatchRepair);
+  private async runBranchWrite<T>(task: TaskState, write: () => Promise<T>): Promise<T> {
+    while (task.branchWriteActive) await Promise.allSettled([task.branchWriteActive]);
+    const work = write();
+    task.branchWriteActive = work;
+    try { return await work; }
+    finally { if (task.branchWriteActive === work) task.branchWriteActive = undefined; }
   }
 
-  private async observeActiveConflict(task: TaskState, view: GateView): Promise<void> {
+  private absorbForeignRemoteCommits(task: TaskState, branch: string, dispatchRepair = true, epoch = task.controlEpoch) {
+    const sync = this.branchSync(task, epoch);
+    return this.runBranchWrite(task, () => sync.absorb(branch, dispatchRepair));
+  }
+
+  private gateNoticeFor(task: TaskState, sha: string, repairs: GateRepair[]): string {
+    return JSON.stringify([publicationScope(task.summary), sha, task.summary.delivery?.pipeline_run_id,
+      task.summary.delivery?.target_branch, repairs.map(({ gate }) => JSON.stringify([gate.name, gate.detail])).sort()]);
+  }
+
+  private async observeActiveGateFailures(task: TaskState, view: GateView, repairs: GateRepair[]): Promise<void> {
     if (this.repairBudget(task) === 0 || ["paused", "pausing"].includes(task.summary.status) || task.assistantActive
-        || task.prepushActive || task.deliveryActive || task.transportActive
+        || task.prepushActive || task.deliveryActive || task.transportActive || task.branchWriteActive
         || new TaskHostLedger(task.summary).pending()) return;
-    const notice = `${view.sourceSha ?? task.summary.delivery?.sha ?? ""}:${task.summary.delivery?.target_branch ?? task.summary.baseline ?? ""}`;
-    if (task.conflictNotice === notice) return;
-    const message = "MR 已报告与目标分支存在代码冲突，平台可能因此不创建流水线。继续完成当前检视或开发目标，并在下一次 push 前调用 task_control(action=\"sync_branch\") 拉取远端任务分支与最新目标分支；按返回的真实冲突读取双方上下文、解决并提交，执行受影响的验证后更新原 MR。不要等待流水线红灯，也不要丢失当前检视意见及逐条回复。";
+    const sha = view.sourceSha ?? task.summary.delivery?.sha ?? "";
+    const restriction = this.ciRepairRestriction(task, sha);
+    const current = restriction ? repairs.filter(item => item.kind === "conflict") : repairs;
+    if (!current.length) return;
+    const conflict = current.some(item => item.kind === "conflict");
+    const facts = gateRepairFacts(current);
+    const notice = this.gateNoticeFor(task, sha, current);
+    if (task.gateNotice === notice) return;
+    const message = [conflict ? "MR 已报告与目标分支存在代码冲突。可用 task_control(action=\"sync_branch\") 同步远端任务分支与最新目标分支。" : "",
+      facts, ...(!restriction && task.summary.delivery?.sha === sha ? summarizeFailedChecks(task.summary.delivery.checks) : []),
+      "结合当前目标与已交办意见，自行安排处理顺序，按影响验证改动。"].filter(Boolean).join("\n");
     if (task.driver) {
       await task.driver.steer(message);
     } else if (task.summary.status === "queued" || task.summary.status === "running") {
@@ -18891,17 +18655,24 @@ export class TaskService {
       this.enqueueRepair(task, [task.mission, message].filter(Boolean).join("\n\n"),
         "MR 存在冲突，正在同步分支并自动修复");
     } else return;
-    task.conflictNotice = notice;
+    task.gateNotice = notice;
     this.persist(task);
   }
 
   private syncTargetBeforePush(task: TaskState, target: string, epoch: number) {
-    return this.branchSync(task, epoch).syncBeforePush(target);
+    const sync = this.branchSync(task, epoch);
+    return this.runBranchWrite(task, () => sync.syncBeforePush(target));
   }
 
-  private dispatchConflictRepair(task: TaskState, sha: string, max: number | undefined,
-    epoch: number, sync?: BranchSyncRequest) {
-    return this.branchSync(task, epoch).repair(sha, max, sync);
+  private async dispatchConflictRepair(task: TaskState, sha: string, max: number | undefined,
+    epoch: number, sync?: BranchSyncRequest, gateFacts?: string) {
+    const scope = publicationScope(task.summary);
+    const run = task.summary.delivery?.pipeline_run_id;
+    const ownsWork = () => samePublication(scope, publicationScope(task.summary))
+      && run === task.summary.delivery?.pipeline_run_id;
+    const owner = sync ? ownsWork : verificationOwner(task, sha);
+    const runner = this.branchSync(task, epoch, owner, gateFacts);
+    return this.runBranchWrite(task, () => runner.repair(sha, max, sync));
   }
 
   private deliveryOutbox(task: TaskState): DeliveryOutbox {
@@ -18909,49 +18680,27 @@ export class TaskService {
       join(task.summary.workspace, "delivery-outbox.jsonl"));
   }
 
-  /** Build-Fix 收敛后把逐条回复按最终 SHA 可靠入队，不做网络动作。
-   * 代码尚未 push，此时先去 MR 上说“已修复”会让检视人看到旧代码；
-   * 更不能部分成功后删除草稿。缺任何一条就明确停下，不能拿总体发言
-   * 冒充逐条答复。 */
-  private async stageReviewReplies(task: TaskState): Promise<{
+  /** 逐条回复绑定实际推送的提交，供后续发送；原始讨论继续由平台跟踪。 */
+  private async stageReviewReplies(task: TaskState, publishedSha?: string, previewOnly = false): Promise<{
     ok: boolean;
     detail?: string;
+    draftIds?: string[];
   }> {
     const loop = task.summary.delivery?.loop;
-    if (loop?.review_source === "workspace" || loop?.kind !== "review") {
-      return { ok: true };
-    }
+    const platformReview = loop?.kind === "review" && loop.review_source !== "workspace";
+    const sources = mrReplySources(task.summary);
+    const ts = this.isTsTaskFlow(task);
+    if (!platformReview && !ts && !sources.tracked) return { ok: true };
     const repliesPath = resolve(task.summary.workspace, "review_replies.md");
-    const alreadyReplied = new Set(
-      loop.replied_ids?.split(",").filter(Boolean) ?? []);
-    let known = (loop.review_ids?.split(",").filter(Boolean) ?? [])
-      .map((key) => ({
-        key,
-        id: discussionIdFromKey(key),
-        revision: discussionRevisionFromKey(key),
-      }));
-    try {
-      const rows = JSON.parse(readFileSync(
-        join(task.summary.workspace, "reviews", "discussions.json"), "utf-8"));
-      if (Array.isArray(rows)) {
-        const identities = rows.filter((item) =>
-          String((item as { id?: unknown })?.id ?? ""))
-          .map((item) => {
-            const discussion = item as DiscussionItem;
-            return {
-              key: discussionKey(discussion), id: discussion.id,
-              revision: discussionRevision(discussion),
-            };
-          });
-        if (identities.length) known = identities;
-      }
-    } catch { /* review_ids 是持久化兜底 */ }
-    const expected = [...new Map(known.map((item) => [item.key, item])).values()]
-      .filter((item) => !alreadyReplied.has(item.key));
+    const alreadyReplied = new Set(loop?.replied_ids?.split(",").filter(Boolean) ?? []);
+    const known = knownMrDiscussionVersions(task.summary, ts || sources.tracked)
+      .filter(item => platformReview || sources.current.some(row => row.id === item.id));
+    const expected = known.filter(item => !alreadyReplied.has(item.key));
+    if (!expected.length) return { ok: true };
     let sourceSha: string;
     try {
       if (!task.cwd) throw new Error("代码现场不可用");
-      sourceSha = (await this.prePushRevision(task)).sha;
+      sourceSha = publishedSha ?? (previewOnly ? this.feedbackBaseSha(task) : (await this.prePushRevision(task)).sha);
     } catch (error) {
       return {
         ok: false,
@@ -18960,18 +18709,20 @@ export class TaskService {
     }
     const outbox = this.deliveryOutbox(task);
     const staged = new Set(outbox.list()
-      .filter((item) => item.kind === "review_reply"
-        && item.payload.expected_sha === sourceSha)
+      .filter(item => item.kind === "review_reply"
+        && matchesOutboxMr(task.summary, item.payload)
+        && (publishedMrReply(item) || (item.payload.expected_sha === sourceSha && !staleOutboxMrReply(task.summary, item.payload))))
       .map((item) => discussionKeyFromParts(
         item.payload.discussion_id, item.payload.source_revision)));
     const uncovered = expected.filter((item) => !staged.has(item.key));
     if (!uncovered.length) return { ok: true };
-    if (!existsSync(repliesPath)) {
+    const draftIds = uncovered.map(item => item.id);
+    if (!lstatSync(repliesPath, { throwIfNoEntry: false })?.isFile()) {
       return {
         ok: false,
         detail: `Agent 没有留下 MR 逐条回复（缺 ${
-          uncovered.map((item) => item.id).join("、")}）。`
-          + "已保留代码现场，补齐答复前不会 push。",
+          draftIds.join("、")}）。`,
+        draftIds,
       };
     }
     let text: string;
@@ -18980,21 +18731,15 @@ export class TaskService {
     } catch (error) {
       return { ok: false, detail: `读取 MR 逐条回复失败：${String(error)}` };
     }
-    const parsed = parseReviewReplies(text, uncovered.map((item) => item.id), known.map((item) => item.id));
-    if (parsed.duplicate_ids.length) {
-      return { ok: false, detail: `MR 逐条回复的讨论 ID 重复：${parsed.duplicate_ids.join("、")}；请保留一份明确回复` };
-    }
-    if (parsed.missing_ids.length) {
-      return {
-        ok: false,
-        detail: `MR 逐条回复不完整，缺 ${parsed.missing_ids.join("、")}。`
-          + "已保留代码现场，不能用总体回复糊弄过去。",
-      };
-    }
+    const parsed = parseReviewReplies(text, draftIds, known.map((item) => item.id));
+    const problem = this.mrReplyDraftProblem(parsed);
+    if (problem) return { ok: false, detail: problem, draftIds };
+    const revisionById = new Map(uncovered.map(item => [item.id, item.revision]));
+    const stale = ts || sources.tracked ? parsed.replies.filter(reply =>
+      !matchesMrReply(sources.current, reply.id, revisionById.get(reply.id)!, reply.body)).map(reply => reply.id) : [];
+    if (stale.length) return { ok: false, detail: `MR 讨论 ${stale.join("、")} 已更新到新版本，需按最新意见重新答复。`, draftIds: stale };
+    if (previewOnly) return { ok: true };
     const repo = task.summary.repo_url ?? this.effectiveDefaultRepo() ?? "";
-    const resolveDiscussions = this.options.delivery?.resolveDiscussions ?? false;
-    const revisionById = new Map(uncovered.map((item) =>
-      [item.id, item.revision] as const));
     try {
       for (const reply of parsed.replies) {
         outbox.enqueueReviewReply({
@@ -19002,16 +18747,15 @@ export class TaskService {
           source_revision: revisionById.get(reply.id) ?? 0,
           body: reply.body,
           repo,
-          mr: task.summary.delivery?.mr_id,
-          resolve: resolveDiscussions,
+          mr: task.summary.delivery?.mr_id, mr_url: task.summary.delivery?.mr_url,
+          resolve: this.options.delivery?.resolveDiscussions === true,
           expected_sha: sourceSha,
         });
       }
     } catch (error) {
       return {
         ok: false,
-        detail: `MR 回复进入可靠发送账失败：${String(error)}。`
-          + "草稿仍保留，未继续 push。",
+        detail: `MR 回复未能加入发送队列，已保留回复草稿：${String(error)}`,
       };
     }
     try { writeFileSync(repliesPath, ""); } catch {
@@ -19020,12 +18764,9 @@ export class TaskService {
     return { ok: true };
   }
 
-  /** 只在宿主已经拿到 push 收据后发送。单条失败只留它自己 pending；
-   * 后续监控/重启继续，不重派 Agent，也不把整批误记成已回复。 */
+  /** 只在宿主拿到推送收据后发送。临时失败由监控重试，需要人工处理的条目保留原因和已有结果。 */
   private reviewReplyOutboxStalled(task: TaskState): boolean {
     const stalled = task.summary.delivery?.stalled;
-    // 跨版本兼容:停摆判据匹配的是持久化文本,旧版盘面写的是「投递账
-    // 不可读」(全仓用语清扫前),升级后旧现场也要能命中自愈。
     return stalled?.startsWith("检视回复发送账不可读") === true
       || stalled?.startsWith("检视回复投递账不可读") === true;
   }
@@ -19073,9 +18814,11 @@ export class TaskService {
     if (!platformUrl || !pushedSha) return true;
     const outbox = this.deliveryOutbox(task);
     let pending: DeliveryOutboxItem[];
+    let published: ReturnType<typeof publishedMrReplies>;
     try {
-      // 沿用持久化尝试次数轮转，慢回复不能每轮耗尽预算、饿死后续回复。
-      pending = outbox.pendingReviewReplies().sort((a, b) => a.attempts - b.attempts);
+      const items = outbox.list();
+      pending = items.filter(item => item.state === "pending").sort((a, b) => a.attempts - b.attempts);
+      published = publishedMrReplies(task.summary, items);
     } catch (error) {
       return this.markReviewReplyOutboxUnreadable(task, error);
     }
@@ -19084,12 +18827,17 @@ export class TaskService {
       if (budget.aborted || this.shuttingDown || task.mergeSettlement
           || ["completed", "canceled"].includes(task.summary.status)
           || task.summary.delivery?.git_push?.sha !== pushedSha) break;
+      const prior = published.get(reviewReplyKey(item));
+      if (prior && matchesOutboxMr(task.summary, prior.payload) && matchesOutboxMr(task.summary, item.payload)) {
+        try { reusePublishedMrReply(outbox, item, prior); }
+        catch (error) { return this.markReviewReplyOutboxUnreadable(task, error); }
+        continue;
+      }
       if (item.payload.expected_sha !== pushedSha) {
         const reason = `拒绝发送：回复绑定 ${item.payload.expected_sha.slice(0, 12)}`
           + `，当前远端推送收据是 ${pushedSha.slice(0, 12)}`;
         try {
           if (item.last_error !== reason) {
-            // 保持 pending 等对应 push 收据，不能借另一版代码发“已修”。
             outbox.markFailed(item.id, reason);
           }
         } catch (error) {
@@ -19100,19 +18848,27 @@ export class TaskService {
         continue;
       }
       try {
+        if (staleOutboxMrReply(task.summary, item.payload)) {
+          const reason = "MR 讨论已更新，旧回复已停止发送";
+          outbox.markManual(item.id, reason);
+          continue;
+        }
+        if (item.payload.source_revision === undefined) throw new MrReplyNeedsReview("旧回复缺少原评论版本，请在 MR 上核对并处理");
         outbox.markAttempt(item.id);
-        await postMrDiscussionReply({
+        const receipt = await postMrDiscussionReply({
           platformUrl,
           discussionId: item.payload.discussion_id,
           repo: item.payload.repo,
           body: item.payload.body,
           resolve: item.payload.resolve,
+          expectedRevision: item.payload.source_revision,
           idempotencyKey: item.id,
           mr: item.payload.mr ?? task.summary.delivery?.mr_id,
           headers: this.platformIdentity(task),
           signal: budget,
         });
-        outbox.markDelivered(item.id);
+        outbox.markDelivered(item.id, undefined, receipt?.resolved);
+        published.set(reviewReplyKey(item), { ...item, state: "delivered", resolved: receipt?.resolved });
         this.bypass(task, "投影动作", this.options.projection?.recordAction({
           taskId: task.summary.id,
           idemKey: item.id,
@@ -19125,18 +18881,23 @@ export class TaskService {
           finishedAt: new Date().toISOString(),
         }));
       } catch (error) {
-        try { outbox.markFailed(item.id, String(error)); } catch (ledgerError) {
+        try {
+          if (error instanceof MrReplyNeedsReview) {
+            outbox.markManual(item.id, error.message, error.replied);
+            if (error.replied) published.set(reviewReplyKey(item), { ...item, state: "manual", replied: true });
+          } else outbox.markFailed(item.id, String(error));
+        } catch (ledgerError) {
           // 其他恢复链可能已发送成功；先读账区分落账冲突与真正损坏。
           try {
             const current = outbox.list().find((one) => one.id === item.id);
-            if (current?.state === "delivered") continue;
+            if (current && current.state !== "pending") continue;
           } catch (readError) {
             return this.markReviewReplyOutboxUnreadable(task, readError);
           }
           return this.markReviewReplyOutboxUnreadable(task, ledgerError);
         }
         this.options.log?.(
-          `任务 ${task.summary.id} 检视回复待重试(讨论 ${
+          `任务 ${task.summary.id} 检视回复未完成(讨论 ${
             item.payload.discussion_id}): ${String(error)}`);
       }
     }
@@ -19144,16 +18905,15 @@ export class TaskService {
     if (task.mergeSettlement || ["completed", "canceled"].includes(task.summary.status)) return true;
     let delivered: string[];
     try {
-      delivered = outbox.list().filter((item) =>
-        item.kind === "review_reply" && item.state === "delivered")
-        .map((item) => discussionKeyFromParts(
-          item.payload.discussion_id, item.payload.source_revision));
+      const items = outbox.list();
+      if (updateMrReplyWait(task.summary, items)) this.persist(task);
+      delivered = items.filter((item) => publishedMrReply(item) && matchesOutboxMr(task.summary, item.payload))
+        .map(reviewReplyKey);
     } catch (error) {
       return this.markReviewReplyOutboxUnreadable(task, error);
     }
     const loop = task.summary.delivery?.loop;
     if (loop?.kind === "review" && delivered.length) {
-      // 只投影当前讨论的已发送事实，保留历史账但不复活已离场讨论。
       const current = new Set(loop.review_ids?.split(",").filter(Boolean) ?? []);
       const existing = (loop.replied_ids?.split(",").filter(Boolean) ?? [])
         .filter((id) => current.has(id));
@@ -19195,7 +18955,9 @@ export class TaskService {
     sha: string,
     status: "success" | "failed",
     checks: PipelineCheck[] | undefined,
-  ): Promise<PipelineAttestation | undefined> {
+    retryDeadline?: number,
+    current = () => true,
+  ): Promise<PipelineAttestation | { conflict: string } | undefined> {
     const kernelRoot = this.options.host?.kernelRoot;
     const delivery = task.summary.delivery;
     if (!kernelRoot || !task.cwd || !delivery) return undefined;
@@ -19210,6 +18972,26 @@ export class TaskService {
         url: delivery.mr_url ?? "",
       };
       writeFileSync(factsPath, JSON.stringify(facts, null, 2));
+      if (this.isTsTaskFlow(task)) {
+        const tsVerdict = recordTsPipelineEvidence({
+          cwd: task.cwd, workspace: task.summary.workspace, taskId: task.summary.id,
+          sha,
+          status,
+          checks,
+          source: this.effectivePlatformUrl() ?? "",
+          url: delivery.mr_url ?? "",
+        });
+        task.progressPulse = undefined;
+        if (tsVerdict) {
+          delivery.attested = `${tsVerdict.verdict}@${tsVerdict.sha.slice(0, 12)}`;
+          return {
+            verdict: tsVerdict.verdict,
+            sha: tsVerdict.sha,
+            reason: tsVerdict.reason,
+            checks: tsVerdict.checks,
+          };
+        }
+      }
       const proof = this.continuousReviewTask(task)
         ? createKernelHostProof({
             cwd: task.cwd,
@@ -19238,7 +19020,8 @@ export class TaskService {
           child.stderr.setEncoding("utf-8");
           child.stdout.on("data", (chunk: string) => (out += chunk));
           child.stderr.on("data", (chunk: string) => (err += chunk));
-          const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+          const timeout = Math.min(30_000, (retryDeadline ?? Infinity) - Date.now());
+          const timer = setTimeout(() => child.kill("SIGKILL"), Math.max(1, timeout));
           timer.unref();
           child.on("close", (code) => {
             clearTimeout(timer);
@@ -19252,6 +19035,7 @@ export class TaskService {
           gitView.cleanup();
           proof?.cleanup();
         });
+      if (!current() || !task.summary.delivery) return undefined;
       // 内核约定:末行是机器可读的裁决 JSON(quality.pipeline 原文)。
       const lastLine = result.out.trim().split("\n").at(-1) ?? "";
       let record: Record<string, unknown> | undefined;
@@ -19261,7 +19045,7 @@ export class TaskService {
         record = undefined;
       }
       if (result.code === 0 && typeof record?.verdict === "string") {
-        delivery.attested =
+        task.summary.delivery.attested =
           `${record.verdict}@${String(record.sha ?? sha).slice(0, 12)}`;
         return {
           verdict: record.verdict,
@@ -19271,44 +19055,60 @@ export class TaskService {
             ? record.checks as Record<string, unknown> : undefined,
         };
       } else {
-        delivery.attested = "未裁决(内核登记失败,详见服务日志)";
+        const conflict = ownerDecisionConflict(result.err);
+        if (conflict) return { conflict };
+        if (retryDeadline !== undefined && Date.now() >= retryDeadline) return undefined;
+        task.summary.delivery.attested = "未裁决(内核登记失败,详见服务日志)";
         this.options.log?.(
           `任务 ${task.summary.id} 流水线证据登记失败(code `
           + `${result.code ?? "spawn-error"}): ${result.out.slice(0, 2_000)} `
           + result.err.slice(0, 4_000));
       }
     } catch (error) {
-      delivery.attested = "未裁决(登记异常,详见服务日志)";
+      if (!current() || !task.summary.delivery) return undefined;
+      task.summary.delivery.attested = "未裁决(登记异常,详见服务日志)";
       this.options.log?.(
         `任务 ${task.summary.id} 流水线证据登记异常: ${String(error)}`);
     }
     return undefined;
   }
 
-  /** 批2 落盘通道:拉平台的失败材料镜像到工作区外 pipeline/。
-   * 每轮先清空内容再重下(给 agent 的必须是最新一轮),但绝不删除
-   * pipeline 根目录——它是运行中 Coding 容器的只读 bind 源；替换根
-   * 目录会让容器继续看到旧 inode。平台不支持(404)或失败回空数组,
-   * 修复照走摘要通道。实现收口在公共 pipelineMirror(与问题流同一
-   * 份),这里只补需求侧的取参、身份头与失败日志。 */
-  private async mirrorPipelineArtifacts(task: TaskState): Promise<string[]> {
+  private pipelineMaterialSource(task: TaskState): PipelineEvidenceSource {
+    return { ...publicationScope(task.summary), run_id: task.summary.delivery?.pipeline_run_id };
+  }
+
+  private isCurrentPipelineMaterial(task: TaskState, source: PipelineEvidenceSource): boolean {
+    return samePublication(source, publicationScope(task.summary))
+      && task.summary.delivery?.pipeline_run_id === source.run_id;
+  }
+
+  /** Agent 和后台共用当前流水线的一次下载。旧会话或其他交付的结果不会写入当前目录。 */
+  private async mirrorPipelineArtifacts(task: TaskState, timeoutMs = 120_000, current?: () => boolean, generation?: string): Promise<string[]> {
     const platformUrl = this.effectivePlatformUrl();
-    const sha = task.summary.delivery?.sha;
-    if (!platformUrl || !sha) return [];
+    const source = this.pipelineMaterialSource(task);
+    const dir = join(task.summary.workspace, "pipeline");
+    const epoch = task.controlEpoch;
+    if (!platformUrl || !source.sha || (current && !current())) return [];
     try {
-      return await mirrorPipelineArtifactsShared({
-        platformUrl,
-        sha,
-        current: () => task.summary.delivery?.sha === sha && !this.shuttingDown,
-        repo: task.summary.repo_url ?? this.effectiveDefaultRepo() ?? "",
-        // artifacts 编排器是 MR-first，第四参契约是完整 MR URL（SSE 的
-        // query_mr_info 直接消费它），不是 status 主路使用的 MR iid。
-        mrUrl: task.summary.delivery?.mr_url,
-        dir: join(task.summary.workspace, "pipeline"),
-        headers: this.platformIdentity(task),
-        log: (message) =>
-          this.options.log?.(`[pipeline-mirror] 任务 ${task.summary.id}: ${message}`),
-      });
+      const active = task.pipelineArtifactRead;
+      generation ??= scopePipelineArtifacts(dir, source.sha, !active, source);
+      if (active?.generation === generation && active.epoch === epoch) {
+        const files = await withRemoteReadTimeout(() => active.files, timeoutMs);
+        return current && !current() ? [] : files;
+      }
+      const files = withRemoteReadTimeout(signal => mirrorPipelineArtifactsShared({
+        platformUrl, sha: source.sha, verifyRun: { id: source.run_id }, repo: source.repo || this.effectiveDefaultRepo() || "",
+        current: () => !signal.aborted && this.current(task, epoch) && this.isCurrentPipelineMaterial(task, source),
+        timeoutMs, generation, dir, mrUrl: task.summary.delivery?.mr_url, headers: this.platformIdentity(task),
+        log: message => this.options.log?.(`[pipeline-mirror] 任务 ${task.summary.id}: ${message}`),
+      }), timeoutMs);
+      const read = task.pipelineArtifactRead = { epoch, generation, files };
+      try {
+        const written = await files;
+        return current && !current() ? [] : written;
+      } finally {
+        if (task.pipelineArtifactRead === read) task.pipelineArtifactRead = undefined;
+      }
     } catch (error) {
       this.options.log?.(
         `任务 ${task.summary.id} 流水线材料镜像失败(走摘要通道): `
@@ -19323,25 +19123,21 @@ export class TaskService {
       delivery: task.summary.delivery, headers: this.platformIdentity(task) });
   }
 
-  /** 修复派单的共同尾巴:使命上膛、任务重排队,setImmediate 避开
-   * settle 链上的状态竞态(同 dispatchCiRepair 里那条注释)。 */
-  private enqueueRepair(
-    task: TaskState,
-    mission: string,
-    detail: string,
-    continuationMessage = mission,
-  ): void {
+  private enqueueRepair(task: TaskState, mission: string, detail: string): void {
     if (task.summary.delivery?.final_mr) return;
-    const receipt = this.activeFeedbackReceiptInstructions(task);
-    task.mission = [mission, this.foreignCommitNotice(task), receipt]
-      .filter(Boolean).join("\n\n");
+    const context = [mission, this.foreignCommitNotice(task), this.activeFeedbackReceiptInstructions(task)].filter(Boolean).join("\n\n");
+    task.mission = context;
+    if (task.retainedSession) task.retainedSession.message = context;
+    this.queueMainSession(task, detail);
+  }
+
+  /** 重新排队只调度执行。工具结果和插话在原会话或恢复会话中各交付一次。 */
+  private queueMainSession(task: TaskState, detail: string): void {
     task.summary.status = "queued";
     task.summary.detail = detail;
     task.resume = true;
-    if (task.retainedSession) task.retainedSession.message = [continuationMessage, this.foreignCommitNotice(task), receipt]
-      .filter(Boolean).join("\n\n");
-    this.persist(task);
-    this.queue.push(task.summary.id);
+    this.persist(task, true);
+    if (!this.queue.includes(task.summary.id)) this.queue.push(task.summary.id);
     setImmediate(() => this.bypass(undefined, "任务泵", this.pump()));
   }
 
@@ -19352,23 +19148,7 @@ export class TaskService {
     return this.options.moonlight?.(task.summary.luban_account) ?? false;
   }
 
-  /** 人工节点的"现成答案":有则自动交卷,没有才真等人。两个来源:
-   * - **下单预选(交付方式)**:内核仍举卡(流程规则归内核,宿主不删
-   *   它的问题),但答案用户下单时已给——卡上出现了用户选定的那个
-   *   **内核选项**就把它交上去。这是送达用户早给的答案,不是宿主代做
-   *   判断;对不上就退回真等人,fail-open 到人工;
-   * - **月光模式**:用户显式开启免审批,其余问题一律代答"预授权放行,
-   *   按最稳妥判断继续,理由写明供复盘"。
-   * 混合卡(既有交付方式又有别的问题)只在月光开着时整卡交,否则等人。 */
-  /** 工作台修复轮中途举卡(内核 hf_open/delivery_review 这类确认节点,或模型
-   * 自造的"检视结果确认"):这是修复流程的内部节点,不是人的验收——人的验收
-   * 只在最终推送卡上逐条点通过。原来逐条回执只在会话结束时读,卡开着时
-   * 平台什么都不知道,只能让人点;人点"确认"又被"未闭环"拦下,只剩"需要
-   * 调整"能点,Agent 白跑一轮(内网实锤 2026-09-04:9 条意见、Agent 说全
-   * 闭环、面板却是锚点推断的字样;隔壁 Agent 的状态机分析)。现在:回执
-   * 此刻已在盘上,先读先记;认得出"继续/确认"类选项就由平台自动交卷,
-   * 回执缺口写进交卷说明,会话结束时那道补交仍然生效。认不出选项(真
-   * 歧义题)、或还有别的未闭环意见(责任人草稿等)照旧留给人。 */
+  /** 修复轮已有责任人授权时允许继续内核的单一确认节点。业务问题交给人回答。 */
   private async workspaceReviewNodeAnswer(task: TaskState): Promise<{
     why: string;
     answers: Record<string, string>;
@@ -19376,12 +19156,12 @@ export class TaskService {
   } | undefined> {
     const waiting = task.summary.waiting;
     const loop = task.summary.delivery?.loop;
-    if (!waiting || loop?.kind !== "review" || loop.review_source !== "workspace"
+    if (!waiting || tsStageConfirmationContext(waiting.question) || loop?.kind !== "review" || loop.review_source !== "workspace"
         || !loop.workspace_review_recheck_required || loop.state !== "repairing") {
       return undefined;
     }
-    if ([HOST_PUSH_CONFIRM_STEP, CLOUD_PUSH_CONFIRM_STEP, CLOUD_REQUIREMENT_ANALYSIS_CONFIRM_STEP,
-      CLOUD_SPLIT_PROPOSAL_STEP].includes(waiting.step)) {
+    if ([HOST_PUSH_CONFIRM_STEP, CLOUD_PUSH_CONFIRM_STEP, ANALYSIS_REPOSITORY_STEP,
+      CLOUD_REQUIREMENT_ANALYSIS_CONFIRM_STEP, CLOUD_SPLIT_PROPOSAL_STEP].includes(waiting.step)) {
       return undefined;
     }
     // 澄清卡是 Agent 缺信息在问人,不是流程节点,平台不代答。
@@ -19392,7 +19172,7 @@ export class TaskService {
       question?: string;
       options?: string[];
     }>;
-    if (!questions.length) return undefined;
+    if (questions.length !== 1) return undefined;
     if (this.unresolvedAnnotations(task)
         .some((item) => item.sent_via !== "review_repair")) {
       return undefined;
@@ -19401,19 +19181,10 @@ export class TaskService {
       this.options.host?.kernelRoot,
       this.reviewContractStep(task, waiting),
     ).filter((effect) => effect.closesFeedback);
-    const answers: Record<string, string> = {};
-    for (const item of questions) {
-      const options = item.options ?? [];
-      // 先认内核契约里的关闭选项;模型自造的卡按措辞认"确认/继续"类,
-      // 反向词一票否决。两者都认不出=真歧义题,整卡留给人。
-      const chosen = options.find((option) => closing.some((effect) =>
-        matchesStepChoice(effect, option)))
-        ?? options.find((option) =>
-          /通过|确认|同意|接受|继续|无需|无须|闭环/.test(option)
-          && !/不通过|打回|退回|拒绝|修改|调整|返工|补充|歧义/.test(option));
-      if (!chosen) return undefined;
-      answers[String(item.question ?? "")] = chosen;
-    }
+    const item = questions[0];
+    const chosen = item.options?.find(option => closing.some(effect => matchesStepChoice(effect, option)));
+    if (!chosen || !item.question) return undefined;
+    const answers = { [item.question]: chosen };
     let receiptNote: string;
     try {
       const receipts = await this.consumeWorkspaceReviewReceipts(task);
@@ -19430,11 +19201,11 @@ export class TaskService {
       why: `工作台修复轮内部确认节点,${receiptNote}`,
       answers,
       notes: `系统自动交卷(工作台修复轮的内部确认节点;${receiptNote})。`
-        + "这是 Agent 的执行回执：每条意见仍需任务责任人逐条处置，"
-        + "全部闭环后责任人才能推送。",
+        + "任务责任人可以在检视看板逐条核对。",
     };
   }
 
+  /** 重送真实的下单选择或同一份配置的原答复。月光模式另可放行已授权的明确审批。 */
   private autoAnswerFor(task: TaskState, forceMoonlight = false): {
     why: string;
     answers: Record<string, string>;
@@ -19445,32 +19216,15 @@ export class TaskService {
       question?: string;
       options?: string[];
     }>;
-    if (!waiting || questions.length === 0) return undefined;
+    if (!waiting || questions.length === 0 || tsStageConfirmationContext(waiting.question)) return undefined;
     // push 前确认卡是用户**显式开启**的"我要亲自看一眼",月光免审批
     // 不得代答它——两者都是用户意志,更具体的那个赢。
     // 拆分提议同理:拆不拆是责任人的一票,月光不代答。
-    if (waiting.step === HOST_PUSH_CONFIRM_STEP
+    if (waiting.step === ANALYSIS_REPOSITORY_STEP || waiting.step === HOST_PUSH_CONFIRM_STEP
         || waiting.step === CLOUD_PUSH_CONFIRM_STEP
         || waiting.step === CLOUD_REQUIREMENT_ANALYSIS_CONFIRM_STEP
         || waiting.step === CLOUD_SPLIT_PROPOSAL_STEP) {
       return undefined;
-    }
-    // 分析单已确认拆单完毕,父会话再举的任何卡都不该到人(内网实锤:
-    // task-5 确认后模型"好心"又举卡让人检视 task-6 的事——子任务有
-    // 自己的检视闸,父单的活到确认就结束了)。整卡代答,催它收尾。
-    const graph = task.summary.requirement_graph;
-    if (this.isRequirementAnalysis(task) && graph?.stage === "confirmed"
-        && graph.repositories.every((repository) => repository.task_id)) {
-      const answers: Record<string, string> = {};
-      for (const item of questions) {
-        answers[String(item.question ?? "")] = item.options?.[0]
-          ?? "拆分方案已确认，模块任务已生成（或已确认无需改动）；分析会话请收尾结束。";
-      }
-      return {
-        why: "分析单已确认拆单,父会话不再举卡",
-        answers,
-        notes: "系统自动交卷(分析已确认,子任务各有检视闸),非人工答复",
-      };
     }
     // 最终方案卡同时决定拆不拆分；月光模式不能替责任人同意 Agent 的建议。
     if (this.isRequirementGraphReviewWaiting(task, waiting)) return undefined;
@@ -19486,44 +19240,30 @@ export class TaskService {
       this.options.host?.kernelRoot,
       contractStep,
     );
-    // 持续检视不会产生第二张配置单，因此这里只认首次下单的交付方式。
-    // 返工若再次出现 workflow/config 卡，说明生命周期接线失效，应由
-    // bootstrap fail-closed 暴露，而不是宿主偷偷代答掩盖。
     const lane = task.summary.lane;
-    const localReviewConfig = contractStep === "config_confirm"
-      && task.summary.delivery?.loop?.kind === "review"
-      && task.summary.delivery.loop.review_source === "workspace"
-      && task.summary.delivery.loop.state === "repairing";
+    if (contractStep === "config_confirm" && task.summary.delivery?.loop?.review_source === "workspace"
+        && task.summary.delivery.loop.state === "repairing" && (waiting.context?.trim() || waiting.preface?.trim())) {
+      const previous = task.humanGate.resolved().findLast(record => record.step === waiting.step && !!record.decided_by);
+      // 只重送责任人看过同一份完整材料时的原选择和附言；历史机器代答没有责任人身份。
+      if (previous?.decided_by && previous.decided_by === (task.summary.luban_account ?? "本地用户")
+          && previous.resolved_at <= waiting.created_at
+          && previous.preface === waiting.preface && previous.context === waiting.context
+          && JSON.stringify(previous.question) === JSON.stringify(waiting.question)
+          && previous.answers && questions.every(item => item.options?.includes(previous.answers![String(item.question ?? "")]))) {
+        return { why: "沿用责任人对同一份配置的答复", answers: previous.answers,
+          notes: [`沿用责任人已提交的配置答复（${previous.waiting_id}）`, previous.notes].filter(Boolean).join("\n") };
+      }
+    }
+    const workflowMenu = !contractStep || ["workflow_select", "config_confirm"].includes(contractStep);
+    const kernelRoot = lane && workflowMenu ? this.options.host?.kernelRoot ?? discoverKernelRoot(resolve(process.cwd())) : undefined;
     const reasons = new Set<string>();
     const answers: Record<string, string> = {};
     for (const item of questions) {
       const text = String(item.question ?? "");
-      // 认卡不靠问题措辞,靠**选项**:内核举的卡里出现了用户下单时选
-      // 的那一项,就是这张卡在问交付方式。此前按"车道"二字匹配,而内核
-      // 的问题里根本没有这两个字(它问"交付方式?"),于是预选形同虚设
-      // ——措辞是内核的自由,选项才是双方共用的语言。
-      const preselected = lane
-        ? (item.options ?? []).find((option) => option === lane
-            || option.includes(lane))
-        : undefined;
+      const preselected = lane && workflowMenu ? preselectedWorkflow(kernelRoot, lane, item.options) : undefined;
       if (preselected) {
         answers[text] = preselected;
         reasons.add(`下单预选交付方式:${lane}`);
-      } else if (localReviewConfig) {
-        // 工作台提交已经授权“继续修改当前 MR”，新 review 轮又完整沿用
-        // 原单号/分支/需求事实，因此配置卡只是在重复确认同一份事实。
-        // 只命中明确的肯定选项；形状漂移就退回人，不猜。
-        const confirmed = (item.options ?? []).find((option) =>
-          /确认.*(?:配置|以上)|配置.*(?:正确|无误)|全部.*(?:正确|无误)/
-            .test(option)
-          && !/修改|调整|错误|不正确|有误/.test(option));
-        if (!confirmed) {
-          this.options.log?.(
-            `任务 ${task.summary.id} 本地检视轮配置卡缺少明确确认选项，退回人工`);
-          return undefined;
-        }
-        answers[text] = confirmed;
-        reasons.add("本地检视沿用原单已确认配置");
       } else if (moonlight) {
         // 有检视意见时绝不自动放行；开放题也必须由人明确填写。月光只
         // 能提交真实选项，不能再拿一段自由文本冒充内核分支值。
@@ -19533,9 +19273,7 @@ export class TaskService {
         const closing = effects.filter((effect) => effect.closesFeedback);
         const chosen = item.options.find((option) => closing.some((effect) =>
           matchesStepChoice(effect, option)))
-          ?? item.options.find((option) =>
-            /通过|确认|同意|接受|批准|继续|无需|无须/.test(option)
-            && !/不通过|打回|退回|拒绝|修改|调整|返工/.test(option));
+          ?? simpleApprovalOption(item.options);
         if (!chosen) {
           // 兜底选第一项曾在这里:选项顺序一变就可能替人选中"打回"
           // 之类的反向分支(2026-08-30 审计)。月光只代答认得出的
@@ -19550,7 +19288,7 @@ export class TaskService {
       } else {
         // 答不上,整卡留给人。但有一种"答不上"必须留明账:问题**正文**
         // 里带着用户选的交付方式,选项里却没有——十有八九是模型自造了
-        // "是否选择局部修改?"式的是/否卡(内网实测)。宿主不替内核判
+        // "是否选择局部修改?"式的是/否卡(私有网络实测)。宿主不替内核判
         // 是/否算不算数,但要把"预答为什么没接住"写清楚,不然现场只看到
         // "又在等人",查不到为什么。
         if (lane && text.includes(lane)) {
@@ -19575,9 +19313,11 @@ export class TaskService {
   private async autoDecide(
     task: TaskState,
     auto: { answers: Record<string, string>; notes: string },
+    waiting: WaitingRecord,
+    repairNodeWaitingId?: string,
   ): Promise<void> {
-    const waiting = task.summary.waiting;
-    if (task.summary.status !== "waiting_for_human" || !waiting) return;
+    if (task.summary.status !== "waiting_for_human" || task.summary.waiting?.waiting_id !== waiting.waiting_id
+        || task.summary.waiting.state_version !== waiting.state_version) return;
     try {
       const questions = (((waiting.question as any)?.questions ?? []) as Array<{
         question?: string;
@@ -19597,7 +19337,8 @@ export class TaskService {
         selected_options: selectedOptions,
         free_responses: freeResponses,
         comment: auto.notes,
-      });
+        waiting_id: waiting.waiting_id,
+      }, repairNodeWaitingId === waiting.waiting_id ? "workspace_review" : "preauthorized");
     } catch (error) {
       this.options.log?.(
         `任务 ${task.summary.id} 自动交卷未生效(可能人已答): ${String(error)}`);
@@ -19631,40 +19372,87 @@ export class TaskService {
     };
   }
 
-  /** push 前人工确认开关。普通确认可关闭；人工意见触发的复检属于
-   * 意见闭环，不是偏好开关，不能靠关开关绕过。 */
-  setPushConfirmation(id: string, on: boolean): TaskSummary {
-    const task = this.tasks.get(id);
-    if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
-    const status = task.summary.status;
-    if (on && ["await_merge", "completed", "failed", "canceled"]
-      .includes(status)) {
-      throw new TaskControlError(
-        `任务已${status === "await_merge" ? "推送" : "收口"},push 前确认点已经过去`);
+  private releasePushDecisionAnnotations(task: TaskState): void {
+    try {
+      this.annotations(task).releaseQueuedDecision();
+    } catch (error) {
+      this.options.log?.(`任务 ${task.summary.id} 恢复待交办意见失败：${String(error)}`);
     }
-    const loop = task.summary.delivery?.loop;
-    if (!on && loop?.review_source === "workspace"
-        && loop.workspace_review_recheck_required) {
-      throw new TaskControlError(
-        "本轮修改来自人工检视意见，必须完成复检后才能推送；不能关闭确认绕过。",
-      );
-    }
-    task.summary.push_confirmation = on || undefined;
-    const waiting = task.summary.waiting;
-    if (!on && waiting?.step === CLOUD_PUSH_CONFIRM_STEP) {
-      task.humanGate.supersede(waiting.waiting_id, {
-        stateVersion: waiting.state_version,
-        notes: "用户关闭 push 前确认,卡作废,继续推送",
-      });
-      task.summary.waiting = undefined;
-      if (task.summary.delivery) delete task.summary.delivery.push_review;
-      task.summary.status = "verifying";
-      task.summary.detail = "已关闭 push 前确认,继续推送";
-      this.bypass(task, "关闭确认续推",
-        this.tryDeliver(task, task.controlEpoch));
-    }
+  }
+
+  private lastLegacyHostPushDecision(task: TaskState): WaitingRecord | undefined {
+    return task.humanGate.resolved().findLast(record => record.step === HOST_PUSH_CONFIRM_STEP);
+  }
+
+  private legacyHostPushOperation(ledger: TaskHostLedger, waiting: WaitingRecord) {
+    return ledger.read().operations.find(operation => operation.input.action === "push"
+      && (operation.id === waiting.call_id || operation.push_waiting_id === waiting.waiting_id));
+  }
+
+  private legacyPushReviewText(task: TaskState, waiting: WaitingRecord): string {
+    const text = legacyPushAdjustmentText(waiting);
+    if (text || !legacyPushAdjustmentSelected(waiting)) return text;
+    const ids = waiting.continuation?.annotation_ids;
+    return this.annotations(task).list().filter(item =>
+      (item.status === "sent" || pendingReviewAnnotation(item)) && item.route !== "memory"
+      && (Array.isArray(ids) && ids.length ? ids.includes(item.id) : item.author === waiting.decided_by))
+      .map(item => item.note.trim()).filter(Boolean).join("\n");
+  }
+
+  private legacyPushDeferred(task: TaskState, waiting: WaitingRecord, review = this.legacyPushReviewText(task, waiting)): boolean {
+    return !review && legacyPushAdjustmentSelected(waiting);
+  }
+
+  /** 沿用任务暂停。旧卡只保留作恢复原推送入口的依据。 */
+  private pauseLegacyPush(task: TaskState, waiting: WaitingRecord): void {
+    this.releasePushDecisionAnnotations(task);
+    if (task.mission?.startsWith(LEGACY_HOST_PUSH_REPAIR)) task.mission = undefined;
+    task.summary.waiting = waiting;
+    task.summary.status = "paused";
+    task.summary.detail = "已暂缓推送，请补充调整要求或检视意见后继续";
+    task.summary.control = { last_action: "pause", actor: waiting.decided_by ?? task.summary.luban_account ?? "系统",
+      at: new Date().toISOString(), paused_from: "waiting_for_human" };
     this.persist(task);
-    return { ...task.summary };
+  }
+
+  /** 旧待办退役后回到原推送入口；已经落盘的修改决定仍按原话恢复。 */
+  private continueRetiredPushWaiting(task: TaskState, save = () => this.persist(task)): boolean {
+    const waiting = task.summary.waiting;
+    if (!waiting || ![CLOUD_PUSH_CONFIRM_STEP, HOST_PUSH_CONFIRM_STEP].includes(waiting.step)) return false;
+    const record = task.humanGate.get(waiting.waiting_id);
+    const resumed = task.summary.status === "paused";
+    if (record?.status === "resolved" && (!resumed || !legacyPushAdjustmentSelected(record) || legacyPushAdjustmentText(record))) return false;
+    const hostPush = waiting.step === HOST_PUSH_CONFIRM_STEP;
+    let pendingHostPush = false;
+    if (hostPush) {
+      const ledger = new TaskHostLedger(task.summary);
+      const operation = this.legacyHostPushOperation(ledger, waiting);
+      if (!resumed && record?.status === "waiting" && operation?.sha && operation.branch) {
+        const last = this.lastLegacyHostPushDecision(task);
+        const declined = last && this.legacyPushDeferred(task, last) && this.legacyHostPushOperation(ledger, last);
+        if (declined && declined.branch === operation.branch && declined.sha === operation.sha) {
+          this.pauseLegacyPush(task, record);
+          return true;
+        }
+      }
+      if (resumed && operation?.state === "failed" && operation.result === "用户要求调整本次推送"
+          && !ledger.pending()) {
+        ledger.update({ ...operation, state: "queued", result: undefined });
+      }
+      pendingHostPush = ledger.pending()?.input.action === "push";
+    }
+    if (record?.status === "waiting") task.humanGate.supersede(record.waiting_id, {
+      stateVersion: record.state_version,
+      notes: "推送确认已取消，任务继续交付",
+    });
+    this.releasePushDecisionAnnotations(task);
+    task.summary.waiting = undefined;
+    if (task.summary.delivery) delete task.summary.delivery.push_review;
+    task.summary.status = pendingHostPush ? "running" : "verifying";
+    task.summary.detail = "正在接续交付";
+    save();
+    this.bypass(task, "恢复自动推送", pendingHostPush ? this.finishHostAction(task) : this.tryDeliver(task, task.controlEpoch));
+    return true;
   }
 
   setTaskApprovalMode(
@@ -19682,9 +19470,9 @@ export class TaskService {
         && task.summary.status === "waiting_for_human"
         && !blockedAnnotations) {
       const auto = this.autoAnswerFor(task);
-      if (auto) {
+      if (auto && task.summary.waiting) {
         swept = 1;
-        void this.autoDecide(task, auto);
+        void this.autoDecide(task, auto, task.summary.waiting);
       }
     }
     return {
@@ -19702,21 +19490,22 @@ export class TaskService {
       if (task.summary.status !== "waiting_for_human") continue;
       if (task.summary.luban_account !== account) continue;
       const auto = this.autoAnswerFor(task);
-      if (auto) {
+      if (auto && task.summary.waiting) {
         swept += 1;
-        void this.autoDecide(task, auto);
+        void this.autoDecide(task, auto, task.summary.waiting);
       }
     }
     return swept;
   }
 
-  /** 待办 → 通知服务。发送失败不改流程状态;结果回填 summary.notify
+  /** 待办 → 小协作平台。发送失败不改流程状态;结果回填 summary.notify
    * 供页面标红。未配置通知器或未填账号时静默跳过(演示模式)。 */
   private notifyWaiting(task: TaskState): void {
     const { notifier } = this.options;
     const waiting = task.summary.waiting;
     const account = task.summary.luban_account;
     if (!notifier || !waiting || !account) return;
+    if (isFinalCodeReview(waiting) && !hasCurrentReviewReport(deliveryReportView(task.summary.workspace), waiting.waiting_id)) return;
     const questions = (((waiting.question as any)?.questions ?? []) as Array<{
       question?: string;
       options?: string[];
@@ -19738,7 +19527,7 @@ export class TaskService {
       step: waiting.step,
       context: waiting.context,
       questions,
-      summary: clarifying ? "Agent 处理检视意见时缺少信息,需要你补充" : "需要你确认",
+      summary: waiting.step === MR_DESCRIPTION_STEP ? "待填写 MR 标题" : clarifying ? "Agent 处理检视意见时缺少信息,需要你补充" : "需要你确认",
       link: personalTaskLink(
         this.notificationLinkBase(),
         recipient,
@@ -19748,6 +19537,7 @@ export class TaskService {
     this.bypass(task, "待办通知",
       deliver(account, waiting.waiting_id, waiting.state_version)
         .then((record) => {
+          if (task.summary.luban_account !== account || !notifier.list().includes(record)) return;
           task.notifyRecord = record;
           // 发送结果(尤其"没送到")要活过重启:不落盘的话,重启后页面
           // 红旗消失,"通知失败"从可见事实变成不可见事实(2026-08-29
@@ -19802,110 +19592,18 @@ export class TaskService {
     new HostGitSandbox(this.options.dataDir, this.options.log).cleanup(prepared);
   }
 
-  /** 把 Coding Agent / 中心能力服务注入目录登记为当前 clone 的本地
-   * 运行资产。只写 .git/info/exclude，不改业务仓 .gitignore；仓库原本
-   * 已跟踪的 Skill 不受 exclude 影响，仍可按目录发现与读取。 */
-  private registerAgentPlatformLocalExcludes(
-    cwd: string,
-    deliveryExcludedPaths: string[] = [],
-  ): void {
+  private registerAgentPlatformLocalExcludes(cwd: string, deliveryExcludedPaths: string[] = [], task?: TaskState): void {
     try {
-      const view = createSafeGitView(cwd);
-      const gitDir = view.repositoryGitDir;
-      view.cleanup();
-      const infoDir = join(gitDir, "info");
-      if (!existsSync(infoDir)) mkdirSync(infoDir, { mode: 0o700 });
-      const info = lstatSync(infoDir);
-      if (!info.isDirectory() || info.isSymbolicLink()
-          || realpathSync(infoDir) !== infoDir) {
-        throw new Error("Git info 目录不是任务仓内的真实目录");
-      }
-      const excludePath = join(infoDir, "exclude");
-      if (existsSync(excludePath)) {
-        const exclude = lstatSync(excludePath);
-        if (!exclude.isFile() || exclude.isSymbolicLink()
-            || realpathSync(excludePath) !== excludePath) {
-          throw new Error("Git 本地排除文件不是普通文件");
-        }
-      }
-      const original = existsSync(excludePath) ? readFileSync(excludePath, "utf-8") : "";
-      const selection = [...this.tasks.values()].find(task => task.cwd === cwd)?.summary.delivery_selection;
-      const current = removeLegacyDeliveryExcludes(original, normalizedDeliveryPaths([
-        ...deliveryExcludedPaths, ...(selection?.paths ?? []), ...(selection?.excluded_paths ?? []),
-      ]));
-      const lines = new Set(current.split("\n").map((line) => line.trim()));
-      const missing = [
-        ...AGENT_PLATFORM_LOCAL_EXCLUDES,
-        ...FLOW_RUNTIME_LOCAL_EXCLUDES,
-        "docs/req/",
-      ]
-        .filter((entry) => !lines.has(entry));
-      if (!missing.length && current === original) return;
-      writeFileSync(excludePath,
-        `${current}${current && !current.endsWith("\n") ? "\n" : ""}`
-        + (missing.length ? "# mae-flow: local runtime assets\n" + missing.join("\n") + "\n" : ""));
-    } catch (error) {
-      // 本地 ignore 是第一道减噪，不是唯一安全边界；push 前提交历史
-      // 仍会硬校验。这里说清楚但不阻塞任务启动。
-      this.options.log?.(
-        `[git-exclude] Agent 平台目录登记失败(推送硬闸仍生效): ${String(error)}`);
+      registerAgentPlatformLocalExcludes(cwd, deliveryExcludedPaths,
+        () => [...this.tasks.values()].find(task => task.cwd === cwd)?.summary.delivery_selection, message => this.options.log?.(message));
+    } finally {
+      if (task) this.repairTaskGitOwnership(task, cwd, true);
     }
   }
 
-  /** 新任务和旧任务恢复都执行：清掉历史版本留在 agentDir / repo config
-   * 的 helper，并把 origin pushurl 改成必失败地址。Agent 可以读写/提交，
-   * 但拿不到凭据也无法传输；宿主 push 使用显式干净 URL，不走 pushurl。 */
-  private hardenAgentGitBoundary(agentDir: string, cwd?: string): void {
-    for (const name of ["git-credential", "git-credential.sh"]) {
-      rmSync(join(agentDir, name), { force: true });
-    }
-    if (!cwd || !existsSync(join(cwd, ".git"))) return;
-    const view = createSafeGitView(cwd);
-    const configPath = join(view.repositoryGitDir, "config");
-    view.cleanup();
-    const configInfo = lstatSync(configPath);
-    if (!configInfo.isFile() || configInfo.isSymbolicLink()
-        || realpathSync(configPath) !== configPath) {
-      throw new Error("Git config 不是任务仓内的普通文件，拒绝宿主改写");
-    }
-    // `git config --file` 不做仓库发现，也不读取 include；相比 --local /
-    // `git remote`，不会触发 Agent 写入的 fsmonitor/filter/url.* 配置。
-    const config = (...args: string[]) => spawnSync(
-      "git", ["config", "--file", configPath, ...args], {
-        encoding: "utf-8",
-        env: safeGitEnvironment(),
-      });
-    config("--unset-all", "credential.helper");
-    // clone 会照录带 userinfo 的 URL；即便部署误把 token 写进 repo_url，
-    // 也必须在 Agent 进入前从 repo config 擦掉。
-    const origin = config("--get", "remote.origin.url");
-    const rawOrigin = String(origin.stdout ?? "").trim();
-    if (origin.status === 0 && rawOrigin) {
-      const cleanOrigin = this.cleanRemoteUrl(rawOrigin);
-      if (cleanOrigin !== rawOrigin) {
-        config("--replace-all", "remote.origin.url", cleanOrigin);
-      }
-    }
-    const existingPush = config("--get-all", "remote.origin.pushurl");
-    // 跨仓分析克隆已有更强的只读标记；不能用“宿主可推”的普通执行
-    // 标记覆盖它。两者都指向 /dev/null，但语义必须保留下来供恢复和
-    // 部署自检区分。
-    if (!String(existingPush.stdout ?? "").includes("mae-flow-readonly")) {
-      config("--replace-all", "remote.origin.pushurl",
-        "/dev/null/mae-flow-host-owned");
-    }
-    this.registerAgentPlatformLocalExcludes(cwd);
-  }
-
-  private cleanRemoteUrl(raw: string): string {
-    try {
-      const parsed = new URL(raw);
-      parsed.username = "";
-      parsed.password = "";
-      return parsed.toString();
-    } catch {
-      return raw;
-    }
+  private hardenAgentGitBoundary(agentDir: string, cwd?: string, task?: TaskState): void {
+    hardenAgentGitBoundary(agentDir, cwd, repository => this.registerAgentPlatformLocalExcludes(repository),
+      task && (repository => this.repairTaskGitOwnership(task, repository, true)));
   }
 
   /** Agent 会话已释放后由宿主完成唯一一次传输，并立刻从远端反查 SHA。
@@ -19953,9 +19651,9 @@ export class TaskService {
       ts: new Date().toISOString(), kind: "push_file_list", payload });
   }
 
-  private async pushFromHost(task: TaskState, branch: string, expectedSha?: string): Promise<GitPushReceipt> {
+  private async pushFromHost(task: TaskState, branch: string, expectedSha?: string, auxiliary?: AuxiliaryRepository): Promise<GitPushReceipt> {
     if (task.transportActive) throw new TaskControlError("已有宿主传输正在执行");
-    const work = this.pushFromHostTransport(task, branch, expectedSha);
+    const work = this.pushFromHostTransport(task, branch, expectedSha, undefined, auxiliary);
     task.transportActive = work;
     try { return await work; } finally { if (task.transportActive === work) task.transportActive = undefined; }
   }
@@ -19965,13 +19663,22 @@ export class TaskService {
     branch: string,
     expectedSha?: string,
     metadataOnlySha?: string,
+    auxiliary?: AuxiliaryRepository,
   ): Promise<GitPushReceipt> {
     if (task.driver) {
       throw new Error("安全拒绝：Agent 会话仍在，不能执行宿主 Git 推送");
     }
     if (!task.cwd) throw new Error("任务没有代码工作区，不能推送");
     const epoch = task.controlEpoch;
-    const deliverySnapshot = await deliveryChangeSnapshot(task.cwd);
+    const cwd = auxiliary ? taskRepositoryPath(task.cwd, auxiliary.url, "auxiliary") : task.cwd;
+    if (auxiliary && (branch !== auxiliary.branch
+        || readCheckoutGit(cwd, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${branch}`
+        || (await runSafeWorktreeGitAsync(cwd, ["merge-base", "--is-ancestor", auxiliary.base_sha, "HEAD"],
+          { timeoutMs: 30_000 })).status !== 0)) {
+      throw new TaskControlError("辅助仓 HEAD 必须位于已绑定工作分支，并保留登记时的基线提交");
+    }
+    const deliverySnapshot = await deliveryChangeSnapshot(cwd, auxiliary?.base_sha);
+    if (auxiliary && !deliverySnapshot) throw new TaskControlError("无法读取辅助仓待推送改动");
     if (!metadataOnlySha && deliverySnapshot?.added_agent_platform_paths.length) {
       throw new Error(
         "安全拒绝：待推送提交历史包含 Agent 平台本地目录 "
@@ -19980,7 +19687,7 @@ export class TaskService {
     // 交付目标是下单/部署事实，不是 Agent 可改的 remote.origin.url。
     // 无 scheme 的本地演示仓按服务进程 cwd 解析，避免切到临时 bare 仓
     // 后相对路径含义漂移。
-    const configuredRemote = task.summary.repo_url
+    const configuredRemote = auxiliary?.url ?? task.summary.repo_url
       ?? this.effectiveDefaultRepo();
     if (!configuredRemote) throw new Error("任务没有权威代码仓地址，拒绝推送");
     validateRepositoryAddress(configuredRemote);
@@ -20001,7 +19708,7 @@ export class TaskService {
     let gitView: ReturnType<typeof createSafeGitView> | undefined;
     const ref = `refs/heads/${branch}`;
     try {
-      gitView = createSafeGitView(task.cwd);
+      gitView = createSafeGitView(cwd);
       const transportGit = (
         args: string[], extraEnv?: NodeJS.ProcessEnv,
       ) => runGitProcess([...sandbox.args, ...args], {
@@ -20010,7 +19717,7 @@ export class TaskService {
         });
       const worktreeGit = (args: string[]) => runGitProcess(
         [...sandbox.args, ...args], {
-          cwd: task.cwd,
+          cwd,
           timeoutMs: 30_000,
           env: gitView!.environment(sandbox.env),
         });
@@ -20034,7 +19741,7 @@ export class TaskService {
       // 平台远端自身拒绝时仍如实回报，不在这里另设格式否决权。
       // 组件知识检查只观察不裁决(mode=observe)：它自身的任何故障都不能
       // 变成推送失败——旁路一律 fail-open,原因进日志。
-      if (!metadataOnlySha) {
+      if (!metadataOnlySha && !auxiliary) {
         try { await this.componentKnowledge(task)?.check({ target: sha, trigger: "mr" }); }
         catch (error) {
           this.options.log?.(`任务 ${task.summary.id} 组件知识检查未完成（不影响推送）：${String(error)}`);
@@ -20053,12 +19760,23 @@ export class TaskService {
       if (objectCheck.status !== 0) {
         throw new Error("待推送 HEAD 不是可读取的提交对象");
       }
-      const manifest = await this.readPushFileList(task, branch, sha);
-      try { this.presentPushFileList(task, manifest); }
-      catch (error) { this.options.log?.(`任务 ${task.summary.id} 推送清单记录失败：${String(error)}`); }
+      if (!auxiliary) {
+        const manifest = await this.readPushFileList(task, branch, sha);
+        try { this.presentPushFileList(task, manifest); }
+        catch (error) { this.options.log?.(`任务 ${task.summary.id} 推送清单记录失败：${String(error)}`); }
+      }
       if (this.shuttingDown || task.controlEpoch !== epoch || task.summary.status === "canceled"
           || (!metadataOnlySha && ticketCorrectionBlocks(task.summary.ticket_correction))) {
         throw new TaskControlError(task.summary.delivery?.waiting_on ?? "任务执行权已变化，未推送");
+      }
+      if (!auxiliary && !metadataOnlySha) this.syncWorkspaceReviewResolutions(task, true);
+      // 已登记为新要求的责任人消息仍须经过当前提交的代码检视。
+      if (!auxiliary && !metadataOnlySha && task.pendingOwnerMessages?.some(message => message.feedback) && this.hasDeliveryMr(task)
+          && this.continuousReviewTask(task) && sha !== task.summary.delivery?.git_push?.sha) {
+        const state = JSON.parse(readFileSync(join(cwd, ".mae-flow.json"), "utf8"));
+        if (!["push", "external_verify"].includes(state.current) || state.step_heads?.push !== sha) {
+          throw new TaskControlError("请先完成当前提交的代码检视，再推送到原 MR");
+        }
       }
       const pushed = await runGitProcess([
         ...sandbox.args, `--git-dir=${staging}`, "push", "--no-verify",
@@ -20098,148 +19816,17 @@ export class TaskService {
           `远端 SHA 复核失败: 本地 ${sha.slice(0, 12)}，远端 `
           + `${remoteSha ? remoteSha.slice(0, 12) : "缺失"}`);
       }
-      await publishGitAiNotes({ cwd: task.cwd, sha, remote: remoteUrl, staging,
+      await publishGitAiNotes({ cwd, sha, remote: remoteUrl, staging,
         args: sandbox.args, env: { ...sandbox.env, ...objectEnv }, log: this.options.log });
-      return { sha, ref, remote: "origin", url: this.cleanRemoteUrl(remoteUrl) };
+      return { sha, ref, remote: "origin", url: cleanRemoteUrl(remoteUrl) };
     } finally {
       gitView?.cleanup();
       this.cleanupHostGitCredential(sandbox);
     }
   }
 
-  private requirementStoryTemplate(): string {
-    const relative = "skills/mae-flow/assets/STORY-TEMPLATE.md";
-    for (const root of [this.options.host?.kernelRoot, discoverKernelRoot(resolve(process.cwd()))]) {
-      if (root && existsSync(join(root, relative))) return readFileSync(join(root, relative), "utf-8");
-    }
-    throw new TaskControlError("未找到原 Story 模板，请检查内核安装路径");
-  }
-
-  private requirementAnalysisPrompt(
-    task: TaskState,
-    cwd: string,
-    requirementPath?: string,
-  ): string {
-    const ticket = task.summary.ticket ?? task.summary.id;
-    // 第一列是仓库名不是序号:模型会照抄第一列去提问、写方案,序号落到
-    // 卡上人看不出是哪个仓(内网实锤 2026-09-04)。机读图按 url 照录,
-    // 序号在这里没有任何用处,不再出现。
-    const repositories = this.analysisRepositoryNames(task).map(({ name }, index) => {
-      const url = task.summary.repositories![index];
-      const path = join(cwd,
-        `${index + 1}-${basename(url).replace(/\.git$/, "") || "repo"}`);
-      return `- ${name} | ${url} | ${path}`;
-    }).join("\n");
-    const artifactDir = join(cwd, ".mae-flow-work", ticket);
-    return [
-      `需求原文:\n${requirementContext(
-        task.summary.requirement,
-        task.summary.requirement_document,
-        requirementPath,
-      )}`,
-      // 措辞纠偏:这是**平台的**跨仓分析前置阶段,不是内核流程——
-      // 内核的交付流程(init/配置确认/门禁/MR)在确认后的各仓子任务里
-      // 才开始,别让模型以为此刻该跑 mae-flow 命令。
-      `你正在执行云端平台的需求分析(交付前置阶段):把一个需求的职责`
-        + `与依赖理清楚,拆成可分工的**交付单元**(一个单元=一个仓里的`
-        + `一个功能模块（含自身实现与测试），或必要的公共准备单元),供人检视确认；一个单元即可完成时不拆子任务。注意:此阶段**不在`
-        + ` Mae-Flow 内核流程里**,不要执行任何 mae-flow 命令;各单元的`
-        + `正式交付流程由内核主导：单个单元在原任务继续，多个单元才分别建子任务。此阶段`
-        + `只读分析,禁止修改业务代码、提交或启动交付;工作区已在 git`
-        + ` 配置层禁用推送,push 必然失败。`,
-      `仓库清单（仓库名 | 原始地址 | 本地只读分析路径）:\n${repositories}`,
-      "称呼仓库一律用仓库名(清单第一列):提问、方案、图和清单里都不要写"
-        + " repo-1/repo-2 这类序号——人看不懂序号指的是哪个仓;本地目录名"
-        + "也只是路径,不当称呼。",
-      // 从直接开发转过来的单子:上一位 Agent 读完仓的判断是起点,不是
-      // 结论——澄清与划分方向卡照走,不许照单全收。
-      ...(task.summary.split_escalation ? [
-        `背景:这单原本是单仓直接开发任务,上一位 Agent${
-          task.summary.split_escalation.phase
-            ? `在「${task.summary.split_escalation.phase}」阶段` : ""
-        }读完仓后结合需求和模块边界提议拆分。它的理由:${
-          task.summary.split_escalation.reason}${
-          task.summary.split_escalation.suggested_units?.length
-            ? `\n它建议的切法:\n${task.summary.split_escalation.suggested_units
-                .map((unit, index) => `${index + 1}. ${unit}`).join("\n")}`
-            : ""
-        }\n以此为起点，仍须核实是否需要拆分；改动面要自己`
-        + `重新核实,切法可以推翻。`,
-      ] : []),
-      materializeAnalysisDecisions(task.summary.workspace, artifactDir),
-      "第一步:澄清(你的第一责任,相当于把需求评审会开完)。"
-        + "请亲自阅读各仓代码,从关键词、接口调用链、配置路由三条路径核查。"
-        + "每个触点必须给出仓库、文件、符号、相关原因和置信度。"
-        + "事实自己查,决定才问人:凡是读代码/查文件能确定的,不许拿去"
-        + "问用户;拿不准的**决定**用 AskUserQuestion 按批次提问——把当前"
-        + "已具备前提、可以立刻回答的问题凑成一批一次问完,每题给出你的"
-        + "建议答案;答案会解锁新的问题,再问下一批。"
-        + "逐题确认单元职责、接口形态/字段/错误语义,以及依赖方向。"
-        + "对每个新增或变化的数据逐项追清生产者、转换者、消费者和责任系统;"
-        + "若生产者在仓库清单之外,也必须在最终拆单前问清外部系统与回流方式。"
-        + "每个字段和事件都要有明确的产生方。"
-        + "澄清的收口标准:**每一条已识别的不确定事项都有结论**——用户答了,"
-        + "或明确记录「按 X 假设处理,已经用户确认」。方案里每一项都必须"
-        + "有定论,出现待定/TBD 即不合格。",
-      "第二步:改动面盘点。澄清收口后,列出这个需求实际要动的全部位置:"
-        + "存量触点(要改哪些既有文件/类,逐个列)+ 新增规划(要新建哪些"
-        + "模块/目录,各自职责)+ 接缝清单(纯新增也逃不掉的既有文件触点:"
-        + "路由注册、启动装配、构建文件、测试依赖、资源文件、DB migration"
-        + " 等全局单点)。必须沿运行链路和构建链路各走一遍:方案职责或"
-        + "验收里点名的调用点、装配点、模块 pom/build 文件和测试依赖都要"
-        + "进入盘点,不能只盘新增源码目录。对下单选择的**每个候选仓**"
-        + "分别写出『需要修改』或『无需修改』及代码证据；候选仓只是排查"
-        + "范围，绝不能因为被选中就默认生成任务。无需修改的仓保留结论，"
-        + "但不得进入交付单元。",
-      "第三步:形成拆分建议。一个完整交付单元即可完成时，建议不拆分并说明理由；确需多个独立交付单元时，把改动面盘点用"
-        + " AskUserQuestion 摆给用户，讨论职责边界和真实依赖，"
-        + "并给出你建议的切法;用户可以给方向、指定某块归谁,也可以答"
-        + "「你看着切」。这一步是讨论，不代替责任人在最终方案卡上决定拆不拆。"
-        + "协作者可能在这张卡上批注插话,他们的意见随决定一起到达,必须逐条消化。",
-      "第四步:生成全局 Story 并划分交付单元。整体分析、按仓组织交付，仓内根据功能边界和真实依赖决定粒度。",
-      DELIVERY_SPLIT_GUIDANCE,
-      `沿用原 Story 模板，保留既有章节编号、自检表和结构，不追加 CHAIN 或流程附录。模板：\n${
-        this.requirementStoryTemplate()}`,
-      "4+1 是主任务分析的核心：客户场景与验收贯通全需求；逻辑模型含功能模块、关键类图和仓库/组件映射；"
-        + "接口与数据模型明确跨模块契约；运行视图包含关键时序、异常/并发协作及部署关系。"
-        + "关键类、接口、模块职责和场景必须相互对应，足以指导公共骨架及后续实现；不要求画完所有私有细节，"
-        + "沿用架构说明依据，不以图数凑完整。图使用 PlantUML。MST 就是模块 UT，不是额外测试层级。"
-        + "主任务 Story 在现有测试设计表中用“用例级别”区分函数 UT 与模块 UT（MST），不新增章节；按模块列出可检视的用例编号、被测入口、条件、操作、预期，以及内部真实执行和外部替身边界；"
-        + "不能只写后续由子任务补充。子任务 Spec 承接这些场景并细化函数 UT，不新增全局 Spec。尚未执行的自检项如实保留。",
-      STORY_ARCHITECTURE_GUIDANCE,
-      SEMANTIC_ARCHITECTURE_GUIDANCE.replace("architecture.semantic.json",
-        join(artifactDir, "architecture.semantic.json")),
-      `将唯一全局设计写到 ${join(artifactDir, "story.md")}；不再生成独立 CHAIN 文档。`
-        + "第一行保留不可见的 <!-- mae-flow-plan-revision: r1 --> 修订标记，返工换新修订。"
-        + "需求理解、已确认行为和设计结论归入模板已有章节；仓库排查证据、任务分工与启动提示写入机读投影。"
-        + "Story 可随开发更新；重要职责或接口变化说明影响，由责任人判断，不把旧设计快照当作永久约束。",
-      `同时将建单投影写到 ${join(artifactDir, "requirement-graph.json")}，`
-        + "在 Story 最终写完后计算真实字节 SHA-256；格式："
-        + `{"plan_revision":"r1","story_sha256":"64位十六进制摘要",`
-        + `"repository_assessments":[${REQUIREMENT_ASSESSMENT_EXAMPLE}],`
-        + `"repositories":[${REQUIREMENT_UNIT_EXAMPLE}],"dependencies":[]}。`
-        + "这是字段格式示例，不是让你填写字面占位值。outcome 只能写 change_required 或 no_change，"
-        + "不得自创字段名或 in_scope/out_of_scope 等枚举；有多个候选仓或交付单元时按相同结构追加。"
-        + "没有硬依赖时 dependencies 写空数组；有真实依赖时每项写 dependent、prerequisite 和 reason。"
-        + "responsibility 用一句通俗的话说明本模块做什么，完整职责、验收、接口和启动命令保留在 Story。"
-        + "每个候选仓恰好一条排查结论；无需修改仓不建单，需要修改仓至少一个模块。"
-        + "id 唯一、仓地址照录。scope.name 使用简短业务模块名称，不堆砌实现术语；依赖 reason 用一句话解释必须等什么，不复制技术契约。scope.paths 只是可选参考路径，可为空或省略，"
-        + "Story 的模块职责表以交付单元 id 为第一列，每个模块独占一行，便于从分工卡定位到详细说明；详细设计仍按既有模板展开。"
-        + "不是允许修改的白名单；不因计划外文件要求放行。局部兼容调整可自主完成并说明，影响验收或其他模块时优先沟通。"
-        + "dependencies 只写确实必须等待前置交付的边；只有契约依赖、可以基于替身先做的关系写入 Story，"
-        + "不要全部转换成合入等待。没有硬依赖写空数组，不允许执行依赖循环；同仓也只按真实依赖安排执行；先最小公共基础、再独立模块并行，不要仅因同仓添加依赖。边界不清时先解决不确定性或说明具体等待原因。"
-        + "平台沿用现有版本和摘要一致性检查；送审后修改须换修订并同步两份产物，不新增 hook 或测试用例门禁。",
-      "方案写完后必须调用 AskUserQuestion。问题原文要明确写出建议拆分或不拆分、理由和拟定的交付边界，"
-        + "请责任人决定是否同意；不同意时可以要求改为拆分、不拆分或调整边界，按意见修订同一份方案。"
-        + "确认卡只提供两个选项：「需要修改」和「确认方案」；不要同时列出其它确认措辞。"
-        + "平台会按交付单元数决定是在本任务继续开发、生成模块任务还是结束分析。用户选择需要修改时，"
-        + "结合随决定提交的批注"
-        + "继续修订同一份方案，再次发起检视；确认前不得收尾。"
-        + "用户确认后：平台会结束本次分析会话；一个单元由原任务接续开发，多个单元才生成子任务，无改动时直接结束。后续执行"
-        + "**不归你跟进**"
-        + "——写一段简短收尾说明后立即结束，禁止再调用 AskUserQuestion、"
-        + "禁止替用户检视或跟进任何子任务。",
-    ].join("\n\n");
+  private requirementAnalysisPrompt(task: TaskState, cwd: string, requirementPath?: string): string {
+    return requirementAnalysisPrompt(task.summary, this.options.host, cwd, requirementPath);
   }
 
   private async cloneRepo(
@@ -20255,6 +19842,7 @@ export class TaskService {
     /** 分析现场禁用 push，辅助仓另以只读卷挂载。 */
     readonly = false,
     shallow = false,
+    isolated?: { signal?: AbortSignal },
   ): Promise<string> {
     // 任务级仓(正式下单)> 部署 --repo(仅单仓试跑);都没有就如实失败，
     // 不猜一个仓出来。任务仓记在 summary，重启续跑仍使用同一地址。
@@ -20293,18 +19881,14 @@ export class TaskService {
       // 而 helper 会照样把用户的个人 CodeHub 令牌交出去。沙箱把
       // HOME/全局/系统配置全部换成空的,改道的配置来源就不存在了;
       // 顺带关掉 ext 传输、仓库 hooks 与交互式 askpass。
-      const hardened = useCredential ? sandbox! : undefined;
-      // 异步 + 预算(2026-08-25 卡死事故的同病类):同步克隆内网大仓
+      const hardened = useCredential || isolated ? sandbox : undefined;
+      // 异步 + 预算(2026-08-25 卡死事故的同病类):同步克隆私有网络大仓
       // 会把整个事件循环冻住几分钟——每发起一单,全站页面/SSE/审批
       // 全部无响应。runGitProcess 超时杀整个进程组,ssh/credential
       // 子进程不残留。
       const cloned = await runGitProcess(
         [
-          ...(hardened
-            ? [...hardened.args,
-               "-c", "credential.helper=",
-               "-c", `credential.helper=${hardened.helper}`]
-            : []),
+          ...(hardened?.args ?? []),
           // --no-local:本地路径 clone 默认 hardlink 复用 .git/objects,
           // 任务对象与源仓/兄弟任务共享 inode——任务 cwd 又整目录 RW
           // bind 进容器,任务侧 chmod/truncate 直接打在源仓对象上
@@ -20317,6 +19901,7 @@ export class TaskService {
         ],
         {
           timeoutMs: GIT_TRANSFER_TIMEOUT_MS,
+          signal: isolated?.signal,
           // 子进程没有终端,git 想问密码只会把任务挂死——明令禁问,
           // 缺凭据就地失败,错误如实上浮(不卡死红线)。
           env: hardened
@@ -20359,7 +19944,7 @@ export class TaskService {
     return target;
   }
 
-  /** 自动修复停下(halted/exhausted)→ 通知服务。这是修复环里唯一
+  /** 自动修复停下(halted/exhausted)→ 小协作平台。这是修复环里唯一
    * 真正需要人的时刻,必须主动喊人,不能等人自己来看页面。
    * 幂等键带 loop 状态,与早先发过的"验证中"收口通知不同键——
    * 那条说的是"机器在干活",这条说的是"机器干不动了,该你了"。 */
@@ -20383,40 +19968,33 @@ export class TaskService {
     }));
   }
 
-  /** Agent 已按人工意见完成修改且 Build-Fix 收敛：把逐条处置待办发给
-   * 当前任务责任人。通知只负责提醒，权威状态仍
-   * 是批注账 + 最终确认卡；失败不会阻塞任务，恢复重放也不会重复发。 */
-  private notifyWorkspaceReviewReady(task: TaskState, sha: string): void {
+  /** 这一版意见首次有可核对的结果时提醒有处置权的人。 */
+  private async notifyReviewResult(task: TaskState, item: Annotation, previous?: AnnotationResponse): Promise<void> {
     const notifier = this.options.notifier;
     const owner = task.summary.luban_account;
-    const loop = task.summary.delivery?.loop;
-    if (!notifier || !owner || loop?.review_source !== "workspace"
-        || !loop.workspace_review_recheck_required) return;
-    const wanted = new Set(loop.workspace_review_annotation_ids ?? []);
-    const pending = this.annotations(task).list().filter((item) =>
-      wanted.has(item.id)
-      && (item.status === "draft" || item.status === "sent"));
-    const recipients = new Map([[owner, pending.length]]);
-    const revisionKey = createHash("sha256")
-      .update(`${loop.review_ids ?? "workspace"}:${sha}`)
-      .digest("hex").slice(0, 20);
-    for (const [account, count] of recipients) {
-      const summary = count
-        ? `Agent 已处理本轮 ${count} 条检视意见，Build-Fix 已通过。请打开任务核对最新代码及回执，逐条确认处置结果；未全部闭环前不会推送。`
-        : "Agent 已按本轮整体检视意见完成修改，Build-Fix 已通过。请打开任务复检最终代码；确认前不会推送。";
-      this.bypass(task, `邀请 ${account} 复检`, notifier.notifyReviewReady({
-        taskId: task.summary.id,
-        senderAccount: owner,
-        account,
-        summary,
-        link: personalTaskLink(
-          this.notificationLinkBase(), account, task.summary.id),
-        revisionKey,
-      }));
-    }
+    const response = item.response;
+    if (!notifier || !owner || item.status !== "sent" || !response || response.revision !== (item.rework ?? 0)
+        || response.outcome === "needs_clarification"
+        || (previous?.revision === response.revision && previous.outcome !== "needs_clarification")) return;
+    const closure = annotationClosure(item, this.annotationClosureFacts(task), {
+      username: owner, can_override: false, can_route_others: true,
+    });
+    if (!closure.can_resolve) return;
+    const title = (task.summary.title ?? taskTitle(task.summary.requirement)).slice(0, 80);
+    const note = item.note.replace(/\s+/g, " ").trim();
+    const excerpt = note.length > 80 ? `${note.slice(0, 80)}…` : note;
+    const result = response.outcome === "fixed" ? "修改结果" : "未修改说明";
+    await notifier.notifyReviewReady({
+      taskId: task.summary.id,
+      senderAccount: owner,
+      account: owner,
+      summary: `「${title}」的检视意见“${excerpt}”已有${result}，请核对。`,
+      link: `${personalTaskLink(this.notificationLinkBase(), owner, task.summary.id)}#thread=${encodeURIComponent(item.id)}`,
+      revisionKey: `annotation-result:${item.id}:r${response.revision}`,
+    });
   }
 
-  /** 任务收口 → 通知服务(说人话)。语义同待办通知:失败不改流程,
+  /** 任务收口 → 小协作平台(说人话)。语义同待办通知:失败不改流程,
    * 同任务同状态幂等。没配通知器或没填账号静默跳过。 */
   private notifyOutcome(task: TaskState): void {
     const { notifier } = this.options;
@@ -20464,18 +20042,6 @@ export class TaskService {
       task.summary.requirement_document,
       AGENT_REQUIREMENT_DOCUMENT,
     )}`;
-  }
-
-  /** 内核视角的"本轮 Agent 工作还没走完":未到宿主等待态或 end；状态文件不存在=
-   * 连 init 都没走(run4 实测:空转回合把未 init 的任务标成 completed),
-   * 同样算卡壳。非内核模式(无 host)不判——演练剧本自己收口。 */
-  private stalledStep(task: TaskState): string | undefined {
-    // 需求分析是 Cloud 的前置流程，没有内核状态。把“没有
-    // .mae-flow.json”解释成“尚未 init”会直接把分析单串进开发流程。
-    if (!this.options.host || !task.cwd || this.isRequirementAnalysis(task)) {
-      return undefined;
-    }
-    return stalledKernelStep(task.cwd);
   }
 
   /** 升级前 Cloud 自己曾把分析任务误催进 init。只修复同时满足三项的
@@ -20533,30 +20099,40 @@ export class TaskService {
     return true;
   }
 
+  private hostWorkflowStep(task: TaskState): string | undefined {
+    if (!task.cwd) return undefined;
+    try { return JSON.parse(readFileSync(join(task.cwd, ".mae-flow.json"), "utf8"))?.current; }
+    catch { return undefined; }
+  }
+
   private atExternalVerificationWait(task: TaskState): boolean {
-    if (!task.cwd) return false;
-    try {
-      const statePath = join(task.cwd, ".mae-flow.json");
-      return existsSync(statePath)
-        && String(JSON.parse(readFileSync(statePath, "utf-8"))?.current ?? "")
-          === "external_verify";
-    } catch {
-      return false;
-    }
+    return this.hostWorkflowStep(task) === "external_verify";
   }
 
   private atHostDeliveryWait(task: TaskState): boolean {
-    if (!task.cwd) return false;
+    return ["external_verify", "delivery_watch", "end"].includes(this.hostWorkflowStep(task) ?? "");
+  }
+
+  private markCompletedRequirementHandoff(task: TaskState, epoch: number): void {
+    const saved = task.retainedSession;
+    if (!saved || saved.epoch !== epoch || !this.current(task, epoch) || task.driver
+        || !["running", "verifying"].includes(task.summary.status) || task.summary.waiting
+        || task.pendingResume || task.pendingAssistantHandoff || task.pendingMainSteers?.length) return;
+    saved.driver.markRequirementTurnCompleted?.();
+  }
+
+  /** 远端已确认本次提交且宿主接管，提前验证仍由原会话继续。 */
+  private markPublishedRequirementHandoff(task: TaskState, epoch: number, sha?: string): void {
+    const delivery = task.summary.delivery;
+    const receipt = delivery?.git_push;
+    if (!task.retainedSession || !validPushReceipt(receipt) || receipt.sha !== sha
+        || delivery?.loop?.workspace_review_pending) return;
     try {
-      const statePath = join(task.cwd, ".mae-flow.json");
-      if (!existsSync(statePath)) return false;
-      const current = String(
-        JSON.parse(readFileSync(statePath, "utf-8"))?.current ?? "");
-      return current === "external_verify"
-        || current === "delivery_watch"
-        || current === "end";
-    } catch {
-      return false;
+      if (!pendingReviewProcessing(this.annotations(task).list()).length) {
+        this.markCompletedRequirementHandoff(task, epoch);
+      }
+    } catch (error) {
+      this.options.log?.(`任务 ${task.summary.id} 未记录本次需求会话交接：${String(error)}`);
     }
   }
 
@@ -20581,10 +20157,11 @@ export class TaskService {
   }
 
   /** outcome → 任务状态。等待人工不占并发额度之外的资源,会话原地挂起。
+   * 自动续跑共享本次执行已经提醒过的事项。人工答复或重跑从新一轮开始。
    *
    * **一整条链都在 try 里**,这不是防御性编程的洁癖:decide 那头是
    * `void this.settle(...)`——人点了"通过",模型跑一轮,这条链上任何
-   * 一处抛异常都是一个没人接的 Promise,Node 默认直接杀进程。内网反复
+   * 一处抛异常都是一个没人接的 Promise,Node 默认直接杀进程。私有网络反复
    * 报的"serve 莫名其妙挂了、一点错误输出都没有",症状(人工审批通过、
    * 模型跑完一轮后进程退出)与它严丝合缝。
    *
@@ -20595,9 +20172,12 @@ export class TaskService {
     task: TaskState,
     turn: Promise<Outcome>,
     epoch = task.controlEpoch,
+    reminders = new Set<string>(),
   ): Promise<void> {
+    const driver = task.driver;
+    task.settlingDriver = driver;
     try {
-      await this.settleTurn(task, turn, epoch);
+      await this.settleTurn(task, turn, epoch, reminders);
     } catch (error) {
       if (!this.current(task, epoch)) return;
       const driver = task.driver;
@@ -20614,6 +20194,7 @@ export class TaskService {
         `任务 ${task.summary.id} 收口时抛异常(任务如实 failed,服务继续): `
         + String(error));
     } finally {
+      if (task.settlingDriver === driver) task.settlingDriver = undefined;
       if (task.retainedSession && (!this.current(task, task.retainedSession.epoch)
           || !["queued", "running", "waiting_for_human"].includes(task.summary.status))) {
         discardRetainedSession(task);
@@ -20621,79 +20202,129 @@ export class TaskService {
     }
   }
 
+  private retireCompletedAnalysisQuestion(task: TaskState, waiting?: WaitingRecord): boolean {
+    const graph = task.summary.requirement_graph;
+    if (waiting?.status !== "waiting" || !this.isRequirementAnalysis(task) || graph?.stage !== "confirmed"
+        || !graph.repositories.every(repository => repository.task_id)) return false;
+    task.humanGate.supersede(waiting.waiting_id, { stateVersion: waiting.state_version,
+      notes: "需求分析已经确认，当前分析会话结束。" });
+    task.summary.waiting = undefined;
+    this.bypass(task, "结束已确认的需求分析", this.finishRequirementAnalysis(task));
+    return true;
+  }
+
+  private async presentWaiting(task: TaskState, waiting: WaitingRecord, epoch: number): Promise<void> {
+    task.summary.waiting = waiting;
+    if (task.summary.status === "pausing") {
+      await this.finishPause(task, "waiting_for_human");
+      return;
+    }
+    if (this.retireCompletedAnalysisQuestion(task, waiting)) return;
+    task.summary.status = "waiting_for_human";
+    task.summary.detail = waitingTaskDetail(waiting);
+    // 文件写完并真正举出最终方案卡，才锁定这轮给人看的版本。
+    // 放在 persist 前，确保服务一旦重启仍记得检视对象是哪一份。
+    if (this.isRequirementGraphReviewWaiting(task, waiting)) {
+      this.sealRequirementGraphReview(task, waiting);
+    } else {
+      this.refreshRequirementGraph(task);
+    }
+    this.persist(task);
+    if (waiting.question.purpose === "clarification") this.reconcileResolvedDecisionAnnotations(task);
+    // 只有可代答的卡才会使用下单预选或已有授权。
+    const reviewNode = await this.workspaceReviewNodeAnswer(task);
+    if (!this.current(task, epoch) || task.summary.waiting?.waiting_id !== waiting.waiting_id
+        || task.summary.waiting.state_version !== waiting.state_version) return;
+    const auto = reviewNode ?? this.autoAnswerFor(task);
+    if (auto) {
+      this.options.log?.(
+        `任务 ${task.summary.id} 人工节点自动交卷(${auto.why})`);
+      // 自动交卷=马上就要接着跑,别做"停了再开"的无用功。
+      const repairNodeWaitingId = reviewNode ? waiting.waiting_id : undefined;
+      setImmediate(() => void this.autoDecide(task, auto, waiting, repairNodeWaitingId));
+    } else {
+      // 真·等人时会话与容器是一个连续执行现场。8g 是上限而非预占；
+      // 为省空闲资源销毁容器会丢 HOME、/tmp，并让续跑撞上重建竞态。
+      this.notifyWaiting(task);
+    }
+  }
+
   private async settleTurn(
     task: TaskState,
     turn: Promise<Outcome>,
     epoch = task.controlEpoch,
+    reminders = new Set<string>(),
   ): Promise<void> {
     const outcome = await turn;
     if (!this.current(task, epoch)) return;
+    this.checkTaskGitOwnership(task);
     switch (outcome.status) {
       case "waiting_for_human": {
-        task.summary.waiting = outcome.waiting;
-        if (task.summary.status === "pausing") {
-          await this.finishPause(task, "waiting_for_human");
-          break;
-        }
-        task.summary.status = "waiting_for_human";
-        task.summary.detail = waitingTaskDetail(outcome.waiting);
-        // 文件写完并真正举出最终方案卡，才锁定这轮给人看的版本。
-        // 放在 persist 前，确保服务一旦重启仍记得检视对象是哪一份。
-        this.sealRequirementGraphReview(task, outcome.waiting);
-        // 人工节点=流程真实活动,催办账本清零:答复之后若再停在
-        // 同名步骤,那是新一次卡壳,应当再催。
-        task.nudgedStep = undefined;
-        this.persist(task);
-        // 先看有没有现成答案(下单预选/月光模式):有就自动交卷,
-        // 不通知不打扰;没有才是真·等人。setImmediate 让本轮 settle
-        // 先收完账再交卷——decide 会立刻把状态翻回 running。
-        // 工作台修复轮中途举的确认卡先读回执、由平台过节点(见
-        // workspaceReviewNodeAnswer);其余卡走下单预选/月光。
-        const reviewNode = await this.workspaceReviewNodeAnswer(task);
-        if (!this.current(task, epoch)) break;
-        const auto = reviewNode ?? this.autoAnswerFor(task);
-        if (auto) {
-          this.options.log?.(
-            `任务 ${task.summary.id} 人工节点自动交卷(${auto.why})`);
-          // 自动交卷=马上就要接着跑,别做"停了再开"的无用功。
-          setImmediate(() => void this.autoDecide(task, auto));
-        } else {
-          // 真·等人时会话与容器是一个连续执行现场。8g 是上限而非预占；
-          // 为省空闲资源销毁容器会丢 HOME、/tmp，并让续跑撞上重建竞态。
-          this.notifyWaiting(task);
-        }
+        if (!outcome.waiting) throw new Error("人工决定缺少待办记录");
+        await this.presentWaiting(task, outcome.waiting, epoch);
         break;
       }
       case "turn_finished": {
-        // 无页面读取时也校验刚写完的图，趁原会话还在，交给下方插话续跑。
-        this.refreshRequirementGraph(task);
+        reconcileQueuedInterventions(task, () => this.annotations(task), () => this.writeTaskState(task, true), true);
         if (await this.finishHostAction(task, epoch)) break;
         if (!this.current(task, epoch)) break;
-        // 回合收口时 steer 队列还压着货 = 那条插话从没送到(撞在回合
-        // 间隙,pi 收下却不会自己送)。取回来补发,而且排在催办和收工
-        // 之前:人说的话优先于系统催办,更不能因为"流程刚好走完了"被吞掉。
-        const late = task.driver?.takeUndeliveredSteers() ?? [];
-        if (late.length && task.driver) {
+        // TS 流程每阶段独立一轮 Turn：advance_stage 进入或回退到 open/story/build 后结束本轮，
+        // 宿主在此自动拉起下一阶段为独立新 Turn（激活 iCode 原生 per-turn mutations / rollback / retry）。
+        if (task.pendingStageTurn && task.driver && this.isTsTaskFlow(task)) {
+          const nextStage = task.pendingStageTurn;
+          task.pendingStageTurn = undefined;
+          if (task.summary.status === "pausing") {
+            await this.finishPause(task, "running");
+            break;
+          }
+          const tsState = task.cwd ? readTsFlowState(task.cwd) : undefined;
+          if (tsState && tsState.current === nextStage
+              && (nextStage === "open" || nextStage === "story" || nextStage === "build")) {
+            const lateSteers = task.driver.takeUndeliveredSteers();
+            const stageTitle = TS_REQUIREMENT_STAGES[nextStage].title;
+            task.summary.status = "running";
+            task.summary.detail = `正在执行「${stageTitle}」阶段`;
+            this.persist(task);
+            this.options.log?.(`任务 ${task.summary.id} 阶段推进至 ${nextStage}（${stageTitle}），开启独立新轮次（Turn）`);
+            const stagePrompt = [
+              this.requirementStageGuidance(task, tsState),
+              ...(lateSteers.length
+                ? ["【责任人本轮补充要求】\n" + lateSteers.join("\n\n")]
+                : []),
+            ].join("\n\n");
+            await this.settle(task, task.driver.continueWith(stagePrompt), epoch, reminders);
+            break;
+          }
+        }
+        // Pi 回合结束后不再消费插话队列。检查回执期间也可能收到补充，
+        // 所以继续工作或结束任务前要再取一次，不能丢掉刚到的消息。
+        const continueUndeliveredSteers = (): Promise<void> | undefined => {
+          const driver = task.driver;
+          const late = driver?.takeUndeliveredSteers() ?? [];
+          if (!driver || (!late.length && !hasSendableIntervention(task))) return undefined;
           this.options.log?.(
-            `任务 ${task.summary.id} 补发 ${late.length} 条未送达的插话`);
-          await this.settle(
-            task, task.driver.continueWith(late.join("\n\n")), epoch);
+            `任务 ${task.summary.id} 接续尚未送达的消息`);
+          return this.settle(task, driver.continueWith(late.join("\n\n") || "请处理本次收到的补充消息。"), epoch, reminders);
+        };
+        const late = continueUndeliveredSteers();
+        if (late) {
+          await late;
           break;
         }
-        // 检视意见没处理完就收口,是"举卡太早"的另一面(用户 2026-09-05
-        // 拍板:最终卡出现之前所有已提交意见必须处理完成)。趁原会话还活着
-        // 让它接着处理,不另起会话;同一批意见最多催两次,催不动就按原路
-        // 收口——推送卡那道兜底会再派一次,再不成就如实举卡让人返工。
+        // 插话也可能在 Agent 即将交付时送达。完成本轮工具后，再检查是否需要按新要求检视。
+        if (task.driver) this.openOwnerMessageFeedback(task);
+        const ownerMessages = [...(task.pendingOwnerMessages ?? [])];
+        // 交接宿主前仍登记回执。代码到达交付点后，余下的意见留在看板。
+        const readyForDelivery = this.atHostDeliveryWait(task);
         const reviewGap = await this.reviewProcessingGap(task);
         if (!this.current(task, epoch)) break;
-        // MR 修复轮里"回执一条没写"另有一条更窄的路(下面的"只补回执,不要
-        // 重新修改代码",自动补交一次、再失败如实停下),这里让给它;这里
-        // 只管回执写了但不算完成的 not_fixed / needs_clarification,以及
-        // 没有修复环的普通流程。
-        const mrLoopOwesReceipts = task.summary.delivery?.loop?.review_source
-          === "workspace" && reviewGap.pending.some((item) =>
-          item.response?.revision !== (item.rework ?? 0));
-        if (reviewGap.pending.length && task.driver && !mrLoopOwesReceipts) {
+        const lateReview = continueUndeliveredSteers();
+        if (lateReview) {
+          await lateReview;
+          break;
+        }
+        if (!readyForDelivery && !this.isTsTaskFlow(task) && reviewGap.pending.length && task.driver
+            && task.summary.delivery?.loop?.review_source !== "workspace") {
           const key = reviewProcessingKey(reviewGap.pending);
           const nudge = task.reviewProcessingNudge?.key === key
             ? task.reviewProcessingNudge : { key, count: 0 };
@@ -20707,30 +20338,36 @@ export class TaskService {
               nudge.count + 1} 次)`);
             await this.settle(task, task.driver.continueWith(
               this.reviewProcessingPrompt(task, reviewGap.pending, reviewGap.error)),
-              epoch);
+              epoch, reminders);
             break;
           }
           this.options.log?.(
             `任务 ${task.summary.id} 检视意见 ${key} 催办两次仍未处理完成,按原路收口`);
         }
-        // 分析单不属于内核，绝不能落入下面的 init/current 催办，也不能
-        // 因 tryDeliver 对分析单早退而被误标 completed。正常出口只有
-        // AskUserQuestion 举起澄清/方案确认卡；提前收嘴就沿同一会话续跑。
         if (this.isRequirementAnalysis(task)) {
-          const step = "requirement_analysis";
-          if (task.nudgedStep !== step) {
-            task.nudgedStep = step;
-            task.nudgeCount = 0;
+          // 仅在主会话正常结束且没有待处理工作时提交。草稿合法本身不能触发人工检视。
+          if (task.summary.status === "pausing") {
+            await this.finishPause(task, "running");
+            break;
           }
-          if (task.driver && (task.nudgeCount ?? 0) < 5) {
-            task.nudgeCount = (task.nudgeCount ?? 0) + 1;
-            this.options.log?.(
-              `任务 ${task.summary.id} 催办继续需求分析（尚未完成方案确认）`);
-            await this.settle(task, task.driver.continueWith(
-              "需求分析尚未完成方案确认。先核对已有人工答复，不要重复追问已回答的问题。请继续当前分析，"
-              + "不要执行任何 mae-flow/init/current/done 命令。若全局 Story（旧现场为 CHAIN）"
-              + "和 requirement-graph.json 已经完整且同步，立即按开场要求举起"
-              + "方案确认卡，只提供「需要修改」和「确认方案」两个选项；否则先补完分析产物再举卡。"), epoch);
+          const submission = reviewGap.pending.length
+            ? this.reviewProcessingPrompt(task, reviewGap.pending, reviewGap.error)
+            : outcome.reason === "empty_turn" ? "本轮没有分析内容，请核对当前方案后再送审。"
+            : openCompletedRequirementReview(task, () => this.requirementPlanForReview(task), CLOUD_REQUIREMENT_PLAN_REVIEW_STEP);
+          if (typeof submission !== "string") {
+            await this.presentWaiting(task, submission, epoch);
+            break;
+          }
+          if (task.driver && !reminders.has("analysis:draft")) {
+            reminders.add("analysis:draft");
+            this.options.log?.(`任务 ${task.summary.id} 需求方案尚不能送审：${submission}`);
+            await this.settle(task, task.driver.continueWith([
+              submission, "请根据已有人工答复修正问题，完成后结束本轮。需要业务决定时使用澄清卡。",
+              "requirement-graph.json 字段示例：",
+              `{"repository_assessments":[${REQUIREMENT_ASSESSMENT_EXAMPLE}],`
+                + `"repositories":[${REQUIREMENT_UNIT_EXAMPLE}],"dependencies":[]}`,
+              "送审时平台会填入 Story 摘要和版本。",
+            ].join("\n")), epoch, reminders);
             break;
           }
           task.lastReply = task.driver?.finalReply();
@@ -20739,107 +20376,118 @@ export class TaskService {
           analysisDriver?.dispose();
           const cleanupFailure = await this.stopTaskContainer(
             task, "需求分析提前结束后");
+          if (!this.current(task, epoch)) break;
           task.summary.status = "failed";
-          task.summary.detail = "Agent 连续结束需求分析但方案确认尚未完成，"
-            + "已保留分析产物，请重跑后从现有方案继续"
+          task.summary.detail = `需求方案未能送审：${submission}。已保留分析产物，可重跑继续`
             + (cleanupFailure ? `；${cleanupFailure}` : "");
           this.persist(task);
           this.notifyOutcome(task);
           break;
         }
-        // 逐条回执是 Agent 本轮工作的机器收据，不是需要用户处理的业务
-        // 异常。必须趁原会话和容器还活着检查：第一次漏写/写坏就原地
-        // 补交一次，不重新改代码、不另起 Agent。过去在 dispose 之后才
-        // 检查，平台自己的 reviews 挂载遗漏会被误报成人工停机。
-        let workspaceReceiptFailure: string | undefined;
         const workspaceLoop = task.summary.delivery?.loop;
         if (workspaceLoop?.review_source === "workspace") {
           const receipts = await this.consumeWorkspaceReviewReceipts(task);
+          if (!this.current(task, epoch)) break;
+          const lateReceipt = continueUndeliveredSteers();
+          if (lateReceipt) {
+            await lateReceipt;
+            break;
+          }
           if (!receipts.ok) {
-            const retryFor = workspaceLoop.review_ids
-              ?? `workspace:${(workspaceLoop.workspace_review_annotation_ids ?? [])
-                .slice().sort().join(",")}`;
-            if (task.driver
-                && workspaceLoop.workspace_review_receipt_retry_for !== retryFor) {
-              workspaceLoop.workspace_review_receipt_retry_for = retryFor;
-              workspaceLoop.diagnosis = receipts.detail;
-              task.summary.status = "running";
-              task.summary.detail = "代码修改已完成，正在自动补齐逐条检视回执";
-              this.persist(task);
-              const wanted = new Set(
-                workspaceLoop.workspace_review_annotation_ids ?? []);
-              const pending = this.annotations(task).list().filter((item) =>
-                wanted.has(item.id) && this.awaitingAgentReceipt(item));
-              await this.settle(task, task.driver.continueWith([
-                "代码修改已经完成，但逐条检视回执没有成功落盘。",
-                receipts.detail ?? "逐条检视回执不完整。",
-                "现在只补回执，不要重新修改代码、不要重新提交，也不要重复走流程。",
-                "平台已准备下述回执文件的父目录；使用给出的绝对路径，不要自行换算目录。",
-                this.reviewReceiptInstructionsFor(task, pending),
-                "写完后立即结束本轮。",
-              ].join("\n\n")), epoch);
-              break;
-            }
-            workspaceReceiptFailure = receipts.detail
-              ?? "逐条检视回执不完整";
+            workspaceLoop.diagnosis = receipts.detail;
+            this.options.log?.(`任务 ${task.summary.id} 检视意见仍待答复：${receipts.detail ?? "逐条答复未齐"}`);
           }
         }
         // 收口发言先落袋:修复会话"判断修不了"时这就是给人的诊断,
         // 下面 tryDeliver→pipelineVerdict 的 halted 分支要用。
         task.lastReply = task.driver?.finalReply();
-        const feedbackResultFailure = this.recordActiveFeedbackResult(task);
-        const activeFeedback = feedbackResultFailure && task.driver && workspaceLoop
-          && workspaceLoop.review_source !== "workspace"
-          && ["evidence_missing", "evidence_invalid"].includes(
-            classifyDeliveryFailure(feedbackResultFailure, "receipt").stall_class)
-          ? this.activeKernelFeedback(task) : undefined;
-        if (feedbackResultFailure && task.driver && activeFeedback && workspaceLoop
-            && workspaceLoop.feedback_receipt_retry_for !== activeFeedback.batchId) {
-          workspaceLoop.feedback_receipt_retry_for = activeFeedback.batchId;
-          workspaceLoop.diagnosis = feedbackResultFailure;
+        let feedbackResultFailure = this.recordActiveFeedbackResult(task);
+        const evidenceIncomplete = feedbackResultFailure && ["evidence_missing", "evidence_invalid"].includes(
+          classifyDeliveryFailure(feedbackResultFailure, "receipt").stall_class);
+        const activeFeedback = evidenceIncomplete ? this.activeKernelFeedback(task) : undefined;
+        const workspaceOnly = !!activeFeedback?.items.length && activeFeedback.items.every(item => item.source === "workspace");
+        const mrOnly = !!activeFeedback?.items.length && activeFeedback.items.every(item => item.source === "mr_discussion");
+        let repair = feedbackResultFailure && activeFeedback && !(readyForDelivery && workspaceOnly)
+          && (workspaceLoop?.review_source !== "workspace" || this.activeFeedbackResult(task))
+          ? { id: activeFeedback.batchId, reason: feedbackResultFailure, mr: mrOnly,
+            instructions: () => this.activeFeedbackReceiptInstructions(task) }
+          : undefined;
+        if (!this.isTsTaskFlow(task) && (!feedbackResultFailure || mrOnly) && readyForDelivery && task.driver
+            && workspaceLoop?.kind === "review" && workspaceLoop.review_source === "platform") {
+          const draft = await this.stageReviewReplies(task, undefined, true).catch(error => {
+            this.options.log?.(`任务 ${task.summary.id} 未能检查 MR 回复草稿：${String(error)}`);
+            return undefined;
+          });
+          if (!this.current(task, epoch)) break;
+          const lateDraftCheck = continueUndeliveredSteers();
+          if (lateDraftCheck) { await lateDraftCheck; break; }
+          if (draft?.ok && workspaceLoop.review_ids) repair = undefined;
+          if (draft?.detail && draft.draftIds?.length) {
+            const ids = draft.draftIds;
+            const key = createHash("sha256").update(workspaceLoop.review_ids ?? ids.join(",")).digest("hex").slice(0, 24);
+            repair = { id: activeFeedback?.batchId ?? `mr-replies:${key}`, reason: draft.detail, mr: true,
+              instructions: () => this.mrReplyInstructions(task, ids) };
+          }
+        }
+        if (repair && !this.isTsTaskFlow(task) && task.driver && this.claimFeedbackReceiptRepair(task, repair.id, repair.reason)) {
+          const reason = repair.mr ? repair.reason : this.feedbackReceiptRepairPrompt(repair.reason);
+          const prompt = [reason, repair.instructions(), "完成后结束本轮。"].join("\n\n");
+          if (repair.mr) {
+            task.mission = [task.mission, prompt].filter(Boolean).join("\n\n");
+          }
           task.summary.status = "running";
-          task.summary.detail = "代码处理已完成，正在自动补齐逐条反馈回执";
+          task.summary.detail = "正在自动补齐逐条反馈回执";
           this.persist(task);
-          await this.settle(task, task.driver.continueWith([
-            "代码处理已经完成，但本批逐条反馈回执没有通过机器核对。",
-            feedbackResultFailure,
-            "现在只补回执，不要重新修改代码、不要重新提交、不要重复走流程。",
-            this.activeFeedbackReceiptInstructions(task),
-            "写完后立即结束本轮。",
-          ].join("\n\n")), epoch);
+          await this.settle(task, task.driver.continueWith(prompt), epoch, reminders);
           break;
         }
-        // 回合结束≠流程走完:模型可能提前收嘴(run3 实测停在
-        // delivery_review)。内核 current 不在终态且催办还有效时,
-        // 同一会话催办续跑,而不是把半截流程标成 completed。
-        const receiptFailure = workspaceReceiptFailure || feedbackResultFailure;
-        const stalled = receiptFailure ? undefined : this.stalledStep(task);
-        if (stalled && task.nudgedStep !== stalled) {
-          // 换了步骤才重置预算；同一步第二次 end_turn 不能因为“已经催过”
-          // 就越过内核直接交付。最多催五次，之后如实停机等重跑。
-          task.nudgedStep = stalled;
-          task.nudgeCount = 0;
+        if (readyForDelivery && feedbackResultFailure && (workspaceOnly || mrOnly
+            || (this.isTsTaskFlow(task) && evidenceIncomplete))) {
+          if (workspaceLoop) workspaceLoop.diagnosis = feedbackResultFailure;
+          this.options.log?.(`任务 ${task.summary.id} 检视意见保持待处理：${feedbackResultFailure}`);
+          feedbackResultFailure = undefined;
         }
-        if (stalled && task.driver && (task.nudgeCount ?? 0) < 5) {
-          task.nudgeCount = (task.nudgeCount ?? 0) + 1;
-          const confirmationAnswers = stepChoiceEffects(
+        // 只根据当前步骤、已备好的配置确认单或实现进度给出不同提醒。
+        // 刷新同一份记录也会更新内核版本，因此不按版本号重复提醒。
+        // 未到宿主等待点时，即使 Agent 结束发言也不能认定交付完成。
+        if (!feedbackResultFailure && task.driver && this.hasDeliveryMr(task) && this.atHostDeliveryWait(task)
+            && this.continuousReviewTask(task) && markOwnerFeedbackForUnreviewedHead(task)) {
+          this.writeTaskState(task, true);
+          this.openOwnerMessageFeedback(task);
+        }
+        const beforeDelivery = !feedbackResultFailure && this.options.host
+          ? inspectKernelPosition(task.cwd, this.options.host.kernelRoot) : undefined;
+        const stalled = beforeDelivery?.kind === "active" ? beforeDelivery.current
+          : beforeDelivery?.uninitialized ? "init(尚未初始化)" : undefined;
+        const milestone = stalled === "build" ? this.taskProgress(task)?.milestone : undefined;
+        const reminder = JSON.stringify(["kernel", stalled, Boolean(beforeDelivery?.configReviewPrepared),
+          milestone?.task_id, milestone?.event]);
+        if (stalled && task.driver && !reminders.has(reminder)) {
+          reminders.add(reminder);
+          const tsState = this.isTsTaskFlow(task) ? readTsFlowState(task.cwd) : undefined;
+          const confirmationAnswers = tsState ? [] : stepChoiceEffects(
             this.options.host?.kernelRoot, stalled)
             .filter(effect => effect.closesFeedback)
             .flatMap(effect => effect.answers);
           const reviewCardInstruction = confirmationAnswers.length
             ? `这是必须由责任人决定的检视步骤。材料准备好后必须调用 AskUserQuestion；确认选项原样使用“${confirmationAnswers[0]}”，另一项明确写“仍需调整（按当前检视意见修改）”。不要用普通文本代替卡片。`
             : "";
+          const buildInstruction = milestone
+            ? `实现任务 ${milestone.task_id} ${ { started: "已开始", completed: "已完成", blocked: "已记录受阻" }[milestone.event]}，按现场进度继续。`
+            : "";
           this.options.log?.(
             `任务 ${task.summary.id} 催办续跑(流程停在 ${stalled})`);
           await this.settle(task, task.driver.continueWith(
-            `本轮工作尚未走完:内核当前步骤是 ${stalled},还没到宿主等待点。` +
-            `尚未 init 就按开工引导先执行 init;否则执行 current ` +
-            `查看本步指引并继续,直到流程进入 external_verify 或 delivery_watch。` +
-            `已答复过的确认项不要重复提问。${reviewCardInstruction}`), epoch);
+            `本轮工作尚未走完:当前步骤是 ${stalled},还没到宿主等待点。` +
+            (tsState
+              ? `按以下阶段指引继续。\n\n${this.requirementStageGuidance(task, tsState)}`
+              : beforeDelivery?.uninitialized ? "按开工引导先执行 init。"
+                : beforeDelivery?.configReviewPrepared
+                  ? "配置确认单已准备好。如果仍需责任人确认，使用现有确认单提问。"
+                  : "按本步已有指引继续，只有缺少当前指引时才查询 current。") +
+            `继续到 external_verify 或 delivery_watch。已答复过的确认项不要重复提问。${buildInstruction}${reviewCardInstruction}`), epoch, reminders);
           break;
         }
-        const beforeDelivery = !receiptFailure && this.options.host && !this.isRequirementAnalysis(task)
-          ? inspectKernelPosition(task.cwd, this.options.host.kernelRoot) : undefined;
         if (beforeDelivery
             && beforeDelivery.kind !== "terminal"
             && beforeDelivery.kind !== "delivery_watch"
@@ -20852,7 +20500,6 @@ export class TaskService {
           const cleanupFailure = await this.stopTaskContainer(
             task, "Agent 提前结束后");
           if (!this.current(task, epoch)) break;
-          task.mission = undefined;
           task.summary.status = "failed";
           task.summary.detail = `Agent 提前结束，${beforeDelivery.reason}`
             + (cleanupFailure ? `；${cleanupFailure}` : "");
@@ -20860,38 +20507,41 @@ export class TaskService {
           this.notifyOutcome(task);
           break;
         }
+        const monitorWorkspace = readyForDelivery && this.hasDeliveryMr(task)
+          && !!task.summary.delivery?.git_push && !!this.effectivePlatformUrl();
+        if (monitorWorkspace && task.driver && !reminders.has("published-workspace")) {
+          const paths = await this.prePushDirtyPaths(task);
+          if (!this.current(task, epoch)) break;
+          const lateWork = continueUndeliveredSteers();
+          if (lateWork) { await lateWork; break; }
+          if (paths.length) {
+            reminders.add("published-workspace");
+            await this.settle(task, task.driver.continueWith(
+              `已推送版本的流水线只覆盖那次提交。当前工作区尚有 ${paths.slice(0, 5).join("、")}。请核对责任人的最新要求，继续未完成的修改、验证或交付。只提交确实要交付的文件；应保留在本地的文件请保留并说明。`),
+            epoch, reminders);
+            break;
+          }
+        }
         if (this.atExternalVerificationWait(task)) {
           task.summary.status = "verifying";
-          task.summary.detail = "Agent 已结束，正在释放执行环境并交接宿主验证";
+          task.summary.detail = "Agent 已结束，正在交接宿主验证";
           this.persist(task);
         }
         // 先借出工作区，不销毁已结束本轮的会话。交付若马上派发继续工作，
         // 复用上下文；正式等待流水线或结束任务时由 settle finally 释放。
         if (task.driver?.isIdle) retainIdleSession(task);
         else task.driver?.dispose();
-        // 工作树写操作仍必须停净容器，避免后台进程与宿主同时修改文件。
+        // 已有 MR 的编码环境交给合入监控，在确认无人使用且代码都已发布后释放。
         task.driver = undefined;
-        const completedContainer = task.container;
-        await (completedContainer?.stop() ?? Promise.resolve());
-        if (task.container === completedContainer) task.container = undefined;
+        if (!monitorWorkspace) {
+          const completedContainer = task.container;
+          await completedContainer?.stop();
+          if (task.container === completedContainer) task.container = undefined;
+        }
         if (!this.current(task, epoch)) break;
         // 专项使命到这儿才算消费掉:会话真做完了。早清会让"修一半
         // 被重启"的重建会话拿不到使命。
         task.mission = undefined;
-        // 自动补交一次仍失败才停。这里不能拿总体回复顶账，但也不能把
-        // 一次可恢复的格式/落盘问题直接甩给用户。
-        if (workspaceReceiptFailure) {
-          const loop = task.summary.delivery!.loop!;
-          loop.state = "halted";
-          loop.diagnosis = workspaceReceiptFailure;
-          task.summary.status = "verifying";
-          task.summary.detail = `自动补交逐条检视回执后仍未完成：${
-            workspaceReceiptFailure}。已保留代码现场，请人工重跑或查看明细。`;
-          task.summary.delivery!.stalled = task.summary.detail;
-          this.persist(task);
-          this.notifyRepairStopped(task);
-          break;
-        }
         // 回执材料 Agent 已经留在工作区文件里,只是内核这一下没答。这不是
         // Agent 的错也不是人的事:挂起带预算自愈,runDeliveryRecovery 会先
         // 补登记回执再交付(登记按结果摘要幂等)。原来一律 halted+stalled
@@ -20900,6 +20550,11 @@ export class TaskService {
             && classifyDeliveryFailure(feedbackResultFailure, "receipt")
               .disposition === "retry") {
           this.holdWithRecovery(task, feedbackResultFailure, epoch);
+          break;
+        }
+        const conflict = ownerDecisionConflict(feedbackResultFailure);
+        if (conflict) {
+          this.markVerificationStalled(task, conflict, "safety");
           break;
         }
         if (feedbackResultFailure) {
@@ -20919,6 +20574,18 @@ export class TaskService {
           this.notifyRepairStopped(task);
           break;
         }
+        // 只有已核对回执并交给宿主验证的编码工作，才可在以后整理为历史。
+        finishOwnerMessages(task, ownerMessages);
+        if (task.pendingOwnerMessages?.length) {
+          if (task.retainedSession) task.retainedSession.message = ownerMessagesForRecovery(task).join("\n\n");
+          else task.pendingMainSteers = [...new Set([...(task.pendingMainSteers ?? []), ...ownerMessagesForRecovery(task)])];
+          this.queueMainSession(task, "继续处理新收到的责任人消息");
+          break;
+        }
+        if (ownerMessages.some(message => message.feedback) && await this.resumePublishedAfterOwnerReply(task, epoch)) break;
+        if (beforeDelivery && !reviewGap.pending.length) {
+          this.markCompletedRequirementHandoff(task, epoch);
+        }
         // 终态在交付判定之后才定:先标 completed 再改,轮询会撞见
         // 中间态(实测竞态)。交付把状态升为 verifying/await_merge,
         // 没交付动作时才落 completed。
@@ -20931,7 +20598,9 @@ export class TaskService {
               task.summary.status)) {
           // tryDeliver 是 I/O 编排，不拥有终态解释权。无论它从哪个旁路
           // 返回，只要内核还没 delivery_watch + PASS，就只能继续验证/显式失败。
-          if (afterDelivery.kind === "external_verify"
+          if (task.summary.status !== "completed" && this.waitForPublishedPipeline(task, afterDelivery)) {
+            this.bypass(task, "流水线轮询", this.pollPipeline(task, epoch, { immediately: true }));
+          } else if (afterDelivery.kind === "external_verify"
               || (afterDelivery.terminal && afterDelivery.external_required)) {
             // 这里是"交付这一轮没能把义务核销掉"的总收口——推送失败、
             // MR 建不起来、内核登记没成,最后都落到这一句。挂起必须带
@@ -20972,12 +20641,4 @@ export class TaskService {
 // 错误类型搬到 errors.ts(纯规则模块也要抛它们);这里原样再导出,调用方不动。
 export { NotFoundError, TaskControlError } from "./errors.ts";
 
-/** 插话里的 @ 知识引用(前端只传结构化标识,内容由服务端解析注入)。 */
-export interface SteerKnowledgeReference {
-  kind: "skill" | "business";
-  /** kind=skill:团队 Skill 目录名。 */
-  directory?: string;
-  /** kind=business:业务模块与资产标识。 */
-  module_id?: string;
-  asset_id?: string;
-}
+export type { SteerKnowledgeReference } from "./unifiedIntervention.ts";

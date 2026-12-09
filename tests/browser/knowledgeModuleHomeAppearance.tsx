@@ -4,6 +4,8 @@ import { KnowledgeModuleHome } from "../../web/src/KnowledgeModuleHome";
 import type { BusinessModule } from "../../web/src/api";
 import type { KnowledgeDocument } from "../../web/src/knowledgeDocumentsApi";
 
+document.documentElement.dataset.theme = new URLSearchParams(location.search).get("theme") || "light";
+
 const moduleFixtures = [
   ["trade", "交易订单与支付", "订单生命周期、支付状态与退款边界，帮助研发和测试快速核对业务规则。", 200],
   ["new", "企业账户与客户服务", "账户体系与企业客户服务知识。", 0],
@@ -34,6 +36,7 @@ const documents = [
   ...stacks.flatMap((stack, stackIndex) => Array.from({ length: [48, 23, 11][stackIndex] }, (_, index) => documentFixture(`kd-${stack.id}-${index}`, `${stack.name}组件指南-${index + 1}`, undefined, stack.id))),
 ];
 const errors: string[] = [], opened: string[] = [], openedDocuments: Array<{ id: string; moduleKey: string }> = [];
+window.addEventListener("securitypolicyviolation", event => errors.push(`页面请求了未声明的资源 ${event.blockedURI}`));
 window.addEventListener("error", event => errors.push(event.message));
 window.addEventListener("unhandledrejection", event => errors.push(String(event.reason)));
 window.fetch = async input => {

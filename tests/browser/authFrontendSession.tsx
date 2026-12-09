@@ -25,6 +25,9 @@ window.setInterval = ((callback: TimerHandler, ms?: number, ...args: unknown[]) 
   if (ms === 60 * 60 * 1000) renewalInterval = ms;
   return nativeInterval(callback, mode === "hourly-renewal" && ms === 60 * 60 * 1000 ? 250 : ms, ...args);
 }) as typeof window.setInterval;
+const nativeTimeout = window.setTimeout.bind(window);
+window.setTimeout = ((callback: TimerHandler, ms?: number, ...args: unknown[]) =>
+  nativeTimeout(callback, [10_000, 20_000, 40_000].includes(ms ?? 0) ? 500 : ms, ...args)) as typeof window.setTimeout;
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 window.fetch = async (input, options) => {
   const path = String(input);
@@ -52,7 +55,7 @@ window.fetch = async (input, options) => {
   }
   if (path === "/auth/logout") return json({ ok: true });
   if (path === "/auth/login" && options?.method === "POST") return json(user);
-  if (path === "/tasks") {
+  if (path === "/tasks?view=cards") {
     taskReads++;
     if (fault && mode === "stale-tasks") return new Promise<Response>(resolve => { pendingTasks = resolve; });
     return fault ? json({ error: "任务暂时不可用" }, 503) : json([task]);

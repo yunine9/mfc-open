@@ -7,7 +7,7 @@ import { AnnotationStore, TASK_REQUIREMENT_ARTIFACT } from "../src/annotations.t
 import { annotationClosure } from "../src/feedbackPolicy.ts";
 import { TaskService } from "../src/taskService.ts";
 
-test("记下可修改，重新处理恢复修改与删除；已接手和旁观者不可删除", async () => {
+test("已接手的意见不可删除，责任人闭环后保留答复并禁止重开", async () => {
   const dir = mkdtempSync(join(tmpdir(), "annotation-actions-"));
   try {
     const service = new TaskService({ dataDir: dir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
@@ -35,15 +35,13 @@ test("记下可修改，重新处理恢复修改与删除；已接手和旁观�
     assert.throws(() => service.dropAnnotation(task.id, note.id, "owner"), /不能删除/);
     store.respond(note.id, { outcome: "fixed", summary: "已补充", evidence: [] });
     store.resolveAsOwner(note.id, "owner", { revision: store.list()[0].rework ?? 0, outcome: "fixed", reason: "" });
-    await service.reopenAnnotation(task.id, note.id, "owner", store.list()[0].rework ?? 0);
-    const replayed = new AnnotationStore(store.path).list()[0];
-    assert.equal(replayed.agent_assigned, undefined);
-    assert.equal(replayed.agent_context, undefined);
-    assert.equal(closure().can_edit, true);
-    assert.equal(closure().can_delete, true);
-    assert.equal(closure("reviewer").can_delete, false);
-    assert.ok(store.history().some(op => op.op === "sent"), "上一轮送达历史保留");
-    service.editAnnotation(task.id, note.id, "重新补充异常场景", "owner");
-    assert.equal(service.dropAnnotation(task.id, note.id, "owner").status, "dropped");
+    const before = store.history();
+    assert.equal(closure().can_reopen, false);
+    await assert.rejects(service.reopenAnnotation(task.id, note.id, "owner", 0), /已闭环/);
+    await assert.rejects(service.reopenAnnotation(task.id, note.id, "owner", 0, undefined, "再改一次"), /已闭环/);
+    assert.deepEqual(store.history(), before);
+    assert.equal(store.list()[0].response?.summary, "已补充");
+    assert.equal(closure().can_edit, false);
+    assert.equal(closure().can_delete, false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

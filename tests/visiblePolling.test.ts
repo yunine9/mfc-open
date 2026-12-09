@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import {
   startVisiblePolling,
+  startVisibleRequestPolling,
   type PollingClock,
   type VisibilitySource,
 } from "../web/src/visiblePolling.ts";
@@ -87,4 +89,40 @@ test("初始隐藏不请求；纯刷新信号可选择不在挂载时额外触�
   clock.tick();
   assert.equal(polls, 2);
   stop();
+});
+
+test("慢请求期间合并刷新，在前一次结束后只补一次", async () => {
+  const page = new FakeVisibility();
+  const requests: Array<{ signal: AbortSignal; finish: () => void }> = [];
+  const polling = startVisibleRequestPolling(signal =>
+    new Promise<void>(finish => { requests.push({ signal, finish }); }),
+  60_000, page);
+
+  try {
+    await setImmediate();
+    const fromAction = polling.refresh();
+    const fromAnotherAction = polling.refresh();
+    assert.equal(fromAction, fromAnotherAction);
+    await setImmediate();
+    assert.equal(requests.length, 1);
+
+    requests[0].finish();
+    await setImmediate();
+    assert.equal(requests.length, 2);
+    requests[1].finish();
+    await fromAction;
+
+    page.change("hidden");
+    await polling.refresh();
+    assert.equal(requests.length, 2);
+    page.change("visible");
+    await setImmediate();
+    assert.equal(requests.length, 3);
+    polling.stop();
+    assert.equal(requests[2].signal.aborted, true);
+    assert.equal(page.listeners.size, 0);
+  } finally {
+    polling.stop();
+    requests.forEach(item => item.finish());
+  }
 });

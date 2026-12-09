@@ -7,7 +7,6 @@ import {
   readFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { MAE_FIRST_BUILD_GUIDANCE, maeBuildRoot } from "./maeBuildSupport.ts";
 
 export type PrePushBuildStack = "java" | "javascript" | "cpp";
 
@@ -344,7 +343,6 @@ export function detectPrePushBuildProfile(workspace: string): PrePushBuildProfil
 
   return {
     stacks,
-    ...(maeBuildRoot(workspace) ? { mae: true } : {}),
     maven: hasPom,
     maven_command: hasFile(workspace, "mvnw") ? "./mvnw" : "mvn",
     repository_guides: repositoryGuides,
@@ -364,16 +362,15 @@ function stackLabel(stack: PrePushBuildStack): string {
 }
 
 /**
- * 把内网实战经验作为 advisory 送给专项 Agent。它不是硬编码执行器：业务仓
- * 的可执行配置与脚本是事实，相关 Skill 负责解释，内网经验只在二者未说明时兜底。
+ * 把私有网络实战经验作为 advisory 送给专项 Agent。它不是硬编码执行器：业务仓
+ * 的可执行配置与脚本是事实，相关 Skill 负责解释，私有网络经验只在二者未说明时兜底。
  */
 export function renderPrePushBuildGuidance(profile: PrePushBuildProfile): string {
   const mvn = profile.maven_command;
   const lines = [
-    "### 内网 Build-Fix 参考（建议，不是第二套流程）",
-    MAE_FIRST_BUILD_GUIDANCE,
+    "### 私有网络 Build-Fix 参考（建议，不是第二套流程）",
     `识别到：${profile.stacks.length ? profile.stacks.map(stackLabel).join(" + ") : "尚未识别明确语言"}${profile.maven ? "；根目录由 Maven 编排" : ""}。`,
-    "先以 pom/package、wrapper、仓库脚本与 CI 配置确认真实可执行入口；再根据已选择业务仓 Skill 的名称和描述判断是否相关，需要时读取其说明。Skill 是辅助说明，不得覆盖真实配置或安全边界；下述内网经验只在仓库材料没有说明时兜底。",
+    "先以 pom/package、wrapper、仓库脚本与 CI 配置确认真实可执行入口；再根据已选择业务仓 Skill 的名称和描述判断是否相关，需要时读取其说明。Skill 是辅助说明，不得覆盖真实配置或安全边界；下述私有网络经验只在仓库材料没有说明时兜底。",
   ];
 
   if (profile.selected_skill_snapshot) {
@@ -392,19 +389,18 @@ export function renderPrePushBuildGuidance(profile: PrePushBuildProfile): string
     "基础设施预检：工具链版本以仓库 POM、脚本及镜像实测为准；部分仓需要 JDK 21，不能推广到全部 Java/C++ 仓。前端核对仓库兼容的 Node/npm；C++ 核对 GCC/G++、binutils、bison、flex。ccache 是可选加速器，缺席不构成基础设施失败。缺失、版本不兼容、制品仓 TLS/网络/权限或磁盘问题归类 infrastructure_failure，不要通过改业务代码伪装修复。低版本 JDK 的典型症状是 UnsupportedClassVersionError——那是环境问题，不是代码问题。",
     "镜像、证书信任与凭据按生态由平台分工注入，不要手动改配置自救（2026-09-03 勘误：npm 侧此前并没有镜像兜底）：Maven 镜像由平台只读挂载 /etc/mae-flow/maven/settings.xml（并接入 ~/.m2/settings.xml）负责；npm registry 由部署注入环境变量 `npm_config_registry`（配置项 isolate-npm-registry）负责，MAE 任务另由平台从固定版本 MAEBuild 恢复用户 .npmrc 和 scope 路由，并以该配置的默认源覆盖旧的全局 registry；两者都缺席才报告部署缺配。",
     "不要克隆新副本、注入令牌，也不要改全局 Git/Maven/npm 配置自救——`npm config set`、写 ~/.npmrc、/etc/npmrc、~/.gitconfig 都会被沙箱拒绝；同样不要关闭 TLS/SSL 校验；遇到证书或鉴权故障只记录证据并报告基础设施失败。",
-    `增量优先：非首次构建用不带 clean 的 \`${mvn} compile\`（内网实测 C++ 仓 3 分钟→18 秒）；刚克隆的仓上 clean 没有意义，别浪费一次全量。`,
+    `增量优先：非首次构建用不带 clean 的 \`${mvn} compile\`（私有网络实测 C++ 仓 3 分钟→18 秒）；刚克隆的仓上 clean 没有意义，别浪费一次全量。`,
     "长构建不要用管道直连截尾（如 `mvn compile | tail -80`）——tail 要等命令退出才输出，进行中一个字都看不到，超时被杀连诊断都留不下。先落文件再看尾巴：`mvn compile > build.log 2>&1; tail -80 build.log`。",
-    "并行度以容器配额为准，不要信 nproc：容器 CPU 是 CFS 配额不是绑核，nproc 虚报宿主全部核数，-j 超过配额会因限流不升反降（内网实锤：-j16 挤 8 核配额比干净 8 路还慢）。真实配额看 `cat /sys/fs/cgroup/cpu.max`（如 800000 100000 = 8 核），构建自带并行参数时按它设 -j。",
+    "并行度以容器配额为准，不要信 nproc：容器 CPU 是 CFS 配额不是绑核，nproc 虚报宿主全部核数，-j 超过配额会因限流不升反降（私有网络实锤：-j16 挤 8 核配额比干净 8 路还慢）。真实配额看 `cat /sys/fs/cgroup/cpu.max`（如 800000 100000 = 8 核），构建自带并行参数时按它设 -j。",
     "平台持久缓存事实：Maven 远端依赖（含 SDK zip）跨仓共享，install 和 cpp_sdk_repository 解压内容仍按仓隔离；/cache/maven 由 MAVEN_OPTS 注入，npm 用 /cache/npm，ccache 用 /cache/ccache。Java 模块依赖变化时平台会触发该模块重编，依赖不变保留增量，不必因此每轮 clean。工作区 target/、build/ 等产物跨轮持久；$HOME 与 /tmp 是易失的。",
-    "构建慢先核对缓存真被吃到（内网实锤：每轮重拉依赖+全量编译）：Maven 若在重新下载依赖，多半是仓库包装脚本 export MAVEN_OPTS 把平台注入覆盖了——把 `-Dmaven.repo.local=/cache/maven/repository` 显式追加到 mvn 命令行（命令行 -D 优先级最高），并把“谁覆盖了缓存配置”写进收口摘要，这是平台要修的线索。",
+    "构建慢先核对缓存真被吃到（私有网络实锤：每轮重拉依赖+全量编译）：Maven 若在重新下载依赖，多半是仓库包装脚本 export MAVEN_OPTS 把平台注入覆盖了——把 `-Dmaven.repo.local=/cache/maven/repository` 显式追加到 mvn 命令行（命令行 -D 优先级最高），并把“谁覆盖了缓存配置”写进收口摘要，这是平台要修的线索。",
     "同一容器里修完代码重编还在“Downloading”？先看下载的是什么：集中在 maven-metadata.xml 与 -SNAPSHOT 工件的，是 Maven 的 SNAPSHOT 更新策略在每次构建重查远端，不是缓存失效；修复循环内的重编可加 `-nsu`（--no-snapshot-updates）省掉重复检查，但收口前的最后一次编译不要加，保持与流水线同口径。下载的是 release 版工件才说明本地仓真没命中，按上一条排查。",
-    "Build-Fix 的 UT 只跑受本次改动影响的模块和用例，禁止把全仓 UT 当作收口动作；一次全量可能耗时一小时，不能在每轮修复中重复浪费。全量回归由远端权威流水线负责。先从变更文件、失败日志、模块依赖和仓库测试配置确定最小可靠范围；找不到可靠的定向入口就明确报告“未找到定向 UT”，不得悄悄退回全量。",
   );
 
   if (profile.stacks.includes("java")) {
     lines.push(
       `Java：编译/打包检查默认用 \`${mvn} package -DskipTests\`，UT 再单独使用带模块/用例过滤的 test 命令。不要先跑一次带测试的 package 又重复跑 test；只需验证编译时 \`${mvn} compile\` 就够。仓库脚本、pom 或已选择 Skill 明确给出其他入口时以仓库事实为准。`,
-      "Java 定向 UT 使用 `-Dtest=ClassName`、`-Dtest=ClassName#method`、通配符及 `-pl <module>`，只跑受影响模块/用例；Build-Fix 收口也不要跑全仓 UT。必须带上仓库支持的模块或用例选择参数。",
+      "Java 定向 UT 可用仓库支持的 `-Dtest=ClassName`、`-Dtest=ClassName#method`、通配符或 `-pl <module>`。",
       "Java UT 缺 native 系统库（如 SQLite）属环境问题：报 infrastructure_failure 并点名缺哪个库，不要改业务代码绕。",
     );
   }
@@ -430,7 +426,7 @@ export function renderPrePushBuildGuidance(profile: PrePushBuildProfile): string
       "skill 与本手册冲突时分两类看：**仓库事实**（命令形状、构建入口、DT/插件参数、增量与全量的判据）以 skill 为准，它更贴仓库；"
         + "**平台事实**（并行度按容器 CPU 配额、缓存目录、超时预算、产物与提交纪律）以本手册为准。"
         + "典型例子：skill 里写死的 `make -j12` 是它自己远端机器的假设，本平台容器是 CFS 配额，照抄会因限流更慢——并行度仍按配额算。",
-      `C++/native：优先从 Maven 插件进入。mcde 的 mae-remote-build skill 口径是 \`${mvn} compile -U -DDEBUG_FLAG=DEBUG -DDT_test=UT\`（存在 \`\${HOME}/settings.xml\` 时把 compile 换成 \`install ... -s \${HOME}/settings.xml\`）；另一处内网经验还带过 \`-DDT_run=true\`，两者不一致时以本仓 pom/脚本/skill 为准，不要两个都往上堆。`,
+      `C++/native：优先从 Maven 插件进入。mcde 的 mae-remote-build skill 口径是 \`${mvn} compile -U -DDEBUG_FLAG=DEBUG -DDT_test=UT\`（存在 \`\${HOME}/settings.xml\` 时把 compile 换成 \`install ... -s \${HOME}/settings.xml\`）；另一处私有网络经验还带过 \`-DDT_run=true\`，两者不一致时以本仓 pom/脚本/skill 为准，不要两个都往上堆。`,
       "mcde 口径里「增量 UT / 全量 UT」的差别只是**带不带 clean**，不是测试选择：不加 clean 就是增量。所以修复循环里绝不要用 clean 触发全仓重编与全量测试。",
       "必须从输出确认 UT 进程确实执行并产生用例/结果摘要，不能只看 Maven BUILD SUCCESS 就把它记作 UT。若 DT 参数只生成或编译测试，则继续使用仓库生成目录中的 ctest --output-on-failure 或仓库专用 runner，最终上报真正执行测试的命令。",
       "C++ 缩小 UT 范围的**首选是目录**：进受本次改动影响的子模块目录（自带 `pom.xml` 或 `CMakeLists.txt` 的那一层）再构建/跑 UT——mcde 的 mae-remote-build 就是这么做的，它整份 skill 里没有任何按用例过滤的开关。",

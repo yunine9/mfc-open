@@ -174,15 +174,24 @@ class HookContractsMixin:
             bail(decision.reason)
 
 
-    def _git_out(self, cmd):
+    def _git_out(self, cmd, *, reserve=None):
         """dispatch 内轻量 git 调用(编码/超时按军规)。失败返回空串,调用方按'不可算'处理。"""
+        timeout = 8
+        if reserve is not None:
+            if hook_budget.exhausted(reserve=reserve):
+                raise subprocess.TimeoutExpired(cmd, 0)
+            timeout = hook_budget.timeout_for(8, reserve=reserve, floor=0)
         try:
             r = subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=8)
+                               encoding="utf-8", errors="replace", timeout=timeout)
             if r.returncode == 0:
                 return r.stdout
             self.log("git output unavailable (exit %s): %s" % (
                 r.returncode, cmd))
+        except subprocess.TimeoutExpired as exc:
+            if reserve is not None:
+                raise
+            self.log("git output EXC: %s (%s)" % (exc, cmd))
         except Exception as exc:
             self.log("git output EXC: %s (%s)" % (exc, cmd))
             return ""

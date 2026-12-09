@@ -1,7 +1,7 @@
 /**
  * 登记问题统计(ADR-0048,口径 2026-10-16 由 ADR-0064 收紧):无单
  * 会话的结论漏斗与研究质量,交付分析「登记问题」页签的读侧。人群=
- * 无单流程会话且研究结论已出——非问题/确认是问题归档;取消是退场、
+ * 已有研究结论的登记，含待 DTS 接续的登记。取消是退场、
  * 不算研究结论,不进本页任何数字(ADR-0064,与一次定位既有
  * 口径对齐);研究进行中一律不进(挂起已退役,ADR-0048/0057,存量
  * 读盘即按取消退场,同不入统计)。比率口径:非问题闭环率/确认是问
@@ -15,6 +15,7 @@
 export interface IssueRegistrationSessionRow {
   id: string;
   title: string;
+  token_usage?: import("./tokenUsage.ts").IssueTokenUsage;
   module: string;
   reporter: string;
   account: string;

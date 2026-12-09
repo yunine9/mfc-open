@@ -17,7 +17,7 @@ export function fileTreeModel(files: readonly ChangedFile[]) {
     return id;
   }
   function file(value: ChangedFile): string {
-    const id = `file:${value.path}`;
+    const id = `file:${value.stage === "snapshot" ? value.key : value.path}`;
     nodes.set(id, { name: value.path.split("/").at(-1)!, path: value.path,
       children: [], paths: [value.path], file: value });
     return id;
@@ -29,8 +29,8 @@ export function fileTreeModel(files: readonly ChangedFile[]) {
 }
 
 /** Headless Tree handles keyboard/focus; the virtual list bounds DOM size even with all folders expanded. */
-export function ChangeFileTree({ files, activePath, onSelect }: {
-  files: readonly ChangedFile[]; activePath?: string; onSelect(file: ChangedFile): void;
+export function ChangeFileTree({ files, activePath, activeKey, onSelect }: {
+  files: readonly ChangedFile[]; activePath?: string; activeKey?: string; onSelect(file: ChangedFile): void;
 }) {
   const [query, setQuery] = useState("");
   const filtered = useMemo(() => files.filter(file => file.path.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())), [files, query]);
@@ -59,9 +59,9 @@ export function ChangeFileTree({ files, activePath, onSelect }: {
   const virtual = useVirtualizer({ count: items.length, getScrollElement: () => scroll.current,
     estimateSize: () => 38, overscan: 12, initialRect: { width: 320, height: 480 }, getItemKey: index => items[index].getId() });
   useEffect(() => {
-    const index = items.findIndex(item => item.getItemData().file?.path === activePath);
+    const index = items.findIndex(item => item.getItemData().file?.key === activeKey);
     if (index >= 0) virtual.scrollToIndex(index, { align: "auto" });
-  }, [activePath, expandedItems.join("\0")]);
+  }, [activeKey, expandedItems.join("\0")]);
   return <div className="change-tree-panel">
     <div className="change-tree-search"><Search size={16} /><input value={query}
       placeholder="搜索文件名或路径" aria-label="搜索变更文件" onChange={event => setQuery(event.target.value)} />
@@ -80,15 +80,17 @@ export function ChangeFileTree({ files, activePath, onSelect }: {
         {virtual.getVirtualItems().map(row => {
           const item = items[row.index]; const data = item.getItemData();
           const props = item.getProps();
-          return <div {...props} key={item.getId()} className={`change-tree-item${data.file?.path === activePath ? " is-active" : ""}`}
+          return <div {...props} key={item.getId()} className={`change-tree-item${data.file && data.file.key === activeKey ? " is-active" : ""}`}
             title={data.path} style={{ position: "absolute", top: row.start, height: row.size,
               paddingLeft: 8 + Math.min(item.getItemMeta().level, 6) * 14, width: "100%" }}>
             {!data.file ? <ChevronRight size={13} className={item.isExpanded() ? "is-expanded" : ""} /> : <span className="change-tree-spacer" />}
-            {data.file ? <FileCode2 size={16} /> : <Folder size={16} className="change-folder-icon" />}
+            {data.file?.changeStatus ? <span className="diff-path-status" data-status={data.file.changeStatus}
+              aria-hidden>{({ added: "[+]", deleted: "[−]", modified: "[±]", unavailable: "[?]" })[data.file.changeStatus]}</span>
+              : data.file ? <FileCode2 size={16} /> : <Folder size={16} className="change-folder-icon" />}
             <span className="change-tree-name">{data.name}</span>
             {data.file ? data.file.stats_status ? <span className="change-tree-count" title="尚未取得完整行数统计">{data.file.stats_status === "binary" ? "二进制" : "—"}</span> : <span className="change-tree-stats"><b>+{data.file.additions}</b><i>−{data.file.deletions}</i></span>
               : <span className="change-tree-count">{data.paths.length}</span>}
-            {data.file && !["committed", "committed_working"].includes(data.file.stage) && <span className="change-local-dot" title="尚未提交的工作区改动" />}
+            {data.file && !["committed", "committed_working", "snapshot"].includes(data.file.stage) && <span className="change-local-dot" title="尚未提交的工作区改动" />}
           </div>;
         })}
       </div>

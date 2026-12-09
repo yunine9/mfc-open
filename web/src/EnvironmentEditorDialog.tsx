@@ -253,7 +253,7 @@ export function EnvironmentEditorDialog({
           <span className={fieldLabelClass}>环境形态</span>
           <Select value={form}
             items={{
-              virtualized: "虚拟化(经网管节点)",
+              virtualized: "虚拟化(经服务节点)",
               k8s: "容器化(经 OM 节点)",
             }}
             onValueChange={(next) => setForm((next ?? "virtualized") as EnvironmentForm)}>
@@ -261,7 +261,7 @@ export function EnvironmentEditorDialog({
               <SelectValue />
             </SelectTrigger>
             <SelectContent alignItemWithTrigger={false}>
-              <SelectItem value="virtualized">虚拟化(经网管节点)</SelectItem>
+              <SelectItem value="virtualized">虚拟化(经服务节点)</SelectItem>
               <SelectItem value="k8s">容器化(经 OM 节点)</SelectItem>
             </SelectContent>
           </Select>
@@ -304,7 +304,7 @@ export function EnvironmentEditorDialog({
           <Input value={tagDraft}
             onChange={(event) => setTagDraft(event.target.value)}
             onKeyDown={commitTagDraft}
-            placeholder="自由输入,回车成标签(如 华为云、v6版本)" />
+            placeholder="自由输入,回车成标签(如 服务提供方云、v6版本)" />
           {tags.length > 0 && <div className="flex flex-wrap gap-1">
             {tags.map((tag) => <Badge key={tag} variant="secondary">
               {tag}

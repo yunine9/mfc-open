@@ -118,3 +118,49 @@ test("#554：响应头已到但 JSON 永不返回且忽略 signal，MR 客户端
     assert.match(failure, /timeout/i);
   } finally { clearTimeout(keepAlive); }
 });
+
+test("已有 MR 的门禁核验使用 30 秒预算，同时保留其他读操作的 10 秒预算", async t => {
+  const { service, task } = await fixture(t, (_req, res) => {
+    setTimeout(() => res.end(JSON.stringify({ mr_state: "opened", sha: "head", gates: [] })), 120);
+  });
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const startedBudgets: number[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    startedBudgets.push(ms);
+    return timeout(ms === 10_000 ? 40 : 1000);
+  });
+  const host = service.remoteDeliveryHost(task, task.controlEpoch);
+  assert.equal(host.readTimeoutMs, 10_000);
+  assert.equal(host.gateTimeoutMs, 30_000);
+  assert.equal((await reconcileRemoteDelivery(host)).proceed, true);
+  assert.ok(startedBudgets.includes(30_000));
+  assert.ok(!startedBudgets.includes(10_000));
+});
+
+test("验证中的流水线查询退避后仍能接续当前提交的结果", async t => {
+  const { service, task } = await fixture(t, (_req, res) => res.end(), 30 * 60_000);
+  const success = { status: "success", sha: "head", runs: [{ status: "success", sha: "head" }] };
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async () => ++requests <= 3
+    ? new Response("temporary", { status: 502 }) : Response.json(success));
+  const verdict = t.mock.method(service, "pipelineVerdict", async () => {
+    task.summary.status = "await_merge";
+    task.summary.detail = "验证已通过";
+  });
+  const polled = service.pollPipeline(task, task.controlEpoch, { immediately: true });
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  await settle();
+  for (let i = 0; i < 2; i++) { t.mock.timers.tick(50); await settle(); }
+  assert.equal(requests, 3);
+  assert.match(service.get(task.summary.id).detail, /流水线查询受阻，将于 1 分钟后重试/);
+  t.mock.timers.tick(59_999);
+  await settle();
+  assert.equal(requests, 3);
+  t.mock.timers.tick(1);
+  await polled;
+  assert.equal(requests, 4);
+  assert.equal(verdict.mock.calls[0].arguments[1], "head");
+  assert.equal(verdict.mock.calls[0].arguments[2], "success");
+  assert.equal(service.get(task.summary.id).detail, "验证已通过");
+});

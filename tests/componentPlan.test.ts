@@ -30,9 +30,9 @@ test("编码前分析技能交回职责和依据，派生卡片仅含推荐范�
   const files = Object.keys(out.files).filter(path => path.startsWith("derived/cards/"));
   assert.equal(files.length, 1); assert.match(out.files[files[0]], /card-id: cpp\/pool\/pool-submit/);
   assert.match(out.files[files[0]], /要做的事：执行后台任务/); assert.match(out.files[files[0]], /替代的原始写法：std::thread/);
-  assert.match(COMPONENT_ANALYST_MISSION, /编码前组件分析/);
+  assert.match(COMPONENT_ANALYST_MISSION, /判断哪些工作可以由已有组件或封装承担/);
   assert.match(COMPONENT_ANALYST_MISSION, /不直接修改计划或业务代码/);
-  assert.match(COMPONENT_ANALYST_MISSION, /主 Agent 负责整合并传递所选资料给编码 Agent/);
+  assert.match(COMPONENT_ANALYST_MISSION, /主 Agent 负责整合所选资料并验证实际实现/);
 });
 
 test("同一 knowledge 工具完成 context/search/read/validate，真实检索记录写回原计划且幂等", async () => {

@@ -49,8 +49,16 @@ export async function pendingPushFiles(cwd: string, branch: string, head: string
     if (sourceSha === null) {
       if (!targetSha || !/^[\da-f]{40,64}$/i.test(targetSha)) throw new Error("首次推送缺少远端目标分支，暂时不能计算差异");
       const common = await runSafeWorktreeGitAsync(cwd, ["merge-base", "--all", targetSha, head], { timeoutMs: 30_000 });
+      if (common.status === 1) throw new Error("目标分支与当前提交没有共同祖先，暂时不能计算首次推送差异");
+      if (common.status === 128) {
+        // 远端可能在上次同步后又推进，本地跟踪分支仍能算出旧版本的共同起点。
+        const target = await runSafeWorktreeGitAsync(cwd,
+          ["rev-parse", "--verify", "--quiet", `${targetSha}^{commit}`], { timeoutMs: 30_000 });
+        if (target.status === 1) throw new Error("远端目标分支的当前提交尚未在本地取得，暂时不能计算首次推送差异");
+      }
       const bases = common.stdout.trim().split(/\s+/).filter(Boolean);
-      if (common.status !== 0 || bases.length !== 1) throw new Error("无法确定目标分支与当前提交的共同起点");
+      if (common.status !== 0 || bases.length === 0) throw new Error("无法确定目标分支与当前提交的共同起点");
+      if (bases.length > 1) throw new Error("目标分支与当前提交有多个共同起点，暂时不能计算首次推送差异");
       base = bases[0];
     }
     const files = await readDeliveryFiles(cwd, base!, head);

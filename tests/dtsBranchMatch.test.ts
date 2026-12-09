@@ -28,6 +28,8 @@ import {
 } from "../src/issueFlow/gateways.ts";
 import {
   FIXED_TICKET_STAGES,
+  loadState,
+  resolveFixBranch,
   saveState,
   type IssueSessionState,
 } from "../src/issueFlow/state.ts";
@@ -148,6 +150,17 @@ test("HTTP:dts 发起按包含匹配快照分支,未配置即 400,显式版本�
     assert.equal(autoState.product_version, GROUP, "多命中取最长");
     assert.equal(autoState.baseline, GROUP_BRANCH, "解析结果快照为基线");
 
+    const cleanTicket = (await dts.listByOwner("dev"))[1].ticket;
+    const otherIssue = { title: "使用 cleancode", source: "dts", ticket: cleanTicket, module_id: MODULE_ID };
+    const invalidFlag = await create({ ...otherIssue, cleancode: "false" });
+    assert.equal(invalidFlag.status, 400);
+    const clean = await create({ ...otherIssue, cleancode: true });
+    assert.equal(clean.status, 201);
+    const cleanSummary = await clean.json() as { id: string; cleancode?: true };
+    assert.equal(cleanSummary.cleancode, true);
+    assert.equal(resolveFixBranch(loadState(join(dir, "issues", cleanSummary.id))!),
+      `${GROUP_BRANCH}_dev_${cleanTicket}_cleancode`);
+
     dts.detail = async ticket => ({ ...await originalDetail(ticket), version: "V9R1C99X" });
     const unmatched = await create({ title: "版本没配过", source: "dts", ticket, module_id: MODULE_ID });
     assert.equal(unmatched.status, 400, "未配置分支禁止发起(兜底退役)");
@@ -164,7 +177,7 @@ test("HTTP:dts 发起按包含匹配快照分支,未配置即 400,显式版本�
     const manual = await create({
       title: "手工登记", assignee: "dev", product_version: SHORT,
       module_id: MODULE_ID,
-      environment: { hosts: ["192.0.2.8"], backend_password: "env-secret" },
+      environment: { hosts: ["10.0.0.8"], backend_password: "env-secret" },
     });
     assert.equal(manual.status, 201);
     assert.equal((await manual.json() as { baseline: string }).baseline, SHORT_BRANCH);

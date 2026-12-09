@@ -428,11 +428,13 @@ test("脏工作区:跳过机械合并照常开工,通知词指路先收尾再 sy
     `[${TICKET}][fix] 继续修改`);
   // 上一回合留下的未提交改动(已跟踪文件)。
   writeFileSync(join(clone, "fix.txt"), "fixed\n但还没提交\n");
-  const deps = makeDeps(state, root);
+  const repaired: string[] = [];
+  const deps = makeDeps(state, root, { repairOwnership: dir => repaired.push(dir) });
   const notice = await runAbsorb(deps);
   assert.notEqual(notice, "", "脏工作区要有通知词");
   assert.match(notice, /未提交/, "通知词点出脏工作区事实");
   assert.match(notice, /sync_branch/, "指路先收尾再同步");
+  assert.deepEqual(repaired, [join(clone, ".git")]);
   assert.equal(git(["-C", clone, "rev-parse", "HEAD"]), localSha,
     "不做机械合并:工作区头不动");
   assert.ok(!existsSync(join(clone, ".git", "MERGE_HEAD")), "无半合并现场");

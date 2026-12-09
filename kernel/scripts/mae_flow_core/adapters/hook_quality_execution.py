@@ -4,14 +4,20 @@ import subprocess
 import time
 
 from mae_flow_core import host_env
-from mae_flow_core.adapters.hook_transcript_paths import transcript_quality_call
+from mae_flow_core.adapters import hook_budget
+from mae_flow_core.adapters.hook_transcript_paths import (
+    QUALITY_WRITE_RESERVE,
+    QualityBudgetExhausted,
+    check_quality_budget,
+    load_quality_calls,
+    transcript_quality_call,
+)
 from mae_flow_core.quality.agent_contracts import required_skill
 from mae_flow_core.quality.tool_transcript import (
     bash_call,
     bash_calls,
     call_failed,
     exact_skill_call,
-    parse_transcript,
     skill_call,
 )
 from mae_flow_core.quality.ut_artifacts import (
@@ -21,6 +27,8 @@ from mae_flow_core.quality.ut_artifacts import (
 )
 from mae_flow_core.workflow.agent_observations import started_observation
 from mae_flow_core.workflow.quality_executions import (
+    EVIDENCE_UNRESOLVED,
+    quality_execution_for_invocation,
     quality_input_snapshot,
     record_quality_execution,
 )
@@ -69,29 +77,47 @@ class HookQualityExecutionMixin:
         kind = started.get("kind", "")
         if kind not in ("COMPILE", "CODECHECK", "UT"):
             return
+        previous = quality_execution_for_invocation(
+            self.state, kind, invocation_id)
+        if previous.get("evidence_status") == EVIDENCE_UNRESOLVED:
+            return
+        has_result = previous.get("lifecycle") == "returned" and (
+            previous.get("command") or previous.get("succeeded"))
         state = self.runtime._contract_state()
         task = (state.get("agent_tasks", {}) or {}).get(kind, {}) or {}
         calls = []
 
         def load_calls(path):
-            parsed = parse_transcript(
-                self._load_agent_transcript(path)).tool_calls
+            parsed = load_quality_calls(path)
             calls[:] = parsed
             return parsed
 
         run_locally = not (
             kind == "UT" and not host_env.unit_tests_run_locally(state))
-        call = transcript_quality_call(
-            payload, invocation_id, load_calls,
-            lambda rows: self._quality_call(
-                kind, rows, state.get("config", {}) or {}, task,
-                run_locally=run_locally),
-            log=self.log, project_root=self.repository_root)
+        call = None
+        if lifecycle == "returned":
+            call = transcript_quality_call(
+                payload, invocation_id, load_calls,
+                lambda rows: self._quality_call(
+                    kind, rows, state.get("config", {}) or {}, task,
+                    run_locally=run_locally),
+                attempts=1 if has_result else 10,
+                log=self.log, project_root=self.repository_root)
+        if call is None and has_result:
+            return
+
+        details = {}
+        evidence_status = ""
         if call is None and lifecycle == "returned":
-            self.log("quality transcript unresolved after retries"
-                     "(fail-closed evidence)")
-        details = self._quality_details(
-            kind, lifecycle, task, calls, invocation_id)
+            evidence_status = EVIDENCE_UNRESOLVED
+        elif call is not None and kind == "UT":
+            try:
+                details["ut_artifact"] = self._ut_artifact_receipt(
+                    task, calls, invocation_id)
+            except (QualityBudgetExhausted, subprocess.TimeoutExpired):
+                # A local tool result still proves the local run.
+                if not run_locally:
+                    evidence_status = EVIDENCE_UNRESOLVED
         succeeded = bool(
             lifecycle == "returned" and call and not call_failed(call))
         if kind == "UT" and not run_locally:
@@ -103,13 +129,9 @@ class HookQualityExecutionMixin:
             self._quality_command(call), succeeded,
             quality_input_snapshot(state, kind, started.get("step", "")),
             time.strftime("%Y-%m-%d %H:%M:%S"), lifecycle=lifecycle,
-            details=details)
-
-    def _quality_details(self, kind, lifecycle, task, calls, invocation_id):
-        if kind != "UT" or lifecycle != "returned" or not calls:
-            return {}
-        return {"ut_artifact": self._ut_artifact_receipt(
-            task, calls, invocation_id)}
+            details=details, evidence_status=evidence_status)
+        if evidence_status == EVIDENCE_UNRESOLVED:
+            self.log("质量取证未找到可核实的结果 (%s/%s)" % (kind, invocation_id))
 
     @staticmethod
     def _quality_command(call):
@@ -122,22 +144,32 @@ class HookQualityExecutionMixin:
         return "Skill:" + str(value) if call.name.lower() == "skill" else command
 
     def _ut_artifact_receipt(self, task, calls, invocation_id):
+        check_quality_budget()
         ports = self.task_card_ports()
         inspected, _written = successful_direct_paths(
             calls, self.repository_root)
         changed = tuple(
-            path for path in ports.changed_paths_since(task.get("head", ""))
+            path for path in ports.changed_paths_since(
+                task.get("head", ""), reserve=QUALITY_WRITE_RESERVE)
             if ports.test_like(path) and ports.path_exists(path))
+        check_quality_budget()
         head = str(task.get("head", "") or "")
 
         def existed_at_head(path):
             if not head:
                 return False
+            check_quality_budget()
             result = subprocess.run(
                 ["git", "-C", self.repository_root, "cat-file", "-e",
                  "%s:%s" % (head, path)],
-                shell=False, capture_output=True, timeout=8)
+                shell=False, capture_output=True,
+                timeout=hook_budget.timeout_for(
+                    8, reserve=QUALITY_WRITE_RESERVE, floor=0))
             return result.returncode == 0
+
+        def fingerprint(path):
+            check_quality_budget()
+            return ports.review_path_fingerprint(path)
 
         return build_ut_artifact_receipt(
             task,
@@ -145,6 +177,6 @@ class HookQualityExecutionMixin:
                 path for path in inspected if ports.test_like(path)),
             changed_test_paths=changed,
             existed_at_head=existed_at_head,
-            fingerprint=ports.review_path_fingerprint,
+            fingerprint=fingerprint,
             invocation_id=invocation_id,
             at=time.strftime("%Y-%m-%d %H:%M:%S"))

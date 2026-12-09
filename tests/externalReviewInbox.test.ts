@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { FeedbackStore } from "../src/feedbackStore.ts";
+import { observeMrDiscussions } from "../src/mrDiscussions.ts";
 import { join } from "node:path";
 import { AnnotationStore, renderAnnotations } from "../src/annotations.ts";
-import { importExternalReviews, importStoredExternalReviews, notifyExternalReviews } from "../src/externalReviewInbox.ts";
+import { distinctReviewNotes, importExternalReviews, importStoredExternalReviews, mrFeedbackNote, notifyExternalReviews, unmatchedMrFeedback } from "../src/externalReviewInbox.ts";
 import { submitAnnotationSnapshot } from "../src/annotationSubmission.ts";
 import { classifyGates } from "../src/mergeWatch.ts";
 import { mfcTemp } from "./mfcTmp.ts";
@@ -45,6 +46,57 @@ test("新报告 ID 的完全重复内容去重，不合并不同代码位置的�
   assert.equal(sync([{ id: "a", body: "补空值检查", file: "a.cpp", line: 1 }]).length, 1);
   assert.equal(sync([{ id: "b", body: "补空值检查", file: "a.cpp", line: 1 }]).length, 0);
   assert.equal(sync([{ id: "c", body: "补空值检查", file: "a.cpp", line: 99 }]).length, 1);
+});
+
+test("五份报告被重新发布三轮，反馈保留 15 条观察记录，看板仍是同五条", () => {
+  const { root, store, base } = scene();
+  const feedback = new FeedbackStore(join(root, "feedback", "index.jsonl"));
+  const urls = { scope: base.mrUrl, mrUrl: base.mrUrl, owner: base.owner };
+  const ids: string[][] = [];
+  for (let round = 0; round < 3; round++) {
+    const reports = Array.from({ length: 5 }, (_, line) => ({
+      id: `r${round}-${line}`, body: "请补异常检查", author: "流水线", file: "a.ts", line,
+    }));
+    observeMrDiscussions(root, "sha" + round, reports);
+    importExternalReviews(store, { ...urls, items: reports });
+    const notes = store.list();
+    assert.equal(notes.length, 5);
+    ids.push(notes.map(note => note.id));
+    assert.equal(feedback.list().length, 5 * (round + 1));
+    assert.deepEqual(unmatchedMrFeedback(feedback.list(), notes, urls.scope), []);
+  }
+  assert.deepEqual(ids[0], ids[2]);
+  const alias = feedback.list().find(row => row.source_id === "r2-0")!;
+  assert.equal(mrFeedbackNote(alias, store.list(), urls.scope)?.id, ids[0][0]);
+  assert.equal(mrFeedbackNote({ ...alias, author: "另一人" }, store.list(), urls.scope), undefined);
+  assert.equal(mrFeedbackNote(alias, store.list(), "另一个 MR"), undefined);
+  const newReport = { id: "sixth", body: "请补异常检查", author: "流水线", file: "a.ts", line: 99 };
+  observeMrDiscussions(root, "sha4", [newReport]);
+  assert.deepEqual(unmatchedMrFeedback(feedback.list(), store.list(), urls.scope).map(row => row.source_id), ["sixth"]);
+  importExternalReviews(store, { ...urls, items: [newReport] });
+  assert.equal(store.visible().length, 6);
+  assert.deepEqual(unmatchedMrFeedback(feedback.list(), store.list(), urls.scope), []);
+});
+
+test("包含同一讨论多个版本的快照可重复读取，真实的新修订仍可重新提出旧要求", () => {
+  const { store, sync } = scene();
+  const a = { id: "thread", revision: 1, body: "原意见" };
+  const b = { ...a, revision: 2, body: "新要求" };
+  assert.equal(sync([a, b]).length, 2);
+  for (let i = 0; i < 3; i++) assert.equal(sync([a, b]).length, 0);
+  assert.equal(sync([{ ...a, revision: 3 }]).length, 1);
+  assert.equal(store.list().length, 3);
+});
+
+test("旧库重复草稿读出来只占一条，保留责任人实际操作过的记录", () => {
+  const { store, sync } = scene();
+  const [first] = sync([{ id: "thread", body: "请核对", revision: 1 }]);
+  const copy = store.add(first);
+  assert.deepEqual(distinctReviewNotes(store.list()).map(row => row.id), [first.id]);
+  store.replyAsOwner(copy.id, "owner", "请按原要求调整", true);
+  assert.deepEqual(distinctReviewNotes(store.list()).map(row => row.id), [copy.id]);
+  store.replyAsOwner(first.id, "owner", "另附一项证据", true);
+  assert.equal(distinctReviewNotes(store.list()).length, 2);
 });
 
 test("先保存责任人要求再批量交办，原文与补充都送达；未选意见不混入", async () => {

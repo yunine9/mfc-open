@@ -6,7 +6,7 @@
  * file:/// 在前端拦截,路由层仍以协议白名单兜一道。
  *
  * 直调 handleIssueRoutes(与 issueFlowContract 同款 harness),上游用
- * 本机 http server 假装图片站,不碰真外网。
+ * 本机 http server 假装图片站,不碰真通用环境。
  */
 
 import { test } from "node:test";
@@ -141,7 +141,7 @@ test("代理转存:上游 404 → 502 带上游状态", async () => {
 test("代理转存:非 http(s) 协议白名单拒绝,file:/// 不外泄", async () => {
   const dataDir = mfcTemp("mfc-issue-image-proxy-");
   const { status, body } = await proxyPost(
-    { url: "file:///C:/Users/me/secret.png" }, { dataDir });
+    { url: "file:///C:/workspace/user/secret.png" }, { dataDir });
   assert.equal(status, 400);
   assert.match(body.error, /http\/https/);
 });
@@ -184,7 +184,7 @@ test("代理转存:边读边限量,超 20MiB 上限 413 且不落盘", async () 
 
 // ---- DTS 域:裸 fetch 无凭据必 401(#276 环境实测),改走网关同源凭据 ----
 
-const DTS_ORIGIN = "https://dts.example.com";
+const DTS_ORIGIN = "https://issues.example.test";
 
 test("代理转存:DTS 域图走网关 proxyFile 同源凭据,不裸 fetch", async () => {
   const dataDir = mfcTemp("mfc-issue-image-proxy-");

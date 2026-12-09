@@ -11,41 +11,66 @@ export interface SessionCheckpoint {
   reason?: string;
 }
 
-/** Pi 原生树保存工具结果和压缩边界；事件账仍负责业务事实，两者不互相冒充。 */
-export function openSessionCheckpoint(input: {
-  taskId: string; sessionId: string; transcriptPath: string; agentDir: string;
-  cwd: string; resume: boolean; log?: (message: string) => void;
-}): SessionCheckpoint {
+interface PiSessionIdentity {
+  taskId: string;
+  sessionId: string;
+  transcriptPath: string;
+  agentDir: string;
+  cwd: string;
+}
+
+function checkpointLocation(input: PiSessionIdentity) {
   const identity = { task: input.taskId, session: input.sessionId,
     transcript: resolve(input.transcriptPath), cwd: realpathSync(input.cwd) };
   const key = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-  // agentDir 已受宿主秘密目录边界保护，不能把包含完整上下文的文件放进代码仓。
   const root = join(input.agentDir, "sessions", key);
+  return { identity, root, index: join(root, "current.json") };
+}
+
+function savedCheckpointFile({ identity, root, index }: ReturnType<typeof checkpointLocation>): string {
+  const saved = JSON.parse(readFileSync(index, "utf8"));
+  if (JSON.stringify(saved.identity) !== JSON.stringify(identity)
+    || typeof saved.file !== "string" || basename(saved.file) !== saved.file) {
+    throw new Error("会话身份不匹配");
+  }
+  const file = join(root, saved.file);
+  if (!existsSync(file)) throw new Error("会话文件缺失");
+  if (realpathSync(file) !== join(realpathSync(root), saved.file)) throw new Error("会话路径越界");
+  return file;
+}
+
+/** 恢复时以已保存的会话索引判断引擎。索引损坏也不能因此切换引擎。 */
+export function hasPiSessionIndex(input: PiSessionIdentity): boolean {
+  try { return existsSync(checkpointLocation(input).index); }
+  catch { return false; }
+}
+
+/** Pi 原生树保存工具结果和压缩边界；事件账仍负责业务事实，两者不互相冒充。 */
+export function openSessionCheckpoint(input: PiSessionIdentity & {
+  resume: boolean; preserve?: boolean; log?: (message: string) => void;
+}): SessionCheckpoint {
+  const location = checkpointLocation(input);
+  const { identity, root, index } = location;
+  // agentDir 已受宿主秘密目录边界保护，不能把包含完整上下文的文件放进代码仓。
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
-  const index = join(root, "current.json");
   let reason: string | undefined;
   if (input.resume && existsSync(index)) {
     try {
-      const saved = JSON.parse(readFileSync(index, "utf8"));
-      if (JSON.stringify(saved.identity) !== JSON.stringify(identity)
-        || typeof saved.file !== "string" || basename(saved.file) !== saved.file) {
-        throw new Error("会话身份不匹配");
-      }
-      const file = join(root, saved.file);
-      if (!existsSync(file)) throw new Error("会话文件缺失");
-      if (realpathSync(file) !== join(realpathSync(root), saved.file)) throw new Error("会话路径越界");
+      const file = savedCheckpointFile(location);
       repairSessionTail(file, input.log);
       const manager = SessionManager.open(file, root, input.cwd);
       if (realpathSync(manager.getHeader()!.cwd) !== identity.cwd) throw new Error("会话工作目录不匹配");
       chmodSync(file, 0o600);
       return { manager, restored: true, messageCount: manager.buildSessionContext().messages.length };
     } catch (error) {
-      // 损坏文件保留供排障，降级必须明说；不能把新会话标成成功恢复。
+      if (input.preserve) throw new Error("无法载入原 Pi 会话，已保留原记录：" + String(error), { cause: error });
+      // 没有锁定历史会话的旧入口仍可从任务事实继续。
       reason = `Pi 会话未能恢复：${String(error)}`;
       input.log?.(reason);
     }
   } else if (input.resume) {
+    if (input.preserve) throw new Error("原 Pi 会话索引缺失，请核对任务工作目录或会话备份");
     reason = "没有已保存的 Pi 会话，将依据已有文件、决定和流程事实恢复";
     input.log?.(reason);
   }
@@ -82,6 +107,24 @@ function repairSessionTail(file: string, log?: (message: string) => void): void 
     // 完整 JSON 但缺换行也不能与下一条拼接。
     writeFileSync(file, Buffer.concat([raw, Buffer.from("\n")]));
   }
+}
+
+/** Pi 在写入用户消息后才发起模型请求，发送事实以会话文件为准。 */
+export function savedPiUserMessages(manager: SessionManager): string[] {
+  const file = manager.getSessionFile();
+  if (!file) return [];
+  const messages: string[] = [];
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    try {
+      const entry = JSON.parse(line);
+      if (entry?.type !== "message" || entry.message?.role !== "user") continue;
+      const content = entry.message.content;
+      if (typeof content === "string") messages.push(content);
+      else if (Array.isArray(content)) messages.push(content.filter(part => part?.type === "text")
+        .map(part => part.text).join(""));
+    } catch { /* 空行或中断留下的尾行不能确认送达。 */ }
+  }
+  return messages;
 }
 
 /** 仅补没有返回值的调用；有真实回执就带回原结果，未知则明确要求核实，绝不执行工具。 */

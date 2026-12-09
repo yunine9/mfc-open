@@ -336,16 +336,16 @@ const WRITE_ROUTES: Array<{
     denied: "只有归属人能调整会话的代码仓清单",
   },
   {
-    what: "网管环境配置", method: "POST",
+    what: "服务环境配置", method: "POST",
     parts: ["issues", LIVE, "environment"],
     payload: { hosts: ["192.0.2.8"], backend_password: "pw" },
-    denied: "只有归属人能作答网管环境卡(填写或拒绝)",
+    denied: "只有归属人能作答服务环境卡(填写或拒绝)",
   },
   {
-    what: "网管环境拒绝", method: "POST",
+    what: "服务环境拒绝", method: "POST",
     parts: ["issues", LIVE, "environment"],
     payload: { decline: true },
-    denied: "只有归属人能作答网管环境卡(填写或拒绝)",
+    denied: "只有归属人能作答服务环境卡(填写或拒绝)",
   },
   {
     what: "补充插话", method: "POST",

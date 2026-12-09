@@ -1,13 +1,17 @@
 /** Append-only Cloud index over the source-specific review ledgers. */
 
 import {
-  existsSync,
   mkdirSync,
   readFileSync,
   truncateSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
+import { FileProjectionCache } from "./fileProjectionCache.ts";
+
+export function feedbackRequiresSourceAcceptance(source: unknown): boolean {
+  return source === "workspace" || source === "mr_discussion" || source === "push_confirmation";
+}
 
 export type FeedbackSource =
   | "workspace"
@@ -47,6 +51,10 @@ export interface FeedbackRecord {
   status: FeedbackStatus;
   resolution?: string;
   updated_at: string;
+}
+
+export function endedMrFeedback(record: FeedbackRecord): boolean {
+  return record.source === "mr_discussion" && ["closed", "superseded", "superseded_by_merge"].includes(record.status);
 }
 
 type Operation =
@@ -107,65 +115,94 @@ function validRecord(value: unknown): value is FeedbackRecord {
   return true;
 }
 
+interface FeedbackProjection {
+  observed: FeedbackRecord[];
+  updated: FeedbackRecord[];
+  tail?: { truncateAt: number } | { addNewline: true };
+}
+
+const feedbackCache = new FileProjectionCache<FeedbackProjection>();
+
+function readFeedbackProjection(path: string): FeedbackProjection {
+  const records = new Map<string, FeedbackRecord>();
+  const text = readFileSync(path, "utf-8");
+  let tail: FeedbackProjection["tail"] = text && !text.endsWith("\n") ? { addNewline: true } : undefined;
+  const lines = text.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    let operation: Operation;
+    try {
+      operation = JSON.parse(line) as Operation;
+    } catch (error) {
+      // 只宽容真正被进程截断的最后一行 JSON。完整 JSON 即使没有末尾
+      // 换行，也必须继续做语义校验；不能把伪造操作当 torn tail 跳过。
+      const truncatedTail = index === lines.length - 1 && !text.endsWith("\n");
+      if (truncatedTail) {
+        tail = { truncateAt: Buffer.byteLength(text.slice(0, text.lastIndexOf("\n") + 1), "utf-8") };
+        break;
+      }
+      throw new FeedbackStoreCorruptionError(
+        `持续检视索引第 ${index + 1} 行损坏，已停止读写，不能静默隐藏反馈：${String(error)}`,
+      );
+    }
+    try {
+      if (operation.op === "upsert" && validRecord(operation.record)) {
+        records.set(operation.record.id, operation.record);
+      } else if (operation.op === "resolve") {
+        requiredText(operation.id, "resolve.id");
+        if (!STATUSES.has(operation.status)) throw new Error("resolve.status 不受支持");
+        requiredText(operation.resolution, "resolve.resolution");
+        instant(operation.at, "resolve.at");
+        const previous = records.get(operation.id);
+        if (!previous) throw new Error(`resolve 引用了未知反馈 ${operation.id}`);
+        records.set(operation.id, {
+          ...previous,
+          status: operation.status,
+          resolution: operation.resolution,
+          updated_at: operation.at,
+        });
+      } else {
+        throw new Error("未知操作或缺少反馈标识");
+      }
+    } catch (error) {
+      throw new FeedbackStoreCorruptionError(
+        `持续检视索引第 ${index + 1} 行损坏，已停止读写，不能静默隐藏反馈：${String(error)}`,
+      );
+    }
+  }
+  const observed = [...records.values()];
+  return { observed, updated: [...observed].sort((a, b) => a.updated_at.localeCompare(b.updated_at)), tail };
+}
+
 export class FeedbackStore {
   constructor(readonly path: string) {}
 
-  list(): FeedbackRecord[] {
-    if (!existsSync(this.path)) return [];
-    const records = new Map<string, FeedbackRecord>();
-    const text = readFileSync(this.path, "utf-8");
-    const lines = text.split(/\r?\n/);
-    for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index];
-      if (!line.trim()) continue;
-      let operation: Operation;
-      try {
-        operation = JSON.parse(line) as Operation;
-      } catch (error) {
-        // 只宽容真正被进程截断的最后一行 JSON。完整 JSON 即使没有末尾
-        // 换行，也必须继续做语义校验；不能把伪造操作当 torn tail 跳过。
-        const truncatedTail = index === lines.length - 1 && !text.endsWith("\n");
-        if (truncatedTail) break;
-        throw new FeedbackStoreCorruptionError(
-          `持续检视索引第 ${index + 1} 行损坏，已停止读写，不能静默隐藏反馈：${String(error)}`,
-        );
-      }
-      try {
-        if (operation.op === "upsert" && validRecord(operation.record)) {
-          records.set(operation.record.id, operation.record);
-        } else if (operation.op === "resolve") {
-          requiredText(operation.id, "resolve.id");
-          if (!STATUSES.has(operation.status)) throw new Error("resolve.status 不受支持");
-          requiredText(operation.resolution, "resolve.resolution");
-          instant(operation.at, "resolve.at");
-          const previous = records.get(operation.id);
-          if (!previous) throw new Error(`resolve 引用了未知反馈 ${operation.id}`);
-          records.set(operation.id, {
-            ...previous,
-            status: operation.status,
-            resolution: operation.resolution,
-            updated_at: operation.at,
-          });
-        } else {
-          throw new Error("未知操作或缺少反馈标识");
-        }
-      } catch (error) {
-        throw new FeedbackStoreCorruptionError(
-          `持续检视索引第 ${index + 1} 行损坏，已停止读写，不能静默隐藏反馈：${String(error)}`,
-        );
-      }
+  private projection(): FeedbackProjection | undefined {
+    const path = resolve(this.path);
+    try {
+      return feedbackCache.read(path, () => readFeedbackProjection(path));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
     }
-    return [...records.values()].sort((a, b) =>
-      a.updated_at.localeCompare(b.updated_at));
+  }
+
+  list(order: "updated" | "observed" = "updated"): FeedbackRecord[] {
+    return structuredClone(this.projection()?.[order] ?? []);
   }
 
   upsert(records: FeedbackRecord[]): void {
     records.forEach((record) => validRecord(record));
-    const current = new Map(this.list().map((record) => [record.id, record]));
+    const current = new Map(this.projection()?.updated.map((record) => [record.id, record]));
     for (const record of records) {
       const previous = current.get(record.id);
       if (previous && previous.batch_id === record.batch_id) continue;
-      this.append({ op: "upsert", record });
+      const next = previous && endedMrFeedback(previous) && previous.source_id === record.source_id
+        && previous.source_revision === record.source_revision
+        ? { ...record, status: previous.status, resolution: previous.resolution, updated_at: previous.updated_at }
+        : record;
+      this.append({ op: "upsert", record: next });
     }
   }
 
@@ -177,9 +214,11 @@ export class FeedbackStore {
     requiredText(id, "resolve.id");
     if (!STATUSES.has(status)) throw new Error("resolve.status 不受支持");
     requiredText(resolution, "resolve.resolution");
-    if (!this.list().some((record) => record.id === id)) {
+    const existing = this.projection()?.observed.find(record => record.id === id);
+    if (!existing) {
       throw new Error(`resolve 引用了未知反馈 ${id}`);
     }
+    if (endedMrFeedback(existing)) return;
     this.append({
       op: "resolve", id, status, resolution,
       at: new Date().toISOString(),
@@ -197,23 +236,13 @@ export class FeedbackStore {
   /** A crash may leave only the final JSON line torn.  Trim that suffix before
    * appending; any corrupt complete/middle line remains a fail-closed error. */
   private repairTruncatedTail(): void {
-    if (!existsSync(this.path)) return;
-    const text = readFileSync(this.path, "utf-8");
-    if (!text || text.endsWith("\n")) {
-      // list() performs the strict middle-line validation.
-      this.list();
-      return;
-    }
-    const lastBreak = text.lastIndexOf("\n");
-    const tail = text.slice(lastBreak + 1);
-    try {
-      JSON.parse(tail);
+    const tail = this.projection()?.tail;
+    if (!tail) return;
+    if ("addNewline" in tail) {
       // A complete final record missing only its newline is preserved.
       writeFileSync(this.path, "\n", { encoding: "utf-8", flag: "a" });
-    } catch {
-      truncateSync(this.path, lastBreak < 0 ? 0
-        : Buffer.byteLength(text.slice(0, lastBreak + 1), "utf-8"));
+    } else {
+      truncateSync(this.path, tail.truncateAt);
     }
-    this.list();
   }
 }

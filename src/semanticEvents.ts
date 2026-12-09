@@ -18,6 +18,7 @@ export type SemanticEventKind =
   | "session_started"
   | "user_message"
   | "assistant_message"
+  | "model_usage"
   | "tool_requested"
   | "tool_output"
   | "tool_finished"
@@ -27,7 +28,9 @@ export type SemanticEventKind =
   | "turn_finished"
   | "session_ended"
   | "human_decision"
+  | "codecheck_progress"
   | "push_file_list"
+  | "git_push_receipt"
   /** 检视提交(问题域,ADR-0007):用户对分析报告的检视意见清单落账
    * ——过程问答投影靠它呈现"这轮为什么重跑"。 */
   | "review_submitted"
@@ -50,6 +53,7 @@ const REQUIRED_PAYLOAD: Record<SemanticEventKind, readonly string[]> = {
   session_started: ["resume"],
   user_message: ["text"],
   assistant_message: ["text"],
+  model_usage: ["thinking_level", "reasoning_tokens", "duration_ms", "purpose", "provider", "model", "stop_reason"],
   tool_requested: ["call_id", "name", "input"],
   tool_output: ["name", "text", "log_path"],
   tool_finished: ["call_id", "name", "input", "is_error", "result"],
@@ -60,7 +64,9 @@ const REQUIRED_PAYLOAD: Record<SemanticEventKind, readonly string[]> = {
   turn_finished: ["reason"],
   session_ended: ["reason", "detail"],
   human_decision: ["waiting_id", "state_version", "decision", "notes"],
+  codecheck_progress: ["text"],
   push_file_list: ["branch", "head_sha"],
+  git_push_receipt: ["sha", "ref", "remote"],
   review_submitted: ["count", "text"],
   /** 磁盘治理(票 01/03):终态现场或构建产物回收落账。bytes=本次
    *  回收字节数;scope=repo(整仓现场)或 products(构建产物)。 */
@@ -125,7 +131,8 @@ export class EventLog {
     if (error) throw new EventLogError(error);
     if (event.eventId <= this.lastEventId()) return false;
     mkdirSync(dirname(this.path), { recursive: true });
-    appendFileSync(this.path, JSON.stringify(event) + "\n", "utf-8");
+    appendFileSync(this.path, JSON.stringify(event) + "\n", { encoding: "utf8",
+      flush: event.kind === "user_message" && typeof event.payload?.intervention_id === "string" });
     this.last = event.eventId;
     try {
       this.mirror?.(event);
@@ -158,4 +165,9 @@ export class EventLog {
         cause instanceof Error ? cause.message : String(cause));
     }
   }
+}
+
+export function deliveredInterventionIds(events: readonly SemanticEvent[]): Set<string> {
+  return new Set(events.flatMap(event => event.kind === "user_message" && event.payload?.via === "interrupt"
+    && typeof event.payload.intervention_id === "string" ? [event.payload.intervention_id] : []));
 }

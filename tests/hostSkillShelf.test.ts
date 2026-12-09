@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics, DATA_INTEGRITY_NOTICE } from "../src/dataIntegrity.ts";
 /**
  * 团队 Skill 货架契约(知识资产运营第一步,只读):
  * 货架回答"现在生效的是什么"——包括放坏了的。足迹(knowledge-insights
@@ -58,9 +59,8 @@ test("货架照见全部 SKILL.md:可装载给身份指纹,坏的标出来并说
 
   const broken = shelf.skills.find((skill) => skill.name === "broken-skill")!;
   assert.equal(broken.loadable, false, "pi 装载器是装载性的唯一判据");
-  assert.ok(shelf.warnings.some((warning) =>
-    warning.includes("broken-skill/SKILL.md") && warning.includes("不可装载")),
-  "坏件要有指向具体文件的警告,不能只标 flag");
+  assert.deepEqual(shelf.warnings, [DATA_INTEGRITY_NOTICE]);
+  assert.ok(dataIntegrityDiagnostics(dataDir).some(record => record.path === "skills/broken-skill/SKILL.md" && record.reason.includes("装载器未接受")));
 });
 
 test("货架随团队知识运营接口一起出——零足迹时资产也可见", () => {
@@ -96,5 +96,6 @@ test("skills 根缺席如实说,不伪造空货架;软链接跳过并留痕", ()
   }
   const shelf = listHostSkillShelf(dataDir);
   assert.deepEqual(shelf.skills.map((skill) => skill.name), ["real"]);
-  assert.ok(shelf.warnings.some((warning) => warning.includes("软链接")));
+  assert.deepEqual(shelf.warnings, [DATA_INTEGRITY_NOTICE]);
+  assert.ok(dataIntegrityDiagnostics(dataDir).some(record => record.reason.includes("软链接")));
 });

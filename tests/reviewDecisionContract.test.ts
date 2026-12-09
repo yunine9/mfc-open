@@ -7,13 +7,16 @@ import { execFileSync } from "node:child_process";
 import { TaskService } from "../src/taskService.ts";
 import { createPrePushVerification, beginPrePushAttempt } from "../src/prePushVerification.ts";
 import { HumanGate } from "../src/humanGate.ts";
-import { explicitlyRequestsReviewFeedback, pendingReviewAnnotation, isReviewAdjustmentAnswer, reviewDecisionContract, REVIEW_ADJUST, REVIEW_HOLD } from "../src/reviewDecisionContract.ts";
+import { visibleDecisionOptions } from "../web/src/taskWaiting.ts";
+import { explicitlyRequestsReviewFeedback, pendingReviewAnnotation, isReviewAdjustmentAnswer, reviewDecisionContract, REVIEW_ADJUST } from "../src/reviewDecisionContract.ts";
 import { stepChoiceEffects } from "../src/kernelChoices.ts";
 import { isPushConfirmation } from "../web/src/decisionSelection.ts";
+import { LubanApprovalGateway } from "../src/lubanApproval.ts";
 
+const REVIEW_HOLD = "暂不确认，我先核对";
 const kernelRoot = join(process.cwd(), "kernel");
 const effects = stepChoiceEffects(kernelRoot, "delivery_review");
-const raw = { questions: [{ question: "是否按当前范围推送？", options: ["推送至远端 master_ABC 并发起 MR", "暂不推送,我先本地核对"], recommended: "推送至远端 master_ABC 并发起 MR" }] };
+const raw = { purpose: "confirmation", questions: [{ question: "是否按当前范围推送？", options: ["推送至远端 master_ABC 并发起 MR", "暂不推送,我先本地核对"], recommended: "推送至远端 master_ABC 并发起 MR" }] };
 
 test("批注是否待处理只看状态，明确修改意见与暂缓答复分开", () => {
   for (const route of [undefined, "agent", "owner_reply", "owner_decision", "legacy"]) {
@@ -32,13 +35,27 @@ test("批注是否待处理只看状态，明确修改意见与暂缓答复分�
 test("模型自造正式检视选项归一为真实确认契约，暂缓没有返工或确认效果", () => {
   const contract = reviewDecisionContract(raw, effects);
   const options = (contract.question as typeof raw).questions[0].options;
-  assert.deepEqual(options, [effects[0].answers[0], REVIEW_ADJUST, REVIEW_HOLD]);
+  assert.deepEqual(options, [effects[0].answers[0], REVIEW_ADJUST]);
   assert.equal(contract.effects.some(effect => effect.answers.includes(REVIEW_HOLD)), false);
   assert.equal(contract.effects.find(effect => effect.handlesFeedback)?.answers[0], REVIEW_ADJUST);
   assert.deepEqual(reviewDecisionContract(contract.question, effects), contract, "重复读取不会换选项或重复添加效果");
   assert.equal(raw.questions[0].options[0], "推送至远端 master_ABC 并发起 MR", "不得修改原始历史问题");
   assert.deepEqual(reviewDecisionContract({ ...raw, purpose: "clarification" }, effects).question, { ...raw, purpose: "clarification" });
-  assert.equal(reviewDecisionContract({ questions: [...raw.questions, ...raw.questions] }, effects).effects, effects);
+  assert.deepEqual(reviewDecisionContract({ questions: [...raw.questions, ...raw.questions] }, effects).effects, []);
+  assert.deepEqual(reviewDecisionContract({ questions: [{ question: "保留期限是多少天？" }] }, effects), {
+    question: { purpose: "clarification", questions: [{ question: "保留期限是多少天？" }] }, effects: [] });
+});
+
+test("正式检视所在步骤也保留未标用途的业务问题和选项，用户原答复能写回", async () => {
+  const question = { questions: [{ question: "这次数据保留期选哪种？", options: ["继续保留 90 天", "改为 30 天"] }] };
+  const contract = reviewDecisionContract(question, effects);
+  assert.deepEqual(contract, { question: { ...question, purpose: "clarification" }, effects: [] });
+  const f = fixture(false, question, "delivery_review");
+  const card = f.service.get("task-19")!.waiting!;
+  assert.deepEqual(card.question, { ...question, purpose: "clarification" });
+  await f.service.decide("task-19", { waiting_id: card.waiting_id, state_version: card.state_version, actor: "owner",
+    selected_options: { "这次数据保留期选哪种？": "继续保留 90 天" } });
+  assert.deepEqual(f.gate.get(card.waiting_id)?.answers, { "这次数据保留期选哪种？": "继续保留 90 天" });
 });
 
 const specQuestion = "本地 Spec 是否确认？";
@@ -47,6 +64,47 @@ const specRaw = { questions: [{ question: specQuestion, options: [
   "Spec 无需再调整，确认生成 Story", specAdjust,
 ] }] };
 const specEffects = stepChoiceEffects(kernelRoot, "open");
+
+test("责任人打回代码检视后继续处理，同一张卡重试只保留一条消息", async t => {
+  const f = fixture(false, raw);
+  t.after(() => f.service.shutdown());
+  const card = f.service.get("task-19")!.waiting!;
+  const decision = { waiting_id: card.waiting_id, state_version: card.state_version, actor: "owner",
+    selected_options: { [raw.questions[0].question]: REVIEW_ADJUST }, comment: "补上空值处理" };
+  await f.service.decide("task-19", decision);
+  await f.service.decide("task-19", decision);
+  assert.deepEqual(f.task.pendingOwnerMessages.map((message: { id: string }) => message.id), [card.waiting_id]);
+  assert.equal(f.service.get("task-19")?.status, "queued");
+  assert.match(f.gate.get(card.waiting_id)?.notes ?? "", /补上空值处理/);
+});
+
+for (const actor of ["owner", "reviewer"]) test(`决定卡自由答复按提交人进入待处理队列（${actor}）`, async t => {
+  const question = "B 对空值应如何处理？";
+  const f = fixture(false, { purpose: "clarification", questions: [{ question }] }, "build");
+  t.after(() => f.service.shutdown());
+  const card = f.service.get("task-19")!.waiting!;
+  await f.service.decide("task-19", { waiting_id: card.waiting_id, state_version: card.state_version,
+    actor, free_responses: { [question]: "返回空数组" } });
+  assert.deepEqual(f.task.pendingOwnerMessages?.map((message: { id: string }) => message.id) ?? [],
+    actor === "owner" ? [card.waiting_id] : []);
+  assert.deepEqual(f.gate.get(card.waiting_id)?.answers, { [question]: "返回空数组" });
+});
+
+test("小协作平台打回代码检视时按真实责任人继续处理，保留意见原话", async t => {
+  const f = fixture(false, raw);
+  t.after(() => f.service.shutdown());
+  const card = f.service.get("task-19")!.waiting!;
+  const token = "test-approval-token-at-least-32-bytes";
+  const gateway = new LubanApprovalGateway(f.service, { token, accountEnabled: () => true });
+  const send = (message_id: string, content: string) => gateway.handle({ token,
+    rawBody: JSON.stringify({ message_id, sender: "owner", content }) });
+  assert.equal((await send("list", "待审批")).status, 200);
+  assert.equal((await send("adjust", "2：补上空值处理")).status, 200);
+  const resolved = f.gate.get(card.waiting_id)!;
+  assert.equal(resolved.decided_by, "owner");
+  assert.equal(resolved.notes, "补上空值处理");
+  assert.equal(f.task.pendingOwnerMessages?.[0]?.id, card.waiting_id);
+});
 
 test("Spec 原生调整文案直接取得处理检视意见效果", () => {
   const contract = reviewDecisionContract(specRaw, specEffects);
@@ -71,6 +129,14 @@ for (const [step, adjustment] of [
     options: [confirm, adjustment] }] }, stepEffects);
   assert.equal(contract.effects.some(effect => effect.handlesFeedback
     && effect.answers.includes(adjustment)), true);
+  const options = [confirm, adjustment];
+  const question = { questions: [{ question: "是否确认？", options }] };
+  const waiting = { step, waiting_id: step, state_version: 1, question,
+    choice_effects: contract.effects.map(effect => ({ key: effect.key, answers: effect.answers,
+      closes_feedback: effect.closesFeedback, handles_feedback: effect.handlesFeedback, allows_source_edit: effect.allowsSourceEdit })) };
+  assert.deepEqual(visibleDecisionOptions(waiting, options), [confirm]);
+  assert.deepEqual(visibleDecisionOptions({ ...waiting, choice_effects: undefined }, options), [confirm]);
+
 });
 
 function fixture(mr = false, cardRaw: Record<string, unknown> = raw, pulseStep = "delivery_review") {
@@ -136,7 +202,7 @@ for (const prior of ["draft", "owner_pending"]) for (const answer of ["需要调
 });
 
 test("旧卡仍可查看 diff，但暂不确认不消费旧清单、不推送、不改提交", async () => {
-  const f = fixture();
+  const f = fixture(false, { questions: [{ question: raw.questions[0].question, options: [effects[0].answers[0], REVIEW_ADJUST, REVIEW_HOLD] }] });
   const card = f.service.get("task-19")!.waiting!;
   assert.equal(card.recommended_view, "diff");
   assert.equal(isPushConfirmation(card), false);
@@ -160,22 +226,34 @@ for (const mr of [false, true]) test(`意见排队与决定送达完整链路（
   const projection = await f.service.listAnnotationsAsync("task-19", { username: "owner", can_override: false, can_route_others: true });
   assert.equal(projection.closures.find(item => item.id === first.id)?.text, "已排队，等当前决定");
   assert.equal(projection.closures.find(item => item.id === first.id)?.receipt_missing, false);
+  const store = f.api.annotations(f.task);
+  const beforeDecision = readFileSync(store.path, "utf8");
   const card = f.service.get("task-19")!.waiting!;
   await assert.rejects(f.service.decide("task-19", { waiting_id: card.waiting_id, state_version: card.state_version, actor: "owner", selected_options: { [raw.questions[0].question]: effects[0].answers[0] } }), /未闭环/);
   await f.service.decide("task-19", { waiting_id: card.waiting_id, state_version: card.state_version, actor: "owner", selected_options: { [raw.questions[0].question]: REVIEW_ADJUST } });
   const resolved = f.gate.get(card.waiting_id)!;
   assert.match(resolved.notes, /补边界测试/); assert.match(resolved.notes, /保留接口兼容性/);
-  assert.match(resolved.notes, /补异常处理/, "责任人选择按意见修复会统一提交另一条待处理意见");
+  assert.doesNotMatch(resolved.notes, /补异常处理/, "澄清卡只送已经排队的意见");
   assert.equal(f.api.annotations(f.task).list().find((item: any) => item.id === first.id).sent_via, "decision");
-  assert.equal(f.api.annotations(f.task).list().find((item: any) => item.id === second.id).sent_via, "decision");
+  assert.equal(f.api.annotations(f.task).list().find((item: any) => item.id === second.id).status, "draft");
   assert.equal(f.task.pendingResume.decision, REVIEW_ADJUST);
+  assert.match(f.task.pendingResume.notes, /补边界测试/);
+  writeFileSync(store.path, beforeDecision);
   const recovered = new TaskService({ dataDir: f.api.options.dataDir, provider: "unused", model: "unused", modelsJson: {}, maxConcurrent: 0 });
   recovered.recover();
   assert.match((recovered as any).tasks.get("task-19").pendingResume.notes, /保留接口兼容性/);
+  const after = await recovered.listAnnotationsAsync("task-19", { username: "owner", can_override: false, can_route_others: true });
+  assert.equal(after.closures.find(item => item.id === first.id)?.text, "等待 Agent 答复");
+  assert.equal(after.closures.find(item => item.id === first.id)?.bucket, "agent");
+  assert.equal(after.items.find(item => item.id === first.id)?.sent_by, "owner");
+  assert.equal(after.items.find(item => item.id === second.id)?.status, "draft");
 });
 
 test("澄清期间补充两条意见，答复时携带各自附言且不重复", async () => {
   const f = fixture(true, { purpose: "clarification", questions: [{ question: raw.questions[0].question, options: [effects[0].answers[0], REVIEW_ADJUST] }] });
+  f.task.summary.delivery.loop = { kind: "review", review_source: "workspace", state: "repairing" };
+  const draft = f.service.addAnnotation("task-19", { author: "owner", artifact: "diff", file: "a.ts", line: 1,
+    anchor: "value", kind: "code", note: "留到下一批再交办" });
   const ids: string[] = [];
   for (const [note, context] of [["第一条边界测试", "保留接口"], ["第二条异常处理", "覆盖失败分支"]]) {
     const item = f.service.addAnnotation("task-19", { author: "reviewer", artifact: "diff", file: "a.ts", line: 1, anchor: "export const value = 1;", kind: "code", note });
@@ -186,12 +264,56 @@ test("澄清期间补充两条意见，答复时携带各自附言且不重复",
   const card = f.service.get("task-19")!.waiting!;
   await f.service.decide("task-19", { waiting_id: card.waiting_id, state_version: card.state_version, actor: "owner", selected_options: { [raw.questions[0].question]: REVIEW_ADJUST } });
   const notes = f.gate.get(card.waiting_id)!.notes!;
+  assert.doesNotMatch(notes, /留到下一批再交办/);
+  assert.equal(f.api.annotations(f.task).list().find((item: any) => item.id === draft.id)?.status, "draft");
   for (const phrase of ["第一条边界测试", "第二条异常处理", "保留接口", "覆盖失败分支"]) {
     assert.equal(notes.split(phrase).length - 1, 1);
   }
   assert.equal(f.api.annotations(f.task).list().filter((item: any) => ids.includes(item.id) && item.sent_via === "decision").length, 2);
 });
 
+
+test("其他人的草稿和当前版本回执都要先处置，最后一条闭环后可以自定义答复", async () => {
+  const f = fixture(false, specRaw, "open");
+  const item = f.service.addAnnotation("task-19", { author: "reviewer", artifact: "spec", file: "spec.md",
+    line: 1, anchor: "重试", note: "说明超时行为", kind: "doc" });
+  const card = f.service.get("task-19")!.waiting!;
+  const reply = () => f.service.decide("task-19", { waiting_id: card.waiting_id, state_version: card.state_version,
+    actor: "owner", free_responses: { [specQuestion]: "先补充一次技术评估" } });
+  await assert.rejects(reply(), /还有 1 条检视意见未闭环/);
+  const store = f.api.annotations(f.task);
+  store.markSent([item.id], "decision", "owner");
+  store.respond(item.id, { outcome: "fixed", summary: "已说明", evidence: ["spec.md:1"] });
+  await assert.rejects(reply(), /还有 1 条检视意见未闭环/);
+  store.resolveAsOwner(item.id, "owner", { revision: 0, outcome: "fixed", reason: "" });
+  await reply();
+  assert.equal(f.gate.get(card.waiting_id)?.decision, "先补充一次技术评估");
+});
+
+test("旧的单题检视卡也能先保存整体意见，从看板交办", async () => {
+  const answer = "根据检视意见修改";
+  const question = "这份设计可以通过吗？";
+  const f = fixture(false, { questions: [{ question, options: ["通过", answer] }] }, "coding");
+  const card = f.service.get("task-19")!.waiting!;
+  const note = f.service.saveOverallReview("task-19", "owner", "测试要覆盖空输入", {
+    waiting_id: card.waiting_id, state_version: card.state_version, answer,
+  });
+  assert.equal(note.status, "draft");
+  assert.equal(f.gate.get(card.waiting_id)?.status, "waiting");
+  await f.service.sendAnnotations("task-19", [note.id], "owner", true);
+  assert.equal(f.gate.get(card.waiting_id)?.decision, answer);
+});
+
+test("升级前已排队的意见能从检视面板直接交办", async () => {
+  const f = fixture(false, specRaw, "open");
+  const item = f.service.addAnnotation("task-19", { author: "reviewer", artifact: "spec", file: "spec.md",
+    line: 1, anchor: "重试", note: "说明超时行为", kind: "doc" });
+  const store = f.api.annotations(f.task);
+  store.markSent([item.id], "queued_decision", "owner");
+  const sent = await f.service.sendAnnotations("task-19", [item.id], "owner", true);
+  assert.deepEqual(sent.sent, [item.id]);
+  assert.equal(store.list()[0].sent_via, "decision");
+});
 
 test("Spec 仍需调整会把未提前提交的意见送给 Agent，并在恢复后保持联动状态", async () => {
   const f = fixture(false, specRaw, "open");
@@ -244,12 +366,63 @@ test("真实会话举卡与回注：模型自由文案变成流程选项，用�
     const outcome = await session.start("开始检视");
     assert.equal(outcome.status, "waiting_for_human");
     const waiting = outcome.waiting!;
-    assert.deepEqual((waiting.question as typeof raw).questions[0].options, [effects[0].answers[0], REVIEW_ADJUST, REVIEW_HOLD]);
+    assert.deepEqual((waiting.question as typeof raw).questions[0].options, [effects[0].answers[0], REVIEW_ADJUST]);
     const resolved = gate.resolve(waiting.waiting_id, { stateVersion: waiting.state_version, decision: effects[0].answers[0], answers: { [raw.questions[0].question]: effects[0].answers[0] }, notes: "按当前确认范围执行" });
     await session.resumeWithDecision(resolved);
     assert.equal(hookAnswers.some(value => JSON.stringify(value).includes(effects[0].answers[0])), true);
     assert.match(JSON.stringify(model.requests), /按当前确认范围执行/);
   } finally { session.dispose(); await model.stop(); }
+});
+
+test("同一张问答卡把追问答复和已排队意见实际交回会话，两个条目都更新", async () => {
+  const { CloudSession } = await import("../src/sessionDriver.ts");
+  const { ScriptedModelServer } = await import("../src/scriptedModel.ts");
+  const { EventLog } = await import("../src/semanticEvents.ts");
+  const { TranscriptStore } = await import("../src/transcriptStore.ts");
+  const { GateService } = await import("../src/gateService.ts");
+  const f = fixture();
+  const store = f.api.annotations(f.task);
+  const add = (note: string) => f.service.addAnnotation("task-19", { author: "reviewer", artifact: "diff",
+    file: "a.ts", line: 1, anchor: "value", kind: "code", note });
+  const asking = add("重试策略需要写清楚");
+  const queued = add("补充负值边界用例");
+  const untouched = add("暂留草稿，不在本次处理");
+  const question = "失败后最多重试几次？";
+  store.markSent([asking.id], "interrupt", "owner");
+  store.respond(asking.id, { outcome: "needs_clarification", summary: question, evidence: [] });
+  const model = new ScriptedModelServer([{ tool: { name: "AskUserQuestion", input: {
+    purpose: "clarification", annotation_ids: [asking.id], questions: [{ question }],
+  } } }, { text: "收到答复和边界用例。" }]);
+  await model.start();
+  const agentDir = join(f.task.summary.workspace, "test-agent");
+  mkdirSync(agentDir); writeFileSync(join(agentDir, "models.json"), JSON.stringify(model.modelsJson()));
+  const session = await CloudSession.create({ taskId: "task-19", workspace: f.cwd, agentDir,
+    provider: "maeflow", model: "scripted-v1", humanGate: f.gate, gate: new GateService(),
+    eventLog: new EventLog(join(agentDir, "events.jsonl")),
+    transcript: new TranscriptStore(join(agentDir, "transcript.jsonl"), "main"), currentStep: () => "inspect",
+  });
+  try {
+    const outcome = await session.start("处理检视意见");
+    assert.equal(outcome.status, "waiting_for_human");
+    const waiting = outcome.waiting!;
+    f.task.summary.waiting = waiting;
+    f.task.driver = session;
+    let continued: Promise<unknown> | undefined;
+    f.api.settle = (_task: unknown, turn: Promise<unknown>) => { continued = turn; return turn; };
+    assert.match((await f.service.sendAnnotations("task-19", [queued.id], "owner")).receipt!, /尚未送达/);
+    await f.service.decide("task-19", { waiting_id: waiting.waiting_id, state_version: waiting.state_version,
+      actor: "reviewer", free_responses: { [question]: "最多两次" } });
+    assert.ok(continued);
+    await continued;
+    const requests = JSON.stringify(model.requests);
+    assert.match(requests, /最多两次[\s\S]*补充负值边界用例/);
+    assert.doesNotMatch(requests, /暂留草稿/);
+    const after = await f.service.listAnnotationsAsync("task-19", { username: "owner", can_override: false, can_route_others: true });
+    assert.equal(after.items.find(item => item.id === asking.id)?.clarifications?.at(-1)?.answer, "最多两次");
+    assert.equal(after.items.find(item => item.id === queued.id)?.sent_by, "owner");
+    assert.equal(after.items.find(item => item.id === untouched.id)?.status, "draft");
+    for (const id of [asking.id, queued.id]) assert.equal(after.closures.find(item => item.id === id)?.text, "等待 Agent 答复");
+  } finally { session.dispose(); f.task.driver = undefined; await f.service.shutdown(); await model.stop(); }
 });
 
 for (const paused of [false, true]) test(`统一提交修改意见消费当前 Spec 检视卡${paused ? "（暂停后恢复）" : ""}`, async t => {
@@ -266,7 +439,7 @@ for (const paused of [false, true]) test(`统一提交修改意见消费当前 S
   }
   const before = await f.service.listAnnotationsAsync("task-19");
   assert.equal(before.submission.ordinary.enabled, true);
-  assert.match(before.submission.ordinary.hint, paused ? /恢复任务后/ : /无需再点/);
+  assert.match(before.submission.ordinary.hint, paused ? /恢复任务后/ : /逐条答复/);
   const submission = await f.service.sendAnnotations("task-19", [note.id], "owner");
   assert.match(submission.receipt!, paused ? /恢复任务后/ : /已接收/);
   if (paused) {
@@ -285,6 +458,7 @@ for (const paused of [false, true]) test(`统一提交修改意见消费当前 S
   assert.equal(resolved.status, "resolved");
   assert.match(resolved.decision ?? "", /Spec.*调整/);
   assert.match(resolved.notes ?? "", /补充失败分支/);
+  assert.equal(resolved.continuation?.owner_message, true);
   assert.equal(f.api.annotations(f.task).list()[0].status, "sent");
 });
 
@@ -310,14 +484,43 @@ test("单独提交一份材料的意见不夹带其他未提交草稿，且只�
   const add = (note: string) => f.service.addAnnotation("task-19", { author: "reviewer", artifact: "spec",
     file: "spec.md", line: 1, anchor: "行为", note, kind: "doc" });
   const selected = add("本次要求补充异常场景"), later = add("下一批才讨论性能要求");
+  const answered = add("现有接口是否保留");
+  await f.service.replyToAnnotation("task-19", answered.id, "owner", "沿用已有接口");
+  assert.equal(f.task.summary.status, "waiting_for_human");
   const card = f.service.get("task-19")!.waiting!;
   const result = await f.service.sendAnnotations("task-19", [selected.id], "owner");
   assert.deepEqual(result.sent, [selected.id]);
   assert.match(result.receipt!, /已接收 1 条/);
-  assert.match(f.gate.get(card.waiting_id)!.notes!, /本次要求补充异常场景/);
+  assert.equal(f.task.summary.status, "queued");
+  assert.equal(f.task.pendingResume.decision, specAdjust);
+  assert.match(f.task.pendingResume.notes, /本次要求补充异常场景/);
+  assert.doesNotMatch(f.task.pendingResume.notes, /现有接口是否保留|沿用已有接口/);
   assert.doesNotMatch(f.gate.get(card.waiting_id)!.notes!, /下一批才讨论性能要求/);
   assert.equal(f.service.listAnnotations("task-19").items.find(item => item.id === later.id)?.status, "draft");
   await assert.rejects(f.service.sendAnnotations("task-19", [selected.id], "owner"), /已经送出/);
+});
+
+test("整体意见保存后仍然等人，交办只发送选中的意见", async t => {
+  const f = fixture(false, specRaw, "open");
+  t.after(() => f.service.shutdown());
+  const card = f.service.get("task-19")!.waiting!;
+  const reply = { waiting_id: card.waiting_id, state_version: card.state_version, answer: specAdjust };
+  const later = f.service.addAnnotation("task-19", { author: "reviewer", artifact: "spec",
+    file: "spec.md", line: 1, anchor: "行为", note: "刚刚新增的意见", kind: "doc" });
+  assert.throws(() => f.service.saveOverallReview("task-19", "owner", "", reply), /请填写整体意见/);
+  const { id } = f.service.saveOverallReview("task-19", "owner", "保留原接口", reply);
+  assert.equal(f.gate.get(card.waiting_id)!.status, "waiting");
+  const result = await f.service.sendAnnotations("task-19", [id], "owner");
+  assert.deepEqual(result.sent, [id]);
+  const item = f.service.listAnnotations("task-19").items.find(note => note.id === id)!;
+  assert.equal(item.note, "保留原接口");
+  assert.equal(item.status, "sent");
+  assert.deepEqual(f.gate.get(card.waiting_id)!.continuation?.annotation_ids, [id]);
+  assert.ok(f.task.pendingResume.notes.includes(id));
+  assert.equal(f.task.pendingResume.decision, specAdjust);
+  assert.match(f.task.pendingResume.notes, /保留原接口/);
+  assert.doesNotMatch(f.task.pendingResume.notes, /刚刚新增的意见|历史第 0 行/);
+  assert.equal(f.service.listAnnotations("task-19").items.find(item => item.id === later.id)?.status, "draft");
 });
 
 test("HTTP 提交入口：服务端说明与实际返工一致，检视人不能替责任人提交", async t => {
@@ -337,19 +540,36 @@ test("HTTP 提交入口：服务端说明与实际返工一致，检视人不能
   const owner = await login("owner"), reviewer = await login("reviewer");
   const note = f.service.addAnnotation("task-19", { author: "reviewer", artifact: "spec",
     file: "spec.md", line: 1, anchor: "行为", note: "补充业务失败时的反馈", kind: "doc" });
+  const second = f.service.addAnnotation("task-19", { author: "owner", artifact: "spec",
+    file: "spec.md", line: 2, anchor: "重试", note: "测试重试次数的上限", kind: "doc" });
+  const card = f.service.get("task-19")!.waiting!;
   const url = `${base}/tasks/task-19/annotations`;
   const before = await (await fetch(url, { headers: { cookie: owner } })).json() as { submission: { ordinary: { enabled: boolean; hint: string } } };
   assert.equal(before.submission.ordinary.enabled, true);
-  assert.match(before.submission.ordinary.hint, /无需再点/);
-  const send = (cookie: string) => fetch(`${url}/send`, {
-    method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify({ ids: [note.id] }) });
-  assert.equal((await send(reviewer)).status, 403);
-  assert.equal(f.service.listAnnotations("task-19").items[0].status, "draft");
-  const response = await send(owner);
+  assert.match(before.submission.ordinary.hint, /逐条答复/);
+  const save = (cookie: string, version = card.state_version, answer = specAdjust) => fetch(url, {
+    method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify({
+      note: "保留原接口，补充测试", overall_review: { waiting_id: card.waiting_id, state_version: version, answer } }) });
+  assert.equal((await save(reviewer)).status, 403);
+  assert.equal((await save(owner, card.state_version + 1)).status, 409);
+  assert.equal((await save(owner, card.state_version, specRaw.questions[0].options[0])).status, 409);
+  const saved = await save(owner);
+  assert.equal(saved.status, 201);
+  const savedNote = await saved.json() as { id: string; status: string };
+  assert.equal(savedNote.status, "draft");
+  assert.equal(f.gate.get(card.waiting_id)!.status, "waiting");
+  const response = await fetch(url + "/send", { method: "POST", headers: { cookie: owner }, body: JSON.stringify({
+    ids: [note.id, second.id, savedNote.id] }) });
   const result = await response.json() as { sent: string[]; receipt: string };
   assert.equal(response.status, 200);
-  assert.deepEqual(result.sent, [note.id]);
-  assert.match(result.receipt, /已接收 1 条/);
+  const overall = f.service.listAnnotations("task-19").items.find(item => item.note === "保留原接口，补充测试")!;
+  assert.equal(overall.status, "sent");
+  assert.deepEqual(new Set(result.sent), new Set([note.id, second.id, overall.id]));
+  assert.match(result.receipt, /已接收 3 条/);
   assert.equal(f.task.summary.status, "queued", "直接继续修改，不再等责任人重复答卡");
-  assert.match(f.task.pendingResume.notes, /补充业务失败时的反馈/);
+  assert.equal(f.task.pendingResume.decision, specAdjust);
+  for (const text of ["保留原接口，补充测试", "补充业务失败时的反馈", "测试重试次数的上限"]) {
+    assert.ok(f.task.pendingResume.notes.includes(text), text);
+  }
+  assert.equal((await save(owner)).status, 409, "已过期的阶段不能再保存意见");
 });

@@ -47,6 +47,15 @@ function at(offsetSeconds: number): string {
   return new Date(BASE + offsetSeconds * 1000).toISOString();
 }
 
+test("开发助手的长文字图保留末行、代码围栏和后续确认问题", () => {
+  const rows = Array.from({ length: 60 }, (_, i) => `  ├─ 模块 ${i + 1} ──────────────> 处理结果`);
+  const text = ["模块分层架构图", "```text", ...rows, "```", "请确认模块边界。"].join("\n");
+  const { items } = buildConversation({ events: [], waiting: [], annotations: [], annotationHistory: [],
+    feedback: [], assistant: [{ id: "diagram", at: at(0), role: "assistant", text }] });
+  const reply = items.find(item => item.kind === "assistant");
+  assert.equal(reply?.text, text);
+});
+
 let eventId = 0;
 function event(kind: string, ts: string, payload: Record<string, unknown>,
   sessionId = "main"): Record<string, unknown> {
@@ -58,15 +67,44 @@ function kinds(items: ConversationItem[]): string[] {
   return items.map((item) => item.kind);
 }
 
-test("每轮推送清单独立呈现，不受普通会话文字截断限制", () => {
+test("检视看板只显示交办后主 Agent 最新的成功改动和真实验证状态", () => {
+  const store = new AnnotationStore(join(mkdtempSync(join(tmpdir(), "mfc-review-activity-")), "annotations.jsonl"));
+  const note = store.add({ author: "owner", artifact: "src/a.ts", file: "src/a.ts", line: 1,
+    note: "补齐边界处理", anchor: "parse", kind: "code" });
+  store.markSent([note.id], "interrupt");
+  const sentAt = Date.parse(store.list()[0].sent_at!);
+  const ts = (offset: number) => new Date(sentAt + offset).toISOString();
+  const events = [
+    event("tool_finished", ts(-1), { name: "Edit", input: { path: "src/old.ts" } }),
+    event("tool_finished", ts(1), { name: "Write", input: { path: "src/a.ts" } }),
+    event("tool_finished", ts(2), { name: "Edit", input: { path: "src/b.ts" }, is_error: true }),
+    event("tool_finished", ts(3), { name: "Edit", input: { path: "src/child.ts" } }, "child-1"),
+    event("tool_requested", ts(4), { name: "Bash", call_id: "test", input: { command: "cd /repo && npm run test:parser" } }),
+    event("tool_requested", ts(5), { name: "Bash", call_id: "other", input: { command: "echo npm test" } }),
+  ];
+  const view = (running: boolean) => buildConversation({ events, running, waiting: [],
+    annotations: store.list(), annotationHistory: store.history(), feedback: [] });
+  assert.deepEqual(view(true).review_activity, { edit: "src/a.ts",
+    validation: { command: "npm run test:parser", running: true } });
+  assert.deepEqual(view(false).review_activity, { edit: "src/a.ts" });
+  events.push(event("tool_finished", ts(6), { name: "Bash", call_id: "test",
+    input: { command: "cd /repo && npm run test:parser" }, is_error: false }));
+  assert.deepEqual(view(true).review_activity, { edit: "src/a.ts",
+    validation: { command: "npm run test:parser", running: false } });
+});
+
+test("后台推送文件记录不占协作消息，也不把 Agent 的话拆成两段", () => {
   const files = Array.from({ length: 232 }, (_, i) => ({ path: `build/output-${i}.o`, label: "新增" }));
   const view = buildConversation({ events: [
+    event("assistant_message", at(0), { text: "已修正金额。" }),
     event("push_file_list", at(1), { branch: "feature", head_sha: "a".repeat(40), files }),
     event("push_file_list", at(2), { branch: "feature", head_sha: "b".repeat(40), base_sha: "a".repeat(40), files: [{ path: "src/a.ts", label: "修改" }] }),
+    event("assistant_message", at(3), { text: "验证通过。" }),
   ], waiting: [], annotations: [], annotationHistory: [], feedback: [] });
-  assert.equal(view.items.length, 2);
-  assert.deepEqual((view.items[0] as Extract<ConversationItem, {kind:"push_file_list"}>).manifest.files, files);
-  assert.equal((view.items[1] as Extract<ConversationItem, {kind:"push_file_list"}>).manifest.files?.length, 1);
+  assert.deepEqual(kinds(view.items), ["turn"]);
+  const [turn] = view.items;
+  assert.ok(turn.kind === "turn");
+  assert.deepEqual(turn.texts.map(text => text.text), ["已修正金额。", "验证通过。"]);
 });
 
 test("主会话按回合合并,工具步骤折成计数,子会话与 AskUserQuestion 不进流", () => {
@@ -166,6 +204,30 @@ test("卡与决定来自 waiting.json:谁点的、答了什么、澄清卡针对
   assert.deepEqual(clarification.annotation_ids, ["a-1"]);
   assert.equal(clarification.status, "waiting");
   assert.equal(clarification.questions[0].question, "长文按字数还是任务?");
+});
+
+test("连续返工保留每次的完整原话，跨版本和迟到的回执仍属于各自的返工", () => {
+  const dir = mkdtempSync(join(tmpdir(), "conv-rework-"));
+  const store = new AnnotationStore(join(dir, "annotations.jsonl"), true);
+  const item = store.add({ author: "lin", artifact: "spec.md", file: "spec.md", line: 1,
+    anchor: "格式", note: "规范名称", kind: "doc" });
+  store.markSent([item.id], "interrupt");
+  store.respond(item.id, { outcome: "fixed", summary: "已转大写", evidence: ["spec.md:1"] });
+  const requests = ["保留空格。".repeat(160), ""];
+  for (const [index, request] of requests.entries()) {
+    store.reopen(item.id, "lin", { reworkRequest: request }, true);
+    store.markSent([item.id], "interrupt");
+    store.respond(item.id, { outcome: "fixed", summary: `结果 ${index + 1}`, evidence: [`spec.md:${index + 2}`] });
+  }
+  const history = store.history();
+  history.push({ op: "respond", id: item.id, response: { revision: 1, outcome: "fixed",
+    summary: "旧答复", evidence: [], responded_at: new Date().toISOString() } });
+  const { items } = buildConversation({ events: [], waiting: [], feedback: [], annotations: store.list(), annotationHistory: history });
+  assert.deepEqual(items.filter(row => row.kind === "reopened").map(row => [row.returned, row.request]),
+    [[1, requests[0]], [2, ""]]);
+  const replies = items.filter(row => row.kind === "receipts").flatMap(row => row.items);
+  assert.deepEqual(replies.map(row => [row.returned, row.current, row.evidence?.[0]]),
+    [[0, true, "spec.md:1"], [1, true, "spec.md:2"], [2, true, "spec.md:3"], [1, false, undefined]]);
 });
 
 test("批注账还原成:送出→回执合批→追问答复→退回→旧版本回执不算数→确认", () => {
@@ -328,4 +390,12 @@ test("跨仓同步进流:收到的标 received、自己发的标 published,按�
   assert.equal(syncs[1].direction, "published");
   assert.equal(syncs[1].targets, 2);
   assert.ok(syncs[0].ts < syncs[1].ts, "按时间先后");
+});
+
+test("检视交办由意见记录呈现，协作区只把真实人工插话显示为消息", () => {
+  const view = buildConversation({ events: [
+    event("user_message", at(1), { via: "interrupt", source: "review_batch", text: "检视内部提示", display: "已交办检视意见" }),
+    event("user_message", at(2), { via: "interrupt", text: "请保留首字母" }),
+  ], annotations: [], feedback: [], waiting: [], annotationHistory: [] });
+  assert.deepEqual(view.items.flatMap(item => item.kind === "steer" ? [item.text] : []), ["请保留首字母"]);
 });

@@ -12,25 +12,26 @@
  * 组件在该 URL 下整页渲染工作台,studio 骨架:头部进度 + 左栏六标签
  * + 右栏协作对话框)。前端不推断状态:一切文案来自 /issues API 镜像。
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { IssueMrImport } from "../IssueMrImport";
 import {
   ISSUE_STATUS_TEXT,
   controlIssue,
   getIssue,
   isIssueActive,
+  isIssueWaiting,
   issueStageText,
   issueStatusText,
-  listIssues,
-  listPipelineRepairs,
+  listIssueCards,
   type AuthUser,
   type IssueDetail,
+  type IssueListRow,
   type IssueStatus,
   type IssueSummary,
 } from "../api";
 import { CancelSessionDialog, type CancelSessionInput } from "./CancelSessionDialog";
 import { Spinner } from "@/components/Spinner";
-import { startVisiblePolling } from "../visiblePolling";
+import { startVisibleRequestPolling } from "../visiblePolling";
 import { formatLocalDateTime } from "../time";
 import { repoName } from "./perRepo";
 import { dtsTicketUrl } from "./dtsTicket";
@@ -54,7 +55,7 @@ type IssueListFilter = "active" | IssueStatus | "all";
 const ISSUE_FILTER_STORAGE_KEY = "mae-flow:issue-list-filter";
 const ISSUE_FILTER_STATUSES: IssueStatus[] = [
   "waiting_user", "running", "queued", "failed",
-  "archived", "canceled",
+  "waiting_dts_continuation", "archived", "canceled",
 ];
 
 function readIssueListFilter(): IssueListFilter {
@@ -75,7 +76,7 @@ function readIssueListFilter(): IssueListFilter {
 export type IssueChildTab = "sessions" | "register" | "dts" | "pipeline";
 
 export function IssueBoard({ viewer, onNavigateProfile, initialOpenId = "",
-  onOpenIssue, onCloseIssue, childTab, onChildTabChange }: {
+  onOpenIssue, onCloseIssue, childTab, onChildTabChange, onListChanged }: {
   viewer: AuthUser;
   onNavigateProfile?: () => void;
   /** 深链 /issues/:id 带进来的会话(通知点开、新页签打开即达):作
@@ -92,8 +93,12 @@ export function IssueBoard({ viewer, onNavigateProfile, initialOpenId = "",
   childTab: IssueChildTab;
   /** 子页签选择上报(App 写状态/持久化/历史快照)。 */
   onChildTabChange?: (tab: IssueChildTab) => void;
+  onListChanged?: () => void;
 }) {
-  const [issues, setIssues] = useState<IssueSummary[]>([]);
+  const scope = childTab === "pipeline" ? "pipeline" : "mine";
+  const [list, setList] = useState<{ scope: typeof scope; rows: IssueListRow[] }>();
+  const issues = list?.scope === scope ? list.rows : [];
+  const listPolling = useRef<ReturnType<typeof startVisibleRequestPolling> | undefined>(undefined);
   /** DTS 发起成功的新会话(ADR-0040):「问题会话」子页签顶部的成功
    * 横幅内容——切换子页签后用户不至对着列表猜哪张是新发起的,单号
    * 可点直达工作台。再发起一批整体顶掉,「知道了」撤下。 */
@@ -103,6 +108,7 @@ export function IssueBoard({ viewer, onNavigateProfile, initialOpenId = "",
   // 同步过来,导航与右侧内容不错位。
   useEffect(() => { setOpenId(initialOpenId); }, [initialOpenId]);
   const [detail, setDetail] = useState<IssueDetail | undefined>();
+  const detailPolling = useRef<ReturnType<typeof startVisibleRequestPolling> | undefined>(undefined);
   /** 详情拉取是否失败过(当前 openId):失败页给重试入口,加载指示
    * 停转;重试由 detailRetry 强制重跑。 */
   const [detailFailed, setDetailFailed] = useState(false);
@@ -122,8 +128,7 @@ export function IssueBoard({ viewer, onNavigateProfile, initialOpenId = "",
 
   // 聚合徽章(与任务侧"当前任务"同款语义):待答复置前,需介入报警。
   // 按全量算,不跟着筛选走——告警不该因为翻历史就消失。
-  const waitingCount = scopedIssues.filter((issue) =>
-    issue.status === "waiting_user" || issue.status === "idle").length;
+  const waitingCount = scopedIssues.filter(issue => isIssueWaiting(issue.status)).length;
   const interventionCount = scopedIssues.filter((issue) =>
     issue.status === "failed").length;
 
@@ -145,44 +150,51 @@ export function IssueBoard({ viewer, onNavigateProfile, initialOpenId = "",
           ? issue.status === "waiting_user" || issue.status === "idle"
           : issue.status === statusFilter);
 
-  const refreshList = () => {
-    // 单一列表(ADR-0031,2026-09-16 修订):服务端按「归属或登记人是
-    // 自己」过滤,名下要推进的与登记给他人要跟踪的同列。
-    void (childTab === "pipeline" ? listPipelineRepairs() : listIssues()).then(setIssues).catch(() => undefined);
-  };
-  useEffect(() => startVisiblePolling(refreshList, 5000, document), [childTab]);
-
-  // URL 指向工作台时跟读详情;列表照常低频轮询。openId 变化即清旧
-  // detail(上一会话的内容不许顶在新 URL 下),detailRetry 并入依赖
-  // ——失败页的重试钮也靠它强制重拉。失败置 detailFailed 停转加载
-  // 指示,错误面在工作台门内自渲染。
+  const needsList = !openId && childTab !== "register";
   useEffect(() => {
-    if (!openId) {
-      setDetail(undefined);
-      setDetailFailed(false);
-      return;
-    }
-    let alive = true;
+    if (!needsList) return;
+    const polling = startVisibleRequestPolling(async signal => {
+      const rows = await listIssueCards(scope, signal);
+      if (!signal.aborted) setList({ scope, rows });
+    }, 30_000, document);
+    listPolling.current = polling;
+    return () => {
+      polling.stop();
+      listPolling.current = undefined;
+    };
+  }, [needsList, scope, viewer.username, viewer.role]);
+  const refreshList = () => {
+    listPolling.current?.refresh();
+    onListChanged?.();
+  };
+
+  // 首次打开、后台跟随和操作后的刷新共用同一个请求队列。
+  useEffect(() => {
     setDetail(undefined);
     setDetailFailed(false);
-    void getIssue(openId).then((next) => {
-      if (alive) setDetail(next);
-    }).catch((reason) => {
-      if (alive) {
-        setError(String(reason instanceof Error ? reason.message : reason));
-        setDetailFailed(true);
+    if (!openId) return;
+    let loaded = false;
+    const polling = startVisibleRequestPolling(async signal => {
+      try {
+        const next = await getIssue(openId, signal);
+        if (signal.aborted) return;
+        loaded = true;
+        setDetailFailed(false);
+        setDetail(next);
+      } catch (error) {
+        if (!signal.aborted && !loaded) {
+          setError(String(error instanceof Error ? error.message : error));
+          setDetailFailed(true);
+        }
+        throw error;
       }
-    });
+    }, 10_000, document);
+    detailPolling.current = polling;
     return () => {
-      alive = false;
+      polling.stop();
+      detailPolling.current = undefined;
     };
   }, [openId, detailRetry]);
-
-  // 状态/阶段/待办卡的低频刷新;执行过程的实时跟随在现场页签自己订 SSE。
-  useEffect(() => startVisiblePolling(() => {
-    if (!openId) return;
-    void getIssue(openId).then(setDetail).catch(() => undefined);
-  }, 10000, document), [openId]);
 
   /** 返回列表:清本地 state,URL 归位交给 onCloseIssue 统一写。 */
   const backToList = () => {
@@ -200,8 +212,9 @@ export function IssueBoard({ viewer, onNavigateProfile, initialOpenId = "",
       return <IssueSessionView
         detail={detail}
         viewerUsername={viewer.username}
+        viewerIsAdmin={viewer.role === "admin"}
         onBack={backToList}
-        onChanged={(next) => setDetail(next)}
+        onRefresh={async () => { await detailPolling.current?.refresh(); }}
         onListRefresh={refreshList}
         onError={setError}
         onNavigateProfile={onNavigateProfile}
@@ -377,7 +390,7 @@ export function IssueBoard({ viewer, onNavigateProfile, initialOpenId = "",
  * 既有独立类,issue-card-large 类保留作问题域胶囊配色与等待光效的
  * 锚点。焦点行只复述 API 字段(stage/round/stage_note),前端不推断状态。 */
 function IssueCard({ issue, onSettled }: {
-  issue: IssueSummary;
+  issue: IssueListRow;
   /** 终止成功后通知列表刷新(2026-09-08:列表卡直达终止,不再进工作台)。 */
   onSettled?: () => void;
 }) {
@@ -393,7 +406,7 @@ function IssueCard({ issue, onSettled }: {
   ].join("");
   // 终态(已归档/已取消)没有可终止的东西,按钮不渲染;failed 仍可终止
   // 清理——与工作台头部「终止会话」同一口径。
-  const terminatable = issue.status !== "archived" && issue.status !== "canceled";
+  const terminatable = isIssueActive(issue.status) && issue.status !== "waiting_dts_continuation";
 
   function terminate() {
     if (issue.scenario === "mr_repair") { void terminateWithReason({} as CancelSessionInput); return; }
@@ -417,6 +430,8 @@ function IssueCard({ issue, onSettled }: {
 
   // 状态轨颜色:问题域状态 → 令牌工具类(旧 .status-* rail 规则随
   // task-card 皮退役;queued/archived/canceled 无轨,与旧规则一致)。
+  const ticketHref = issue.ticket ? dtsTicketUrl(issue.ticket) : undefined;
+  const TicketLabel = ticketHref ? "a" : "span";
   const railClass = {
     running: "bg-active",
     waiting_user: "bg-attention",
@@ -448,12 +463,12 @@ function IssueCard({ issue, onSettled }: {
               关系,各点各的,无需拦事件);链接皮(主色+
               悬停下划线)与登记页 DTS 列表同款——纯文字外观看不出能点。 */}
           {issue.ticket
-            ? <a className="task-ticket relative z-10 text-primary
-                underline-offset-2 hover:underline" href={dtsTicketUrl(issue.ticket)}
-                target="_blank" rel="noreferrer"
+            ? <TicketLabel className="task-ticket relative z-10 text-primary
+                underline-offset-2 hover:underline" href={ticketHref}
+                target={ticketHref ? "_blank" : undefined} rel={ticketHref ? "noreferrer" : undefined}
                 title={`在 DTS 门户打开 ${issue.ticket}`}>
               {issue.ticket}
-            </a>
+            </TicketLabel>
             : <span className="task-ticket empty">未绑单</span>}
           <span className="task-id" title="会话编号">{issue.id}</span>
           <IssueStatusBadge status={issue.status}>
@@ -524,7 +539,7 @@ function IssueCard({ issue, onSettled }: {
   </Card>;
 }
 
-function issueConclusionText(issue: IssueSummary): string {
+function issueConclusionText(issue: IssueListRow): string {
   // 词表收敛后只有三档(ADR-0037):修复完成即 delivered,合入与否
   // 看 mrs 账,不再有"已修复未合入"细分。
   const kind = issue.conclusion?.kind;

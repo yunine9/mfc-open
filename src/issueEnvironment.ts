@@ -114,7 +114,7 @@ function normalize(
   }
   const rows: StoredIssueEnvironment[] = inputs.map((input, index) => {
     const purpose = input.purpose;
-    // page = 网管页面凭据组,legacy 只读:2026-09-10 页面凭据整体
+    // page = 服务页面凭据组,legacy 只读:2026-09-10 页面凭据整体
     // 废弃(登记页已摘,新路径不再写入),联合类型保留只为旧会话
     // vault 载入兼容。它没有 SSH 消费方。
     if (!(["logs", "deploy", "both", "page", "root"] as const).includes(purpose)) {
@@ -197,7 +197,7 @@ function publicRef(item: StoredIssueEnvironment): IssueEnvironmentRef {
 /**
  * 这不是外部密钥管理系统的替代品；它解决的是更现实的第一道边界：
  * 密码不能明文混进 task.json、事件或公开 API。问题流会按 ADR-0003
- * 在消费时把网管口令解密到当前问题的 AI 上下文；那是显式消费契约，
+ * 在消费时把服务口令解密到当前问题的 AI 上下文；那是显式消费契约，
  * 不改变这里“落盘只存密文、列表/状态/事件只给引用”的边界。key 与
  * 密文均为宿主 0600，未来接 Vault/KMS 时只需替换本类。
  */

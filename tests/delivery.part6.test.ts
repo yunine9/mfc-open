@@ -21,6 +21,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeGitPlatform } from "../src/gitPlatform.ts";
 import { MrDescriptionReplyService as TaskService } from "./support/mrDescriptionReply.ts";
+import { projectPushReceipt } from "../src/pipelineHandoff.ts";
+import { triggerPipeline } from "../src/pipelineClient.ts";
 import { closeKernelDelivery } from "../src/kernelDelivery.ts";
 import {
   KERNEL_ROOT,
@@ -51,6 +53,61 @@ test("进程可死轮询不死:重启 recover 后继续收敛流水线", async (
   } finally {
     await platform.stop();
   }
+});
+
+test("同一 MR 二次推送后结束回合：等待新提交的流水线，绿灯自动进入等待合入", async t => {
+  const platform = new FakeGitPlatform();
+  platform.initBare(makeSourceRepo(), mkdtempSync(join(tmpdir(), "mfc-second-push-")));
+  await platform.start();
+  t.after(() => platform.stop());
+  const { task, service, dataDir } = await runTask(platform, true, { pollIntervalMs: 100 });
+  t.after(() => service.shutdown());
+  assert.equal(task.status, "await_merge");
+  const internal = service as any;
+  const live = internal.tasks.get(task.id);
+  const first = task.delivery!.sha!;
+  const receipt = task.delivery!.git_push!;
+  writeFileSync(join(live.cwd, "a.txt"), "追加修改\n");
+  git(live.cwd, "add", "a.txt");
+  git(live.cwd, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "追加修改");
+  const second = git(live.cwd, "rev-parse", "HEAD");
+  assert.equal(internal.waitForPublishedPipeline(live, internal.deliveryReadyAttestation(live)), false,
+    "新提交还在本地时，上一轮推送不能证明本轮已启动");
+  git(live.cwd, "push", platform.barePath, `HEAD:${receipt.ref}`);
+  projectPushReceipt(live.summary, { ...receipt, sha: second });
+  platform.nextPipelineStatus = "running";
+  await triggerPipeline({ platformUrl: platform.baseUrl, sha: second, mr: String(task.delivery!.mr_id) });
+  assert.equal(internal.deliveryReadyAttestation(live).reason,
+    `当前提交 ${second.slice(0, 12)} 的新一轮流水线尚未产出核验记录（旧记录属于 ${first.slice(0, 12)}）`);
+
+  // 已有宿主交付操作持有现场，回合结束时 tryDeliver 不会再发一次推送或触发。
+  live.summary.status = "running";
+  live.deliveryActive = true;
+  try {
+    await internal.settleTurn(live, Promise.resolve({ status: "turn_finished", reason: "end_turn" }));
+  } finally {
+    live.deliveryActive = false;
+  }
+  assert.equal(live.summary.status, "verifying", live.summary.detail);
+  await until(() => live.summary.delivery.waiting_on?.includes("收据尚未生成"), "等待第二轮验证");
+  assert.equal(live.summary.delivery.attested, undefined);
+  const deadline = live.summary.delivery.verify_deadline;
+  await service.shutdown();
+  // 模拟重启读到上轮的“等待合入”，而本轮推送已落盘、收据尚未生成。
+  const savedPath = join(task.workspace, "task.json");
+  const saved = JSON.parse(readFileSync(savedPath, "utf8"));
+  saved.summary.status = "await_merge";
+  writeFileSync(savedPath, JSON.stringify(saved));
+  const restored = buildService(platform, dataDir, {}, { pollIntervalMs: 100 });
+  t.after(() => restored.shutdown());
+  restored.recover();
+  assert.equal(restored.get(task.id)!.status, "verifying");
+  assert.equal(restored.get(task.id)!.delivery?.verify_deadline, deadline);
+  platform.finishPipeline(second, "success");
+  await until(() => restored.get(task.id)!.status === "await_merge", "第二轮流水线登记成功");
+  assert.equal(restored.get(task.id)!.delivery?.attested, "PASS@" + second.slice(0, 12));
+  assert.equal(platform.mergeRequests.length, 1);
+  assert.deepEqual(platform.pipelines.map(run => run.sha), [first, second]);
 });
 
 test("内核 close 成功但 Cloud 完成投影未落盘：重启从可信收据恢复 completed", async () => {
@@ -200,7 +257,7 @@ test("现场回收过的单封存台账,不再重新裁决——更不许重新�
         completed_at: new Date(Date.now() - 28 * 86400_000).toISOString(),
         workspace,
         workspace_reclaimed_at: new Date().toISOString(),
-        delivery: { mr_url: "https://内网/mr/42", sha: "abc123" },
+        delivery: { mr_url: "https://私有网络/mr/42", sha: "abc123" },
       },
       cwd,
     }));
@@ -211,7 +268,7 @@ test("现场回收过的单封存台账,不再重新裁决——更不许重新�
     await new Promise((tick) => setTimeout(tick, 400));
     const task = revived.get("task-1")!;
     assert.equal(task.status, "completed", "回收过的单被翻回验证中了");
-    assert.equal(task.delivery?.mr_url, "https://内网/mr/42",
+    assert.equal(task.delivery?.mr_url, "https://私有网络/mr/42",
       "交付账本必须原样活下来");
     assert.equal(task.workspace_reclaimed_at !== undefined, true,
       "回收标记要能被前端读到,页面才说得出「现场已回收」");
@@ -259,7 +316,7 @@ test("宿主 push 等待远端 Hook 时不阻塞 Node 事件循环", async () =>
   let timerFired = false;
   const pushing = (service as any).pushFromHost({
     cwd,
-    summary: { id: "task-async-push", repo_url: remote },
+    summary: { id: "task-async-push", repo_url: remote, workspace: cwd },
   }, "async-push-test");
   setTimeout(() => { timerFired = true; }, 30);
   try {
@@ -329,7 +386,7 @@ test("宿主 push 核对已确认 SHA，HEAD 变化时不发送且保留文件�
 });
 
 test("交付失败先自愈、预算耗尽如实停摆,人拿得回控制权", async () => {
-  // 实测过的死水:推送失败(内网 504 是已知风险)后任务永久停在
+  // 实测过的死水:推送失败(私有网络 504 是已知风险)后任务永久停在
   // verifying——没有定时器盯、重启不复活、retry 还拿"验证还在进行中"
   // 顶回来,而根本没有任何东西在跑。唯一出路是取消整单。
   // 现在的语义:先带预算自己再试(504 多半是一阵子的事),预算烧完

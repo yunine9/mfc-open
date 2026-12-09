@@ -14,8 +14,9 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { SemanticEvent } from "./semanticEvents.ts";
 import type { GateDecision } from "./gateService.ts";
 import { createSafeGitView } from "./safeGit.ts";
@@ -51,6 +52,38 @@ export class KernelHost {
   private managed = false;
 
   constructor(readonly options: KernelHostOptions) {}
+
+  /** 随 Cloud 发布的内核对 Read 只核对路径。Cloud 的工作区必须与内核实际允许的根一致。 */
+  canUseCloudReadGuard(): boolean {
+    if (!this.managed || process.platform === "win32" || !this.options.fileAccessRoot) return false;
+    try {
+      const bundled = fileURLToPath(new URL("../kernel", import.meta.url));
+      if (!lstatSync(bundled).isDirectory() || realpathSync(this.options.kernelRoot) !== realpathSync(bundled)) return false;
+      const cwd = realpathSync(this.options.workspace);
+      const root = realpathSync(this.options.fileAccessRoot);
+      return root === cwd || root === dirname(cwd);
+    } catch { return false; }
+  }
+
+  /** 含别名或父目录的输入继续经过内核原有路径规则。 */
+  isOrdinaryRead(event: SemanticEvent): boolean {
+    const { name, input } = event.payload;
+    const { path, file_path } = (input ?? {}) as Record<string, unknown>;
+    return name === "Read" && file_path === undefined && typeof path === "string" && Boolean(path)
+      && !/^(?:@|~|file:|\/\/|[A-Za-z]:)|[\\\u0000-\u001f\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(path)
+      && !path.split("/").includes("..");
+  }
+
+  /** Read 后唯一的内核工作是刷新面板。首次打开或状态更新后仍走原有刷新。 */
+  hasCurrentPanel(): boolean {
+    const cwd = this.options.workspace;
+    try {
+      const state = lstatSync(join(cwd, ".mae-flow.json"), { bigint: true });
+      const pulse = lstatSync(join(cwd, ".mae-flow-work", "panel-pulse.js"), { bigint: true });
+      return state.isFile() && pulse.isFile() && pulse.mtimeNs >= state.mtimeNs
+        && existsSync(join(cwd, ".mae-flow-work", "panel.html"));
+    } catch { return false; }
+  }
 
   /** 用户明确要求合入后继续修改。只由宿主在停止旧执行并保存历史后调用。
    * init 自己归档终态及清理授权；不改 current，不伪造 goto/审批记录。
@@ -187,7 +220,7 @@ export class KernelHost {
    * 退 2 不是登记失败,是内核裁决完给模型的纠偏话(补模板章节、Task
    * 返回对账不符),单机形态里这段 stderr 由 harness 直接喂回模型——
    * 这里返回给调用方送回会话。只有 infra(重试后仍起不来)和其余非零
-   * 才是真·登记失败。2026-08-20 内网实锤:IMPLEMENTATION 缺"定稿自查"
+   * 才是真·登记失败。2026-08-20 私有网络实锤:IMPLEMENTATION 缺"定稿自查"
    * 一节,退 2 被当成登记失败,整单判死,push/MR 全没发生;而模型全程
    * 没见过那句"请补齐缺失章节"。 */
   async postTool(event: SemanticEvent): Promise<string | undefined> {
@@ -295,7 +328,7 @@ export class KernelHost {
    *
    * 为什么要有这一层:门禁与证据登记现在是 fail-closed(登记失败还往下
    * 走,等于让没记账的动作过关),但 fail-closed 不等于"一次抖动就判死"
-   * ——宿主负载高、python 冷启动、内网巨仓的一次 30 秒超时,不该让整轮
+   * ——宿主负载高、python 冷启动、私有网络巨仓的一次 30 秒超时,不该让整轮
    * 白跑。先自己再试,试不动了再如实停。 */
   private static readonly INFRA_ATTEMPTS = 3;
 

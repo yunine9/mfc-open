@@ -72,7 +72,7 @@ async function watchFixture() {
     { tool: { name: "complete_stage", input: { note: "修复完成,UT 15/15" } } },
     { tool: { name: "bash", input: { command: commit(`[${TICKET}][fix] 修复登录超时`) } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "MR 已申报", mrs: [origin] } } },
     { text: "MR 已申报,等待流水线。" },
     { text: "收到,继续处理。" },
@@ -139,7 +139,7 @@ test("取消撞上监看迭代:终态不被监看收口/举闸/预算块覆写,�
     // C-H3:终态会话拒绝补配环境(防复活)。
     await assert.rejects(
       async () => scene.service.attachEnvironment(scene.id, {
-        hosts: ["192.0.2.3"], port: 22, env_type: "virtualized",
+        hosts: ["10.1.2.3"], port: 22, env_type: "virtualized",
         backend_password: "x",
       } as never),
       /终态/, "终态会话不能补配环境");

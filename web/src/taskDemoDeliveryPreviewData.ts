@@ -1,5 +1,5 @@
 import type { DeliveryAnalysisReport, DeliveryAnalysisRow } from "../../src/deliveryAnalyticsTypes";
-import type { IssueOnceGenerated, IssueRegistrationStats, KnowledgeInsightResource, TeamKnowledgeInsights } from "./api";
+import type { IssueOnceGenerated, IssueRegistrationStats } from "./api";
 
 export const DEMO_DELIVERY_MAIN_TASK = "demo-preview-source";
 export const DEMO_DELIVERY_TASK_IDS = [DEMO_DELIVERY_MAIN_TASK, "demo-preview-order", "demo-preview-stock", "demo-preview-integration"] as const;
@@ -44,34 +44,6 @@ export const taskDemoDeliveryReport: DeliveryAnalysisReport = {
   ],
 };
 
-function resource(key: string, name: string, kind: KnowledgeInsightResource["kind"], provided: number, accessed: number, events: number): KnowledgeInsightResource {
-  return { key, name, kind, path: `demo-knowledge/${key}`, scope: kind === "document" ? "module" : "team",
-    ...(kind === "document" ? { module_id: "demo-order-inventory", module_name: "订单与库存（演示）" } : {}),
-    description: "演示数据：展示任务装载与实际读取的区别", provided_tasks: provided, selected_tasks: provided,
-    loaded_tasks: provided, accessed_tasks: accessed, access_events: events, completed_tasks: Math.min(accessed, 3),
-    repair_tasks: accessed ? 1 : 0, attention_tasks: 0, ...(accessed ? { last_used_at: at } : {}),
-  };
-}
-
-export const taskDemoKnowledgeInsights: TeamKnowledgeInsights = {
-  generated_at: at,
-  summary: { tracked_tasks: 4, accessed_tasks: 4, unique_resources: 4, active_resources: 3, selected_unused: 1, opportunities: 2, access_rate: 100 },
-  resources: [
-    resource("order-inventory-domain", "演示 · 订单与库存领域知识", "document", 4, 4, 9),
-    resource("idempotency", "演示 · 事件幂等处理 Skill", "skill", 3, 2, 4),
-    resource("code-review", "演示 · 代码检视 Skill", "skill", 3, 3, 5),
-    resource("retry-policy", "演示 · 重试策略 Skill", "skill", 2, 0, 0),
-  ],
-  recommendations: [
-    { id: "demo-unused", kind: "selected-unused", tone: "attention", title: "演示线索：重试策略已装载，但没有读取记录",
-      evidence: "样例中 2 个任务可用、0 次读取；装载次数不能代替实际使用。", action: "核对任务是否需要，再检查 Skill 说明及匹配范围。",
-      resource_key: "retry-policy", task_ids: ["demo-preview-order", "demo-preview-stock"] },
-    { id: "demo-review", kind: "needs-review", tone: "info", title: "演示线索：补充幂等经验的适用条件",
-      evidence: "两个交付单元涉及重复事件，经验需要说明业务标识与失败后的处理方式。", action: "由开发核对来源和边界后更新经验；这些样例数字不证明质量提升。",
-      resource_key: "idempotency", task_ids: ["demo-preview-stock", "demo-preview-integration"] },
-  ],
-};
-
 const emptyIssueStats: IssueOnceGenerated = {
   threshold_percent: 90, supported_since: "2026-10-22", total: 0, passed: 0, rate: null, delivered: 0, terminated: 0,
   localization: { passed: 0, total: 0, rate: null }, verify: { passed: 0, total: 0, rate: null }, solved: { passed: 0, total: 0, rate: null },
@@ -85,7 +57,6 @@ const emptyRegistrationStats: IssueRegistrationStats = {
 export function createTaskDemoDeliveryRead(origin: string): typeof fetch {
   const reads = new Map<string, unknown>([
     ["/delivery-analytics", taskDemoDeliveryReport],
-    ["/knowledge-insights", taskDemoKnowledgeInsights],
     ["/technology-stacks", { stacks: [{ id: "typescript", name: "TypeScript", enabled: true }] }],
     ["/issues/once-generated", emptyIssueStats],
     ["/issues/registration-stats", emptyRegistrationStats],

@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics } from "../src/dataIntegrity.ts";
 import assert from "node:assert/strict";
 import { seedTechnologyStacks } from "./fixtures/technologyStacks.ts";
 import { spawn } from "node:child_process";
@@ -367,7 +368,7 @@ test("生产线验收3/10/14（F8）：publication意图坏形状启动逐条隔
     assert.deepEqual(restarted.research.list().map(record => record.id), [good.id]);
     for (const item of malformed) {
       assert.equal(fs.readFileSync(recordPath(dir, item.id), "utf8"), item.bytes, "坏意图不能被迁移、删除或改成另一状态");
-      assert.ok(restarted.research.warnings().some(warning => warning.includes(`component-research/${item.id}/record.json`)), "告警必须点名意图所在原文件");
+      assert.ok(dataIntegrityDiagnostics(dir).some(record => record.path === `component-research/${item.id}/record.json`), "告警必须点名意图所在原文件");
     }
     assert.equal(restarted.research.get(good.id).status, "done"); assert.equal(listKnowledgeDocuments(dir).length, 0);
   } finally { if (restarted) await close(restarted.research, restarted.manager); await close(initial.research, initial.manager); fs.rmSync(dir, { recursive: true, force: true }); }
@@ -396,7 +397,7 @@ for (const conflict of ["newer", "deleted"] as const) {
       await recover(research, manager);
       if (expected) assert.deepEqual(readKnowledgeDocument(dir, formal.id), JSON.parse(JSON.stringify(expected))); else assert.throws(() => readKnowledgeDocument(dir, formal.id), /已删除/);
       assert.ok(disk(dir, record.id).publication_intent, "冲突不能清除未完成事实");
-      assert.ok(research.warnings().some(warning => warning.includes(record.id) && /新版本|删除|变化|覆盖/.test(warning)), "恢复失败必须点名任务并解释第三版本/删除边界");
+      assert.ok(dataIntegrityDiagnostics(dir).some(entry => entry.task_id === record.id && /新版本|删除|变化|覆盖/.test(entry.reason)), "恢复失败必须点名任务并解释第三版本/删除边界");
       assert.equal(manager.componentArchive(record.id)?.archive_batches?.length ?? 0, 0, "冲突版本不得入新归档批次");
     } finally { renameMock?.mock.restore(); syncBuiltinESMExports(); await close(research, manager); fs.rmSync(dir, { recursive: true, force: true }); }
   });

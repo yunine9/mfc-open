@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics, DATA_INTEGRITY_NOTICE } from "../src/dataIntegrity.ts";
 import assert from "node:assert/strict";
 import fs, { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -112,13 +113,15 @@ test("过程文稿变化和坏文件修复作废旧摘要，坏正式文件不�
       assert.equal(row().production!.navigation.ready_action_label, "查看文稿");
       writeFileSync(emptyWork, JSON.stringify({ documents: [] })); assert.equal(row().production!.navigation.ready_action_label, undefined);
       writeFileSync(emptyWork, "{"); assert.equal(row().production!.navigation.ready_action_label, undefined);
-      assert.ok(domain.warnings().some(warning => warning.includes(emptyId)));
+      assert.deepEqual(domain.warnings(), [DATA_INTEGRITY_NOTICE]);
+      assert.ok(dataIntegrityDiagnostics(f.dir).some(record => record.task_id === emptyId && record.path.endsWith("work.json")));
       writeFileSync(emptyWork, JSON.stringify({ documents: [{ id: "inventory", title: "修复后盘点", content: "新的完整正文" }] }));
       assert.equal(row().production!.navigation.ready_action_label, "查看文稿");
     } finally { await domain.shutdown(); }
     const file = join(f.dir, "knowledge-documents", `${f.formal.id}.json`), original = readFileSync(file, "utf8");
     writeFileSync(file, "{"); const warnings: string[] = []; assert.deepEqual(listKnowledgeDocumentFacts(f.dir, warnings), []);
-    assert.ok(warnings.some(warning => warning.includes(f.formal.id))); assert.throws(() => readKnowledgeDocumentFacts(f.dir, f.formal.id), /记录损坏/);
+    assert.deepEqual(warnings, [DATA_INTEGRITY_NOTICE]);
+    assert.ok(dataIntegrityDiagnostics(f.dir).some(record => record.path === `knowledge-documents/${f.formal.id}.json`)); assert.throws(() => readKnowledgeDocumentFacts(f.dir, f.formal.id), /记录损坏/);
     writeFileSync(file, original); assert.equal(readKnowledgeDocumentFacts(f.dir, f.formal.id).revision, f.formal.revision);
     const repairedWarnings: string[] = []; assert.equal(listKnowledgeDocumentFacts(f.dir, repairedWarnings).length, 1); assert.deepEqual(repairedWarnings, []);
   } finally { await f.close(); }
@@ -138,7 +141,8 @@ test("组件归档摘要保留结构损坏告警，不把只有版本号的坏�
     const component = new ComponentResearch(f.dir, async () => "unused", undefined, (id, summaryOnly) => domain.componentArchive(id, summaryOnly));
     try {
       const data = listKnowledgeTasks({ ...f.sources, domain, component });
-      assert.ok(data.warnings.some(warning => warning.includes("损坏的组件知识结构")));
+      assert.deepEqual(data.warnings, [DATA_INTEGRITY_NOTICE]);
+      assert.ok(dataIntegrityDiagnostics(f.dir).some(record => record.reason === "组件知识结构无效" && record.task_id === archiveId));
       // 坏组件文稿不再显示成「可归档」:入口仍在但只是只读的归档记录。
       assert.equal(data.tasks.find(task => task.id === f.componentId)!.production!.archive.visible, true);
       // 投影不读正文(性能),坏结构由告警点名+归档预览拒绝(纵深防御,

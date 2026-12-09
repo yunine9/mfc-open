@@ -86,7 +86,7 @@ export async function knowledgeDocumentRoute(request: IncomingMessage, response:
       const document = readCatalogKnowledgeDocument(dir, id);
       if (!document) return json(response, 404, { error: "知识已停用或不存在" });
       if (!document.active || document.form === "skill") throw new Error("知识已停用或不存在");
-      service.prepareKnowledgeIndex();
+      void service.getKnowledgeSearch().retryDocument(id).catch(error => service.options.log?.(`知识索引重试失败：${String(error)}`));
       return json(response, 202, { ok: true });
     }
     if (request.method === "POST" && id?.startsWith("kd-") && parts.length === 2) {

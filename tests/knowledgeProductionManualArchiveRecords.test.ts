@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics, DATA_INTEGRITY_NOTICE } from "../src/dataIntegrity.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
@@ -44,7 +45,7 @@ test("生产线验收3/8：人工归档嵌套单号、描述、MR链接及尝试
     assert.equal(manager.get(pending.id).production?.archive.status_label, "待创建 MR", "F6无人工单号的发布恢复快照仍合法");
     for (const item of bad) {
       assert.throws(() => manager.get(item.id), /不存在/); assert.equal(readFileSync(item.path, "utf8"), item.raw);
-      assert.ok(manager.warnings().some(warning => warning.includes(`domain-extraction/${item.id}/job.json`)));
+      assert.ok(dataIntegrityDiagnostics(dir).some(record => record.path === `domain-extraction/${item.id}/job.json`));
     }
   } finally { await manager.shutdown(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -60,7 +61,8 @@ test("生产线验收3/8：正式文件损坏只影响对应归档预览，领�
     // 由装载器点名告警(见末尾 center.warnings 断言),列表保留邻居。
     assert.equal(manager.get(broken.id).production?.archive.visible, true); assert.equal(manager.get(good.id).production?.archive.visible, true);
     const center = listKnowledgeTasks({ dataDir: dir, domain: manager, component: { list: () => [], get: () => { throw new Error("无组件"); } }, skillExtractionJob: () => undefined });
-    assert.equal(center.tasks.length, 2); assert.ok(center.warnings.some(warning => warning.includes(`knowledge-documents/${broken.documents[0].knowledge_document_id}.json`)));
+    assert.equal(center.tasks.length, 2); assert.deepEqual(center.warnings, [DATA_INTEGRITY_NOTICE]);
+    assert.ok(dataIntegrityDiagnostics(dir).some(record => record.path === `knowledge-documents/${broken.documents[0].knowledge_document_id}.json`));
     assert.equal(readFileSync(formalPath, "utf8"), "{broken");
   } finally { await manager.shutdown(); rmSync(dir, { recursive: true, force: true }); }
 });

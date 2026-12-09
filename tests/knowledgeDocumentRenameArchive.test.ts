@@ -27,6 +27,7 @@ async function fixture(files: Record<string, string> = {}) {
   const gitRaw = (...args: string[]) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5_000 });
   const git = (...args: string[]) => gitRaw(...args).trim();
   git("-C", source, "init", "-b", "main");
+  git("-C", source, "config", "core.autocrlf", "false");
   git("-C", source, "config", "user.name", "Fixture"); git("-C", source, "config", "user.email", "alice@example.test");
   const write = (path: string, content: string) => { mkdirSync(dirname(join(source, path)), { recursive: true }); writeFileSync(join(source, path), content); };
   write("code.ts", "export const untouched = true;\n");

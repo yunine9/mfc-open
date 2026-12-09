@@ -1,3 +1,4 @@
+import { reportDataIntegrity } from "./dataIntegrity.ts";
 /**
  * 定向知识提取(用户拍板 2026-09-01):同事说"参考那个仓某模块的做法"
  * ——把这句话变成一份可检视、可上架的 SKILL.md 草稿。
@@ -104,13 +105,14 @@ export function persistExtractionJob(
 }
 
 export function readExtractionJob(
-  root: string,
+  root: string, dataDir: string, task_id: string,
 ): ExtractionJobRecord | undefined {
   const path = join(root, "job.json");
   if (!existsSync(path)) return undefined;
   try {
     return JSON.parse(readFileSync(path, "utf-8"));
-  } catch {
+  } catch (error) {
+    reportDataIntegrity(dataDir, path, error, { area: "knowledge-extract", operation: "读取 Skill 制作记录", task_id });
     return undefined;
   }
 }

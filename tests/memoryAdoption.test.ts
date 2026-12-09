@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryStore, memoryAccessible, type MemoryInput } from "../src/taskMemory.ts";
 import { TaskService } from "../src/taskService.ts";
 import { buildMemoryDraftPrompt, parseMemoryDraft } from "../src/memoryDraft.ts";
+import { ScriptedModelServer } from "../src/scriptedModel.ts";
 
 const base: MemoryInput = { source: "annotation", judged_by: "human", scope: "local", repo: "orders",
   task: "task-old", paths: [], evidence: "annotation:a", trigger: "调用订单服务超时时", problem: "重试重复下单",
@@ -97,6 +98,65 @@ test("下一任务实际上下文只收到采纳后的结论及例外；缓存�
     assert.match((await expand.execute("after", { action: "read", id: row.id })).content[0].text, /取不到/);
     assert.ok(service.readMemoryInsight(row.id), "不采纳不是删除证据");
   } finally { await service.shutdown(); rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test("主任务连续读文件时模型不等待记忆检索，已撤回的缓存结果立即消失", async () => {
+  const { store, dataDir } = setup();
+  const draft = store.record(base);
+  const accepted = store.review(draft.id, "owner", {
+    decision: "accepted", revision: 1, scope: "platform",
+    conclusion: "在超时重试前核对幂等保障。",
+  });
+  let releaseSearch!: () => void;
+  const searchGate = new Promise<void>(resolve => { releaseSearch = resolve; });
+  let searches = 0;
+  const model = new ScriptedModelServer([
+    { tool: { name: "read", input: { path: "a.txt" } } },
+    { tool: { name: "read", input: { path: "b.txt" } } },
+    { tool: { name: "read", input: { path: "c.txt" } } },
+    { text: "完成。" },
+  ], "scripted-v1", { linear: true, beforeScene: async ({ requestNumber }) => {
+    if (requestNumber === 2) {
+      releaseSearch();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    if (requestNumber === 3) store.review(draft.id, "owner", {
+      decision: "rejected", revision: accepted.revision!,
+    });
+  } });
+  await model.start();
+  const options = {
+    dataDir, provider: "maeflow", model: "scripted-v1", modelsJson: model.modelsJson(), maxConcurrent: 0,
+  };
+  const service = new TaskService(options);
+  const api = service as any;
+  try {
+    api.memorySidecar = { available: true, searchBudgetMs: 10_000, stop() {},
+      search: async () => {
+        searches++;
+        await searchGate;
+        return [{ id: draft.id, snippet: "旧索引正文", score: 1 }];
+      } };
+    const task = service.create("处理支付超时");
+    for (const name of ["a", "b", "c"]) writeFileSync(join(task.workspace, `${name}.txt`), name);
+    options.maxConcurrent = 1;
+    await api.pump();
+    const deadline = Date.now() + 3000;
+    while (model.requests.length < 4 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    assert.equal(model.requests.length, 4, "等待检索期间，模型应已完成至少两次请求");
+    assert.equal(searches, 1);
+    assert.doesNotMatch(JSON.stringify(model.requests[1].messages), /在超时重试前核对幂等保障/);
+    assert.match(JSON.stringify(model.requests[2].messages), /在超时重试前核对幂等保障/);
+    assert.doesNotMatch(JSON.stringify(model.requests[2].messages), /旧索引正文/);
+    assert.doesNotMatch(JSON.stringify(model.requests[3].messages), /在超时重试前核对幂等保障/);
+  } finally {
+    releaseSearch();
+    await service.shutdown();
+    await model.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });
 
 test("模型提炼提示词要求可迁移因果及反例，不把闭环当通用质量证明", () => {

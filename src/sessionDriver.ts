@@ -1,13 +1,22 @@
-import { pendingDecisionsPrompt } from "./pendingDecisionsPrompt.ts";
+import { isFinalCodeReview } from "./reviewDecisionContract.ts";
+import { FINISH_WORK_BEFORE_ASKING, pendingDecisionRecoveryPrompt, pendingDecisionsPrompt } from "./pendingDecisionsPrompt.ts";
 import { GitAiSession, gitAiEnabled } from "./gitAi.ts";
-import { SessionCompaction } from "./sessionCompaction.ts";
+import { ContextOverflowRecoveryError, SessionCompaction } from "./sessionCompaction.ts";
+import { createCompactedHistoryTool } from "./compactedHistory.ts";
 import { saveAnalysisContextSnapshot } from "./analysisContextSnapshot.ts";
 export { looksLikeContextOverflow, compactionInstructions } from "./sessionCompaction.ts";
 import { GIT_COMMIT_IDENTITY_GUIDANCE } from "./gitCommitIdentity.ts";
-import { COMPONENT_ANALYST, COMPONENT_PLANNING_GUIDANCE, childKnowledgeTools, componentAnalysisPrompt, type ComponentAnalysisContext } from "./componentKnowledgePlanning.ts";
+import { COMPONENT_ANALYST, COMPONENT_PLANNING_GUIDANCE, childReadTools, componentAnalysisPrompt, type ComponentAnalysisContext } from "./componentKnowledgePlanning.ts";
 import type { ComponentKnowledgeConsumption } from "./componentKnowledgeConsumption.ts";
 import { renderAgentDecision } from "./ownerDecisionContext.ts";
-import { openSessionCheckpoint, restorePendingToolResults, type SessionCheckpoint } from "./sessionCheckpoint.ts";
+import { clarificationDecisionReminder } from "./requirementDecisionReminder.ts";
+import { openSessionCheckpoint, restorePendingToolResults, savedPiUserMessages, type SessionCheckpoint } from "./sessionCheckpoint.ts";
+import { beginRequirementTurnHistory, completeRequirementTurnHistory } from "./requirementTurnBoundary.ts";
+import { readRequirementWorkflowStep, requirementWorkflowRecoveryInstruction } from "./requirementWorkflowState.ts";
+import { createRequirementWorkflowEditNotice } from "./requirementWorkflowEdits.ts";
+import { TASK_LOCAL_TEST_GUIDANCE, taskTestHandoff } from "./taskTestGuidance.ts";
+import { installTaskAgentThinking, resolveTaskAgentThinkingLevel, supportsTaskAgentThinking,
+  taskAgentReasoningUsage, taskAgentThinkingModel, type TaskAgentThinkingLevel } from "./agentThinkingRuntime.ts";
 /**
  * 进程内会话驱动(详设 §7 pi_session 的 TS 形态)。
  *
@@ -28,7 +37,9 @@ import {
   defineTool,
   ModelRuntime,
   createEditToolDefinition,
+  createReadToolDefinition,
   createWriteToolDefinition,
+  detectSupportedImageMimeTypeFromFile,
   type BashOperations,
   type EditOperations,
   type WriteOperations,
@@ -36,18 +47,20 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { constants, existsSync, readFileSync, statSync } from "node:fs";
 import { withModelTransport } from "./modelTransport.ts";
+import { userFacingModelFailure } from "./modelFailure.ts";
+export { looksLikeRateLimited, userFacingModelFailure } from "./modelFailure.ts";
 import {
   access as fsAccess,
   mkdir as fsMkdir,
   readFile as fsReadFile,
   writeFile as fsWriteFile,
 } from "node:fs/promises";
-import { EventLog, type SemanticEvent, type SemanticEventKind, validateEvent } from "./semanticEvents.ts";
+import { EventLog, deliveredInterventionIds, type SemanticEvent, type SemanticEventKind, validateEvent } from "./semanticEvents.ts";
+import { interventionWireText } from "./icodeInterventionDelivery.ts";
 import { TranscriptStore } from "./transcriptStore.ts";
 import { GateService } from "./gateService.ts";
 import { HumanGate, type WaitingRecord } from "./humanGate.ts";
-import { createWorkspaceBashToolDefinition } from "./bashOutputMirror.ts";
-import { MAE_BUILD_SKILLS, maeBuildRoot } from "./maeBuildSupport.ts";
+import { createWorkspaceBashToolDefinition, shortenWorkspaceBashOutput } from "./bashOutputMirror.ts";
 import { materializeHostSkills } from "./hostSkillRuntime.ts";
 import {
   modelTokenUsageSample,
@@ -58,7 +71,7 @@ import {
   type KnowledgeResourceRef,
 } from "./knowledgeTrace.ts";
 import type { MaterializedBusinessModuleKnowledge } from "./businessModuleRuntime.ts";
-import { materializeTaskKnowledgeIndex } from "./taskKnowledgeIndex.ts";
+import { businessKnowledgeContext } from "./businessKnowledgeContext.ts";
 import {
   createInspectImageTool,
   createVisionToolState,
@@ -77,6 +90,8 @@ const TOOL_NAME_MAP: Record<string, string> = {
   edit: "Edit",
   inspect_image: "InspectImage",
 };
+const REQUIREMENT_WORKFLOW_RECOVERY = "mae-requirement-workflow-recovery";
+const modelTimingEnabled = () => process.env.MFC_MODEL_TIMING === "1";
 
 /** 决定 → 结构化回答。显式 answers 优先;单问题卡由 decision 兜底
  * (问题文本作键,老宿主回传就是这个形状)。 */
@@ -113,29 +128,6 @@ export function fatalToolExecutionError(
   if (!outputLimit || !unexecuted) return undefined;
   return `模型回复超过输出上限，${name || "工具调用"}没有真正执行。`
     + "任务已停在可恢复位置，请点“重跑续推”继续；已有数据不会丢失。";
-}
-
-/** 模型网关的失败会直接进入任务卡。限流响应常夹带整段 JSON、内部错误
- * 类型与 request_id；这些对开发者没有行动价值，反而把真正的恢复时间
- * 淹没。只收敛已明确识别的 429/额度错误，其他故障仍保留原文供排查。 */
-export function userFacingModelFailure(detail: string): string {
-  if (!looksLikeRateLimited(detail)) return detail.trim();
-  const raw = detail.trim();
-  const reset = raw.match(/限额将在\s*([0-9]{4}-[0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2}:[0-9]{2})\s*重置/)?.[1];
-  return reset
-    ? `模型额度已用完，将于 ${reset} 恢复。任务已停在可恢复位置；`
-      + "额度恢复后点“重跑续推”，已有数据不会丢失。"
-    : "模型服务当前限流（429）。任务已停在可恢复位置；稍后点“重跑续推”，"
-      + "已有数据不会丢失。";
-}
-
-/** 限流/额度类失败(429 家族,票 #159):时间可恢复——问题流对这类
- *  session_ended 落「停机待恢复」而不是判死。判据与
- *  userFacingModelFailure 同源(含它改写后的友好文案,判别要在映射
- *  两侧都成立),别处不要另写第三份正则。 */
-export function looksLikeRateLimited(detail: string): boolean {
-  return /(?:\b429\b|rate[_ ]limit|使用上限|额度已用完|限额.*重置|quota exhausted)/i
-    .test(detail);
 }
 
 /** 模型网关认证失败(401 家族,2026-09-22 实锤:上游偶发以 401 拒绝
@@ -199,14 +191,14 @@ export function askToolDescription(scope?: "task" | "issue"): string {
   const base = "向用户提出结构化问题并等待决定。需要用户确认或选择时必须调用本工具,"
     + "不要在正文里描述问题然后自行假设答案。一张卡可含多个问题"
     + "(如配置确认 + 交付方式合并成一次提问)。"
-    + "context 会原样显示为网页和通知服务的‘决策背景’，请填写用户看得懂的"
+    + "context 会原样显示为网页和小协作平台的‘决策背景’，请填写用户看得懂的"
     + "事实、证据或影响摘要；禁止填写 apply/git/Bash 等内部操作过程。"
     + "决策卡只保留做决定所必需的最少信息：问题一句话、选项简短清楚，"
     + "背景只解释关键差异或影响，不平铺长段说明、不复述整份方案。"
     + "设计、验收和技术细节放在对应文档，卡片先给必要事实，最后请用户确认。"
     // 实战实测:正文预告"两个衍生题一次问完",工具调用只带了一题,
     // 另一题要么多花一轮补问,要么被自行拍板。预告即契约。
-    + "需要用户拍板的业务或设计问题，先按系统指引保存未决决策，再立即举卡；不要把新交办当成旧问题已解决。"
+    + (scope === "task" ? FINISH_WORK_BEFORE_ASKING : "需要用户拍板的业务或设计问题，先按系统指引保存未决决策，再立即举卡；不要把新交办当成旧问题已解决。")
     + "正文预告了几个问题,questions 就必须带几个——预告了却不发,"
     + "等于把没问过的事当已确认。";
   return scope === "issue"
@@ -219,7 +211,7 @@ export function validateAskUserQuestionInput(input: unknown): string | undefined
   if (!input || typeof input !== "object") return "缺少 questions";
   const request = input as Record<string, unknown>;
   const extra = Object.keys(request)
-    .filter((key) => !["questions", "context", "purpose", "annotation_ids"].includes(key));
+    .filter((key) => !["questions", "context", "purpose", "annotation_ids", "annotation_revisions"].includes(key));
   if (extra.length) return `问题卡含不支持字段 ${extra.join("、")}`;
   if (request.purpose !== undefined
       && !["confirmation", "clarification"].includes(String(request.purpose))) {
@@ -231,6 +223,16 @@ export function validateAskUserQuestionInput(input: unknown): string | undefined
         || request.annotation_ids.some((id) => typeof id !== "string" || !id.trim())
         || new Set(request.annotation_ids).size !== request.annotation_ids.length)) {
     return "annotation_ids 只能用于 clarification，必须是非空、无重复的意见 ID 数组";
+  }
+  if (request.annotation_revisions !== undefined) {
+    const revisions = request.annotation_revisions;
+    if (request.purpose !== "clarification" || !revisions || typeof revisions !== "object" || Array.isArray(revisions)
+        || !Object.keys(revisions).length || Object.entries(revisions).some(([id, version]) =>
+          !id.trim() || typeof version !== "number" || !Number.isSafeInteger(version) || version < 0)
+        || (Array.isArray(request.annotation_ids) && (request.annotation_ids.length !== Object.keys(revisions).length
+          || !request.annotation_ids.every(id => Object.hasOwn(revisions, id))))) {
+      return "annotation_revisions 应填写所追问意见的 ID 和对应的非负整数版本";
+    }
   }
   if (request.context !== undefined
       && (typeof request.context !== "string" || !request.context.trim())) {
@@ -335,11 +337,27 @@ export const HUMAN_FACING_STYLE = [
 ].join("\n");
 
 export interface CloudSessionOptions {
+  agentEngine?: "icode" | "pi";
+  icodeBin?: string;
+  icodeEnv?: NodeJS.ProcessEnv;
+  icodeAgentDir?: string;
+  sessionRole?: string;
+  taskRootWorkspace?: string;
+  additionalDirectories?: readonly string[];
+  failClosedShell?: boolean;
+  handshakeTimeoutMs?: number;
+  controlTimeoutMs?: number;
+  onCreating?: (handle: { cancel: () => void }) => void;
+  onICodeFallback?: () => void;
+  preserveMainSession?: boolean;
+  onContainerFileMutation?: (path: string) => void;
   taskId: string;
   workspace: string;
   agentDir: string;
   provider: string;
   model: string;
+  /** 任务归属人的个人设置。传读取函数可让已有会话的下一次模型请求使用最新档位。 */
+  thinkingLevel?: TaskAgentThinkingLevel;
   eventLog: EventLog;
   transcript: TranscriptStore;
   gate: GateService;
@@ -354,7 +372,7 @@ export interface CloudSessionOptions {
   allowedTools?: readonly string[];
   /** 面向人的问题卡文本整形(问题/选项/推荐/背景)。分析会话用它把模型
    * 写的 repo-N 序号换成仓库名——序号只在 prompt 清单里有意义,落到卡上
-   * 人看不懂(内网实锤)。选项与 recommended 过同一个函数,逐字关系不破。 */
+   * 人看不懂(私有网络实锤)。选项与 recommended 过同一个函数,逐字关系不破。 */
   humanizeQuestionText?: (text: string) => string;
   /** 正式检视的选项取自流程契约，不新增提问门禁。 */
   prepareHumanQuestion?: (input: Record<string, unknown>) => Record<string, unknown>;
@@ -362,11 +380,22 @@ export interface CloudSessionOptions {
    * 不做校验(用户 2026-09-05 拍板:不必强校验,提示词提示下让他说人话)。
    * 专项会话(编译/预热/抽取/需求检视)不面对人,不挂。 */
   humanFacing?: boolean;
+  /** 仅需求分析和开发主会话启用需求工作指引。 */
+  requirementWorkflow?: boolean;
+  tsRequirementFlow?: boolean;
+  interventions?: {
+    list(): readonly import("./unifiedIntervention.ts").QueuedInterventionItem[];
+    consume(ids: string[]): void;
+    saveAttempts?(attempts: ReadonlyMap<string, import("./icodeInterventionDelivery.ts").ICodeInterventionAttempt | undefined>): void;
+    isCurrent?(): boolean;
+  };
+  /** 托管需求的 Read 以 Pi 实际解析出的路径核对工作区边界。 */
+  guardNativeRead?: boolean;
   /** 举卡前的宿主核对(2026-09-05):Agent 要向人举卡时,先问宿主"此刻
    * 该不该举"。返回纠偏文字 = 不举:文字作为工具错误回给模型,原会话
    * 继续干活——不创建待办、不通知人,也不伪造人的同意。宿主用它拦
    * "检视意见还没处理完就举最终确认卡";已答过/已作废的重放不再问。 */
-  beforeHumanQuestion?: (input: Record<string, unknown>) =>
+  beforeHumanQuestion?: (input: Record<string, unknown>, callId: string) =>
     string | undefined | Promise<string | undefined>;
   /** 编译专项会话把长 Bash 的 stdout 节流写入事件账，供独立 SSE 实时
    * 展示。普通编码会话默认关闭，避免把高频输出灌进主事件账。 */
@@ -375,7 +404,7 @@ export interface CloudSessionOptions {
   sessionId?: string;
   /** 继续同一执行会话时打开明确绑定的原生记录；新任务/独立专项仍建立新会话。 */
   resumeSession?: boolean;
-  currentStep?: () => string;
+  currentStep?: (expectedStep?: string) => string;
   memoryContext?: () => (messages: any[]) => Promise<any[]>;
   /** 仅在组件分析子会话启动时给出有界能力目录，不根据读代码行为选组件。 */
   componentAnalysisContext?: () => ComponentAnalysisContext;
@@ -383,6 +412,14 @@ export interface CloudSessionOptions {
    * 容器跑;工具仍叫 bash,门禁与 transcript 看到的世界不变。
    * 子会话经同一 openSession 装配,天然同套隔离。 */
   bashOperations?: BashOperations;
+  /** iCode 的业务命令使用任务容器，ACP 是否在容器启动由部署配置决定。 */
+  containerExec?: {
+    containerName: string;
+    user?: string;
+    icodeBin?: string;
+    mcpHost?: string;
+    dockerBin?: string;
+  };
   /** root 宿主 + 非 root 容器时，内建 Write/Edit 成功落盘后立刻修正
    * bind 文件属主。回调失败会让本次工具调用失败，不把隐患拖到编译时。 */
   afterFileMutation?: (absolutePath: string) => void | Promise<void>;
@@ -390,7 +427,7 @@ export interface CloudSessionOptions {
    * 每个通过校验的完整 Skill 包只读投影到当前任务 .mae-flow-work，
    * 再把任务内路径交给 Pi，不能向 Agent 暴露部署数据目录的绝对路径。
    * 团队的两个
-   * UT skill 在内网、出不来仓,老宿主是"每次手动集成进 ut-generator
+   * UT skill 在私有网络、出不来仓,老宿主是"每次手动集成进 ut-generator
    * 子 agent";云端子 Agent 照样有(Task 工具),缺的是自动装载——
    * pi 的 includeDefaults=false,不喂路径就一个 skill 都不装。 */
   hostSkillsDir?: string;
@@ -443,8 +480,14 @@ export interface CloudSessionOptions {
   /** 上下文超限自愈用的锚点提供者(通常是内核现场 current/config)。
    * 不给就用需求原话兜底——锚永远来自权威,不由云端编造。 */
   compactAnchor?: () => string;
+  /** 需求主编码会话先折叠已归档的旧 Bash 输出，再视容量调用摘要模型。 */
+  progressiveBashCompaction?: boolean;
+  /** 只有由内核管理的需求交付主会话需要恢复当前步骤；需求分析和问题单不使用。 */
+  managedRequirementWorkflow?: boolean;
   /** 模型提供方真实 usage 的旁路出口。统计失败不得影响会话。 */
   onTokenUsage?: (sample: ModelTokenUsageSample) => void;
+  /** 提供方没有返回可用用量时，供宿主标识统计不完整。 */
+  onTokenUsageMissing?: (sessionId: string) => void;
   /** 专用图片理解模型。只给主开发/修复会话配置；子 Agent 经同一
    * openSession 继承，预热与 prepush 专项会话不隐式获得此能力。 */
   vision?: VisionCapabilityConfig;
@@ -464,7 +507,7 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve };
 }
 
-/** 环回流量强制直连:pi-ai 会跟随代理环境变量,内网 Clash 实测把
+/** 环回流量强制直连:pi-ai 会跟随代理环境变量,私有网络 Clash 实测把
  * 127.0.0.1 的模型/桥请求劫走回 502。生产同样成立——网关走代理可以,
  * 环回不行。 */
 export function ensureLoopbackDirect(): void {
@@ -504,6 +547,7 @@ export class CloudSession {
    *  取消/关停已把会话带走,再 prompt 是往死会话里灌消息。 */
   private aborted = false;
   private toolArgs = new Map<string, Record<string, unknown>>();
+  private readonly finishedBashCalls = new Set<string>();
   private lastAssistantText = new Map<string, string>();
   /** 各会话最近一条 assistant 消息若是模型层错误,记下原文;成功消息即清除。
    * 子会话必须也记:pi 遇模型错误是正常收轮、prompt() 正常 resolve,不记的话
@@ -512,6 +556,9 @@ export class CloudSession {
   private modelErrors = new Map<string, string>();
   private childCount = 0;
   private checkpoint?: SessionCheckpoint;
+  private requirementRecoveryStep?: string;
+  private buildTestGuidanceSent = false;
+  private readonly modelSessionNames = new Map<string, string>();
   private childSessions = new Map<string, any>();
   private pendingKernel = new Set<Promise<void>>();
   private kernelFailures: string[] = [];
@@ -522,6 +569,10 @@ export class CloudSession {
     this.sessionId = options.sessionId ?? "main";
   }
 
+  private get taskThinkingEnabled(): boolean {
+    return this.options.thinkingLevel !== undefined || this.options.requirementWorkflow === true;
+  }
+
   /** 主会话最后一段发言。修复会话不提交时,这就是它留给人的诊断
    * (缺什么、去哪配),halted 裁决原文上浮。 */
   finalReply(): string {
@@ -530,12 +581,30 @@ export class CloudSession {
 
   static async create(options: CloudSessionOptions): Promise<CloudSession> {
     ensureLoopbackDirect();
+    const { isICodeEngineEnabled, ICodeCloudSession, resolveICodeModelBinding } = await import("./icodeSessionDriver.ts");
+    if (options.agentEngine === "icode" || (options.agentEngine !== "pi"
+        && (options.requirementWorkflow === true || options.managedRequirementWorkflow === true)
+        && isICodeEngineEnabled())) {
+      const binding = resolveICodeModelBinding(options);
+      if (binding.compatible || options.icodeBin) {
+        return (await ICodeCloudSession.create(options, undefined, binding)) as unknown as CloudSession;
+      }
+      if (options.preserveMainSession) throw new Error("无法恢复原 iCode 会话：" + binding.reason);
+      options.onICodeFallback?.();
+      options.log?.(`任务 ${options.taskId} 使用 Pi：${binding.reason}`);
+    }
     const driver = new CloudSession(options);
     // 模型请求套上长空闲预算的 fetch(见 modelTransport.ts 头注:Node 默认
     // 300s 掐线,GLM 长生成首 token 前的沉默经常超过它)。
     driver.modelRuntime = withModelTransport(await ModelRuntime.create({
       modelsPath: join(options.agentDir, "models.json"),
-    }));
+    }), undefined, modelTimingEnabled() && options.log ? sample => {
+      const session = sample.session_id ? driver.modelSessionNames.get(sample.session_id) : undefined;
+      options.log?.(`[model-timing] ${JSON.stringify({ ...sample, task_id: options.taskId, session })}`);
+    } : undefined);
+    if (driver.taskThinkingEnabled) {
+      installTaskAgentThinking(driver.modelRuntime, options.thinkingLevel, message => driver.warnThinking(message));
+    }
     driver.session = await driver.openSession({
       sessionId: driver.sessionId,
       customTools: [
@@ -545,6 +614,11 @@ export class CloudSession {
     });
     options.transcript.mainSessionId = driver.sessionId;
     return driver;
+  }
+
+  private warnThinking(message: string): void {
+    try { (this.options.log ?? console.warn)(`任务 ${this.options.taskId} ${message}`); }
+    catch { /* 日志旁路失败不能让模型发送缺少档位的请求 */ }
   }
 
   // ---- 事实登记(事件日志 → transcript,顺序固定) ----
@@ -573,8 +647,26 @@ export class CloudSession {
 
   async start(userMessage: string): Promise<Outcome> {
     if (this.checkpoint?.restored) return this.startResume(userMessage);
+    this.recordRequirementTurnBoundary(false);
     this.emit("session_started", this.sessionId, { resume: false });
-    return this.turnWithRepairs(userMessage);
+    return this.turnWithRepairs([userMessage, this.buildTestHandoff()].filter(Boolean).join("\n\n"));
+  }
+
+  /** 宿主确认编码已交接时才记录。Pi 回合结束、插话和重启都不足以证明交接。 */
+  markRequirementTurnCompleted(): boolean {
+    return !this.aborted && this.isIdle && !this.pendingSteers().length
+      && this.recordRequirementTurnBoundary(true);
+  }
+
+  private recordRequirementTurnBoundary(completed: boolean): boolean {
+    const manager = this.checkpoint?.manager;
+    if (!this.options.requirementWorkflow || !manager) return false;
+    try {
+      return completed ? completeRequirementTurnHistory(manager) : beginRequirementTurnHistory(manager);
+    } catch (error) {
+      this.options.log?.(`任务 ${this.options.taskId} 未记录本次需求会话边界：${String(error)}`);
+      return false;
+    }
   }
 
   /** 恢复原生上下文并补齐中断回执；流程与授权仍以宿主最新事实为准。 */
@@ -595,7 +687,47 @@ export class CloudSession {
       ? "原 Pi 会话上下文已恢复（含已返回的工具结果及压缩记录）。从实际未完成处继续，已完成的阅读、分析和子 Agent 报告可复用。"
       : `${this.checkpoint?.reason ?? "原 Pi 会话上下文不可用"}。`
         + "请依据工作区已有材料和执行记录恢复，勿从头重做。";
-    return this.turnWithRepairs(`${continuity}\n以宿主本轮下发的最新用户决定、插话和批注为准；与历史上下文冲突时同步修订文档、测试和实现。旧执行目标不能推翻用户的新决定。current 只用于核对流程事实，不代表要重做整个步骤。未知结果先核实再重试。\n\n${userMessage}`);
+    const degradedDelivery = this.options.managedRequirementWorkflow && !this.checkpoint?.restored;
+    if (degradedDelivery) this.beginRequirementWorkflowRecovery();
+    const currentGuidance = this.options.managedRequirementWorkflow
+      ? ""
+      : "current 只用于核对流程事实，不代表要重做整个步骤。";
+    const prompt = `${continuity}\n以宿主本轮下发的最新用户决定、插话和批注为准；与历史上下文冲突时同步修订文档、测试和实现。旧执行目标不能推翻用户的新决定。${currentGuidance}未知结果先核实再重试。\n\n${userMessage}`;
+    return this.turnWithRepairs([prompt, this.buildTestHandoff()].filter(Boolean).join("\n\n"));
+  }
+
+  private buildTestHandoff(): string | undefined {
+    if (!this.options.managedRequirementWorkflow || this.buildTestGuidanceSent
+        || readRequirementWorkflowStep(this.options.workspace) !== "build") return;
+    this.buildTestGuidanceSent = true;
+    return taskTestHandoff(this.options.workspace);
+  }
+
+  private beginRequirementWorkflowRecovery(): void {
+    const step = readRequirementWorkflowStep(this.options.workspace);
+    if (step) this.recordRequirementWorkflowRecovery(step);
+  }
+
+  private recordRequirementWorkflowRecovery(step?: string): void {
+    if (step === this.requirementRecoveryStep) return;
+    this.requirementRecoveryStep = step;
+    // 只记提示适用的步骤。进程重启后仍由内核状态决定提示是否有效。
+    try {
+      this.checkpoint?.manager.appendCustomEntry(REQUIREMENT_WORKFLOW_RECOVERY, { step });
+    } catch {
+      // 提示可在本次进程继续送达；写入失败不改变任务或内核状态。
+    }
+  }
+
+  private requirementRecoveryInstruction(): string | undefined {
+    const step = this.requirementRecoveryStep;
+    if (!step) return undefined;
+    const current = readRequirementWorkflowStep(this.options.workspace);
+    if (current !== step) {
+      if (current) this.recordRequirementWorkflowRecovery();
+      return undefined;
+    }
+    return requirementWorkflowRecoveryInstruction(step);
   }
 
   /** Close the lifecycle gap left by a process crash.
@@ -607,8 +739,10 @@ export class CloudSession {
   private async reconcileInterruptedWork(): Promise<void> {
     const events = this.options.eventLog.replay();
     const nativeResults = new Map<string, any>();
-    if (this.checkpoint?.restored) for (const message of this.checkpoint.manager.buildSessionContext().messages as any[]) {
-      if (message.role === "toolResult") nativeResults.set(message.toolCallId, message);
+    if (this.checkpoint?.restored) for (const entry of this.checkpoint.manager.getBranch()) {
+      if (entry.type === "message" && entry.message.role === "toolResult") {
+        nativeResults.set(entry.message.toolCallId, entry.message);
+      }
     }
     for (const event of events) {
       if (event.kind !== "agent_spawned") continue;
@@ -633,6 +767,7 @@ export class CloudSession {
       .map((event) => Number(event.payload.source_event_id)));
     for (const event of events) {
       const payload = event.payload as Record<string, any>;
+      if (event.kind === "tool_finished") this.rememberFinishedBash(event);
       if (event.kind === "tool_requested") {
         const callId = String(payload.call_id ?? "");
         const name = String(payload.name ?? "");
@@ -644,6 +779,7 @@ export class CloudSession {
           result: native ? native.content.filter((block: any) => block.type === "text").map((block: any) => block.text).join("\n")
             : "服务重启时发现该工具没有可靠完成记录，已按 interrupted 登记；先核实实际结果再决定是否重试",
         });
+        this.rememberFinishedBash(interrupted);
         this.trackKernelHook(this.options.hostHooks?.postTool?.(interrupted));
       }
       if (event.kind === "agent_spawned") {
@@ -669,11 +805,21 @@ export class CloudSession {
       `恢复中断现场时内核登记失败，任务已安全停止: ${failure}`);
   }
 
+  private rememberFinishedBash(event: SemanticEvent): void {
+    if (this.options.progressiveBashCompaction && event.sessionId === this.sessionId
+        && event.payload.name === "Bash" && event.payload.is_error === false
+        && typeof event.payload.call_id === "string") {
+      this.finishedBashCalls.add(event.payload.call_id);
+    }
+  }
+
   /** 恢复场景的决定回注:旧会话已死,没有挂起的工具调用可 resolve,
    * 但登记义务不变——宿主代演的工具结果由 driver 登记(tool_result
    * 与崩溃前落盘的 tool_use 行按 call_id join),答案走 posttooluse
-   * 进内核台账,重建会话执行 messages 就能看到。 */
-  injectDecision(record: WaitingRecord): void {
+   * 进内核台账,重建会话执行 messages 就能看到。若需要收尾提醒，由
+   * 调用方把返回的提醒加到启动消息，原生上下文缺失时也能送达。 */
+  injectDecision(record: WaitingRecord): string | undefined {
+    const reminder = this.decisionReminder(record, true);
     this.emit("human_decision", this.sessionId, {
       waiting_id: record.waiting_id,
       state_version: record.state_version,
@@ -687,9 +833,11 @@ export class CloudSession {
       is_error: false,
       result: renderAgentDecision(record),
       answers: answersOf(record, record),
+      ...(reminder ? { clarification_reminder: true } : {}),
     });
     this.trackKernelHook(this.options.hostHooks?.postTool?.(finished));
     this.hostAnswered.add(record.call_id);
+    return reminder;
   }
 
   /** Queue a Hook write without blocking the model, but never lose failure.
@@ -704,7 +852,7 @@ export class CloudSession {
     tracked = work.then((feedback) => {
       // 解析出字符串 = 内核退 2 的纠偏话(补模板章节、对账不符)。那是
       // 让模型改的指令,不是登记失败——进 kernelFailures 会把"让模型改"
-      // 升级成整单判死(内网实锤:IMPLEMENTATION 缺一节,任务 failed,
+      // 升级成整单判死(私有网络实锤:IMPLEMENTATION 缺一节,任务 failed,
       // push/MR 全没发生,而模型全程没见过那句话)。
       if (typeof feedback === "string" && feedback.trim()) {
         this.relayKernelFeedback(feedback.trim());
@@ -751,7 +899,35 @@ export class CloudSession {
    *  (忙撞让一拍那次)不再记一遍用户消息账——首投已经记过。
    *  失败在这里只产出 Outcome 不落终态事件:补救链(自愈/重投)可能
    *  把它救活,确认不再补救才由 settle 落账。 */
+  private promptInterventions: readonly import("./unifiedIntervention.ts").QueuedInterventionItem[] = [];
+  private piInterventionMessageWritten = false;
+
+  private confirmPiInterventions(items = this.promptInterventions): void {
+    const manager = this.checkpoint?.manager;
+    if (!items.length || !manager || !(this.options.interventions?.isCurrent?.() ?? true)) return;
+    const messages = savedPiUserMessages(manager);
+    const confirmed = items.filter(item => messages.some(text =>
+      ("\n\n" + text + "\n\n").includes("\n\n" + interventionWireText(item.text, item.id) + "\n\n")));
+    if (!confirmed.length) return;
+    const delivered = deliveredInterventionIds(this.options.eventLog.replay());
+    for (const item of confirmed) if (!delivered.has(item.id)) this.noteUserMessage(item.text, {
+      intervention_id: item.id, display: item.display, references: item.references,
+    });
+    const ids = new Set(confirmed.map(item => item.id));
+    this.options.interventions?.consume([...ids]);
+    this.promptInterventions = this.promptInterventions.filter(item => !ids.has(item.id));
+  }
+
+  isSendingIntervention(id: string): boolean {
+    return this.promptInterventions.some(item => item.id === id);
+  }
+
   private promptTurn(userMessage: string, announce = true): Promise<Outcome> {
+    if (this.checkpoint?.restored) this.confirmPiInterventions(this.options.interventions?.list());
+    this.promptInterventions = this.options.interventions?.list().filter(item => !item.icode_attempt) ?? [];
+    this.piInterventionMessageWritten = false;
+    const prompt = [userMessage, ...this.promptInterventions.map(item => interventionWireText(item.text, item.id))]
+      .filter(Boolean).join("\n\n");
     this.turnInFlight = true;
     if (announce) {
       this.emit("user_message", this.sessionId, { text: userMessage });
@@ -761,12 +937,17 @@ export class CloudSession {
     this.turnTerminalError = "";
     this.waitingSignal = deferred<Outcome>();
     this.pendingTurn = this.session
-      .prompt(userMessage)
+      .prompt(prompt)
       .then(() => this.turnOutcome())
       .catch((error): Outcome => {
-        const detail = userFacingModelFailure(String(error));
+        const detail = error instanceof ContextOverflowRecoveryError
+          ? `${userFacingModelFailure(error.gatewayDetail)}\n${error.hint}`
+          : userFacingModelFailure(String(error));
         return { status: "session_ended", reason: "failed", detail };
-      }).finally(() => { this.turnInFlight = false; });
+      }).finally(() => {
+        try { this.confirmPiInterventions(); }
+        finally { this.promptInterventions = []; this.turnInFlight = false; }
+      });
     return Promise.race([this.pendingTurn, this.waitingSignal.promise]);
   }
 
@@ -851,6 +1032,10 @@ export class CloudSession {
   /** 沿用会话的事件序号，清单只供界面阅读，不注入模型或新增审批。 */
   notePushFileList(payload: Record<string, unknown>): void {
     this.emit("push_file_list", "main", payload);
+  }
+
+  noteCodecheckProgress(text: string): void {
+    this.emit("codecheck_progress", "codecheck", { text });
   }
 
   pendingSteers(): string[] {
@@ -964,8 +1149,10 @@ export class CloudSession {
       decision: record.decision,
       notes: record.notes,
     });
-    const answerText = renderAgentDecision(record)
-      + (parkedReplay ? `\n\n${parkedReplay}` : "");
+    const reminder = this.hostRaised.has(waiting.call_id)
+      ? undefined : this.decisionReminder(record);
+    const answerText = [renderAgentDecision(record), parkedReplay, reminder]
+      .filter(Boolean).join("\n\n");
     if (this.hostRaised.has(waiting.call_id)) {
       this.hostRaised.delete(waiting.call_id);
     } else {
@@ -979,6 +1166,7 @@ export class CloudSession {
         is_error: false,
         result: answerText,
         answers: answersOf(record, waiting),
+        ...(reminder ? { clarification_reminder: true } : {}),
       });
       // 决定进内核:旧插件 posttooluse 捕获 AskUserQuestion 答案的同一路径。
       this.trackKernelHook(this.options.hostHooks?.postTool?.(finished));
@@ -991,6 +1179,20 @@ export class CloudSession {
     const outcome = await Promise.race(
       [this.pendingTurn!, this.waitingSignal.promise]);
     return this.settle(outcome);
+  }
+
+  private decisionReminder(record: WaitingRecord, replaying = false): string | undefined {
+    if (!this.options.managedRequirementWorkflow) return;
+    const reminder = clarificationDecisionReminder(this.options.workspace, this.options.humanGate,
+      record, step => this.options.currentStep?.(step) ?? "");
+    if (!reminder || !replaying) return reminder;
+    try {
+      if (!this.options.eventLog.replay().some(event => event.kind === "tool_finished"
+          && event.sessionId === this.sessionId && event.payload.call_id === record.call_id
+          && event.payload.clarification_reminder === true)) return reminder;
+    } catch (error) {
+      this.options.log?.(`任务 ${this.options.taskId} 无法核对决定提醒记录：${String(error)}`);
+    }
   }
 
   /** 取消任务用的硬边界：中止当前 agent 回合并等它回到 idle。
@@ -1029,11 +1231,14 @@ export class CloudSession {
     customTools: unknown[];
     readOnly?: boolean;
     /** 缺省继承驱动级 extraTools(主会话形态);子 Agent 派发时必须传
-     *  仅继承只读 knowledge——complete_stage/push_branch 这类业务工具只能存在于主会话,
+     *  仅继承只读知识和图表检查工具——complete_stage/push_branch 这类业务工具只能存在于主会话,
      *  否则模型派个平行会话就能绕过主上下文推进阶段机(2026-09-06)。 */
     extraTools?: unknown[];
   }) {
     const { workspace, agentDir, provider, model } = this.options;
+    const requirementScope = this.options.requirementWorkflow
+      && config.sessionId === this.sessionId ? "requirement" : undefined;
+    const managedRequirement = this.options.managedRequirementWorkflow && config.sessionId === this.sessionId;
     const blockedRepositoryResources = [
       ...(this.options.repositoryResourceBlocks?.() ?? []),
     ];
@@ -1047,7 +1252,7 @@ export class CloudSession {
     // 通过证据。正文里若含本地构建段落，以 Cloud 执行契约为准。
     //
     // 两个来源,宿主级在前(部署放一次、每个任务都带——团队的 skill 在
-    // 内网出不来仓,老宿主靠"每次手动集成进 ut-generator 子 agent",
+    // 私有网络出不来仓,老宿主靠"每次手动集成进 ut-generator 子 agent",
     // 云端给它一个固定的家)。仓内 Skill 只接受任务在首次 clone 后从
     // Git 已跟踪内容固定的精确 SKILL.md；平台不管理正文，也绝不能把
     // .pi/.claude 的 skills 目录整体交给 Pi，否则中心临时注入内容会
@@ -1079,23 +1284,11 @@ export class CloudSession {
           return false;
         }
       });
-    const platformBuildSkills = (maeBuildRoot(workspace) || this.options.knowledgeScope === "issue") ? materializeHostSkills({
-      sourceRoot: MAE_BUILD_SKILLS, workspaceRoot: workspace,
-      snapshotRoot: join(workspace, ".mae-flow-work/host-skills/platform-build"),
-    }) : { paths: [] as string[], warnings: [] as string[] };
-    for (const warning of platformBuildSkills.warnings) this.options.log?.(`[mae-build-skill] ${warning}`);
     const skillPaths = [...new Set([
-      ...platformBuildSkills.paths,
       ...hostSkills.paths,
       ...repositorySkillPaths,
       ...(this.options.businessModuleKnowledge?.skill_paths ?? []),
     ])];
-    if (platformBuildSkills.paths.length) {
-      for (let i = skillPaths.length - 1; i >= 0; i--) {
-        if (!platformBuildSkills.paths.includes(skillPaths[i])
-          && /^name:\s*["']?mae-first-build["']?\s*$/m.test(readFileSync(skillPaths[i], "utf8"))) skillPaths.splice(i, 1);
-      }
-    }
     const businessModuleKnowledge = this.options.businessModuleKnowledge;
     const moduleKnowledgeEntries = (businessModuleKnowledge?.entries ?? [])
       .filter((item) => {
@@ -1105,14 +1298,8 @@ export class CloudSession {
           return false;
         }
       });
-    const knowledgeIndex = materializeTaskKnowledgeIndex({
-      workspace,
-      businessKnowledge: moduleKnowledgeEntries,
-    });
-    for (const warning of knowledgeIndex.warnings) {
-      this.options.log?.(
-        `[task-knowledge-index] 任务 ${this.options.taskId}: ${warning}`);
-    }
+    const knowledgeReference = this.options.excludeAgentFiles ? undefined
+      : businessKnowledgeContext(workspace, businessModuleKnowledge);
     for (const item of moduleKnowledgeEntries) {
       const resource: KnowledgeResourceRef = {
         id: item.id,
@@ -1178,10 +1365,11 @@ export class CloudSession {
     }
     const appendedSystemPrompt = [
       GIT_COMMIT_IDENTITY_GUIDANCE,
+      ...(knowledgeReference ? [knowledgeReference] : []),
       ...(this.options.additionalSystemInstructions ?? []),
       ...resourceBlockNotice(blockedRepositoryResources),
       ...(this.options.humanFacing && config.sessionId === this.sessionId
-        ? [HUMAN_FACING_STYLE, pendingDecisionsPrompt(workspace)] : []),
+        ? [HUMAN_FACING_STYLE, pendingDecisionsPrompt(workspace, requirementScope)] : []),
     ];
     const gitAi = gitAiEnabled() && this.options.bashOperations
       ? new GitAiSession(this.options.bashOperations, workspace, this.options.log)
@@ -1194,18 +1382,11 @@ export class CloudSession {
       // SDK 在该模式下的语义正是“只装显式路径”。
       noSkills: true,
       additionalSkillPaths: skillPaths,
-      // 平台管理的非 Skill 知识统一走轻量目录：默认勾选只表示“本任务
-      // 可用”，正文按需 Read。仓库自身资料不进入平台知识通路。
-      // 仓契约文件(spec #131)排在其后:知识索引是平台账,仓契约是
-      // 仓自带的规矩——注入顺序即阅读顺序,SDK 默认 → 平台知识索引 →
-      // 各仓契约(收集口径见 collectRepoContextFiles)。
+      // 这里只装载项目规则。业务知识仅通过上方的短入口指向磁盘目录。
       agentsFilesOverride: (current) => ({
         agentsFiles: this.options.excludeAgentFiles ? [] : [
           ...current.agentsFiles.filter((file) =>
             !repositoryResourceBlocked(file.path)),
-          ...(knowledgeIndex.path && knowledgeIndex.content
-            ? [{ path: knowledgeIndex.path, content: knowledgeIndex.content }]
-            : []),
           ...repoContextFiles,
         ],
       }),
@@ -1220,25 +1401,46 @@ export class CloudSession {
           name: "mae-flow-gate",
           factory: (pi: any) => {
             const memoryContext = this.options.memoryContext?.();
-            if (memoryContext) pi.on("context", async (event: any) => ({
-              messages: await memoryContext(event.messages),
-            }));
+            const workflowEditNotice = managedRequirement
+              ? createRequirementWorkflowEditNotice(workspace) : undefined;
+            if (memoryContext || managedRequirement) pi.on("context", async (event: any) => {
+              const messages = memoryContext ? await memoryContext(event.messages) : event.messages;
+              const instruction = managedRequirement ? this.requirementRecoveryInstruction() : undefined;
+              // 等待当前步骤面板期间，提示只对恢复时的步骤有效。
+              return { messages: instruction ? [...messages, {
+                role: "custom", customType: REQUIREMENT_WORKFLOW_RECOVERY,
+                content: instruction, timestamp: 0, display: false,
+              }] : messages };
+            });
             pi.on("tool_call", async (event: any, ctx: any) => {
-              const decision = await this.onToolCall(config.sessionId, event);
+              const decision = await this.onToolCall(config.sessionId, event, config.readOnly === true);
               if (!decision?.block) await gitAi?.before(event, ctx);
               return decision;
             });
             pi.on("tool_result", async (event: any) => {
               await gitAi?.after(event);
+              const name = TOOL_NAME_MAP[event.toolName] ?? event.toolName;
+              const returnedStepPanel = (step: string) => name === "Bash" && !event.isError
+                && event.content?.some((part: { type: string; text?: string }) =>
+                  part.type === "text" && part.text?.includes(`═══ 当前步骤: ${step} —`));
+              // 恢复后已拿到本步面板，下一次模型请求即可继续工作。
+              const step = this.requirementRecoveryStep;
+              if (managedRequirement && step && returnedStepPanel(step)) {
+                this.recordRequirementWorkflowRecovery();
+              }
+              const testNote = managedRequirement && !this.buildTestGuidanceSent && returnedStepPanel("build")
+                ? this.buildTestHandoff() : undefined;
               const componentNote = await this.options.componentKnowledge?.afterTool(
-                TOOL_NAME_MAP[event.toolName] ?? event.toolName, event.input ?? {},
+                name, event.input ?? {},
               ).catch(error => `组件使用检查未完成：${String(error)}`);
               try {
                 const note = await this.options.hostHooks?.toolResultNote?.({
-                  name: TOOL_NAME_MAP[event.toolName] ?? event.toolName,
-                  input: event.input ?? {},
+                  name, input: event.input ?? {},
                 });
-                const notes = [note, componentNote].filter(Boolean);
+                const workflowNote = workflowEditNotice?.({
+                  name, path: event.input?.path, isError: event.isError === true,
+                });
+                const notes = [note, componentNote, workflowNote, testNote].filter(Boolean);
                 if (notes.length) return { content: [...event.content, { type: "text", text: notes.join("\n\n") }] };
               } catch (error) {
                 this.kernelFailures.push(String(error));
@@ -1300,10 +1502,6 @@ export class CloudSession {
         "available", config.sessionId, resource);
     }
     for (const file of loader.getAgentsFiles().agentsFiles) {
-      if (knowledgeIndex.path
-          && resolve(file.path) === resolve(knowledgeIndex.path)) {
-        continue;
-      }
       const withinWorkspace = resolve(file.path).startsWith(`${resolve(workspace)}${sep}`)
         || resolve(file.path) === resolve(workspace);
       const display = withinWorkspace
@@ -1323,6 +1521,10 @@ export class CloudSession {
     if (!resolved) {
       throw new Error(`models.json 里找不到模型 ${provider}/${model}`);
     }
+    const configuredThinking = this.taskThinkingEnabled && supportsTaskAgentThinking(resolved);
+    const thinkingLevel = configuredThinking
+      ? resolveTaskAgentThinkingLevel(this.options.thinkingLevel, message => this.warnThinking(`会话 ${config.sessionId} ${message}`))
+      : undefined;
     // 容器隔离:注册执行后端进容器的同名 bash——SDK 的工具注册表
     // 同名 customTool 后写覆盖内建(agent-session._refreshToolRegistry),
     // 不能用 excludeTools(denylist 按名字生效,会连替换品一起杀,实测)。
@@ -1347,11 +1549,19 @@ export class CloudSession {
                 }
               : undefined,
           },
+          this.options.managedRequirementWorkflow ? TASK_LOCAL_TEST_GUIDANCE : undefined,
         )]
       : [];
     const ownedFileTools = this.options.afterFileMutation
       ? this.ownedFileTools(workspace, this.options.afterFileMutation)
       : [];
+    const guardedRead = this.options.guardNativeRead ? [createReadToolDefinition(workspace, {
+      operations: {
+        access: path => fsAccess(this.options.gate.resolveNativeReadPath(path), constants.R_OK),
+        readFile: path => fsReadFile(this.options.gate.resolveNativeReadPath(path)),
+        detectImageMimeType: path => detectSupportedImageMimeTypeFromFile(this.options.gate.resolveNativeReadPath(path)),
+      },
+    })] : [];
     const visionTools = this.options.vision
       ? [createInspectImageTool({
           runtime: this.modelRuntime,
@@ -1360,16 +1570,25 @@ export class CloudSession {
           state: this.visionState,
           sessionId: config.sessionId,
           onTokenUsage: this.options.onTokenUsage,
+          onTokenUsageMissing: this.options.onTokenUsageMissing,
         })]
       : [];
     const checkpoint = openSessionCheckpoint({ taskId: this.options.taskId,
       sessionId: config.sessionId, transcriptPath: this.options.transcript.mainPath,
       agentDir, cwd: workspace, resume: config.sessionId === this.sessionId && this.options.resumeSession === true,
+      preserve: config.sessionId === this.sessionId && this.options.preserveMainSession,
       log: this.options.log });
     if (config.sessionId === this.sessionId) this.checkpoint = checkpoint;
+    if (managedRequirement && checkpoint.restored) {
+      const entry = checkpoint.manager.getBranch().findLast(row =>
+        row.type === "custom" && row.customType === REQUIREMENT_WORKFLOW_RECOVERY);
+      const step = entry?.type === "custom" ? (entry.data as { step?: unknown } | undefined)?.step : undefined;
+      if (typeof step === "string") this.requirementRecoveryStep = step;
+    }
     const readOnlyTools = ["read", "grep", "find", "ls",
-      ...childKnowledgeTools(config.extraTools ?? []).map((tool: any) => tool.name),
+      ...childReadTools(config.extraTools ?? []).map((tool: any) => tool.name),
       ...(this.options.vision ? ["inspect_image"] : [])];
+    const historyTool = requirementScope ? createCompactedHistoryTool(checkpoint.manager) : undefined;
     const allowedTools = config.readOnly
       ? readOnlyTools.filter(name => !this.options.allowedTools
         || this.options.allowedTools.some(allowed => allowed.toLowerCase() === name))
@@ -1378,11 +1597,14 @@ export class CloudSession {
       cwd: workspace,
       agentDir,
       tools: allowedTools ? [...allowedTools] : undefined,
-      model: resolved,
+      model: configuredThinking ? taskAgentThinkingModel(resolved) : resolved,
+      thinkingLevel,
       modelRuntime: this.modelRuntime,
       resourceLoader: loader,
       customTools: [
         ...(config.customTools as any[]),
+        ...(historyTool ? [historyTool] : []),
+        ...guardedRead,
         ...((config.extraTools ?? this.options.extraTools ?? []) as any[]),
         ...visionTools,
         ...ownedFileTools,
@@ -1390,6 +1612,7 @@ export class CloudSession {
       ] as any,
       sessionManager: checkpoint.manager,
     });
+    this.modelSessionNames.set(checkpoint.manager.getSessionId(), config.sessionId);
     try {
       void saveAnalysisContextSnapshot({
         eventLogPath: this.options.eventLog.path,
@@ -1403,11 +1626,25 @@ export class CloudSession {
     }
     const compaction = new SessionCompaction(session, this.modelRuntime!, {
       anchor: () => this.options.compactAnchor?.() ?? "围绕当前用户需求继续工作",
+      onCompacted: managedRequirement
+        ? () => this.beginRequirementWorkflowRecovery()
+        : undefined,
+      ...(requirementScope ? { pendingDecisionRecovery: () => pendingDecisionRecoveryPrompt(requirementScope) } : {}),
+      readWorkspace: requirementScope ? workspace : undefined,
+      shortenBashOutput: this.options.progressiveBashCompaction && this.options.bashOperations
+        && config.sessionId === this.sessionId
+        ? (callId, output, recent) => this.finishedBashCalls.has(callId)
+          ? shortenWorkspaceBashOutput(output, { workspace, taskId: this.options.taskId, sessionId: config.sessionId }, recent)
+          : undefined
+        : undefined,
       log: (message) => this.options.log?.(`任务 ${this.options.taskId} 会话 ${config.sessionId} ${message}`),
       onUsage: (message) => {
+        this.recordModelReasoningUsage(message, config.sessionId, "compaction");
         const usage = modelTokenUsageSample(message, config.sessionId);
         if (usage) this.options.onTokenUsage?.(usage);
+        else this.options.onTokenUsageMissing?.(config.sessionId);
       },
+      onUsageMissing: () => this.options.onTokenUsageMissing?.(config.sessionId),
     });
     compaction.install();
     session.subscribe((event: any) => this.onSessionEvent(config.sessionId, event));
@@ -1439,7 +1676,7 @@ export class CloudSession {
 
   // ---- 同步拦截(tool_call 钩子) ----
 
-  private async onToolCall(sessionId: string, event: any) {
+  private async onToolCall(sessionId: string, event: any, readOnly: boolean) {
     // 登记失败后不再让后续工具推进，不能等到 done 才发现证据缺失。
     await Promise.all([...this.pendingKernel]);
     if (this.kernelFailures.length) {
@@ -1450,16 +1687,31 @@ export class CloudSession {
     if (HOST_TOOLS.has(rawName)) return undefined; // 宿主工具在执行体内代演
     const name = TOOL_NAME_MAP[rawName] ?? rawName;
     const callId = String(event.toolCallId ?? "");
+    const input = event.input ?? {};
+    const requirementReadOnly = readOnly && this.options.requirementWorkflow;
+    const pathCheck = requirementReadOnly && ["read", "grep", "find", "ls"].includes(rawName)
+      ? this.options.gate.requirementReadOnlyPath(input.path, this.options.workspace,
+          this.options.agentDir, rawName === "grep" || rawName === "find")
+      : undefined;
+    const checkedPath = pathCheck && "path" in pathCheck ? pathCheck.path : undefined;
     const semantic: SemanticEvent = {
       eventId: this.options.eventLog.lastEventId() + 1,
       taskId: this.options.taskId,
       sessionId,
       ts: new Date().toISOString(),
       kind: "tool_requested",
-      payload: { call_id: callId, name, input: event.input ?? {} },
+      payload: { call_id: callId, name, input: checkedPath ? { ...input } : input },
     };
     this.options.eventLog.append(semantic);
     this.options.transcript.record(semantic);
+    if (pathCheck && "reason" in pathCheck) return { block: true, reason: pathCheck.reason };
+    // 原生 grep 会加载宿主 rg 配置，其中可以启用跟随目录软链或外部预处理。
+    if (requirementReadOnly && rawName === "grep" && process.env.RIPGREP_CONFIG_PATH) {
+      return { block: true, reason: "宿主 grep 配置可能扩大搜索范围。请用 Find 定位任务工作区内的文件，再用 Read 读取。" };
+    }
+    if (requirementReadOnly && rawName === "knowledge" && input.action === "research") {
+      return { block: true, reason: "只读子 Agent 不能发起后台组件研究。继续查阅已有资料，需要新研究时交给主 Agent 决定。" };
+    }
     // 深层契约(内核 dispatch)先裁——它拦的是谎言与授权;
     // GateService 的注入契约(演练/附加规则)随后。任一 deny 即打回。
     const host = await this.options.hostHooks?.preTool?.(semantic);
@@ -1470,16 +1722,51 @@ export class CloudSession {
     if (decision.action === "deny") {
       return { block: true, reason: decision.reason ?? "被 mae-flow 门禁打回" };
     }
+    // 自定义门禁和事件记录沿用原请求；实际工具使用已核对的绝对路径。
+    if (checkedPath) input.path = checkedPath;
     return undefined;
   }
 
   // ---- 事实流(pi 会话事件 → 语义事件) ----
 
+  private recordModelReasoningUsage(message: unknown, sessionId: string, purpose: "agent" | "compaction"): void {
+    const reasoning = taskAgentReasoningUsage(message);
+    if (!reasoning) return;
+    const model = message as { provider?: string; model?: string; stopReason?: string };
+    try {
+      this.emit("model_usage", sessionId, {
+        ...reasoning, purpose, provider: model.provider, model: model.model, stop_reason: model.stopReason,
+      });
+    } catch (error) {
+      this.warnThinking(`会话 ${sessionId} 记录思考用量失败：${String(error)}`);
+    }
+  }
+
+  private logModelRetry(session: string, phase: string, event: {
+    attempt?: number; delayMs?: number; success?: boolean;
+  }): void {
+    if (!modelTimingEnabled()) return;
+    try {
+      this.options.log?.(`[model-timing] ${JSON.stringify({
+        at: new Date().toISOString(), task_id: this.options.taskId, session, phase,
+        attempt: event.attempt, delay_ms: event.delayMs, success: event.success,
+      })}`);
+    } catch { /* Diagnostics do not change retry behavior. */ }
+  }
+
   private onSessionEvent(sessionId: string, event: any): void {
     const kind = String(event.type ?? "");
+    if (sessionId === this.sessionId && this.promptInterventions.length) {
+      if (this.piInterventionMessageWritten) {
+        this.confirmPiInterventions();
+        this.piInterventionMessageWritten = false;
+      }
+      if (kind === "message_end" && event.message?.role === "user") this.piInterventionMessageWritten = true;
+    }
     if (kind === "message_end") {
       const message = event.message ?? {};
       if (message.role !== "assistant") return;
+      this.recordModelReasoningUsage(message, sessionId, "agent");
       const usage = modelTokenUsageSample(message, sessionId);
       if (usage) {
         try {
@@ -1488,6 +1775,9 @@ export class CloudSession {
           this.options.log?.(
             `任务 ${this.options.taskId} Token 统计失败(不影响会话): ${String(error)}`);
         }
+      } else {
+        try { this.options.onTokenUsageMissing?.(sessionId); }
+        catch (error) { this.options.log?.(`任务 ${this.options.taskId} 标记模型用量失败: ${String(error)}`); }
       }
       // 模型层错误藏在 stopReason 里(消息往往无文本,不能只看 text)。
       // 主会话与子会话都记:原文进日志,以后再出"5 分钟沉默后返回"这种事,
@@ -1515,6 +1805,7 @@ export class CloudSession {
     // pi 的自动重试(默认 3 次,2s/4s/8s 退避)以前完全不可见——现场里只看到
     // 一段沉默。写进日志,重试了几次、每次为什么失败都有据可查。
     if (kind === "auto_retry_start") {
+      this.logModelRetry(sessionId, "pi_retry_scheduled", event);
       this.options.log?.(
         `任务 ${this.options.taskId} 会话 ${sessionId} 模型请求自动重试 `
         + `${event.attempt}/${event.maxAttempts}(${event.delayMs}ms 后): `
@@ -1522,6 +1813,7 @@ export class CloudSession {
       return;
     }
     if (kind === "auto_retry_end") {
+      this.logModelRetry(sessionId, "pi_retry_finished", event);
       this.options.log?.(
         `任务 ${this.options.taskId} 会话 ${sessionId} 模型请求自动重试`
         + `${event.success ? "成功" : "放弃"}(第 ${event.attempt} 次)`
@@ -1565,7 +1857,7 @@ export class CloudSession {
           result,
         },
       };
-      this.options.eventLog.append(semantic);
+      if (this.options.eventLog.append(semantic)) this.rememberFinishedBash(semantic);
       this.options.transcript.record(semantic);
       this.options.knowledgeTrace?.observeTool(
         sessionId,
@@ -1585,17 +1877,19 @@ export class CloudSession {
     return defineTool({
       name: "AskUserQuestion",
       label: "Ask User Question",
-      description: askToolDescription(this.options.knowledgeScope),
+      description: askToolDescription(this.options.requirementWorkflow ? "task" : this.options.knowledgeScope),
       // 形状对齐旧宿主(步骤文档假设的就是它):questions 数组,每项
       // question + options。回答按问题分开记录——内核"整份背书"判定
       // 依赖这个结构。
       parameters: Type.Object({
         purpose: Type.Optional(Type.Union([
           Type.Literal("confirmation"), Type.Literal("clarification"),
-        ], { description: "默认 confirmation。仅补充缺失信息用 clarification，不能夹带最终验收" })),
+        ], { description: "内核要求进行阶段检视时用 confirmation。补充缺失信息用 clarification。其他业务问题可省略。" })),
         annotation_ids: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
-          minItems: 1, description: "clarification 所追问的检视意见 ID；先为它们记录 needs_clarification 回执",
+          minItems: 1, description: "首版检视意见也可直接填 ID。修订过的意见用 annotation_revisions 指明所读版本。",
         })),
+        annotation_revisions: Type.Optional(Type.Record(Type.String(), Type.Integer({ minimum: 0 }),
+          { description: "所追问的检视意见 ID 与版本，可一次询问多条相关意见。" })),
         context: Type.Optional(Type.String({
           description: "用户可见的决策背景；只写事实、证据与影响，不写内部操作过程",
           minLength: 1,
@@ -1673,17 +1967,29 @@ export class CloudSession {
     const lastSaidRaw = driver.lastAssistantText.get(driver.sessionId);
     const lastSaid = lastSaidRaw === undefined
       ? undefined : humanize(lastSaidRaw);
-    // 重放已决/已作废的旧卡不再核对(下面按记录原样回放);新卡先问
-    // 宿主。核对本身出错不能让卡消失也不能让会话死:按"没拦"处理,
-    // 交给回合结束与推送卡那两道后置检查兜底,错误记进日志。
+    // 已答复或作废的问题沿用原记录。代码检视必须等宿主确认报告已就绪。
     const previous = driver.options.humanGate.get(`${driver.options.taskId}:${callId}`);
+    // 版本来自 Agent 实际处理的那份交办。纯 ID 是早期工具写法，只能指首版。
+    const revisions = params.annotation_revisions ?? (params.annotation_ids
+      ? Object.fromEntries((params.annotation_ids as string[]).map(id => [id, 0])) : undefined);
+    const question = previous?.question ?? (driver.options.prepareHumanQuestion ?? ((input) => input))({
+      questions,
+      ...(params.purpose ? { purpose: params.purpose } : {}),
+      ...(revisions ? { annotation_ids: Object.keys(revisions), annotation_revisions: revisions } : {}),
+    });
     let blocked: string | undefined;
-    if (previous?.status !== "resolved" && previous?.status !== "superseded") {
+    if (!previous || (previous.status === "waiting" && previous.question.purpose !== "clarification")) {
       try {
-        blocked = await driver.options.beforeHumanQuestion?.(params);
+        blocked = await driver.options.beforeHumanQuestion?.({
+          ...params,
+          ...(question.purpose ? { purpose: question.purpose } : {}),
+          ...(question.annotation_revisions ? { annotation_ids: question.annotation_ids, annotation_revisions: question.annotation_revisions } : {}),
+        }, callId);
       } catch (error) {
-        driver.options.log?.(
-          `任务 ${driver.options.taskId} 举卡前核对出错(按未拦处理): ${String(error)}`);
+        if (question.annotation_ids || isFinalCodeReview({ step: driver.options.currentStep?.(), question: params })) {
+          blocked = `检视问题暂未发送：${String(error)}`;
+        }
+        driver.options.log?.(`任务 ${driver.options.taskId} 举卡前核对出错：${String(error)}`);
       }
     }
     if (blocked) {
@@ -1699,10 +2005,7 @@ export class CloudSession {
       taskId: driver.options.taskId,
       step: driver.options.currentStep?.() ?? "",
       callId,
-      questionInput: (driver.options.prepareHumanQuestion ?? ((input) => input))({ questions,
-        ...(params.purpose ? { purpose: params.purpose } : {}),
-        ...(params.annotation_ids ? { annotation_ids: params.annotation_ids } : {}),
-      }),
+      questionInput: question,
       context: explicitContext ?? lastSaid,
       // Agent 常在举卡前把完整清单说在正文里,卡的 context 只写
       // "以上/上述…"——卡上必须带得到那个"上述",不能让人回翻
@@ -1716,20 +2019,24 @@ export class CloudSession {
     // 直接作为本次工具结果回放，绝不能再把它包装成一张新待办。
     // 用户实测的症状正是:子任务已生成，父分析单却又出现同一张卡。
     if (record.status === "resolved") {
+      const reminder = driver.decisionReminder(record, true);
+      const answerText = [renderAgentDecision(record), reminder]
+        .filter(Boolean).join("\n\n");
       const finished = driver.emit("tool_finished", driver.sessionId, {
         call_id: callId,
         name: "AskUserQuestion",
         input: params ?? {},
         is_error: false,
-        result: renderAgentDecision(record),
+        result: answerText,
         answers: answersOf(record, record),
+        ...(reminder ? { clarification_reminder: true } : {}),
       });
       driver.trackKernelHook(driver.options.hostHooks?.postTool?.(finished));
       driver.hostAnswered.add(callId);
       driver.options.log?.(
         `任务 ${driver.options.taskId} 重放已完成待办 ${record.waiting_id},不重复举卡`);
       return {
-        content: [{ type: "text", text: renderAgentDecision(record) }],
+        content: [{ type: "text", text: answerText }],
         details: {},
       };
     }
@@ -1771,16 +2078,21 @@ export class CloudSession {
     // 问题流等旁路会话挂只读 knowledge 后不能被顺带指向任务侧的
     // component-plan-agent 流程——那是 ADR-0062 明确不接的语义。
     const componentPlanning = Boolean(
-      childKnowledgeTools(this.options.extraTools).length
+      childReadTools(this.options.extraTools).some((tool: any) => tool.name === "knowledge")
       && this.options.componentAnalysisContext);
     return defineTool({
       name: "Task",
       label: "Dispatch Agent",
-      promptGuidelines: componentPlanning ? [COMPONENT_PLANNING_GUIDANCE] : [],
+      promptGuidelines: [
+        ...(this.options.requirementWorkflow ? [
+          "需要分派互不依赖的调查或证据核对时，在同一条模型回复并列发出对应的 Task 调用，每个都设 read_only: true。例如分别查调用链和核对已有测试及验收条件。",
+          "分派时写清范围、已有线索和要回答的问题，请子 Agent 返回结论、文件行号和缺失证据。主 Agent 合并结果并统一修改、运行验证。有适用的已有验证结果就复用，一次小查询自己完成，互相依赖的工作按顺序做。",
+        ] : []),
+        ...(componentPlanning ? [COMPONENT_PLANNING_GUIDANCE] : []),
+      ],
       description:
         "派发一个子 Agent 完成任务卡并返回其最终报告(等价旧插件的 Task 工具)。" +
-        "子 Agent 不能提问、不能再派子 Agent。" +
-        (componentPlanning ? "实施环节开始编码前，派发 component-plan-agent 分析本次全部工作项可复用的组件；返回报告由主 Agent 整合到现有 implementation。" : ""),
+        "子 Agent 不能提问、不能再派子 Agent。",
       parameters: Type.Object({
         subagent_type: Type.String({
           description: "子 Agent 类型,如 ut-generator-agent 或 reviewer-agent",
@@ -1829,7 +2141,11 @@ export class CloudSession {
     callId: string,
     params: Record<string, any>,
   ): Promise<string> {
-    const readOnly = params.read_only === true;
+    const componentAnalysis = params.subagent_type === COMPONENT_ANALYST;
+    // 组件选型只读代码、依赖和正式用法。旧任务卡即使省略 read_only，
+    // 需求主会话的组件分析也沿用已有的只读工具和期限。
+    const readOnly = params.read_only === true || (componentAnalysis
+      && this.options.requirementWorkflow === true && this.options.componentAnalysisContext !== undefined);
     if (!readOnly && params.timeout_seconds !== undefined) {
       throw new Error("单次执行期限只适用于只读子 Agent；请同时设置 read_only，写入型子任务沿用原执行方式");
     }
@@ -1887,7 +2203,7 @@ export class CloudSession {
               "Task", "Dispatch Agent", refusal),
           ],
           // 复用同一知识范围；阶段推进和推送工具只归主会话。
-          extraTools: childKnowledgeTools(this.options.extraTools),
+          extraTools: childReadTools(this.options.extraTools),
         });
         if (timedOut) {
           child.dispose();
@@ -1896,7 +2212,7 @@ export class CloudSession {
         if (this.aborted) throw new Error("子 Agent 启动已取消");
         this.childSessions.set(childId, child);
         let prompt = String(params.prompt ?? "");
-        if (params.subagent_type === COMPONENT_ANALYST) {
+        if (componentAnalysis) {
           let directory: ComponentAnalysisContext | undefined;
           let directoryError: string | undefined;
           try { directory = this.options.componentAnalysisContext?.(); }

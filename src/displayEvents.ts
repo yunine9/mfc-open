@@ -29,27 +29,34 @@ export function displayEvent(event: SemanticEvent): SemanticEvent {
 }
 
 interface FileStamp { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }
-interface Entry {
+interface Entry<Row> {
   stamp: FileStamp;
   offset: number;
-  rows: SemanticEvent[];
-  tail?: SemanticEvent;
+  rows: Row[];
+  snapshot?: Row[];
+  tail?: Row;
   tailBytes?: number;
   bytes: number;
 }
 
+export interface JsonlReaderOptions {
+  maxFiles?: number;
+  maxBytes?: number;
+  log?: (message: string) => void;
+  observeRead?: (bytes: number) => void;
+}
+
 /** 展示用的只读增量索引。首次分块异步读，之后只读新增字节；同文件并发
  * 共用一次读取。绝不调用恢复回放或修复尾行，避免页面截断正在写的日志。 */
-export class DisplayEventReader {
-  private entries = new Map<string, Entry>();
-  private pending = new Map<string, Promise<SemanticEvent[]>>();
-  constructor(private options: {
-    maxFiles?: number; maxBytes?: number;
-    log?: (message: string) => void;
-    observeRead?: (bytes: number) => void;
-  } = {}) {}
+export class IncrementalJsonlReader<Row extends object> {
+  private entries = new Map<string, Entry<Row>>();
+  private pending = new Map<string, Promise<Row[]>>();
+  constructor(
+    private project: (value: unknown) => Row | undefined,
+    private options: JsonlReaderOptions = {},
+  ) {}
 
-  read(path: string): Promise<SemanticEvent[]> {
+  read(path: string): Promise<Row[]> {
     const existing = this.pending.get(path);
     if (existing) return existing;
     const reading = this.load(path).finally(() => {
@@ -70,7 +77,7 @@ export class DisplayEventReader {
     }
   }
 
-  private async load(path: string): Promise<SemanticEvent[]> {
+  private async load(path: string): Promise<Row[]> {
     const started = performance.now();
     let readBytes = 0, parsed = 0, skipped = 0;
     const file = await open(path, "r").catch(error => {
@@ -88,23 +95,21 @@ export class DisplayEventReader {
           || stamp.size < previous.size
           || stamp.size === previous.size && (stamp.mtimeMs !== previous.mtimeMs || stamp.ctimeMs !== previous.ctimeMs)) {
         entry = { stamp, offset: 0, rows: [], bytes: 0 };
-      } else if (previous.size === stamp.size) {
+      } else if (previous.size === stamp.size && entry.snapshot) {
         this.entries.delete(path); this.entries.set(path, entry);
-        return entry.tail ? [...entry.rows, entry.tail] : entry.rows;
+        return entry.snapshot;
       }
       this.entries.delete(path); this.entries.set(path, entry);
       entry.tail = undefined;
       entry.tailBytes = 0;
       const parts: Buffer[] = [];
       let partBytes = 0, position = entry.offset;
-      const parse = (line: Buffer): SemanticEvent | undefined => {
+      const parse = (line: Buffer): Row | undefined => {
         if (!line.length) return undefined;
         try {
-          const value = JSON.parse(line.toString("utf8"));
-          if (!value || typeof value !== "object" || typeof value.kind !== "string"
-              || !value.payload || typeof value.payload !== "object") return undefined;
-          parsed++;
-          return displayEvent(value);
+          const row = this.project(JSON.parse(line.toString("utf8")));
+          if (row) parsed++;
+          return row;
         } catch { skipped++; return undefined; }
       };
       while (position < stamp.size) {
@@ -142,11 +147,23 @@ export class DisplayEventReader {
         elapsed_ms: Math.round(performance.now() - started), read_bytes: readBytes,
         parsed, skipped, cached_events: entry.rows.length,
       })}`);
-      return entry.tail ? [...entry.rows, entry.tail] : entry.rows;
+      entry.snapshot = entry.tail ? [...entry.rows, entry.tail] : [...entry.rows];
+      return entry.snapshot;
     } catch (error) {
       this.entries.delete(path);
       throw error;
     } finally { await file.close(); }
+  }
+}
+
+export class DisplayEventReader extends IncrementalJsonlReader<SemanticEvent> {
+  constructor(options: JsonlReaderOptions = {}) {
+    super(value => {
+      if (!value || typeof value !== "object") return undefined;
+      const event = value as SemanticEvent;
+      if (typeof event.kind !== "string" || !event.payload || typeof event.payload !== "object") return undefined;
+      return displayEvent(event);
+    }, options);
   }
 }
 

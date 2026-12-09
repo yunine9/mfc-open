@@ -1,5 +1,5 @@
 import { failPrePushEnvironment, type PrePushVerificationState } from "./prePushVerification.ts";
-import { pendingReviewAnnotation } from "./annotationPending.ts";
+import { pendingReviewAnnotation, queuedDecisionAnnotation } from "./annotationPending.ts";
 import { OVERALL_STORY_ARTIFACT } from "./overallStoryStore.ts";
 import { AnnotationStore, AnnotationPermissionError, renderAnnotations, type Annotation, TASK_REQUIREMENT_ARTIFACT } from "./annotations.ts";
 import { NotFoundError, TaskControlError } from "./errors.ts";
@@ -13,12 +13,12 @@ export function assertAnnotationOwnerAccess(actor: string, owner: string, status
 /** 计算提交权限与第一份稳定快照。allowForeign 只是调用意图，不能越过责任人身份。 */
 export function annotationSubmissionPlan(input: {
   items: Annotation[]; ids?: string[]; sender: string; owner: string;
-  allowForeign: boolean; requirementReview: boolean;
+  allowForeign: boolean; requirementReview: boolean; resumeQueued?: boolean;
 }): { selected: Annotation[]; maySendForeign: boolean } {
   assertAnnotationOwnerAccess(input.sender, input.owner, "active");
   const maySendForeign = !!input.ids?.length;
   return { maySendForeign, selected: pickAnnotationSubmission(
-    input.items, input.ids, input.sender, maySendForeign, input.requirementReview) };
+    input.items, input.ids, input.sender, maySendForeign, input.requirementReview, input.resumeQueued) };
 }
 
 /** 需求修订在 Agent 收轮前就持久化回执。重复请求直接复用回执，
@@ -52,7 +52,9 @@ export async function submitAnnotationSnapshot<T>(store: AnnotationStore, select
   if (selected.some(item => active.has(item.id))) throw new TaskControlError("这些意见正在发送，请等待本次提交完成");
   submitting.set(store.path, active);
   selected.forEach(item => active.add(item.id));
+  let release: (() => void) | undefined;
   try {
+    release = store.prepareSubmission(selected);
     for (const item of selected) {
       if (item.status === "draft" || (item.status === "sent" && item.sent_via === "owner_pending")) {
         store.assignToAgent(item.id, sender, context);
@@ -64,6 +66,7 @@ export async function submitAnnotationSnapshot<T>(store: AnnotationStore, select
     store.resetUnsentAssignments(selected);
     throw error;
   } finally {
+    release?.();
     selected.forEach(item => active.delete(item.id));
     if (!active.size) submitting.delete(store.path);
   }
@@ -71,9 +74,10 @@ export async function submitAnnotationSnapshot<T>(store: AnnotationStore, select
 
 export function pickAnnotationSubmission(
   items: Annotation[], ids?: string[], actor?: string,
-  allowForeign = false, acceptRequirementSubmitted = false,
+  allowForeign = false, acceptRequirementSubmitted = false, resumeQueued = false,
 ): Annotation[] {
   const eligible = items.filter((item) => pendingReviewAnnotation(item)
+    || (resumeQueued && !!ids?.length && queuedDecisionAnnotation(item))
     || (!!ids?.length && item.artifact === OVERALL_STORY_ARTIFACT
       && ["sent", "verified"].includes(item.status)
       && ["overall_story_queue", "overall_story_processing", "overall_story"].includes(item.sent_via ?? ""))

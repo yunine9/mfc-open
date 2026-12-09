@@ -68,7 +68,7 @@ let processEmptyConfig: string | undefined;
 /**
  * Git 的全局/系统配置必须指向真实空文件，不能依赖 `/dev/null`。
  *
- * 一些内网容器/沙箱会把 `/dev/null` 投影成普通文件，Git 会因此报
+ * 一些私有网络容器/沙箱会把 `/dev/null` 投影成普通文件，Git 会因此报
  * `bad config line 1 in file /dev/null`，甚至 `git --version` 都无法
  * 执行。这里每个 Cloud 进程只创建一次 0700 私有目录和 0600 空配置；
  * 文件若被系统临时目录清理，下次调用会自动重建。
@@ -142,7 +142,7 @@ export function createSafeGitView(cwd: string): SafeGitView {
   const alternates = join(objectDirectory, "info", "alternates");
   if (existsSync(alternates)
       && readFileSync(alternates, "utf-8").trim()) {
-    throw new Error("Git objects/info/alternates 不允许指向任务仓外对象库");
+    throw new Error("Git objects/info/alternates 不允许使用，请联系管理员处理对象库");
   }
 
   const root = mkdtempSync(join(tmpdir(), "mae-flow-safe-git-"));

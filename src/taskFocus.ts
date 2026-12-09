@@ -7,6 +7,7 @@
  */
 
 import { STALL_POLICY, type StallClass } from "./stallPolicy.ts";
+import { requirementRevisionActive } from "./requirementRevisionState.ts";
 
 export type TaskFocusKind =
   | "human_action"
@@ -40,7 +41,8 @@ interface FocusTask {
   /** 执行队列位次(1 起,投影字段):排队真相必须压过陈旧 detail。 */
   queue_position?: number;
   blocked_by?: string[];
-  waiting?: { question?: { questions?: unknown[]; purpose?: string } };
+  waiting?: { step?: string; question?: { questions?: unknown[]; purpose?: string } };
+  requirement_revision?: { state?: string };
   progress?: {
     current_phase?: string;
     step?: string;
@@ -128,6 +130,7 @@ export function projectRepairStopped(task: FocusTask): boolean {
 export function projectStatusLabel(task: FocusTask): string {
   if (task.continuation?.state === "preparing") return "正在准备继续修改";
   if (task.continuation?.state === "failed") return "继续修改待重试";
+  if (requirementRevisionActive(task)) return "正在修改需求";
   const loop = task.delivery?.loop;
   const runtime = task.delivery?.prepush_runtime;
   if (["queued", "running", "verifying"].includes(task.status)) {
@@ -158,12 +161,17 @@ export function projectTaskFocus(task: FocusTask): TaskFocus {
     const failed = task.continuation.state === "failed";
     return focus(failed ? "human_action" : "machine",
       failed ? "继续修改准备未完成" : "正在准备继续修改",
-      failed ? "打开原任务，重试继续修改" : "正在更新基准并保留原目录与缓存",
+      failed ? "在任务详情中重试继续修改" : "正在更新基准并保留原目录与缓存",
       failed ? "responsible" : "agent", failed ? 96 : 50, failed);
   }
   const delivery = task.delivery;
   const loop = delivery?.loop;
   const prepush = delivery?.prepush;
+
+  if (requirementRevisionActive(task)) {
+    return focus("machine", "Agent 正在修改需求文档", "处理完成后再确认需求",
+      "agent", 50);
+  }
 
   if (task.status === "coordinating") {
     const repositories = task.requirement_graph?.repositories ?? [];
@@ -182,6 +190,9 @@ export function projectTaskFocus(task: FocusTask): TaskFocus {
 
   if (task.status === "waiting_for_human") {
     const questions = task.waiting?.question?.questions?.length ?? 0;
+    if (task.waiting?.step === "cloud_mr_description") {
+      return focus("human_action", "待填写 MR 标题", "填写关联 AR 单的描述后继续创建 MR", "responsible", 100, true);
+    }
     // 澄清卡:Agent 处理检视意见时缺信息在问人,不是"要不要通过"。
     if (task.waiting?.question?.purpose === "clarification") {
       return focus(

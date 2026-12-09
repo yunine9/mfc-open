@@ -38,7 +38,7 @@ const SCRIPT: Scene[] = [
     "echo 'fix: batch export in pages' >> src/App.java" } } },
   { tool: { name: "complete_stage", input: { note: "分页导出已改,自测通过" } } },
   { tool: { name: "push_branch", input: {} } },
-  { tool: { name: "create_mr", input: {} } },
+  { tool: { name: "create_mr", input: { description: "导出大数据量时因未分页全量查询而超时，已改为分页批次导出。" } } },
   { tool: { name: "complete_stage", input: { mrs: "__REPOS__" } } },
   // 全绿回执指引同回合举卡(#246/ADR-0024):验证卡由 AI 经 raise_gate
   // 举出,平台不代举——漏了这幕,收口后会一直被催办「欠验证卡」。

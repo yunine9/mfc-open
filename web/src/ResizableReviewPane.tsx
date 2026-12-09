@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-const WIDTH_KEY = "mae-flow:review-pane-width";
+const WIDTH_KEY = "mae-flow:review-board-width";
 
 export function ResizableReviewPane({ open, children }: {
   open: boolean; children: ReactNode;
@@ -16,7 +16,7 @@ export function ResizableReviewPane({ open, children }: {
   });
   const maximum = Math.max(260, available - 320);
   const clamp = (value: number) => Math.max(260, Math.min(maximum, value));
-  const width = clamp(preferred ?? Math.min(420, Math.max(340, available * .4)));
+  const width = clamp(preferred ?? Math.min(720, Math.max(380, available * .62)));
   useEffect(() => {
     const parent = pane.current?.parentElement;
     if (!parent) return;

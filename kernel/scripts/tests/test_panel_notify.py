@@ -120,7 +120,7 @@ class NotifyTests(unittest.TestCase):
 
     def test_desktop_popup_is_on_by_default(self):
         """默认开启。要用户先知道有这功能、再建一个 JSON 文件才生效的贴心功能
-        等于没有——内网反馈"Windows 下通知未生效",真因就是它压根没开。
+        等于没有——私有网络反馈"Windows 下通知未生效",真因就是它压根没开。
         静音仍然做得到:预设写 false,或设 MAE_FLOW_NO_NOTIFY。"""
         folder = tempfile.mkdtemp(prefix="notify-")
         self.addCleanup(shutil.rmtree, folder, True)
@@ -286,7 +286,7 @@ class NotifyTests(unittest.TestCase):
 
     def test_regeneration_is_throttled_by_measured_cost(self):
         """密集刷新的前提是便宜:实测 72ms(快照 29+变更 39+渲染 3)。
-        但内网大仓 git diff 会慢得多,所以窗口按上次耗时自适应——
+        但私有网络大仓 git diff 会慢得多,所以窗口按上次耗时自适应——
         花得越久等得越久,面板永远不该拖慢流程本身。"""
         import subprocess, time as _time
         from mae_flow_core.panel import sync
@@ -448,7 +448,7 @@ class PhaseMonotonicTests(unittest.TestCase):
 
 
 class WindowsAndOptInTests(unittest.TestCase):
-    """内网反馈"Windows 下通知未生效"——两个可能的原因都堵上。
+    """私有网络反馈"Windows 下通知未生效"——两个可能的原因都堵上。
 
     ① 最可能的:桌面通知默认关闭,仓根没有 .mae-flow-defaults.json 就一个都不弹。
        静默不弹让人以为功能坏了却查不到原因,所以改成每单提示一次怎么打开。

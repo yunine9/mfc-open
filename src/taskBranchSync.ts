@@ -1,6 +1,7 @@
+import { healPlatformToolGitignoreDirt } from "./codecheckArtifacts.ts";
 import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { TaskControlError } from "./errors.ts";
+import { MergeWorktreeBlockedError, TaskControlError } from "./errors.ts";
 import { createSafeGitView, runSafeWorktreeGit } from "./safeGit.ts";
 import { runGitProcess } from "./hostGitSandbox.ts";
 import { GIT_TRANSFER_TIMEOUT_MS } from "./gitTransferBudget.ts";
@@ -21,6 +22,8 @@ export interface BranchSyncHost {
   credential(): BranchSyncCredential | undefined;
   prepareGit(credential: BranchSyncCredential | undefined): PreparedHostGit;
   cleanupGit(sandbox: PreparedHostGit): void;
+  repairOwnership(cwd: string): void;
+  repairWorktreeOwnership?(cwd: string, paths: readonly string[]): void;
   current(): boolean;
   persist(): void;
   lastReply(): string | undefined;
@@ -38,14 +41,42 @@ export interface BranchSyncRequest {
   ready(message: string): void;
 }
 
+/** Git 在合并前列出的本地修改，区别于已经发生的内容冲突。 */
+function mergeBlockedPaths(stderr: string): string[] {
+  const paths = new Set<string>();
+  for (const match of stderr.matchAll(/(?:would be overwritten by merge|would be removed by merge):\n((?:\t[^\n]+\n?)+)/g)) {
+    for (const file of match[1].trimEnd().split("\n")) paths.add(file.slice(1));
+  }
+  const entry = /Entry '([^'\n]+)' not uptodate\. Cannot merge/.exec(stderr);
+  if (entry) paths.add(entry[1]);
+  return [...paths];
+}
+
 /** 两种分支同步共用身份和工作区配置，凭据只来自宿主临时目录。 */
 function worktreeArguments(cwd: string, sandbox: PreparedHostGit,
   credential: BranchSyncCredential | undefined, account?: string): string[] {
   const name = credential?.username ?? account ?? "mae-flow-cloud";
   const email = credential?.email ?? `${name.replace(/[^a-zA-Z0-9_.+-]/g, "-")}@localhost`;
   return [...sandbox.args, "-c", `safe.directory=${resolve(cwd)}`,
-    "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false",
+    "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false",
     "-c", `user.name=${name}`, "-c", `user.email=${email}`];
+}
+
+/** 以写入前的 HEAD 对比已提交、暂存和未暂存文件，保留冲突回滚前的路径。 */
+async function recordWorktreeChanges(
+  git: (...args: string[]) => ReturnType<typeof runGitProcess>,
+  head: string,
+  paths: Set<string>,
+  log?: (message: string) => void,
+): Promise<void> {
+  try {
+    const result = await git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", head, "--");
+    if (result.status !== 0) throw new Error(String(result.stderr || result.error));
+    for (const path of String(result.stdout).split("\0")) if (path) paths.add(path);
+  } catch (error) {
+    try { log?.(`无法读取 Git 写入后的工作区路径：${String(error)}`); }
+    catch { /* 仍交还 Git 元数据。 */ }
+  }
 }
 
 /** 统一任务分支接续、目标分支合并和冲突准备；任务排队与会话生命周期仍由宿主管理。 */
@@ -58,6 +89,7 @@ export class TaskBranchSync {
     branch: string,
     dispatchRepair = true,
   ): Promise<"ok" | "absorbed" | "blocked"> {
+    if (!this.host.current()) return "blocked";
     if (!this.host.enabled || !this.host.cwd) return "ok";
     const cwd = this.host.cwd;
     let remoteUrl: string;
@@ -100,6 +132,12 @@ export class TaskBranchSync {
     // fsmonitor、insteadOf 都进不了这个带宿主凭据的进程。
     const worktreeArgs = worktreeArguments(cwd, sandbox, credential, this.host.summary.luban_account);
     const worktreeEnv = gitView.environment(sandbox.env);
+    let fetchStarted = false;
+    const paths = new Set<string>();
+    const git = (...args: string[]) => runGitProcess([...worktreeArgs, ...args], {
+      cwd, env: worktreeEnv,
+      timeoutMs: args[0] === "fetch" || args[0] === "rebase" ? GIT_TRANSFER_TIMEOUT_MS : 30_000,
+    });
     try {
       const outcome = await absorbForeignBranchCommits({
         branch,
@@ -111,13 +149,15 @@ export class TaskBranchSync {
         }),
         // rebase 的中间状态落在 GIT_DIR(这里是代理 gitdir)里,
         // 所以整轮必须复用同一个 view——换一个就 abort 不回来了。
-        worktree: (args) => runGitProcess([...worktreeArgs, ...args], {
-          cwd,
-          env: worktreeEnv,
-          timeoutMs: args[0] === "fetch" || args[0] === "rebase"
-            ? GIT_TRANSFER_TIMEOUT_MS : 30_000,
-        }),
+        worktree: async (args) => {
+          if (args[0] === "fetch") fetchStarted = true;
+          if (!this.host.repairWorktreeOwnership || args[0] !== "rebase" || args[1] === "--abort") return git(...args);
+          const head = String((await git("rev-parse", "--verify", "HEAD")).stdout).trim();
+          try { return await git(...args); }
+          finally { if (head) await recordWorktreeChanges(git, head, paths, this.host.log); }
+        },
       });
+      if (!this.host.current()) return "blocked";
       if (outcome.kind === "none") return "ok";
       if (outcome.kind === "unavailable") {
         this.host.log?.(`任务 ${this.host.summary.id} 外来提交探测跳过`
@@ -126,7 +166,7 @@ export class TaskBranchSync {
       }
       if (outcome.kind === "blocked") {
         if (outcome.conflicts?.length) {
-          const message = `远端任务分支存在代码冲突，已还原接续现场。请先调用 task_control(action="sync_branch") 准备真实合并冲突，自行解决并提交，完成同步及编译、UT 后重新请求 push；不要重复直接推送。涉及文件：${outcome.conflicts.join("、")}`;
+          const message = `远端任务分支存在代码冲突，已还原接续现场。请先调用 task_control(action="sync_branch") 准备真实合并冲突，解决并提交后，按影响验证并重新请求 push。涉及文件：${outcome.conflicts.join("、")}`;
           this.host.summary.detail = message;
           this.host.persist();
           if (dispatchRepair) this.host.enqueueRepair(message, "远端分支冲突，Agent 同步解决中");
@@ -155,8 +195,13 @@ export class TaskBranchSync {
           outcome.base_sha.slice(0, 12)})`);
       return "absorbed";
     } finally {
-      gitView.cleanup();
-      this.host.cleanupGit(sandbox);
+      try {
+        if (fetchStarted) this.host.repairOwnership(cwd);
+        if (paths.size) this.host.repairWorktreeOwnership?.(cwd, [...paths]);
+      } finally {
+        gitView.cleanup();
+        this.host.cleanupGit(sandbox);
+      }
     }
   }
 
@@ -164,11 +209,12 @@ export class TaskBranchSync {
   async syncBeforePush(target: string): Promise<void> {
     if (!this.host.cwd || !target) throw new TaskControlError("缺少代码工作区或目标分支，无法在推送前同步基准分支");
     const unresolved = () => {
-      const result = runSafeWorktreeGit(this.host.cwd!, ["diff", "--name-only", "--diff-filter=U"]);
+      // diff 可能刷新真实索引。这里只检查未合并条目，避免交还属主后再次写入。
+      const result = runSafeWorktreeGit(this.host.cwd!, ["ls-files", "--unmerged"]);
       if (result.status !== 0) throw new TaskControlError("无法检查本地合并冲突，未推送");
       return String(result.stdout ?? "").trim();
     };
-    const repair = "请解决冲突并 git add、git commit，调用 task_control(action=\"sync_branch\") 完成同步，执行受影响的验证后再 push；保留双方必要改动。";
+    const repair = "请保留双方必要改动，解决冲突并 git add、git commit，按影响验证后重新请求 push。";
     if (unresolved()) throw new TaskControlError(`本地仍有未解决的合并冲突。${repair}`);
     let message: string | undefined;
     await this.repair(this.host.feedbackBaseSha(), undefined, {
@@ -188,6 +234,14 @@ export class TaskBranchSync {
     const delivery = this.host.summary.delivery ?? (this.host.summary.delivery = {});
     const target = sync?.target ?? delivery.target_branch;
     if (!this.host.cwd || !target) return true;
+    const failure = (reason: string): true => {
+      if (sync) throw new TaskControlError(reason);
+      if (this.host.current()) {
+        this.host.summary.detail = reason;
+        this.host.persist();
+      }
+      return true;
+    };
     const loop: NonNullable<NonNullable<TaskSummary["delivery"]>["loop"]> = sync
       ? { round: 0, max, state: "repairing" } : delivery.loop
       ?? (delivery.loop = { round: 0, max, state: "repairing" as const });
@@ -214,69 +268,84 @@ export class TaskBranchSync {
       remoteUrl = /^(?:https?|file):\/\//i.test(configured)
         ? configured : resolve(configured);
     } catch (error) {
-      this.host.summary.detail = `冲突修复准备失败: ${String(error)}`;
-      this.host.persist();
-      return true;
+      return failure(`冲突修复准备失败: ${String(error)}`);
     }
     const credential = this.host.credential();
     let sandbox: PreparedHostGit;
     try {
       sandbox = this.host.prepareGit(credential);
     } catch (error) {
-      this.host.summary.detail = `冲突修复 Git 沙箱创建失败: ${String(error)}`;
-      this.host.persist();
-      return true;
+      return failure(`冲突修复 Git 沙箱创建失败: ${String(error)}`);
     }
     let gitView: ReturnType<typeof createSafeGitView>;
     try {
       gitView = createSafeGitView(cwd);
     } catch (error) {
       this.host.cleanupGit(sandbox);
-      this.host.summary.detail = `冲突修复安全 Git 视图创建失败: ${String(error)}`;
-      this.host.persist();
-      return true;
+      return failure(`冲突修复安全 Git 视图创建失败: ${String(error)}`);
     }
     const worktreeArgs = worktreeArguments(cwd, sandbox, credential, this.host.summary.luban_account);
     // fetch/merge 看真实 refs/index/objects，但 config 来自空代理 gitdir。
     // 因而 Agent 写入的 fsmonitor、filter、merge driver、url.insteadOf 与
     // credential helper 都不可能在带宿主权限/短期令牌的进程里执行。
     const worktreeEnv = gitView.environment(sandbox.env);
+    let fetchStarted = false;
+    const paths = new Set<string>();
     // 异步 + 预算(2026-08-25 卡死事故同病类):fetch 走网络、merge
     // 碰大仓索引,同步执行会把事件循环冻住整段时间。
     const git = (...args: string[]) => runGitProcess(
       [...worktreeArgs, ...args], {
-        cwd, env: worktreeEnv,
+        cwd, env: { ...worktreeEnv, LC_ALL: "C" },
         timeoutMs: args[0] === "fetch" || args[0] === "merge"
           ? GIT_TRANSFER_TIMEOUT_MS : 30_000,
       });
     try {
       const targetCheck = await git("check-ref-format", "--branch", target);
       if (targetCheck.status !== 0) {
-        this.host.summary.detail = `冲突修复准备失败:目标分支名不合法 ${target}`;
-        this.host.persist();
-        return true;
+        return failure(`冲突修复准备失败:目标分支名不合法 ${target}`);
       }
       if (sync?.allowMissing) {
         const remote = await git("ls-remote", "--exit-code", "--heads", remoteUrl, `refs/heads/${target}`);
         if (remote.status === 2) { sync.ready("任务分支尚未推送，继续同步目标分支"); return true; }
         if (remote.status !== 0) throw new TaskControlError("无法查询远端任务分支，请检查网络和凭据后重试");
       }
+      fetchStarted = true;
       const fetched = await git(
         "fetch", "--no-tags", "--no-recurse-submodules", remoteUrl,
         `+refs/heads/${target}:refs/remotes/origin/${target}`);
       if (fetched.status !== 0) {
-        this.host.summary.detail = `冲突修复准备失败(fetch ${target}):`
-          + `${String(fetched.stderr || "").slice(0, 300)}`;
-        this.host.persist();
-        return true; // 环境问题不硬闯,留痕等人(或下一轮监控重试)
+        return failure(`冲突修复准备失败(fetch ${target}):${String(fetched.stderr || "").slice(0, 300)}`);
       }
       if (!this.host.current()) return true;
       const beforeMerge = String(
         (await git("rev-parse", "HEAD")).stdout || "").trim();
-      const merged = await git("merge", "--no-edit", `origin/${target}`);
+      if (!this.host.current()) return true;
+      try {
+        if (this.host.repairWorktreeOwnership) paths.add(".gitignore");
+        if (healPlatformToolGitignoreDirt(cwd)) {
+          this.host.log?.(`任务 ${this.host.summary.id} 已将平台工具追加的忽略项移入 Git 本地排除规则`);
+        }
+      } catch (error) { this.host.log?.(`无法恢复 .gitignore：${String(error)}`); }
+      const merged = await (async () => {
+        try { return await git("merge", "--no-edit", `origin/${target}`); }
+        finally {
+          if (beforeMerge && this.host.repairWorktreeOwnership) {
+            await recordWorktreeChanges(git, beforeMerge, paths, this.host.log);
+          }
+        }
+      })();
+      if (!this.host.current()) return true;
+      const blocked = mergeBlockedPaths(merged.stderr);
+      if (merged.status !== 0 && blocked.length) {
+        const reason = `同步 ${target} 会覆盖本地修改：${blocked.join("、")}。请核对并保留需要的改动，然后在任务页重试交付。`;
+        this.host.stall(reason, "safety");
+        if (sync) throw new MergeWorktreeBlockedError(reason);
+        return true;
+      }
       if (merged.status === 0) {
         const afterMerge = String(
           (await git("rev-parse", "HEAD")).stdout || "").trim();
+        if (!this.host.current()) return true;
         if (sync) { sync.ready(`已同步 origin/${target}；未自动推送。`); return true; }
         if (beforeMerge && afterMerge === beforeMerge) {
           // 新提交已经包含目标分支，但平台的 conflict gate 可能还没刷新。
@@ -299,14 +368,12 @@ export class TaskBranchSync {
         "diff", "--no-ext-diff", "--no-textconv",
         "--name-only", "--diff-filter=U")).stdout || "")
         .trim().split("\n").filter(Boolean);
+      if (!this.host.current()) return true;
       if (!conflicted.length) {
         // merge 失败却没有冲突文件 = 环境怪状(本地脏文件之类),
         // 别把 agent 派进一个说不清的现场。
         await git("merge", "--abort");
-        this.host.summary.detail = "merge 失败但无冲突文件,请人工:"
-          + `${String(merged.stderr || "").slice(0, 300)}`;
-        this.host.persist();
-        return true;
+        return failure(`merge 失败但无冲突文件,请人工:${String(merged.stderr || "").slice(0, 300)}`);
       }
       // merge 的 config 必须隔离，但冲突会话随后使用真实 `.git`。将 Git
       // 在可信代理 gitdir 中生成的最小 merge 状态复制回真实 gitdir；
@@ -333,15 +400,13 @@ export class TaskBranchSync {
         }
       } catch (error) {
         await git("merge", "--abort");
-        this.host.summary.detail = `冲突现场安全落盘失败: ${String(error)}`;
-        this.host.persist();
-        return true;
+        return failure(`冲突现场安全落盘失败: ${String(error)}`);
       }
       const repairMessage = [
         `宿主已准备与 origin/${target} 的真实合并冲突：`, ...conflicted,
         "读取冲突双方实现、提交历史和调用方，保留双方必要改动；普通代码冲突自行解决，不要无脑选 ours/theirs。业务意图矛盾且证据不足时才向责任人说明取舍。",
         "逐个修改冲突文件，git add 后 git commit 完成合并；不要 rebase、force push 或丢弃无关修改。",
-        "解决后再次调用 task_control sync_branch 完成剩余同步，再执行受影响的编译、UT 和集成验证；失败继续修复，不复用旧 SHA 的成功。最后用 task_control push 更新原 MR，不另建 MR。",
+        "按冲突处理的实际影响验证改动，用 task_control push 更新原 MR。宿主会在推送前同步最新分支；新提交的流水线结果按实际运行记录核对。",
       ].join("\n");
       if (sync) { sync.ready(repairMessage); return true; }
       try {
@@ -363,15 +428,19 @@ export class TaskBranchSync {
         return true;
       }
       loop.kind = "conflict";
-      loop.round = 0; // 冲突触发同样清零 CI 重试
       loop.last_sha = sha;
       loop.state = "repairing";
       this.host.enqueueRepair(repairMessage,
         `与 ${target} 冲突(${conflicted.length} 个文件),专职会话解决中`);
       return true;
     } finally {
-      gitView.cleanup();
-      this.host.cleanupGit(sandbox);
+      try {
+        if (fetchStarted) this.host.repairOwnership(cwd);
+        if (paths.size) this.host.repairWorktreeOwnership?.(cwd, [...paths]);
+      } finally {
+        gitView.cleanup();
+        this.host.cleanupGit(sandbox);
+      }
     }
   }
 

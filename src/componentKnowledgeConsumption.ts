@@ -1,9 +1,22 @@
+import { DATA_INTEGRITY_NOTICE, reportDataIntegrity } from "./dataIntegrity.ts";
 import { recordComponentObservations, applyComponentExemptions } from "./componentKnowledgePolicy.ts";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { KnowledgeContext } from "./knowledgeSearch.ts";
 import type { ComponentPlan } from "./componentPlan.ts";
 import { componentKnowledgeCatalog, type ComponentKnowledgeCatalog } from "./componentKnowledgeCatalog.ts";
 import { checkComponentKnowledge, componentCheckMessage, type ComponentKnowledgeCheckReport } from "./componentKnowledgeCheck.ts";
+
+const SIMPLE_READ_COMMANDS = new Set(["cat", "head", "tail", "ls", "wc"]);
+
+/** 只省略常见的单条读取命令的即时提示。复合命令、选项和引号仍检查，
+ * 推送前按固定提交检查，不依赖命令形状。 */
+function isSimpleBashRead(command: unknown): boolean {
+  if (typeof command !== "string" || command.length > 4096) return false;
+  const [name, ...operands] = command.trim().split(/[ \t]+/);
+  if (name === "pwd") return operands.length === 0;
+  return SIMPLE_READ_COMMANDS.has(name)
+    && operands.every(operand => operand === "--" || /^[a-zA-Z0-9_./][a-zA-Z0-9_./-]*$/.test(operand));
+}
 
 /** 代码检查现读统一的正式知识源，不提供独立的选型或知识查询工具。 */
 export class ComponentKnowledgeConsumption {
@@ -15,7 +28,10 @@ export class ComponentKnowledgeConsumption {
   }) {}
   catalog(): ComponentKnowledgeCatalog {
     try { return componentKnowledgeCatalog(this.options.dataDir, this.options.context(), this.options.languages()); }
-    catch (error) { return { paradigms: [], rules: [], digest: "unavailable", warnings: [`组件正式知识读取未完成：${String(error)}`] }; }
+    catch (error) {
+      reportDataIntegrity(this.options.dataDir, "component-governance", error, { area: "component-governance", operation: "读取组件检查规则" });
+      return { paradigms: [], rules: [], digest: "unavailable", warnings: [DATA_INTEGRITY_NOTICE] };
+    }
   }
   async check(input: { target?: string; paths?: string[]; trigger: ComponentKnowledgeCheckReport["trigger"] }) {
     const report = await checkComponentKnowledge({ cwd: this.options.cwd, baseline: this.options.baseline(), catalog: this.catalog(), ...input });
@@ -43,6 +59,7 @@ export class ComponentKnowledgeConsumption {
   }
   async afterTool(name: string, input: Record<string, unknown>) {
     if (!["Write", "Edit", "Bash"].includes(name)) return;
+    if (name === "Bash" && isSimpleBashRead(input.command)) return;
     const path = name !== "Bash" ? relative(this.options.cwd, resolve(this.options.cwd, String(input.file_path ?? input.path ?? ""))).replaceAll("\\", "/") : undefined;
     if (path !== undefined && (isAbsolute(path) || path.startsWith("../") || !/\.(?:c|cpp|cc|cxx|h|hpp|hh|hxx|java)$/i.test(path))) return;
     const report = await this.check({ trigger: "edit", ...(path === undefined ? {} : { paths: [path] }) });

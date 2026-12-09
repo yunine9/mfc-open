@@ -29,7 +29,6 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
 import {
-  flexRender,
   getCoreRowModel,
   useReactTable,
   type ColumnDef,
@@ -43,7 +42,7 @@ import {
   getBusinessModules,
   getDtsModuleBindings,
   getDtsTicketDetail,
-  listAllIssues,
+  listIssueCards,
   listCollaborationAssignees,
   listDtsTickets,
   listPeople,
@@ -55,9 +54,11 @@ import {
   type BusinessModule,
   type CollaborationAssignee,
   type DtsModuleBindingEntry,
+  type DtsRegistrationCandidate,
   type DtsTicketBrief,
   type DtsTicketDetail,
   type EnvironmentView,
+  type IssueListRow,
   type IssueSummary,
   type PersonIdentity,
 } from "../api";
@@ -65,6 +66,7 @@ import { userLabel, UserPicker, type UserOption } from "../UserPicker";
 import { confirmDialog } from "../ConfirmDialog";
 import { EnvironmentPicker } from "../EnvironmentPicker";
 import { HeaderFilter } from "../HeaderFilter";
+import { startVisibleRequestPolling } from "../visiblePolling";
 import { DescriptionEditor } from "./DescriptionEditor";
 import { RichTextEditor } from "./RichTextEditor";
 import { USE_RICH_TEXT_DESCRIPTION_EDITOR } from "./descriptionEditorChoice";import {
@@ -82,12 +84,13 @@ import {
 } from "./dtsText";
 import { dtsTicketUrl } from "./dtsTicket";
 import { issueSessionPath } from "./issueLink";
+import { DtsRegistrationPicker } from "./DtsRegistrationPicker";
 import { cn } from "cn";
 
 /** #230 去 legacy:登记域皮肤类换工具类。字段行是全表单共用版式,先落
  *  成一处词典;窄屏单列由 max-[680px] 变体直译旧 @media(原 680px 块随
  *  家族退役)。(2026-09-18 拍板:登记表单不再分组卡——「问题信息/
- *  网管环境」两张内卡合并平铺进 section 网格,GROUP/GROUP_BODY 随之
+ *  服务环境」两张内卡合并平铺进 section 网格,GROUP/GROUP_BODY 随之
  *  退役;字段顺序:标题、描述、模块|版本、责任人|环境。) */
 const FIELD = "grid gap-[5px] text-[13px] text-muted-foreground max-[680px]:col-span-1 max-[680px]:min-w-0";
 
@@ -176,19 +179,19 @@ function CopyDescriptionButton({ markdown, disabled, variant, size, className }:
  * 状态列/勾选禁用/默认过滤全走这一处——列上说"已发起"当且仅当此刻
  * 点发起会被拦;只有终态旧会话的单不算,可再次发起(与服务端 create
  * 守卫同尺)。终态三元组只住 isLiveIssue 一处。 */
-function isLiveIssue(item: IssueSummary): boolean {
+function isLiveIssue(item: IssueListRow): boolean {
   return !["archived", "canceled", "failed"].includes(item.status);
 }
 
-function liveIssueFor(issues: IssueSummary[], ticketNo: string):
-  IssueSummary | undefined {
+function liveIssueFor(issues: IssueListRow[], ticketNo: string):
+  IssueListRow | undefined {
   return issues.find((item) => item.ticket === ticketNo && isLiveIssue(item));
 }
 
 /** 进行中会话按单索引:徽标/过滤/拦截共吃一份,免得各自全表扫。 */
-function liveIssuesByTicket(rows: IssueSummary[]):
-  Map<string, IssueSummary> {
-  const map = new Map<string, IssueSummary>();
+function liveIssuesByTicket(rows: IssueListRow[]):
+  Map<string, IssueListRow> {
+  const map = new Map<string, IssueListRow>();
   rows.forEach((item) => {
     if (item.ticket && isLiveIssue(item) && !map.has(item.ticket)) {
       map.set(item.ticket, item);
@@ -210,7 +213,7 @@ export function IssueRegistration({
   viewer: AuthUser;
   /** 我的会话列表:DTS 批量发起的前端查重用(服务端同样机械拦);
    * 2026-09-14 起也是发起状态列/默认过滤的判定数据(liveIssueFor)。 */
-  issues: IssueSummary[];
+  issues: IssueListRow[];
   /** 手工登记成功(ADR-0040):不自动跳工作台——成功横幅里给「打开
    * 问题会话」链接,父级只刷列表。 */
   onRegistered: () => void;
@@ -265,10 +268,10 @@ function ManualRegister({
   const [modules, setModules] = useState<BusinessModule[] | undefined>();
   const [moduleLoadError, setModuleLoadError] = useState("");
   const [moduleLoadAttempt, setModuleLoadAttempt] = useState(0);
-  // 网管环境(2026-09-10 走查裁定「只选不手填」):唯一作答面是台账
+  // 服务环境(2026-09-10 走查裁定「只选不手填」):唯一作答面是台账
   // 快选(EnvironmentPicker 可搜索下拉,搜不到弹框新建并自动选中),
   // 后台密码用台账已存值(前端永远拿不到)。页面凭据已整体废弃
-  // (2026-09-10:流程不登录网管页面,登记不再收页面账号/密码)。
+  // (2026-09-10:流程不登录服务页面,登记不再收页面账号/密码)。
   // 从环境管理选(#150,ADR-0020):选中即定,提交只带 environment_id——
   // 服务端以选定时点的台账值快照进会话。
   const [pickedEnv, setPickedEnv] = useState<EnvironmentView | null>(null);
@@ -289,7 +292,7 @@ function ManualRegister({
   const moduleCatalog = useMemo(() => (modules ?? []).filter((module) =>
     module.status === "active" && module.repositories.length > 0), [modules]);
   const selectedModule = moduleCatalog.find((module) => module.id === moduleId);
-  // 指派候选(flow=issue 固定口径:只认 Git 令牌+邮箱,不问通知服务
+  // 指派候选(flow=issue 固定口径:只认 Git 令牌+邮箱,不问小协作平台
   // 令牌)。拉取失败置空表——必填校验拦住提交,服务端门禁兜底。
   useEffect(() => {
     let alive = true;
@@ -491,7 +494,7 @@ function ManualRegister({
       return;
     }
     if (!pickedEnv) {
-      onError("请从环境管理选择网管环境——搜不到就点下拉里的「新增环境」录一条");
+      onError("请从环境管理选择服务环境——搜不到就点下拉里的「新增环境」录一条");
       return;
     }
     if (!assignee) {
@@ -649,7 +652,7 @@ function ManualRegister({
         表单、录完自动选中;后台密码用台账已存值(前端拿不到)。
         与责任人并排等宽;label 包裹同款激活转发问题,故用 div。 */}
     <div className={FIELD}>
-      <span>网管环境 <i className="font-bold not-italic text-danger">*</i></span>
+      <span>服务环境 <i className="font-bold not-italic text-danger">*</i></span>
       <EnvironmentPicker
         selectedId={pickedEnv?.id ?? null} onPick={pickEnv} />
     </div>
@@ -686,7 +689,7 @@ function ManualRegister({
 
 type DtsColKey =
   | "select" | "ticket" | "title"
-  | "launch" | "remark" | "module" | "tier" | "autoClaim";
+  | "launch" | "remark" | "module" | "cleancode" | "continuation" | "tier" | "autoClaim";
 
 /** 默认列宽(px):初版沿用迁表时的现行宽度(w-28/w-64/w-24/w-56);
  * 2026-10-14 按使用观感调整——备注格是截断预览钮用不了 240 那么宽,
@@ -694,24 +697,27 @@ type DtsColKey =
  * 列,吃掉全部剩余宽度(拖其他列都是从它身上要地方,初览观感不变)。 */
 const DTS_COL_DEFAULT: { [K in Exclude<DtsColKey, "title">]: number } = {
   select: 64, ticket: 150,
-  launch: 96, remark: 180, module: 200, tier: 116, autoClaim: 116,
+  launch: 96, remark: 180, module: 200, continuation: 184, tier: 116, autoClaim: 116,
+  cleancode: 108,
 };
 /** 拖动下限:再窄内容就互相打架(单号列要放得下完整单号)。 */
 const DTS_COL_MIN: Record<DtsColKey, number> = {
   select: 48, ticket: 120, title: 160,
-  launch: 88, remark: 140, module: 120, tier: 96, autoClaim: 96,
+  launch: 88, remark: 140, module: 120, continuation: 132, tier: 96, autoClaim: 96,
+  cleancode: 104,
 };
 /** 拖动上限(2026-10-14 随引擎迁移补上):手写版只有下限,单列拖到
  * 几千像素表就横向滚不到头;上限封住跑飞,超宽内容格内自行滚动。 */
 const DTS_COL_MAX: Record<DtsColKey, number> = {
   select: 96, ticket: 320, title: 1200,
-  launch: 220, remark: 800, module: 400, tier: 240, autoClaim: 240,
+  launch: 220, remark: 800, module: 400, continuation: 420, tier: 240, autoClaim: 240,
+  cleancode: 180,
 };
 /** 列头人话(把手 aria 用;列设置 popover 的可显隐清单另含业务释义)。 */
 const DTS_COL_LABEL: Record<DtsColKey, string> = {
   select: "勾选", ticket: "单号", title: "标题",
   launch: "发起状态", remark: "附加信息", module: "所属模块", tier: "介入档位",
-  autoClaim: "自动接单",
+  cleancode: "cleancode", continuation: "接续登记", autoClaim: "自动接单",
 };
 /** 单元格排版(表定宽后格内的裁剪策略,随列走不随格写)。 */
 const DTS_CELL_CLASS: Partial<Record<DtsColKey, string>> = {
@@ -733,6 +739,8 @@ const DTS_HIDEABLE_COLS: Array<{ key: DtsColKey; label: string }> = [
   { key: "module", label: "所属模块" },
   { key: "launch", label: "发起状态" },
   { key: "remark", label: "附加信息" },
+  { key: "cleancode", label: "cleancode" },
+  { key: "continuation", label: "接续登记" },
   // 介入档位默认隐藏(2026-09-24 用户拍板):会话级特例是少数人的
   // 进阶需求,不占默认视野;要在列设置里自己打开。显隐极性与其余
   // 数据列相反(默认关,点名才开),单独存一份按人记忆。
@@ -742,11 +750,10 @@ const DTS_HIDEABLE_COLS: Array<{ key: DtsColKey; label: string }> = [
   { key: "autoClaim", label: "自动接单" },
 ];
 
-/** 默认隐藏、点名才开的列(显隐极性反转表):tier(ADR-0058)与
- *  autoClaim(ADR-0070)两列默认关,与其余数据列「默认开、勾掉进
- *  hiddenCols」极性相反,逐列单独一份按人记忆,免得「缺席」一词
- *  两头解读。 */
+/** 这些列默认隐藏。用户在「列」菜单勾选后，按账号保存显示偏好。 */
 const DTS_OPT_IN_COLS: ReadonlyArray<{ key: DtsColKey; storage: string }> = [
+  { key: "cleancode", storage: "mae-flow:dts-cleancode-col" },
+  { key: "continuation", storage: "mae-flow:dts-continuation-col" },
   { key: "tier", storage: "mae-flow:dts-tier-col" },
   { key: "autoClaim", storage: "mae-flow:dts-autoclaim-col" },
 ];
@@ -904,7 +911,7 @@ function DtsRegister({
   viewer: AuthUser;
   /** 我的会话列表:发起前按单查重(服务端 create 同样机械拦);
    * 发起状态列/默认过滤同尺共用(liveIssueFor)。 */
-  issues: IssueSummary[];
+  issues: IssueListRow[];
   /** 页签是否激活:首次激活自动拉取一次名下问题单,之后手动刷新。 */
   active: boolean;
   /** 发起成功(单张/批量同路,ADR-0040):带新会话交父级——切「问题
@@ -928,7 +935,20 @@ function DtsRegister({
   // 协助视角的「发起状态」要认全团队会话:自己的会话列表只含归属或
   // 登记人是自己的,对方发起过的单在里面对不上号。?scope=all 读侧
   // 全员开放;回到自己名下即弃,不多占一份状态。
-  const [teamIssues, setTeamIssues] = useState<IssueSummary[]>();
+  const [teamIssues, setTeamIssues] = useState<IssueListRow[]>();
+  const teamIssuePolling = useRef<ReturnType<typeof startVisibleRequestPolling> | undefined>(undefined);
+  useEffect(() => {
+    if (!active || !assistMode) return;
+    const polling = startVisibleRequestPolling(async signal => {
+      const rows = await listIssueCards("team", signal);
+      if (!signal.aborted) setTeamIssues(rows);
+    }, 30_000, document);
+    teamIssuePolling.current = polling;
+    return () => {
+      polling.stop();
+      teamIssuePolling.current = undefined;
+    };
+  }, [active, assistMode, viewer.username]);
   // 外部开发模式(--dts-mock):单据为模拟数据,页签挂 DEV 徽标防误认。
   const [dtsMock, setDtsMock] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -1014,6 +1034,9 @@ function DtsRegister({
   // 强匹配的带出值不落账(显示=现算、执行=快照),展示=改选优先于
   // 带出,发起必带。选即存,PUT 失败回滚并把原因落在那一行。
   const [bindings, setBindings] = useState<Record<string, DtsModuleBindingEntry>>({});
+  const [cleancodeTickets, setCleancodeTickets] = useState<ReadonlySet<string>>(() => new Set());
+  const [registrations, setRegistrations] = useState<Partial<Record<string, DtsRegistrationCandidate>>>({});
+  const [registrationErrors, setRegistrationErrors] = useState<Partial<Record<string, string>>>({});
   // 列显隐(ADR-0056):数据列(标题/版本/分支/所属模块/发起状态/
   // 附加信息)可按人显隐,勾选与单号常驻;隐藏不消失义务——发起闸
   // 仍在勾选列禁用态上可见。localStorage 按用户记忆。
@@ -1028,10 +1051,7 @@ function DtsRegister({
         DTS_HIDEABLE_COLS.some((col) => col.key === key)));
     } catch { return new Set(); }
   });
-  // 默认隐藏列的显隐记忆(介入档位 2026-09-24 用户拍板默认隐藏;自动
-  // 接单 ADR-0070 同极性):其余数据列默认开、勾掉进 hiddenCols;这两
-  // 列默认关、点名才开,极性相反不共用一份集合,免得「缺席」一词两头
-  // 解读——DTS_OPT_IN_COLS 逐列单独一份按人记忆。
+  // 默认隐藏的列只有存过显示偏好才会出现。
   const [optInColShown, setOptInColShown] = useState<Record<string, boolean>>(
     () => Object.fromEntries(DTS_OPT_IN_COLS.map((col) => {
       try {
@@ -1132,6 +1152,12 @@ function DtsRegister({
   const [showUnlaunched, setShowUnlaunched] = useState(true);
   const [showLaunched, setShowLaunched] = useState(false);
   const launchFilterActive = !showUnlaunched || !showLaunched;
+  // 搜索放行(2026-11-11 拍板):搜索是找单,发起过滤是缩范围——
+  // 工具栏搜索(含完整单号远程查单,同走 query)非空期间发起过滤
+  // 暂时失效,已发起行一并呈现;清空搜索即恢复漏斗原状,勾选状态
+  // 一字不动。列头单号/标题漏斗是显式过滤维度,仍与发起过滤 AND
+  // 叠加,不放行。
+  const searching = query.trim() !== "";
   // 进行中会话按单索引,两本名册各管一摊(口径都是 isLiveIssue 一处):
   // - 我的名册(issues):发起拦截与勾选禁用的唯一依据——同账号+同单号
   //   至多一个进行中(服务端 create 同尺兜底);
@@ -1263,9 +1289,10 @@ function DtsRegister({
   }, [query, tickets, fuzzyEmpty]);
 
   // 列表 = 本地命中(版本过滤后) + 远程补查命中(去重),再过发起
-  // 过滤(名下与远程补查单同尺适用)。清空搜索框时远程结果随 effect
-  // 复位消失,恢复展示名下全部问题单。远程命中的单也只展示可发起状态;
-  // 被状态挡下的汇总一条提示,不让用户以为单号不存在。
+  // 过滤(名下与远程补查单同尺适用;搜索非空期间放行,见 searching)。
+  // 清空搜索框时远程结果随 effect 复位消失,恢复展示名下全部问题单。
+  // 远程命中的单也只展示可发起状态;被状态挡下的汇总一条提示,
+  // 不让用户以为单号不存在。
   const remoteTickets = remote.tickets;
   const hiddenRemote = remoteTickets.filter((t) => !isActionableDts(t));
   const display = useMemo(() => {
@@ -1273,11 +1300,11 @@ function DtsRegister({
     const extra = remoteTickets.filter((r) =>
       isActionableDts(r) && !list.some((item) => item.ticket === r.ticket));
     const merged = [...list, ...extra];
-    if (!launchFilterActive) return merged;
+    if (!launchFilterActive || searching) return merged;
     return merged.filter((t) => shownLiveByTicket.has(t.ticket)
       ? showLaunched : showUnlaunched);
   }, [versionFiltered, remoteTickets, launchFilterActive, showUnlaunched,
-    showLaunched, shownLiveByTicket]);
+    showLaunched, shownLiveByTicket, searching]);
   // 展示中的单存在未配置分支映射时给提示条(2026-09-24,分支列退役
   // 后信号收拢到过滤框旁):提示跟着「当前看得见的单里有发不了的」
   // 这个事实走,不跟过滤动作走——选「全部」也看得见。
@@ -1324,6 +1351,8 @@ function DtsRegister({
     launch: colShown("launch"),
     remark: colShown("remark"),
     module: colShown("module"),
+    cleancode: colShown("cleancode"),
+    continuation: colShown("continuation"),
     tier: colShown("tier"),
     autoClaim: colShown("autoClaim"),
   };
@@ -1385,6 +1414,8 @@ function DtsRegister({
       ),
       cell: ({ row }) => {
         const ticket = row.original;
+        const ticketHref = dtsTicketUrl(ticket.ticket);
+        const TicketLabel = ticketHref ? "a" : "span";
         const isRemote = remoteTickets.some((item) =>
           item.ticket === ticket.ticket);
         return (
@@ -1394,14 +1425,14 @@ function DtsRegister({
           // overflow-hidden:列宽拖窄后「远程」徽标裁在格内,不横溢进
           // 标题列(table-fixed 格宽即硬宽)。
           <span className="flex min-w-0 items-center gap-1.5">
-            <a className="issue-dts-ticket block min-w-0 truncate
+            <TicketLabel className="issue-dts-ticket block min-w-0 truncate
               font-mono text-sm font-medium text-primary
               underline-offset-2 hover:underline"
               title={ticket.ticket}
-              href={dtsTicketUrl(ticket.ticket)}
-              target="_blank" rel="noreferrer">
+              href={ticketHref}
+              target={ticketHref ? "_blank" : undefined} rel={ticketHref ? "noreferrer" : undefined}>
               {ticket.ticket}
-            </a>
+            </TicketLabel>
             {isRemote && <Badge variant="outline"
               className="shrink-0">远程</Badge>}
           </span>);
@@ -1593,6 +1624,47 @@ function DtsRegister({
       },
     },
     {
+      id: "cleancode",
+      size: DTS_COL_DEFAULT.cleancode,
+      minSize: DTS_COL_MIN.cleancode, maxSize: DTS_COL_MAX.cleancode,
+      header: () => <span title="勾选后使用 _cleancode 分支，提交时免校验 UT 覆盖率">cleancode</span>,
+      cell: ({ row }) => {
+        const { ticket: ticketNo, branch, module_id: matchedModule } = row.original;
+        const liveIssue = mineLiveByTicket.get(ticketNo);
+        const moduleId = bindings[ticketNo]?.module_id ?? matchedModule;
+        return <Checkbox aria-label={`cleancode ${ticketNo}`}
+          checked={liveIssue ? liveIssue.cleancode === true : cleancodeTickets.has(ticketNo)}
+          disabled={busy || !!liveIssue || !branch || !moduleId}
+          title="勾选后使用 _cleancode 分支，提交时免校验 UT 覆盖率"
+          onCheckedChange={(checked) => setCleancodeTickets((current) => {
+            const next = new Set(current);
+            if (checked) next.add(ticketNo);
+            else next.delete(ticketNo);
+            return next;
+          })} />;
+      },
+    },
+    {
+      id: "continuation",
+      size: DTS_COL_DEFAULT.continuation,
+      minSize: DTS_COL_MIN.continuation, maxSize: DTS_COL_MAX.continuation,
+      header: () => "接续登记",
+      cell: ({ row }) => {
+        const ticket = row.original;
+        const ticketNo = ticket.ticket;
+        const moduleId = bindings[ticketNo]?.module_id ?? ticket.module_id;
+        const selectedRegistration = registrations[ticketNo];
+        if (mineLiveByTicket.has(ticketNo)) return <span className="text-muted-foreground">—</span>;
+        return <DtsRegistrationPicker ticket={ticketNo} account={viewer.username}
+          moduleId={moduleId} selected={selectedRegistration} error={registrationErrors[ticketNo]}
+          disabled={busy || (!selectedRegistration && (!moduleId || !ticket.branch))}
+          onChange={selection => {
+            setRegistrations(current => ({ ...current, [ticketNo]: selection }));
+            setRegistrationErrors(current => ({ ...current, [ticketNo]: undefined }));
+          }} />;
+      },
+    },
+    {
       // 介入档位列(ADR-0057):发起前按单定档,发起时随请求定格进
       // 会话,发起后不可改;进行中行只读显示生效档;协助视角未发起行
       // 不设(偏好只影响自己的发起)。
@@ -1754,13 +1826,7 @@ function DtsRegister({
     } finally {
       setLoading(false);
     }
-    // 协助视角另拉全团队会话判「已发起」;自己名下用父层列表,不多拉。
-    if (account !== viewer.username) {
-      void listAllIssues().then(setTeamIssues)
-        .catch(() => setTeamIssues([]));
-    } else {
-      setTeamIssues(undefined);
-    }
+    if (!target) teamIssuePolling.current?.refresh();
   }
 
   /** 换视角:清空现场(勾选/搜索/过滤都在 load 里重置)再拉新名下。 */
@@ -1951,7 +2017,7 @@ function DtsRegister({
           const created = await createIssue({
             title: ticket?.title || ticketNo,
             source: "dts",
-            // 分支不随请求携带(ADR-0038):服务端按单据版本包含匹配
+            // 基线分支不随请求携带(ADR-0038):服务端按单据版本包含匹配
             // 配置中心,未配置直接 400——前端勾选闸只是第一道。
             ticket: ticketNo,
             description: ticket?.title || undefined,
@@ -1962,9 +2028,20 @@ function DtsRegister({
             // 发起后不可改;没选=跟随全局,不带字段。
             ...(tiers[ticketNo]
               ? { intervention_tier: tiers[ticketNo] } : {}),
+            ...(cleancodeTickets.has(ticketNo) ? { cleancode: true } : {}),
             module_id: moduleId,
+            ...(registrations[ticketNo] ? { registration_source_id: registrations[ticketNo].id } : {}),
           });
           launched.push(created);
+          if (cleancodeTickets.has(ticketNo)) {
+            setCleancodeTickets((current) => {
+              const next = new Set(current);
+              next.delete(ticketNo);
+              return next;
+            });
+          }
+          setRegistrations(current => ({ ...current, [ticketNo]: undefined }));
+          setRegistrationErrors(current => ({ ...current, [ticketNo]: undefined }));
           // 附加信息已随会话落库,清掉这一单的输入——已消费的指示
           // 不残留(文本与随单附件同清)。
           setRemarks((current) => {
@@ -1986,8 +2063,11 @@ function DtsRegister({
             return next;
           });
         } catch (reason) {
-          failures.push(`${ticketNo} → ${
-            String(reason instanceof Error ? reason.message : reason)}`);
+          const message = String(reason instanceof Error ? reason.message : reason);
+          failures.push(`${ticketNo} → ${message}`);
+          if (registrations[ticketNo]) {
+            setRegistrationErrors(current => ({ ...current, [ticketNo]: message }));
+          }
         }
       }
     } finally {
@@ -2215,8 +2295,14 @@ function DtsRegister({
                 <TableRow key={headerGroup.id}>
                   {headerGroup.headers.map((header) => (
                     <TableHead key={header.id} className="relative">
-                      {flexRender(
-                        header.column.columnDef.header, header.getContext())}
+                      {/* 直调 header 函数,同单元格侧的理由(2026-10-16):
+                        内联 columns 让 header 函数每渲染新标识,flexRender
+                        按组件类型处理即每个 tick 重挂表头内容——列头漏斗
+                        (HeaderFilter 弹层)与模块下拉同病,「一闪而过」。
+                        表头多为纯文本,重挂无感,漏斗是显形入口。 */}
+                      {typeof header.column.columnDef.header === "function"
+                        ? header.column.columnDef.header(header.getContext())
+                        : header.column.columnDef.header}
                       <DtsColResizeHandle header={header}
                         label={DTS_COL_LABEL[header.column.id as DtsColKey]} />
                     </TableHead>

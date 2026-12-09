@@ -182,10 +182,12 @@ test("Cloud 托管启动:普通需求也机械 init，再把 current 交给模�
   const host = new KernelHost({
     kernelRoot: root,
     workspace,
+    fileAccessRoot: workspace,
     transcriptPath: join(workspace, "transcript.jsonl"),
     taskId: "managed-1",
   });
   const guidance = await host.bootstrapManaged("把首页按钮改成蓝色");
+  assert.equal(host.canUseCloudReadGuard(), false, "外接内核仍负责所有 Read Hook");
   assert.match(guidance, /CURRENT: 先确认配置/);
   assert.match(guidance, /文档自查：按现有模板写清范围、行为、验收条件和真实未决事项/);
   assert.match(guidance, /local-spec validate 仅作按需结构诊断/);
@@ -234,7 +236,7 @@ test("Cloud 托管启动:init 失败时拒绝创建可工作的 Agent 现场", a
 });
 
 test("Cloud 托管启动:内核 Git 预检不再把 /dev/null 当配置文件", async () => {
-  // 内网子任务事故实锤：运行环境里的 /dev/null 不是 Git 可读取的空
+  // 私有网络子任务事故实锤：运行环境里的 /dev/null 不是 Git 可读取的空
   // 配置，旧安全环境让 `git --version` 直接退 128。这里用内核桩复现
   // 同一兼容性条件，确保 init 收到的是宿主私有真实空文件。
   const workspace = gitWorkspace("mfc-managed-real-empty-config-");
@@ -269,7 +271,7 @@ test("内核进程不可用时授权与证据都 fail-closed", async () => {
 });
 
 test("posttooluse 退 2 是纠偏话不是登记失败:原文返回,不抛异常", async () => {
-  // 2026-08-20 内网实锤:IMPLEMENTATION 缺"定稿自查"一节,内核 posttooluse
+  // 2026-08-20 私有网络实锤:IMPLEMENTATION 缺"定稿自查"一节,内核 posttooluse
   // 退 2 + stderr 让模型补——单机形态里这段 stderr 直接进模型上下文。
   // 云端却把一切非零当"登记失败"抛出去,整单判死,push/MR 全没发生,
   // 模型全程没见过那句话。
@@ -295,7 +297,7 @@ test("posttooluse 退 2 是纠偏话不是登记失败:原文返回,不抛异常
 });
 
 test("基础设施抖一下不判死:内核恢复后照常放行,不重试真裁决", async () => {
-  // 宿主负载高、python 冷启动、内网巨仓的一次超时,不该让整轮白跑。
+  // 宿主负载高、python 冷启动、私有网络巨仓的一次超时,不该让整轮白跑。
   // 但内核**答了**(退 0 放行 / 退 2 打回)就是它的裁决,一次都不许重试
   // ——重试一个真裁决等于反复问同一个问题直到得到想要的答案。
   const workspace = gitWorkspace("mfc-flaky-ws-");

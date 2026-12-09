@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""授权判定的全场景矩阵——把内网撞过的、和还没撞过的,一次铺满。
+"""授权判定的全场景矩阵——把私有网络撞过的、和还没撞过的,一次铺满。
 
 判定规则只有一句话:**同意看回答,相关性看问题,用户打字最大。**
 
@@ -9,7 +9,7 @@
   allow 看问题里有没有本次拦截编号,exit 看问题在不在问退出;
 - 用户自己打字的纯文本,他的话就是授权本身,不要求编号、不要求格式。
 
-本文件是矩阵:场景 × 判据。每行都对应一类真实处境,内网撞过的标了出处。
+本文件是矩阵:场景 × 判据。每行都对应一类真实处境,私有网络撞过的标了出处。
 """
 
 import json
@@ -39,7 +39,7 @@ class RefusalMatrixTests(unittest.TestCase):
     """同意与否:只列拒绝,不白名单肯定。"""
 
     ACCEPT = (
-        "允许创建基线提交",          # 内网 allow 那次的原话
+        "允许创建基线提交",          # 私有网络 allow 那次的原话
         "确认退出流程并保留代码",      # selftest 里用户亲口退出的原话
         "配置无误，开始交付",         # 曾被措辞白名单拒掉的说法
         "没问题，继续", "都正确", "按此执行", "同意", "ok", "允许",
@@ -72,7 +72,7 @@ class RefusalMatrixTests(unittest.TestCase):
 class AllowMatrixTests(unittest.TestCase):
     """allow:编号绑定问题,不绑答案;用户打字免编号。"""
 
-    TOKEN = "ce1404d2ec"    # 内网那次的真实拦截编号
+    TOKEN = "ce1404d2ec"    # 私有网络那次的真实拦截编号
 
     def test_agent_asked_with_token_passes(self):
         """正路:Agent 把编号写进问题,用户点「允许」。"""
@@ -114,7 +114,7 @@ class ExitMatrixTests(unittest.TestCase):
     """exit:相关性看问题;纯文本看用户的话本身。"""
 
     def test_answering_another_question_cannot_exit(self):
-        """内网实测:回答交付方式时写「选择 1（退出 Mae-Flow，直接开发）」,
+        """私有网络实测:回答交付方式时写「选择 1（退出 Mae-Flow，直接开发）」,
         答案字面有"退出",可问的根本不是退出——被当成退出授权,整轮报废。"""
         rows = [{"text": asked("选择交付方式",
                                "选择 1（退出 Mae-Flow，直接开发）",

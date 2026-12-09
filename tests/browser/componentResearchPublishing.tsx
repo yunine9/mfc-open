@@ -29,7 +29,7 @@ window.fetch = async (url, options) => {
   if (path === "/component-research") result = { records: [record] };
   else if (path === "/component-repositories") result = { components: [repository] };
   else if (path === "/business-modules") result = { modules: [] };
-  else if (path === "/component-research/cr-publish") result = record;
+  else if (path === "/component-research/cr-publish/reader") result = record;
   else if (path.startsWith("/knowledge-review/")) result = { notes: [] };
   else if (path.endsWith("/selection")) { record.document!.sections.forEach(section => { if (body.ids.includes(section.id)) section.selected = body.selected; }); record.production = body.ids.length === 2 ? body.selected ? projections.initial : projections.none : projections.selected; result = record; }
   else if (path === "/component-research/cr-publish/publish") {

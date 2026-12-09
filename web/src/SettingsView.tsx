@@ -26,6 +26,7 @@ import {
   type VisionProbeResult,
 } from "./api";
 import { confirmDialog } from "./ConfirmDialog";
+import { ModelTokenLimitsFields, modelTokenLimitsDraft, modelTokenLimitsPatch } from "./ModelTokenLimitsFields";
 import { cn } from "cn";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -139,6 +140,8 @@ function RuntimeCard({ view, onSaved }: {
   const text = (value?: number) => value === undefined ? "" : String(value);
   const [concurrent, setConcurrent] = useState(text(runtime.max_concurrent));
   const [issueTurns, setIssueTurns] = useState(text(runtime.issue_max_turns));
+  const [knowledgeIndex, setKnowledgeIndex] = useState(
+    (runtime.knowledge_index_enabled ?? defaults.knowledge_index_enabled ?? 1) === 1);
   const [issueWarmup, setIssueWarmup] = useState(
     (runtime.issue_warmup_enabled ?? defaults.issue_warmup_enabled) === 1);
   const [repoReclaim, setRepoReclaim] = useState(text(runtime.issue_repo_reclaim));
@@ -168,6 +171,7 @@ function RuntimeCard({ view, onSaved }: {
         max_concurrent: concurrent.trim(),
         issue_max_turns: issueTurns.trim(),
         issue_warmup_enabled: issueWarmup ? 1 : 0,
+        knowledge_index_enabled: knowledgeIndex ? 1 : 0,
         issue_repo_reclaim: repoReclaim.trim(),
         issue_build_products_cooldown_hours: productsCooldown.trim(),
         repair_rounds: repair.trim(),
@@ -208,6 +212,14 @@ function RuntimeCard({ view, onSaved }: {
           </div>
         </div>
         <p id="issue-warmup-note" className="mb-0 mt-2 text-[13px] leading-normal text-muted-foreground">关闭时由 Agent 按需编译；开启后，进入分析阶段会在后台执行首次编译。保存后影响后续预热，正在执行的任务继续运行。</p>
+      </div>
+      <div className="col-span-full flex items-center justify-between gap-4 rounded-lg border border-line bg-surface-2 p-4">
+        <label htmlFor="knowledge-index-enabled" className="font-medium text-text-strong">知识索引</label>
+        <div className="flex shrink-0 items-center gap-2 text-sm">
+          <span>{knowledgeIndex ? "已开启" : "已关闭"}</span>
+          <Switch id="knowledge-index-enabled" checked={knowledgeIndex} disabled={busy}
+            onCheckedChange={setKnowledgeIndex} />
+        </div>
       </div>
       <KnobField label="问题单现场回收"
         defaultText={defaults.issue_repo_reclaim === 0 ? "保留现场" : "开启"}
@@ -435,6 +447,8 @@ function ModelsCard({ view, onSaved }: {
 }) {
   const models = view.models;
   const defaults = view.defaults.models;
+  const currentModel = models.model ?? defaults.model ?? "";
+  const currentLimits = models.configured ? models : defaults;
   // 接口格式:已存配置 > 部署默认 > OpenAI Chat(用户拍板 2026-08-26)。
   // 部署用 --models 配了 anthropic 协议时,健康检查曾按 openai 回落
   // 打到 /chat/completions,同一配置假红(MFC-011)。
@@ -443,6 +457,7 @@ function ModelsCard({ view, onSaved }: {
   const [url, setUrl] = useState(models.url ?? defaults.url ?? "");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState(models.model ?? defaults.model ?? "");
+  const [limits, setLimits] = useState(() => modelTokenLimitsDraft(currentLimits));
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useMessage();
   const [testing, setTesting] = useState(false);
@@ -453,12 +468,15 @@ function ModelsCard({ view, onSaved }: {
     event.preventDefault();
     setBusy(true); setMessage(null);
     try {
-      onSaved(await putModelsSettings({
+      const next = await putModelsSettings({
         url: url.trim(),
         api_key: apiKey.trim(),
         model: model.trim(),
         api: apiFormat,
-      }));
+        ...modelTokenLimitsPatch(limits, model.trim() === currentModel),
+      });
+      onSaved(next);
+      setLimits(modelTokenLimitsDraft(next.models.configured ? next.models : next.defaults.models));
       setApiKey("");
       setMessage({ kind: "success",
         text: "已保存；下一个新任务使用新配置，运行中的任务不受影响。可点「测试连通」验证。" });
@@ -504,8 +522,8 @@ function ModelsCard({ view, onSaved }: {
         <span className="text-[13px] font-medium text-muted-foreground">模型网关地址</span>
         <Input value={url} type="url" required spellCheck={false}
           placeholder={apiFormat === "anthropic-messages"
-            ? "例如：https://model-gateway.internal/api/anthropic"
-            : "例如：https://model-gateway.internal/v1"}
+            ? "例如：https://models.example.test/api/anthropic"
+            : "例如：https://models.example.test/v1"}
           onChange={(event) => setUrl(event.target.value)} />
         <small className="text-[13px] leading-normal text-muted-foreground">
           {apiFormat === "anthropic-messages"
@@ -528,7 +546,11 @@ function ModelsCard({ view, onSaved }: {
         <span className="text-[13px] font-medium text-muted-foreground">模型名称</span>
         <Input value={model} required spellCheck={false}
           placeholder="例如：glm-5.1"
-          onChange={(event) => setModel(event.target.value)} />
+          onChange={(event) => {
+            const next = event.target.value;
+            setModel(next);
+            setLimits(modelTokenLimitsDraft(next.trim() === currentModel ? currentLimits : undefined));
+          }} />
       </label>
       <label className={fieldWrapClass}>
         <span className="text-[13px] font-medium text-muted-foreground">接口格式</span>
@@ -545,6 +567,7 @@ function ModelsCard({ view, onSaved }: {
         </Select>
         <small className="text-[13px] leading-normal text-muted-foreground">按网关实际提供的接口协议选择</small>
       </label>
+      <ModelTokenLimitsFields values={limits} onChange={setLimits} />
       <div className="col-span-full flex items-center gap-2.5">
         <Button type="submit" disabled={busy || testing}>
           {busy ? "正在保存…" : "保存模型配置"}</Button>
@@ -634,7 +657,7 @@ function VisionModelsCard({ view, onSaved }: {
       <label className={cn("col-span-full", fieldWrapClass)}>
         <span className="text-[13px] font-medium text-muted-foreground">图片识别网关地址</span>
         <Input value={url} type="url" required spellCheck={false}
-          placeholder="例如：https://qwen-vl.internal/v1"
+          placeholder="例如：https://vision.example.test/v1"
           onChange={(event) => setUrl(event.target.value)} />
       </label>
       <label className={fieldWrapClass}>

@@ -22,6 +22,9 @@ import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ScriptedModelServer, type Scene } from "../src/scriptedModel.ts";
+import { CloudSession, type CloudSessionOptions } from "../src/sessionDriver.ts";
+import type { ThinkingLevel } from "../src/agentThinking.ts";
+import { LocalAuth } from "../src/auth.ts";
 import { IssueFlowService } from "../src/issueFlow/service.ts";
 import { IssueEnvironmentVault } from "../src/issueEnvironment.ts";
 import { EnvironmentRegistry } from "../src/environmentRegistry.ts";
@@ -39,11 +42,11 @@ import { buildWorksiteRecord } from "../src/issueFlow/worksiteExport.ts";
 import type { SemanticEvent } from "../src/semanticEvents.ts";
 
 test("克隆认证失败说人话:引导去个人设置配令牌,其余保留 git 原文", () => {
-  // 内网实测原文:沙箱拒绝 askpass → git 要不到用户名
+  // 私有网络实测原文:沙箱拒绝 askpass → git 要不到用户名
   const realStderr = [
     "error: unable to read askpass response from",
     " '/home/y/code/mae-flow-cloud/.tasks/.runtime/issue-git/operation-x/reject-askpass.sh'",
-    "fatal: could not read Username for 'https://codehub.example.com':",
+    "fatal: could not read Username for 'https://git.example.test':",
     " terminal prompts disabled",
   ].join("\n");
   const missing = cloneFailureMessage(undefined, realStderr);
@@ -58,7 +61,7 @@ test("克隆认证失败说人话:引导去个人设置配令牌,其余保留 gi
   // 已配凭据但被平台拒绝 → 引导核对,并报出实际认证账号
   const rejected = cloneFailureMessage(
     { username: "y00965296", password: "wrong" },
-    "fatal: Authentication failed for 'https://codehub.example.com/a.git/'",
+    "fatal: Authentication failed for 'https://git.example.test/a.git/'",
   );
   assert.ok(rejected.startsWith(GIT_AUTH_ERROR_TAG), "拒绝类同样带机器标记");
   assert.match(rejected, /拒绝/);
@@ -519,7 +522,7 @@ test("创建:固定流程登记回执、vault 与开场上下文照旧", async (
       repoUrl: origin,
       moduleId: "pay-core",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -541,19 +544,19 @@ test("创建:固定流程登记回执、vault 与开场上下文照旧", async (
     assert.deepEqual(
       vault.credentials(created.id, created.environment!.credential_ref)
         .map((account) => account.username),
-      ["operator", "serviceaccount", "administrator"]);
+      ["sopuser", "ossuser", "ossadm"]);
     assert.equal(vault.credential(created.id,
-      created.environment!.credential_ref, "operator")?.password,
+      created.environment!.credential_ref, "sopuser")?.password,
       "env-shared-secret");
     const stateFile = readFileSync(
       join(dataDir, "issues", created.id, "issue.json"), "utf-8");
     assert.doesNotMatch(stateFile, /env-shared-secret/);
 
-    // 登记元信息进上下文(ADR-0003):网管口令明文随元信息块出现。
+    // 登记元信息进上下文(ADR-0003):服务口令明文随元信息块出现。
     await until(() => model.requests.length ? 1 : undefined, "首轮请求");
     const requestText = JSON.stringify(model.requests);
     assert.match(requestText, /env-shared-secret/);
-    assert.match(requestText, /192\.0\.2\.8/, "环境地址是现场材料,应该可见");
+    assert.match(requestText, /10\.0\.0\.8/, "环境地址是现场材料,应该可见");
     // 开场问题应作为用户消息入账(等首回合收口再查线程)。
     await until(() =>
       service.get(created.id).status === "idle" ? 1 : undefined, "首回合收口");
@@ -653,7 +656,7 @@ test("宿主推送与提 MR:门禁、真推送、公共 mrClient(与需求交付
       + "git -c user.name=test -c user.email=t@e commit -q --allow-empty "
       + "-m '[DTS2026082001317][fix] 修复登录超时'" } } },
     { tool: { name: "push_branch", input: { branch } } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { text: "已推送并提 MR。" },
   ];
   const model = new ScriptedModelServer(script);
@@ -767,7 +770,8 @@ test("重启续聊:等待问题卡期间服务重启,作答仍能续上现场", 
       account: "dev", title: "重启续聊",
       moduleId: "pay-core",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
+        port: 2228,
         backendPassword: "env-shared-secret",
       },
     });
@@ -798,6 +802,8 @@ test("重启续聊:等待问题卡期间服务重启,作答仍能续上现场", 
     assert.ok(second.messages(created.id).some((message) =>
       message.role === "decision" && message.text.includes("偶发")),
     "决定应作为消息入账");
+    assert.match(JSON.stringify(model.requests.at(-1)), /SSH 端口: 2228/,
+      "重启后继续已有会话时，重新提供原来保存的 SSH 端口");
   } finally {
     await first.shutdown().catch(() => undefined);
     await second?.shutdown().catch(() => undefined);
@@ -887,7 +893,7 @@ test("failed 会话的出路是取消或异常重跑:归档被拒绝,取消清�
   }
 });
 
-test("异常重跑:真 failed 现场复活后恢复回合接回原上下文,操作者说明原文送达", async () => {
+test("异常重跑:真 failed 现场复活后恢复回合接回原上下文,操作者说明原文送达", async (t) => {
   // 先真实跑一场(留底层 Pi 会话文件),注入网关错误落 failed,再重跑
   // ——接回的判据:恢复回合的模型请求里带得上一场的发言历史,不是
   // 降级开局;操作者说明原文随通知必达(补充说明不变量)。
@@ -895,13 +901,25 @@ test("异常重跑:真 failed 现场复活后恢复回合接回原上下文,操�
   const origin = bareOrigin(dataDir);
   const script: Scene[] = [
     { text: "第一轮:已定位日志时序问题。" },
+    { text: "同一会话已继续验证。" },
     { text: "恢复后继续推进。" },
   ];
   const model = new ScriptedModelServer(script);
   await model.start();
+  const auth = new LocalAuth(join(dataDir, "auth.json"));
+  auth.createUser("dev", "dev-password-11", "developer");
+  auth.setThinkingLevel("dev", "high");
+  const levels: Array<() => ThinkingLevel> = [];
+  const createDriver = CloudSession.create.bind(CloudSession);
+  t.mock.method(CloudSession, "create", (options: CloudSessionOptions) => {
+    assert.ok(typeof options.thinkingLevel === "function");
+    levels.push(options.thinkingLevel);
+    return createDriver(options);
+  });
   const service = new IssueFlowService({
     dataDir, provider: "maeflow", model: "scripted-v1",
     modelsJson: model.modelsJson(),
+    personalThinkingLevel: (account) => auth.thinkingLevel(account),
   });
   try {
     createBusinessModule(dataDir, {
@@ -909,10 +927,10 @@ test("异常重跑:真 failed 现场复活后恢复回合接回原上下文,操�
       owner: "dev", repositories: [origin],
     }, "tester");
     const created = service.create({
-      account: "dev", title: "异常重跑实链", repoUrl: origin,
+      account: "tester", assignee: "dev", title: "异常重跑实链", repoUrl: origin,
       moduleId: "pay-core",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -922,6 +940,17 @@ test("异常重跑:真 failed 现场复活后恢复回合接回原上下文,操�
       return issue.status === "idle" ? issue : undefined;
     }, "首轮收口");
     const before = loadState(join(dataDir, "issues", created.id))!;
+    assert.equal(levels[0](), "high", "问题会话使用责任人的个人设置");
+    auth.setThinkingLevel("dev", "low");
+    assert.equal(levels[0](), "low", "同一会话立刻能读到责任人的新设置");
+    const previousRequests = model.requests.length;
+    service.reply(created.id, "同一会话继续验证");
+    await until(() => {
+      const issue = service.get(created.id);
+      if (issue.status === "failed") throw new Error(issue.error ?? "failed");
+      return model.requests.length > previousRequests && issue.status === "idle" ? issue : undefined;
+    }, "同一会话第二轮完成");
+    assert.equal(levels.length, 1, "修改设置无需重建会话");
     model.failWith("内部错误:测试注入的模型故障", 1);
     service.reply(created.id, "继续推进");
     await until(() =>
@@ -930,6 +959,8 @@ test("异常重跑:真 failed 现场复活后恢复回合接回原上下文,操�
     "注入故障落 failed");
     const root = join(dataDir, "issues", created.id);
     assert.ok(existsSync(join(root, "metrics.json")), "failed 冻结终态快照");
+    auth.setThinkingLevel("dev", "medium");
+    const launchCount = levels.length;
     await service.control(created.id,
       { action: "revive", note: "网关额度已恢复,继续" });
     const after = await until(() => {
@@ -939,6 +970,7 @@ test("异常重跑:真 failed 现场复活后恢复回合接回原上下文,操�
     }, "恢复回合收口");
     assert.equal(after.round, before.round, "轮次账不推高");
     assert.equal(after.stage, before.stage, "阶段保持原样");
+    assert.deepEqual(levels.slice(launchCount).map((level) => level()), ["medium"], "重建会话读取责任人当前的个人设置");
     assert.ok(!existsSync(join(root, "metrics.json")),
       "终态快照随复活失效删除");
     const recovery = model.requests.map((request) => JSON.stringify(request))
@@ -1077,7 +1109,7 @@ test("异常重跑:崩溃遗留的未定格 Agent 卡随复活作废,不再投�
     const ghost = store.records["issue-1:call-ghost"];
     assert.equal(ghost.status, "superseded", "幽灵卡随复活作废");
     assert.match(ghost.notes, /异常重跑/, "作废备注标明异常重跑来路");
-    const waitingCards = service.conversation("issue-1").items
+    const waitingCards = (await service.conversation("issue-1")).items
       .filter((item) => item.kind === "card" && item.status === "waiting");
     assert.equal(waitingCards.length, 0, "协作流不再投影可答卡");
   } finally {
@@ -1236,7 +1268,15 @@ test("续跑启动:开场是重启平台通知,续聊提示词带当前阶段上
   const dataDir = mfcTemp("mfc-issue-resume-");
   seedRecoverableIssue(dataDir, "issue-1", {
     title: "登录超时", status: "running",
+    environment: {
+      credential_ref: "", name: "测试环境", hosts: ["127.0.0.1"],
+      port: 2228, env_type: "virtualized",
+    },
   });
+  const oldSkill = join(dataDir, "issues", "issue-1", "skills", "fetch-logs");
+  mkdirSync(join(oldSkill, "bin"), { recursive: true });
+  writeFileSync(join(oldSkill, "SKILL.md"), "旧技能");
+  writeFileSync(join(oldSkill, "bin", "fetch-logs-linux-amd64"), "旧引擎");
   const script: Scene[] = [{ text: "收到,接着当前阶段继续排查。" }];
   const model = new ScriptedModelServer(script);
   await model.start();
@@ -1259,6 +1299,12 @@ test("续跑启动:开场是重启平台通知,续聊提示词带当前阶段上
     assert.ok(prompt.includes("最近阶段: 问题分析(正在核对日志时序)"),
       "阶段语境原样交给重建的上下文");
     assert.ok(prompt.includes("- 标题: 登录超时"), "登记元信息随现场重给");
+    assert.match(prompt, /SSH 端口: 2228/, "恢复的上下文带上原环境端口");
+    assert.match(readFileSync(join(oldSkill, "SKILL.md"), "utf8"), /--port <SSH端口>/,
+      "恢复会话时更新旧日志技能");
+    assert.deepEqual(readFileSync(join(oldSkill, "bin", "fetch-logs-linux-amd64")),
+      readFileSync(resolve("assets/issue-skills/fetch-logs/bin/fetch-logs-linux-amd64")),
+      "恢复会话时更新技能自带的日志工具");
     // 重启通知以用户消息落事件流,时间线可查。
     assert.ok(service.messages("issue-1").some((message) =>
       message.role === "user"
@@ -1296,7 +1342,7 @@ test("Agent 问题卡归码:投影派码(码+文案对),按码作答还原原文
       account: "dev", title: "归码还原",
       moduleId: "pay-core",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -1360,7 +1406,7 @@ test("Agent 卡推荐投影:推荐原文换算成命中选项的投影码,多题
       account: "dev", title: "推荐投影",
       moduleId: "pay-core",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -1411,7 +1457,7 @@ test("B1验收2：问题流专用部署(--issue-only)保留独立服务与需求
 
 test("ops 运维工具:真二进制冒烟,诚实失败且不泄密码", async (t) => {
   // fetch-logs 引擎已迁为平台技能 fetch-logs 的 bin(引擎未变,载体变了):
-  // 它的执行面由技能正文承载、内网实测;这里只剩封存中的 build-deploy。
+  // 它的执行面由技能正文承载、私有网络实测;这里只剩封存中的 build-deploy。
   const toolsDir = join(process.cwd(), "assets", "ops-tools");
   const binary = process.platform === "win32"
     ? "build-deploy.exe"
@@ -1472,7 +1518,7 @@ test("ops 容器内执行:超时第一响应在容器内,不连坐会话容器",
   const ops = createGoOpsTools({ toolsDir: "unused", containerExec, workspace });
   const request = {
     projectPath: workspace,
-    hosts: ["192.0.2.1"],
+    hosts: ["10.0.0.1"],
     password: "probe-pass",
     includeLib: false,
   };
@@ -1537,7 +1583,7 @@ test("ops 容器内执行:超时第一响应在容器内,不连坐会话容器",
     },
   );
   // (fetch-logs 曾在此验证同一条容器内 timeout 契约;引擎迁为平台技能
-  // fetch-logs 的 bin 后,该执行面由技能正文承载、内网实测——契约本身
+  // fetch-logs 的 bin 后,该执行面由技能正文承载、私有网络实测——契约本身
   // 已被上方 build-deploy 各例覆盖。)
 });
 
@@ -1599,7 +1645,7 @@ test("MCP 网关客户端:握手、token 头、工具调用与未配置 fail-lou
   }
 });
 
-test("网管环境配置路由(2026-08-28):POST /issues/:id/environment 密码进 vault 不进 issue.json;缺地址/缺密码打回", async () => {
+test("服务环境配置路由(2026-08-28):POST /issues/:id/environment 密码进 vault 不进 issue.json;缺地址/缺密码打回", async () => {
   const dataDir = mfcTemp("mfc-issue-envroute-");
   mkdirSync(join(dataDir, "issues", "issue-1"), { recursive: true });
   writeFileSync(join(dataDir, "issues", "issue-1", "issue.json"), JSON.stringify({
@@ -1623,21 +1669,21 @@ test("网管环境配置路由(2026-08-28):POST /issues/:id/environment 密码�
     assert.equal(noHosts.status, 409);
     assert.match(noHosts.body.error, /至少要有一个服务器地址/);
     const noPassword = await issuePost(["issues", "issue-1", "environment"],
-      { hosts: ["192.0.2.8"], backend_password: "   " }, service);
+      { hosts: ["10.0.0.8"], backend_password: "   " }, service);
     assert.equal(noPassword.status, 409);
-    assert.match(noPassword.body.error, /网管后台密码/);
+    assert.match(noPassword.body.error, /服务后台密码/);
 
     // 正常配置:状态只有 credential_ref,密码在 vault 加密文件里,
     // issue.json 原文永远搜不到明文;页面凭据已废弃(2026-09-10),
     // body 里即便递了也不收。
     const ok = await issuePost(["issues", "issue-1", "environment"],
-      { hosts: ["192.0.2.8", "192.0.2.9"], port: 2222,
+      { hosts: ["10.0.0.8", "10.0.0.9"], port: 2222,
         backend_password: "env-shared-secret",
         page_password: "should-be-ignored" }, service);
     assert.equal(ok.status, 200);
     assert.ok(ok.body.environment?.credential_ref, "状态里只有凭据引用");
     assert.equal(ok.body.gate ?? undefined, undefined, "没有闸在场就不凭空造闸");
-    assert.deepEqual(ok.body.environment?.hosts, ["192.0.2.8", "192.0.2.9"]);
+    assert.deepEqual(ok.body.environment?.hosts, ["10.0.0.8", "10.0.0.9"]);
     assert.equal(ok.body.environment?.port, 2222);
     assert.ok(!("page_account" in (ok.body.environment ?? {})),
       "闸内补配没有页面凭据,消费面按缺席优雅处理");
@@ -1653,7 +1699,7 @@ test("网管环境配置路由(2026-08-28):POST /issues/:id/environment 密码�
   }
 });
 
-test("网管环境拒绝路由(票 93):POST /issues/:id/environment 的 decline 分支清闸回落;闸不在场 409 如实打回", async () => {
+test("服务环境拒绝路由(票 93):POST /issues/:id/environment 的 decline 分支清闸回落;闸不在场 409 如实打回", async () => {
   const dataDir = mfcTemp("mfc-issue-envdecline-route-");
   const now = "2026-09-03T00:00:00Z";
   mkdirSync(join(dataDir, "issues", "issue-1"), { recursive: true });
@@ -1666,7 +1712,7 @@ test("网管环境拒绝路由(票 93):POST /issues/:id/environment 的 decline 
     gate: {
       id: "gate-1", kind: "env_needed", state_version: 0,
       question: { questions: [{
-        question: "获取日志/换库需要网管服务器地址与密码",
+        question: "获取日志/换库需要服务服务器地址与密码",
         options: [{ code: "fill", label: "填写并继续" }],
       }] },
       scope: "logs",
@@ -1689,7 +1735,7 @@ test("网管环境拒绝路由(票 93):POST /issues/:id/environment 的 decline 
     assert.equal(declined.body.gate, undefined, "拒绝即清闸");
     const persisted = loadState(join(dataDir, "issues", "issue-1"))!;
     assert.ok(persisted.transitions?.some((entry) =>
-      /网管环境配置被用户拒绝/.test(entry.note)
+      /服务环境配置被用户拒绝/.test(entry.note)
       && entry.note.includes("与后台日志无关")), "转移账带拒绝与理由");
     await until(() => service.get("issue-1").status === "idle" ? 1 : undefined,
       "拒绝后的平台回合收口");
@@ -1699,7 +1745,7 @@ test("网管环境拒绝路由(票 93):POST /issues/:id/environment 的 decline 
     const again = await issuePost(["issues", "issue-1", "environment"],
       { decline: true }, service);
     assert.equal(again.status, 409);
-    assert.match(again.body.error, /当前没有网管环境配置卡/);
+    assert.match(again.body.error, /当前没有服务环境配置卡/);
   } finally {
     await service.shutdown().catch(() => undefined);
     await model.stop();
@@ -1842,6 +1888,9 @@ test("问题单并发数走管理页旋钮:额度现读,排队会话在额度腾
     assert.equal(first.status, "running");
     assert.equal(second.status, "queued",
       "额度 1(管理页旋钮):第二个会话必须排队启动");
+    const tickets = new Set(["DTS-B1", "DTS-B2"]);
+    assert.deepEqual([...service.latestRunByDtsTicket(tickets).keys()], ["DTS-B1"]);
+    assert.ok(loadState(join(dataDir, "issues", first.id))?.execution_started_at);
     await until(() =>
       service.get(first.id).status === "idle" ? first : undefined,
       "首个会话收口");
@@ -1849,6 +1898,7 @@ test("问题单并发数走管理页旋钮:额度现读,排队会话在额度腾
     await until(() =>
       service.get(second.id).status === "idle" ? second : undefined,
       "排队会话补位并收口");
+    assert.deepEqual([...service.latestRunByDtsTicket(tickets).keys()], ["DTS-B1", "DTS-B2"]);
   } finally {
     await service.shutdown().catch(() => undefined);
     await model.stop();
@@ -1865,13 +1915,13 @@ test("环境台账快照(#150):登记收 environment_id——服务端解密快�
   const registry = new EnvironmentRegistry(dataDir);
   // 显式 root:快照把解析后的 root 密码一并带进会话(独立凭据组)。
   const explicit = registry.create({
-    ip: "192.0.2.8", port: 2222, form: "k8s",
+    ip: "10.0.0.8", port: 2222, form: "k8s",
     backendPassword: "backend-explicit", rootPassword: "root-explicit",
     tags: ["v5"],
   }, "keeper");
   // 继承 root(留空):不落独立 root 凭据,会话与"只填后台密码"完全同构。
   const inherited = registry.create({
-    ip: "192.0.2.9", form: "virtualized", backendPassword: "backend-inherit",
+    ip: "10.0.0.9", form: "virtualized", backendPassword: "backend-inherit",
   }, "keeper");
   const script: Scene[] = [
     { text: "收到,先做初步排查。" },
@@ -1894,7 +1944,7 @@ test("环境台账快照(#150):登记收 environment_id——服务端解密快�
     const mixed = await issuePost(["issues"], {
       account: "dev", title: "互斥打回", assignee: "dev",
       product_version: "V100R027C10B005",
-      environment: { environment_id: explicit.id, hosts: ["192.0.2.9"] },
+      environment: { environment_id: explicit.id, hosts: ["10.9.9.9"] },
     }, service);
     assert.equal(mixed.status, 400);
     assert.match(mixed.body.error, /互斥/);
@@ -1907,17 +1957,17 @@ test("环境台账快照(#150):登记收 environment_id——服务端解密快�
         environmentId: explicit.id,
       },
     });
-    assert.deepEqual(created.environment?.hosts, ["192.0.2.8"]);
+    assert.deepEqual(created.environment?.hosts, ["10.0.0.8"]);
     assert.equal(created.environment?.port, 2222);
     assert.equal(created.environment?.env_type, "k8s");
-    assert.equal(created.environment?.environment_source_ip, "192.0.2.8",
+    assert.equal(created.environment?.environment_source_ip, "10.0.0.8",
       "快照来源(选定时点的台账主 IP)进会话状态");
     assert.ok(created.environment?.root_credential_ref,
       "台账显式设置 root 时,快照带独立 root 凭据组");
     assert.ok(!JSON.stringify(created).includes("backend-explicit"));
     const vault = new IssueEnvironmentVault(dataDir);
     assert.equal(vault.credential(created.id,
-      created.environment!.credential_ref, "operator")?.password,
+      created.environment!.credential_ref, "sopuser")?.password,
       "backend-explicit");
     assert.deepEqual(vault.credential(created.id,
       created.environment!.root_credential_ref!),
@@ -1933,9 +1983,9 @@ test("环境台账快照(#150):登记收 environment_id——服务端解密快�
     });
     assert.equal(second.environment?.root_credential_ref, undefined,
       "继承态不落独立 root 凭据,会话行为与现状一致");
-    assert.equal(second.environment?.environment_source_ip, "192.0.2.9");
+    assert.equal(second.environment?.environment_source_ip, "10.0.0.9");
     assert.equal(vault.credential(second.id,
-      second.environment!.credential_ref, "operator")?.password,
+      second.environment!.credential_ref, "sopuser")?.password,
       "backend-inherit");
 
     // 元信息出口(root_password 只在显式存在时):
@@ -1950,13 +2000,13 @@ test("环境台账快照(#150):登记收 environment_id——服务端解密快�
     assert.equal(registry.secrets(explicit.id)?.backendPassword, "rotated",
       "台账自身确已改变(对照)");
     assert.equal(vault.credential(created.id,
-      created.environment!.credential_ref, "operator")?.password,
+      created.environment!.credential_ref, "sopuser")?.password,
       "backend-explicit", "会话快照不随台账轮换漂移");
     assert.equal(vault.credential(created.id,
       created.environment!.root_credential_ref!, "root")?.password,
       "root-explicit");
     assert.equal(vault.credential(second.id,
-      second.environment!.credential_ref, "operator")?.password,
+      second.environment!.credential_ref, "sopuser")?.password,
       "backend-inherit", "台账条目删除后,已拷贝会话照常解出");
 
     // 登记快照的未知条目:人话打回,不烧会话号。
@@ -1976,7 +2026,7 @@ test("env_needed 闸快照与手动沉淀(#150):environment_id 作答即台账�
   const dataDir = mfcTemp("mfc-issue-envsnap-gate-");
   const registry = new EnvironmentRegistry(dataDir);
   const entry = registry.create({
-    ip: "192.0.2.66", port: 2222, form: "k8s",
+    ip: "10.0.0.66", port: 2222, form: "k8s",
     backendPassword: "snapshot-secret", tags: ["闸快选"],
   }, "keeper");
   const now = "2026-09-09T00:00:00Z";
@@ -1990,7 +2040,7 @@ test("env_needed 闸快照与手动沉淀(#150):environment_id 作答即台账�
     gate: {
       id: "gate-1", kind: "env_needed", state_version: 0,
       question: { questions: [{
-        question: "获取日志/换库需要网管服务器地址与密码",
+        question: "获取日志/换库需要服务服务器地址与密码",
         options: [{ code: "fill", label: "填写并继续" }],
       }] },
       scope: "logs",
@@ -2035,12 +2085,12 @@ test("env_needed 闸快照与手动沉淀(#150):environment_id 作答即台账�
       { environment_id: entry.id }, service);
     assert.equal(ok.status, 200);
     assert.equal(ok.body.gate ?? undefined, undefined, "快照作答即清闸");
-    assert.deepEqual(ok.body.environment?.hosts, ["192.0.2.66"]);
+    assert.deepEqual(ok.body.environment?.hosts, ["10.0.0.66"]);
     assert.equal(ok.body.environment?.port, 2222);
     assert.equal(ok.body.environment?.env_type, "k8s");
-    assert.equal(ok.body.environment?.environment_source_ip, "192.0.2.66");
+    assert.equal(ok.body.environment?.environment_source_ip, "10.0.0.66");
     assert.equal(vault.credential("issue-1",
-      ok.body.environment.credential_ref, "operator")?.password,
+      ok.body.environment.credential_ref, "sopuser")?.password,
       "snapshot-secret");
     await until(() => service.get("issue-1").status === "idle"
       ? 1 : undefined, "快照作答的平台回合收口");
@@ -2049,12 +2099,12 @@ test("env_needed 闸快照与手动沉淀(#150):environment_id 作答即台账�
     // 与可选 root——台账按保守合并创建(创建者=作答人),会话 root
     // 凭据显式落 vault。
     const manual = await issuePost(["issues", "issue-1", "environment"], {
-      hosts: ["192.0.2.77"], port: 2223, env_type: "k8s",
+      hosts: ["10.0.0.77"], port: 2223, env_type: "k8s",
       backend_password: "manual-secret", root_password: "manual-root",
       save_to_registry: true,
     }, service);
     assert.equal(manual.status, 200);
-    const contributed = registry.findByIp("192.0.2.77");
+    const contributed = registry.findByIp("10.0.0.77");
     assert.ok(contributed, "手填沉淀进了台账");
     assert.equal(contributed!.created_by, "dev", "创建者=作答人");
     assert.equal(contributed!.port, 2223);
@@ -2073,10 +2123,10 @@ test("env_needed 闸快照与手动沉淀(#150):environment_id 作答即台账�
     // 合并语义钉死:同 IP 再沉淀——已显式配置的密码不被覆盖、显式
     // root 不被清掉;继承态条目只补显式 root(只补缺)。
     const inheritedEntry = registry.create({
-      ip: "192.0.2.78", form: "k8s", backendPassword: "be-78",
+      ip: "10.0.0.78", form: "k8s", backendPassword: "be-78",
     }, "keeper");
     const again = await issuePost(["issues", "issue-1", "environment"], {
-      hosts: ["192.0.2.77"], port: 9999, env_type: "k8s",
+      hosts: ["10.0.0.77"], port: 9999, env_type: "k8s",
       backend_password: "rotated-attempt", save_to_registry: true,
     }, service);
     assert.equal(again.status, 200);
@@ -2085,7 +2135,7 @@ test("env_needed 闸快照与手动沉淀(#150):environment_id 作答即台账�
       rootPassword: "manual-root",
     }, "沉淀是旁路贡献:已显式配置的密码原样保留");
     const refill = await issuePost(["issues", "issue-1", "environment"], {
-      hosts: ["192.0.2.78"], env_type: "k8s",
+      hosts: ["10.0.0.78"], env_type: "k8s",
       backend_password: "be-78", root_password: "root-78",
       save_to_registry: true,
     }, service);
@@ -2164,9 +2214,8 @@ test("恢复单目录隔离:一个损坏的 issue.json 不砖死服务启动,邻
 
 test("限流/额度不判死:429 落 idle 留话,额度恢复后发「继续」可续推", async () => {
   const dataDir = mfcTemp("mfc-issue-ratelimit-");
-  const origin = bareOrigin(dataDir);
   const model = new ScriptedModelServer([
-    { text: "(被限流顶掉)" },
+    { text: "额度恢复，已接续分析。" },
   ], "scripted-v1");
   await model.start();
   seedRecoverableIssue(dataDir, "issue-1", { status: "idle" });
@@ -2175,9 +2224,9 @@ test("限流/额度不判死:429 落 idle 留话,额度恢复后发「继续」�
     modelsJson: model.modelsJson(),
   });
   try {
-    // 配额给足 5(> pi 自动重试 3 次),让限流穿透成终态模型错误。
+    // 真实网关按 HTTP 状态和错误类型报告限流，一直持续到手动恢复。
     model.failWith("HTTP 429 rate limit exceeded: 使用上限,限额将在 "
-      + "2026-09-10 18:00:00 重置(request_id=xyz)", 5);
+      + "2026-09-10 18:00:00 重置(request_id=xyz)", Infinity, { status: 429, type: "rate_limit_error" });
     const replied = service.reply("issue-1", "继续推进");
     assert.equal(replied.status, "running");
     const settled = await until(() => {
@@ -2188,6 +2237,12 @@ test("限流/额度不判死:429 落 idle 留话,额度恢复后发「继续」�
     assert.notEqual(settled.status, "failed", "限流不是会话失败");
     assert.equal(settled.error, undefined, "不落错误账");
     assert.match(settled.stage_note ?? "", /发送「继续」/, "留话要给出路");
+    model.failWith("", 0);
+    service.reply("issue-1", "继续");
+    await until(() => {
+      const issue = service.get("issue-1");
+      return issue.status === "idle" && issue.last_reply?.includes("已接续分析") ? issue : undefined;
+    }, "额度恢复后接续分析");
   } finally {
     await service.shutdown().catch(() => undefined);
     await model.stop();

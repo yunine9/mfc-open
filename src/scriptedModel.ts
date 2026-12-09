@@ -9,9 +9,13 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
+type ScriptedTool = { name: string; input: Record<string, unknown> };
+
 export interface Scene {
   text?: string;
-  tool?: { name: string; input: Record<string, unknown> };
+  tool?: ScriptedTool;
+  tools?: ScriptedTool[];
+  stopReason?: "max_tokens";
 }
 
 export interface ScriptedSceneContext {
@@ -22,6 +26,8 @@ export interface ScriptedSceneContext {
 
 export interface ScriptedModelOptions {
   linear?: boolean;
+  /** 给标题、摘要等无工具请求单独应答，保留 Agent 剧本的进度。 */
+  textOnlyReply?: string;
   /** 上下文预算测试用；包括缓存输入，保持与网关 usage 字段一致。 */
   usage?: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number };
   /**
@@ -59,6 +65,9 @@ function sceneBlocks(scene: Scene, index: number): Block[] {
       input: scene.tool.input ?? {},
     });
   }
+  for (const [offset, tool] of (scene.tools ?? []).entries()) {
+    blocks.push({ type: "tool_use", id: `scripted-${index}-${offset}`, name: tool.name, input: tool.input });
+  }
   return blocks;
 }
 
@@ -69,7 +78,8 @@ export class ScriptedModelServer {
   private server?: Server;
   /** 还要吐几次网关错误(failWith 设置,吐完自动回到正常剧本)。 */
   private failuresLeft = 0;
-  private failMessage = "";
+  private failure = { status: 400, type: "invalid_request_error", message: "" };
+  private textOnlyRequests = 0;
 
   constructor(
     readonly script: Scene[],
@@ -82,8 +92,8 @@ export class ScriptedModelServer {
   ) {}
 
   /** 让接下来 times 次请求以网关错误告终(测超限自愈这类失败路径)。 */
-  failWith(message: string, times = 1): void {
-    this.failMessage = message;
+  failWith(message: string, times = 1, error = { status: 400, type: "invalid_request_error" }): void {
+    this.failure = { ...error, message };
     this.failuresLeft = times;
   }
 
@@ -119,22 +129,27 @@ export class ScriptedModelServer {
           return;
         }
         this.requests.push(body);
-        // 网关级错误注入(裁判上下文超限自愈用):按次数吐真实形状的
-        // 400,内网网关的原文就是这个样子——不吐 200 空回复,那会被
-        // 当成"空转回合"走催办,测不到超限这条路。
+        // 返回网关的 HTTP 状态和错误类型，按配置的请求次数持续生效。
         if (this.failuresLeft > 0) {
           this.failuresLeft -= 1;
-          response.writeHead(400, { "content-type": "application/json" })
+          const { status, type, message } = this.failure;
+          response.writeHead(status, { "content-type": "application/json", ...(status === 429 ? { "retry-after": "0" } : {}) })
             .end(JSON.stringify({
               type: "error",
-              error: { type: "invalid_request_error", message: this.failMessage },
+              error: { type, message },
             }));
           return;
         }
-        let sceneIndex = 0;
+        if (this.options.textOnlyReply !== undefined && !body.tools?.length) {
+          this.textOnlyRequests++;
+          const blocks = [{ type: "text", text: this.options.textOnlyReply }];
+          if (body.stream) this.stream(response, blocks, "end_turn");
+          else this.plain(response, blocks, "end_turn");
+          return;
+        }
         const index = Math.min(
           this.options.linear
-            ? this.requests.length - 1
+            ? this.requests.length - this.textOnlyRequests - 1
             : countToolResults(body.messages),
           this.script.length - 1);
         try {
@@ -154,11 +169,10 @@ export class ScriptedModelServer {
             }));
           return;
         }
-        sceneIndex = index;
         this.served.push(index);
         const scene = this.script[index];
         const blocks = sceneBlocks(scene, index);
-        const stopReason = scene.tool ? "tool_use" : "end_turn";
+        const stopReason = scene.stopReason ?? (blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn");
         if (body.stream) this.stream(response, blocks, stopReason);
         else this.plain(response, blocks, stopReason);
       })());

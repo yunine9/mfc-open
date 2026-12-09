@@ -8,6 +8,7 @@
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { readTsFlowState, TS_REQUIREMENT_STAGES } from "./requirementFlowEngine.ts";
 import type {
   WorkflowDiagnostic,
   WorkflowPlanItem,
@@ -135,17 +136,17 @@ interface CacheEntry {
 
 const cache = new Map<string, CacheEntry>();
 
-function fingerprint(kernelRoot: string, workspace: string): string {
+function fingerprint(kernelRoot: string | undefined, workspace: string): string {
   return [
     join(workspace, ".mae-flow.json"),
     join(workspace, ".mae-flow-work", "execution-profile.json"),
     join(workspace, ".mae-flow-work", "workflow-profile.json"),
-    join(kernelRoot, "flow", "flow.json"),
-    join(kernelRoot, "flow", "playbooks.json"),
+    ...(kernelRoot ? [join(kernelRoot, "flow", "flow.json"), join(kernelRoot, "flow", "playbooks.json")] : []),
   ].map((path) => {
     try {
-      const stat = statSync(path);
-      return `${path}:${stat.size}:${stat.mtimeMs}`;
+      const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+      if (!stat) return `${path}:missing`;
+      return `${path}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
     } catch {
       return `${path}:missing`;
     }
@@ -171,6 +172,33 @@ function validPlan(value: unknown): value is ExecutionPlan {
       || Array.isArray(plan.customization.layers));
 }
 
+function readTsExecutionPlan(workspace: string): ExecutionPlanReading | undefined {
+  const state = readTsFlowState(workspace);
+  if (!state) return undefined;
+  if (!Object.hasOwn(TS_REQUIREMENT_STAGES, state.current)) return { kernel_warnings: [] };
+  const { id, title, phase, humanDecision } = TS_REQUIREMENT_STAGES[state.current];
+  return {
+    kernel_warnings: [],
+    plan: {
+      schema: "mae-flow-execution-plan/1",
+      plan_id: `ts:${id}`,
+      plan_revision: String(state.revision ?? 0),
+      step: { id, title, phase, state_revision: state.revision },
+      strategy: {
+        id, title, version: "1", summary: title, source: "platform_default",
+        selection_reason: state.last_rework?.to === id ? state.last_rework.reason : "按当前需求交付阶段执行",
+      },
+      contract: { human_decision: humanDecision ?? false, evidence: [], outputs: [] },
+      activities: [], resources: [], workflow_items: [],
+      knowledge: { loading: "indexed_on_demand", explanation: "按需查询知识" },
+      customization: {
+        mode: "bounded", customizable: [], locked: [], effective_source: "platform_default",
+        layers: [], stage_layers: [],
+      },
+    },
+  };
+}
+
 export function readCurrentExecutionPlanReading(options: {
   kernelRoot?: string;
   workspace?: string;
@@ -178,14 +206,19 @@ export function readCurrentExecutionPlanReading(options: {
 }): ExecutionPlanReading {
   const { kernelRoot, workspace } = options;
   const empty: ExecutionPlanReading = { kernel_warnings: [] };
-  if (!kernelRoot || !workspace) return empty;
-  const script = join(kernelRoot, "scripts", "mae-flow.py");
-  const state = join(workspace, ".mae-flow.json");
-  if (!existsSync(script) || !existsSync(state)) return empty;
-  const key = `${kernelRoot}\0${workspace}`;
+  if (!workspace) return empty;
+  const key = `${kernelRoot ?? ""}\0${workspace}`;
   const currentFingerprint = fingerprint(kernelRoot, workspace);
   const cached = cache.get(key);
   if (cached?.fingerprint === currentFingerprint) return cached.value;
+  const tsReading = readTsExecutionPlan(workspace);
+  if (tsReading) {
+    cache.set(key, { fingerprint: currentFingerprint, value: tsReading });
+    return tsReading;
+  }
+  if (!kernelRoot) return empty;
+  const script = join(kernelRoot, "scripts", "mae-flow.py");
+  if (!existsSync(script) || !existsSync(join(workspace, ".mae-flow.json"))) return empty;
 
   const value: ExecutionPlanReading = { kernel_warnings: [] };
   try {
@@ -243,13 +276,19 @@ export async function readCurrentExecutionPlanReadingAsync(options: {
 }): Promise<ExecutionPlanReading> {
   const { kernelRoot, workspace } = options;
   const empty: ExecutionPlanReading = { kernel_warnings: [] };
-  if (!kernelRoot || !workspace) return empty;
-  const script = join(kernelRoot, "scripts", "mae-flow.py");
-  if (!existsSync(script) || !existsSync(join(workspace, ".mae-flow.json"))) return empty;
-  const key = `${kernelRoot}\0${workspace}`;
+  if (!workspace) return empty;
+  const key = `${kernelRoot ?? ""}\0${workspace}`;
   const version = fingerprint(kernelRoot, workspace);
   const cached = cache.get(key);
   if (cached?.fingerprint === version) return cached.value;
+  const tsReading = readTsExecutionPlan(workspace);
+  if (tsReading) {
+    cache.set(key, { fingerprint: version, value: tsReading });
+    return tsReading;
+  }
+  if (!kernelRoot) return empty;
+  const script = join(kernelRoot, "scripts", "mae-flow.py");
+  if (!existsSync(script) || !existsSync(join(workspace, ".mae-flow.json"))) return empty;
   const pendingKey = `${key}\0${version}`;
   const pending = pendingReadings.get(pendingKey);
   if (pending) return pending;

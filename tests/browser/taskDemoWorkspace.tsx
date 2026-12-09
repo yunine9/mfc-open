@@ -160,22 +160,15 @@ async function checkDeliveryKnowledgePanels(sourceTaskId: string) {
       reads.push(input instanceof Request ? input.url : String(input));
       return read(input, init);
     };
-    await click("知识使用效能");
-    await until(() => document.querySelector('[aria-label="知识效能摘要"]')
-      && document.body.textContent?.includes("演示 · 重试策略 Skill"),
-    "knowledge efficiency tab did not load sample consumption and improvement records");
-    check(document.body.textContent?.includes("已装载，但没有读取记录"),
-      "knowledge efficiency omitted the distinction between loading and actual use");
-    check(!document.querySelector('[role="alert"]'), "knowledge efficiency displayed a read failure");
-    const refresh = document.querySelector<HTMLButtonElement>('[aria-label="刷新知识效能"]');
-    check(refresh && !refresh.disabled, "knowledge efficiency has no available refresh action");
-    const readCount = reads.filter(path => path.startsWith("/knowledge-insights")).length;
-    refresh!.click();
-    await until(() => !refresh!.disabled
-      && reads.filter(path => path.startsWith("/knowledge-insights")).length > readCount,
-    "knowledge efficiency refresh did not complete through its isolated preview transport");
+    check(!button("知识使用效能"), "分析演示应使用移除知识效能后的页签");
+    await click("DTS");
+    await until(() => document.querySelector(".delivery-dts-overview"), "DTS 统计没有加载");
+    const readCount = reads.filter(path => path.startsWith("/issues/once-generated")).length;
+    await click("刷新数据");
+    await until(() => reads.filter(path => path.startsWith("/issues/once-generated")).length > readCount,
+      "DTS 统计应通过演示的只读接口刷新");
     await click("需求交付");
-    await until(() => document.querySelector(".delivery-overview-grid"), "delivery view did not return after knowledge analysis");
+    await until(() => document.querySelector(".delivery-overview-grid"), "没有返回需求交付");
     check(button("返回任务演示"), "analysis preview lost its task return action");
     check(realRequests.length === 0, "analysis preview fell back to the real network");
   } finally {
@@ -215,6 +208,8 @@ async function run() {
   check(childSourceId, "decomposition has no existing child task to open");
   const childSnapshotPath = `/tasks/${childSourceId}/demo-snapshot`;
   const childSnapshot = await (await sourceReader(childSnapshotPath)).json() as TaskDemoSnapshot;
+  const childStory = `${childSnapshot.task.ticket}/story.md`;
+  const childStoryReader = `.ws-doc[data-artifact="${childStory}"]`;
   const childSourceBefore = JSON.stringify(childSnapshot);
   check(childSnapshot.task.parent_task_id === preview.snapshot.source_task_id, "child fixture has lost its parent identity");
   check(childSnapshot.task.luban_account !== preview.actor.username, "child owner must differ from demo admin");
@@ -386,9 +381,6 @@ async function run() {
       await selectPhase(phase);
       await assertFocusedRound(originalCard.id, `example-turn-${expectedRoundIndex}`, `${phase} repeated selection`);
       if (phase === "写设计") {
-        await click("需要我的");
-        await selectPhase(phase);
-        await assertFocusedRound(originalCard.id, `example-turn-${expectedRoundIndex}`, `${phase} after filter`);
         const reply = document.getElementById(`conv-example-turn-${expectedRoundIndex}`)!;
         const earlier = reply.previousElementSibling as HTMLElement;
         const previousHeight = earlier.style.minHeight;
@@ -418,7 +410,7 @@ async function run() {
     check(!guide.querySelector(".task-demo-guide-header"), `${phase} retained the removed guide header`);
     check(!button("收起讲解") && !button("展开讲解"), `${phase} retained the removed guide toggle`);
     check(guide.querySelector('.task-demo-guide-platform-logo svg'), `${phase} omitted the platform brand image`);
-    const materialSelector = phase === "已合入" ? ".ws-knowledge-view" : ".ws-doc";
+    const materialSelector = ".ws-doc";
     await until(() => {
       const material = document.querySelector<HTMLElement>(materialSelector);
       return material && material.dataset.loading !== "true" && material.textContent?.trim()
@@ -433,8 +425,7 @@ async function run() {
       "coding phase did not highlight its code changes tab");
     }
     if (phase === "已合入") {
-      check(material.textContent?.includes("知识"), "completed phase did not open knowledge reuse material");
-      check(workspaceTab("用到的知识")?.classList.contains("task-demo-artifact"), "completed phase did not highlight knowledge reuse");
+      check(!workspaceTab("用到的知识"), "completed demo restored the removed knowledge tab");
     }
     const materialRect = material.getBoundingClientRect();
     check(visible(material) && materialRect.height > 150 && materialRect.top < window.innerHeight - 150,
@@ -492,10 +483,9 @@ async function run() {
 
   await selectPhase("写设计");
   check(!document.querySelector(".task-demo-delivery-analysis"), "analysis link remained after leaving the child completed phase");
-  await until(() => document.querySelector('.ws-doc[data-artifact="DEMO-001/story.md"] .annotatable [data-l]')
-    || document.querySelector('.ws-doc[data-artifact="DEMO-001/story.md"] [data-l]'),
+  await until(() => document.querySelector(`${childStoryReader} [data-l]`),
   "design material did not open in the real annotatable reader");
-  const reader = document.querySelector<HTMLElement>('.ws-doc[data-artifact="DEMO-001/story.md"]')!;
+  const reader = document.querySelector<HTMLElement>(childStoryReader)!;
   const quoted = "采用异步释放，允许取消成功与库存可用之间存在短暂延迟。";
   const line = [...reader.querySelectorAll<HTMLElement>("[data-l]")]
     .find(element => element.textContent?.includes(quoted));
@@ -514,7 +504,7 @@ async function run() {
   await until(() => localWrites.some(item => item.method === "POST" && /\/annotations$/.test(item.path)), "annotation was not saved through the real API component");
   const createWrite = localWrites.find(item => item.method === "POST" && /\/annotations$/.test(item.path))!;
   const payload = JSON.parse(createWrite.body);
-  check(payload.note === note && payload.artifact === "DEMO-001/story.md", "annotation lost the real material target");
+  check(payload.note === note && payload.artifact === childStory, "annotation lost the real material target");
   check(payload.quote?.includes(quoted), "annotation lost the selected text");
   const copyBase = createWrite.path.replace(/\/annotations$/, "");
   check(new URL(copyBase, location.origin).pathname !== `/tasks/${preview.snapshot.source_task_id}`, "annotation targeted source task");
@@ -533,8 +523,10 @@ async function run() {
   if (reviewEntry) { reviewEntry.click(); await pause(); }
   const panels = [...document.querySelectorAll<HTMLDetailsElement>("details.annot-panel")];
   for (const panel of panels) if (!panel.open) { panel.open = true; panel.dispatchEvent(new Event("toggle")); }
-  await until(() => button("提交修改意见"), "admin cannot forward the saved annotation from the review panel");
-  await click("提交修改意见");
+  const checkbox = () => [...document.querySelectorAll<HTMLInputElement>('.review-queue-items input[aria-label^="选择交办"]')].find(visible);
+  await until(() => !!checkbox(), "admin cannot select the saved annotation from the review panel");
+  checkbox()!.click();
+  await click("交办所选 1 条");
   await until(() => button("确认闭环"), "simulated receipt did not expose owner confirmation");
   rows = await annotations();
   check(rows.items[0].response?.summary.includes("演示"), "response was not identified as simulated");
@@ -564,23 +556,27 @@ async function run() {
   rows = await annotations();
   check(rows.items.length === 1 && rows.items[0].status === "verified" && rows.items[0].note === note,
     "navigating between parent and child lost the child annotation or confirmation");
-  await until(() => document.querySelector('.ws-doc[data-artifact="DEMO-001/story.md"] [data-l]'),
+  await until(() => document.querySelector(`${childStoryReader} [data-l]`),
     "reopening child lost its design document");
 
-  const sourceDocumentBefore = await (await sourceReader(`/tasks/${childSourceId}/artifacts/${encodeURIComponent("DEMO-001/story.md")}`)).text();
+  const sourceDocumentBefore = await (await sourceReader(`/tasks/${childSourceId}/artifacts/${encodeURIComponent(childStory)}`)).text();
   await click("重置演示");
   await until(() => document.body.textContent?.includes("已重置演示副本"), "reset did not finish");
   rows = await annotations();
   check(rows.items.length === 0, "reset retained demo annotations");
-  const copyDocumentAfter = await (await window.fetch(`${copyBase}/artifacts/${encodeURIComponent("DEMO-001/story.md")}`)).text();
+  const copyDocumentAfter = await (await window.fetch(`${copyBase}/artifacts/${encodeURIComponent(childStory)}`)).text();
   check(copyDocumentAfter === sourceDocumentBefore, "reset changed the source design material");
 
   // Follow the actual task knowledge entry into the shared MemoryBoard editor.
-  check(workspaceTab("用到的知识"), "knowledge tab is missing");
-  workspaceTab("用到的知识")!.click();
-  await until(() => document.querySelector('.ws-knowledge-view a[href*="kbPage=experience"]'),
-    "task knowledge did not provide its experience review entry");
-  const knowledgeLink = document.querySelector<HTMLAnchorElement>('.ws-knowledge-view a[href*="kbPage=experience"]')!;
+  check(!workspaceTab("用到的知识"), "knowledge returned to the main tab bar");
+  document.querySelector<HTMLButtonElement>('button[aria-label="任务详情"]')!.click();
+  await until(() => button("知识记录 →"), "knowledge records missing from details");
+  await click("知识记录 →");
+  await until(() => document.querySelector('.inspector-knowledge a[href*="kbPage=experience"]'),
+    "knowledge records did not provide an experience history link");
+  document.querySelector<HTMLButtonElement>('button[aria-label="关闭任务详情"]')!.click();
+  await until(() => document.querySelector('.ws-side-notices a[href*="source_task="]'), "expected pending experience");
+  const knowledgeLink = document.querySelector<HTMLAnchorElement>('.ws-side-notices a[href*="source_task="]')!;
   knowledgeLink.click();
   await until(() => [...document.querySelectorAll<HTMLElement>('[role="dialog"]')]
     .some(element => element.textContent?.includes("演示副本 · 经验审查与复用")),

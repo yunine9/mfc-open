@@ -225,7 +225,7 @@ export function repoRole(row: RepoDeliveryRow): RepoRoleTag {
 
 /** 把聚合 diff 按服务端自己的分段标记切成逐仓片段(workspaceDiffAll
  * 对每仓一段 `===== 仓库 <名> =====`;无标记的单段原文兜底返回,名字
- * 留空——现网服务端恒有标记,空名只在形状漂移时出现)。 */
+ * 留空——运行环境服务端恒有标记,空名只在形状漂移时出现)。 */
 export function splitDiffByRepo(diff: string): Array<{ name: string; diff: string }> {
   if (!diff.trim()) return [];
   const sections: Array<{ name: string; lines: string[] }> = [];

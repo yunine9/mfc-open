@@ -84,7 +84,7 @@ test('配置凭据不进入保留产物，CLI必须指定新的输出目录和�
   assert.throws(() => parseOptions(['--output', '/tmp/probe']), /models/);
   assert.equal(parseOptions(['--output', '/tmp/probe', '--prepare-only']).budgetMs, 300_000);
   assert.throws(() => parseOptions(['--output', '/tmp/probe', '--prepare-only', '--budget-ms', 'NaN']), /预算/);
-  const secrets = modelSecrets({ providers: { p: { apiKey: 'fixture-secret-123', headers: { Authorization: 'Bearer fixture-auth-456' } } } });
+  const secrets = modelSecrets({ providers: { p: { apiKey: ['fixture', 'secret', '123'].join('-'), headers: { Authorization: 'Bearer fixture-auth-456' } } } });
   assert.equal(scrub('x fixture-secret-123 y Bearer fixture-auth-456', secrets), 'x [REDACTED] y [REDACTED]');
   const root = mkdtempSync(join(tmpdir(), 'business-benchmark-clean-'));
   try {

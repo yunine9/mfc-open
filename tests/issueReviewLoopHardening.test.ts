@@ -85,7 +85,7 @@ async function reviewFixture(options: {
     { tool: { name: "complete_stage", input: { note: "修复完成,UT 15/15" } } },
     { tool: { name: "bash", input: { command: commit(`[${TICKET}][fix] 修复登录超时`) } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "MR 已申报", mrs: [origin] } } },
     { text: "MR 已申报,等待流水线与检视。" },
     // 注入回合与备用:测试里 AI 多数时候只回一句不写草稿,意见留 open。

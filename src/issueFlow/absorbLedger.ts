@@ -30,14 +30,11 @@ export interface AbsorbLedgerContext {
   state: IssueSessionState;
   /** 状态变更的持久化钩子。 */
   persist(): void;
-  /** 宿主合并把文件以宿主身份写进工作区,交回容器前修属主;非隔离
-   * 部署缺席即免修。 */
-  repairOwnership?(dir: string): void;
 }
 
 /** 外部提交合并成功的吸收记账(三入口一份):范围小结 + 逐笔条目落
  * 转移账(喂外部头观测投影,归属统计据此记平台外),合并落定即清零
- * 连续冲突计数(#589),落盘,宿主合并后修属主。 */
+ * 连续冲突计数(#589),落盘。 */
 export function recordAbsorbedCommits(
   ctx: AbsorbLedgerContext,
   repo: { dir: string; url: string },
@@ -59,9 +56,6 @@ export function recordAbsorbedCommits(
   }
   resetAbsorbConflicts(ctx);
   ctx.persist();
-  // 宿主合并把用户手改以宿主身份写进工作区,交回容器前修属主;
-  // 非隔离部署零开销(与基线同步同一纪律)。
-  ctx.repairOwnership?.(repo.dir);
 }
 
 /** 合并落定(平台并入,或本地已含远端头)即清零连续冲突计数(#589):

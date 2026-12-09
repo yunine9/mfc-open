@@ -11,6 +11,7 @@ import { join } from "node:path";
 import {
   DEVELOPER_ASSISTANT_SESSION,
   appendDeveloperAssistantMessage,
+  beginDeveloperAssistantWork,
   developerAssistantGateContract,
   developerAssistantMission,
   developerAssistantTools,
@@ -47,6 +48,20 @@ test("开发助手超过 60 条消息后，最初的人话在再次读取和追�
   const stored = JSON.parse(readFileSync(join(workspace, "developer-assistant.json"), "utf8"));
   assert.equal(stored.messages[0].text, "历史原话 0");
   assert.equal(stored.messages.at(-1).text, "重新打开后继续");
+});
+
+test("下一次接手改动新版本时，以前交回的远端提交仍可回看", () => {
+  const workspace = mkdtempSync(join(tmpdir(), "mfc-handoff-publications-"));
+  const initial = { sha: "a", fingerprint: "a", paths: [], path_fingerprints: {} };
+  const previous = { id: "first", started_at: "t1", returned_at: "t2", state: "returned" as const,
+    initial, message: "已交回", previous_publication: { sha: "A", pipeline: "success", attested: "PASS@A" } };
+  const next = { id: "second", started_at: "t3", state: "running" as const, initial: { ...initial, sha: "B" }, message: "接手" };
+  beginDeveloperAssistantWork(workspace, { state: "acquiring", messages: [], handoff: previous }, next);
+  appendDeveloperAssistantMessage(workspace, "user", "继续检查 B", "working");
+  const saved = readDeveloperAssistant(workspace);
+  assert.deepEqual(saved.publication_history, [{ handoff_id: previous.id, returned_at: "t2", publication: previous.previous_publication }]);
+  assert.equal(saved.handoff?.id, "second");
+  assert.equal(saved.handoff?.previous_publication, undefined);
 });
 
 test("开发助手门禁绕开流程命令限制，但保留内核/Git/凭据边界", () => {

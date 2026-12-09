@@ -6,7 +6,9 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +18,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   createWorkspaceBashToolDefinition,
+  shortenWorkspaceBashOutput,
   withWorkspaceBashLogs,
 } from "../src/bashOutputMirror.ts";
 import { ScriptedModelServer, type Scene } from "../src/scriptedModel.ts";
@@ -45,6 +48,15 @@ function hintedPath(output: string): string {
   const matched = output.match(/完整命令输出：([^（\n]+)（可用 Read 打开）/);
   assert.ok(matched, `缺少工作区日志提示: ${output.slice(-500)}`);
   return matched[1];
+}
+
+function replaceArchive(path: string): void {
+  const original = readFileSync(path, "utf8");
+  const replaced = original.replace("中段核对标记", "替换日志标记");
+  assert.notEqual(replaced, original);
+  assert.equal(Buffer.byteLength(replaced), Buffer.byteLength(original));
+  writeFileSync(`${path}.replacement`, replaced);
+  renameSync(`${path}.replacement`, path);
 }
 
 test("大输出只给 Pi 有界首尾预览，全文可从工作区相对路径逐字读取", async () => {
@@ -245,47 +257,203 @@ async function runSession(
   script: Scene[],
   allowHumanQuestions = true,
   exitCode = 0,
+  compaction?: {
+    contextWindow: number;
+    output: (command: string) => string;
+    archive?: "keep-on-restart" | "lose-on-restart" | "change-on-restart" | "lose-before-fold" | "change-before-fold";
+  },
 ): Promise<{ workspace: string; transcript: string; commands: string[]; requests: unknown[] }> {
   const workspace = mkdtempSync(join(tmpdir(), "mfc-bash-log-session-"));
   const agentDir = join(workspace, "pi-agent");
   mkdirSync(agentDir, { recursive: true });
-  const model = new ScriptedModelServer(script, "scripted-v1", { linear: true });
+  let next = 0;
+  const model = new ScriptedModelServer(compaction
+    ? Array.from({ length: 40 }, () => ({ text: "完成" })) : script, "scripted-v1", {
+    linear: true,
+    beforeScene: compaction ? ({ request, index }) => {
+      model.script[index] = JSON.stringify(request.system).includes("你在整理 Coding Agent")
+        ? { text: "已执行命令，保留原始日志供后续核对。" }
+        : script[Math.min(next++, script.length - 1)];
+    } : undefined,
+  });
   await model.start();
   const commands: string[] = [];
   const operations: BashOperations = {
     exec: async (command, _cwd, options) => {
       commands.push(command);
-      options.onData(Buffer.from(`ran:${command}\n`));
+      options.onData(Buffer.from(compaction?.output(command) ?? `ran:${command}\n`));
       return { exitCode };
     },
   };
   const transcript = join(workspace, "transcript.jsonl");
   const models = join(agentDir, "models.json");
-  writeFileSync(models, JSON.stringify(model.modelsJson()));
+  const config = model.modelsJson() as { providers: { maeflow: { models: Record<string, unknown>[] } } };
+  if (compaction) Object.assign(config.providers.maeflow.models[0], {
+    contextWindow: compaction.contextWindow, maxTokens: 2048,
+  });
+  writeFileSync(models, JSON.stringify(config));
+  const open = (resumeSession = false) => CloudSession.create({
+    taskId,
+    workspace,
+    agentDir,
+    provider: "maeflow",
+    model: "scripted-v1",
+    eventLog: new EventLog(join(workspace, "events.jsonl")),
+    transcript: new TranscriptStore(transcript, "main"),
+    gate: new GateService({ workspace, cwd: workspace }),
+    humanGate: new HumanGate(join(workspace, "waiting.json")),
+    allowHumanQuestions,
+    streamBashOutput: !allowHumanQuestions,
+    bashOperations: operations,
+    progressiveBashCompaction: Boolean(compaction),
+    resumeSession,
+    hostHooks: compaction?.archive === "lose-before-fold" || compaction?.archive === "change-before-fold"
+      ? { postTool: async (event) => {
+        if (event.payload.name !== "Bash") return;
+        const path = join(workspace, hintedPath(String(event.payload.result)));
+        if (compaction.archive === "lose-before-fold") unlinkSync(path);
+        else replaceArchive(path);
+      } } : undefined,
+  });
   let session: CloudSession | undefined;
   try {
-    session = await CloudSession.create({
-      taskId,
-      workspace,
-      agentDir,
-      provider: "maeflow",
-      model: "scripted-v1",
-      eventLog: new EventLog(join(workspace, "events.jsonl")),
-      transcript: new TranscriptStore(transcript, "main"),
-      gate: new GateService({ workspace, cwd: workspace }),
-      humanGate: new HumanGate(join(workspace, "waiting.json")),
-      allowHumanQuestions,
-      streamBashOutput: !allowHumanQuestions,
-      bashOperations: operations,
-    });
+    session = await open();
     const outcome = await session.start("开始");
     assert.equal(outcome.status, "turn_finished", outcome.detail ?? "");
+    if (compaction?.archive?.endsWith("-on-restart")) {
+      session.dispose();
+      if (compaction.archive !== "keep-on-restart") {
+        const result = new EventLog(join(workspace, "events.jsonl")).replay()
+          .find(event => event.kind === "tool_finished" && event.payload.name === "Bash");
+        const path = join(workspace, hintedPath(String(result?.payload.result)));
+        if (compaction.archive === "lose-on-restart") unlinkSync(path);
+        else replaceArchive(path);
+        // 用能接住原始预览的窗口单独验证恢复，不再触发摘要。
+        config.providers.maeflow.models[0].contextWindow = 64_000;
+        writeFileSync(models, JSON.stringify(config));
+      }
+      session = await open(true);
+      const continued = await session.startResume("继续核对刚才的日志");
+      assert.equal(continued.status, "turn_finished", continued.detail ?? "");
+    }
   } finally {
     session?.dispose();
     await model.stop();
   }
   return { workspace, transcript, commands, requests: model.requests };
 }
+
+test("需求主会话先折叠早期 Bash 预览，完整输出留在原日志和执行记录", async () => {
+  const output = (command: string) => `head:${command}\n${"x".repeat(15_000)}\nmiddle:${command}\n${"x".repeat(15_000)}\ntail:${command}\n`;
+  const run = await runSession("REQ-LOG-COMPACT", [
+    { tool: { name: "bash", input: { command: "old-build" } } },
+    { tool: { name: "bash", input: { command: "recent-build" } } },
+    { text: "已完成。" },
+  ], true, 0, { contextWindow: 32_000, output });
+  assert.deepEqual(run.commands, ["old-build", "recent-build"]);
+  assert.equal(run.requests.length, 3, "折叠够用时不应发出额外的摘要请求");
+  assert.match(JSON.stringify(run.requests[1]), /middle:old-build/);
+  const latest = JSON.stringify(run.requests[2]);
+  assert.doesNotMatch(latest, /middle:old-build/);
+  assert.match(latest, /较早的 Bash 输出已折叠，命令退出码 0/);
+  assert.match(latest, /middle:recent-build/);
+  const events = new EventLog(join(run.workspace, "events.jsonl")).replay();
+  const result = String(events.find(event => event.kind === "tool_finished"
+    && String(event.payload.result).includes("middle:old-build"))?.payload.result);
+  const logPath = hintedPath(result);
+  assert.ok(latest.includes(logPath));
+  assert.equal(readFileSync(join(run.workspace, logPath), "utf8"), output("old-build"));
+  assert.match(readFileSync(run.transcript, "utf8"), /middle:old-build/);
+  assert.equal(shortenWorkspaceBashOutput(result, {
+    workspace: run.workspace, taskId: "REQ-LOG-COMPACT", sessionId: "child-1",
+  }), undefined, "不能引用另一会话的日志");
+});
+
+const largeBashOutput = () => `原始开头\n${"x".repeat(18_000)}\n中段核对标记\n${"x".repeat(18_000)}\n原始末尾\n`;
+const summaryRequests = (requests: unknown[]) => requests.filter(request =>
+  JSON.stringify((request as { system: unknown }).system).includes("你在整理 Coding Agent"));
+
+function assertBashPair(request: unknown): void {
+  const messages = (request as { messages: Array<{ content: unknown }> }).messages;
+  const blocks = messages.flatMap(({ content }) => Array.isArray(content) ? content : []);
+  const calls = blocks.filter(block => block.type === "tool_use" && block.name === "bash");
+  const results = blocks.filter(block => block.type === "tool_result");
+  assert.equal(calls.length, 1);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].tool_use_id, calls[0].id, "归档前后的调用编号和结果必须成对");
+}
+
+for (const [archive, description] of [["keep-on-restart", "归档可用"], ["lose-on-restart", "重启后归档丢失"],
+  ["change-on-restart", "重启后归档被替换为等长文件"]] as const) {
+  test(`最近的成功 Bash 仅在能省去摘要时用归档续跑（${description}）`, async () => {
+    const run = await runSession(`REQ-LOG-NEWEST-${archive}`, [
+      { tool: { name: "bash", input: { command: "verify-build" } } },
+      { text: "日志可供核对。" },
+      { text: "继续完成。" },
+    ], true, 0, { contextWindow: 16_000, output: largeBashOutput, archive });
+    assert.deepEqual(run.commands, ["verify-build"], "重启不重放已经完成的工具");
+    assert.equal(run.requests.length, 3, "三次均为主执行请求，不调用模型摘要");
+    const original = new EventLog(join(run.workspace, "events.jsonl")).replay()
+      .find(event => event.kind === "tool_finished" && event.payload.name === "Bash");
+    const originalOutput = String(original?.payload.result);
+    const logPath = hintedPath(originalOutput);
+    const initial = JSON.stringify(run.requests[1]);
+    assertBashPair(run.requests[1]);
+    assert.match(initial, /Bash 输出已折叠，命令退出码 0/);
+    assert.match(initial, /原始开头/);
+    assert.match(initial, /原始末尾/);
+    assert.doesNotMatch(initial, /中段核对标记/);
+    assert.ok(initial.includes(logPath));
+    const final = JSON.stringify(run.requests.at(-1));
+    assertBashPair(run.requests.at(-1));
+    assert.match(final, /原 Pi 会话上下文已恢复/);
+    assert.ok(final.includes(logPath));
+    assert.match(readFileSync(run.transcript, "utf8"), /中段核对标记/);
+    if (archive === "keep-on-restart") {
+      assert.doesNotMatch(final, /中段核对标记/);
+      assert.equal(readFileSync(join(run.workspace, logPath), "utf8"), largeBashOutput());
+    } else {
+      assert.match(final, /中段核对标记/);
+      assert.match(final, /Bash 日志归档已变化或无法回读/);
+      assert.doesNotMatch(final, /替换日志标记/);
+      assert.doesNotMatch(final, /Bash 输出已折叠，命令退出码 0/);
+      assert.equal(shortenWorkspaceBashOutput(originalOutput, {
+        workspace: run.workspace, taskId: `REQ-LOG-NEWEST-${archive}`, sessionId: "main",
+      }), undefined, "归档失效后，变成旧批次也不能再次用这份归档替换原文");
+    }
+  });
+}
+
+for (const [archive, description] of [[undefined, "命令失败"], ["lose-before-fold", "归档缺失"],
+  ["change-before-fold", "归档在首次折叠前被替换"]] as const) {
+  test(`最近的大 Bash ${description}时保留原始证据给摘要`, async () => {
+    const run = await runSession(`REQ-LOG-NOFOLD-${archive ?? "error"}`, [
+      { tool: { name: "bash", input: { command: "verify-build" } } },
+      { text: "保留实际结果。" },
+    ], true, archive ? 0 : 17, { contextWindow: 16_000, output: largeBashOutput, archive });
+    assert.deepEqual(run.commands, ["verify-build"]);
+    const summary = summaryRequests(run.requests);
+    assert.ok(summary.length > 0);
+    const evidence = summary.map(request => JSON.stringify(request)).join("\n");
+    assert.match(evidence, /中段核对标记/);
+    assert.doesNotMatch(evidence, /替换日志标记/);
+    assert.doesNotMatch(evidence, /Bash 输出已折叠，命令退出码 0/);
+    if (!archive) assert.match(evidence, /exited with code 17/);
+  });
+}
+
+test("最近一次回复有两条工具调用时，保留整批 Bash 结果给摘要", async () => {
+  const run = await runSession("REQ-LOG-MULTIPLE", [
+    { tools: [{ name: "bash", input: { command: "build-one" } },
+      { name: "bash", input: { command: "build-two" } }] },
+    { text: "保留两条命令的实际结果。" },
+  ], true, 0, { contextWindow: 16_000, output: command => largeBashOutput().replace("中段核对标记", `结果标记:${command}`) });
+  assert.deepEqual(run.commands.sort(), ["build-one", "build-two"]);
+  const evidence = summaryRequests(run.requests).map(request => JSON.stringify(request)).join("\n");
+  assert.match(evidence, /结果标记:build-one/);
+  assert.match(evidence, /结果标记:build-two/);
+  assert.doesNotMatch(evidence, /Bash 输出已折叠，命令退出码 0/);
+});
 
 test("CloudSession 给普通、子 Agent 与 prepush 三类 Bash 会话统一装配日志", async () => {
   const ordinary = await runSession("REQ-LOG", [

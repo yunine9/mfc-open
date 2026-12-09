@@ -1,9 +1,14 @@
 /** Read-side projection of the Kernel-owned feedback loop. Owner closure is
  * reconciled separately; a scheduling defer never masquerades as PASS. */
-import { FeedbackStore, type FeedbackRecord, type FeedbackSource } from "./feedbackStore.ts";
+import { FeedbackStore, feedbackRequiresSourceAcceptance, type FeedbackRecord, type FeedbackSource } from "./feedbackStore.ts";
+
+export function kernelFeedbackBatches(state: Record<string, any>): Array<Record<string, any>> {
+  const loop = state.delivery_loop;
+  return Array.isArray(loop?.batches) && loop.batches.length ? loop.batches
+    : [...(Array.isArray(loop?.history) ? loop.history : []), ...(loop?.active_batch ? [loop.active_batch] : [])];
+}
 
 export function projectKernelFeedback(state: Record<string, any>, store: FeedbackStore, existing: FeedbackRecord[]): void {
-  const batches = Array.isArray(state.delivery_loop?.batches) ? state.delivery_loop.batches : [];
   const current = new Map(existing.map((item) => [item.id, item]));
   const statuses: Record<string, FeedbackRecord["status"]> = {
     queued: "open",
@@ -20,18 +25,17 @@ export function projectKernelFeedback(state: Record<string, any>, store: Feedbac
     "workspace", "build_fix", "pipeline", "mr_discussion",
     "conflict", "scope", "push_confirmation",
   ]);
-  for (const batch of batches) {
-    const status = statuses[String(batch?.status ?? "")];
+  for (const batch of kernelFeedbackBatches(state)) {
+    const status = statuses[String(batch?.status ?? batch?.resolution?.status ?? "").replace(/^addressed$/, state.engine === "ts" ? "awaiting_verification" : "addressed")];
     if (!status || !Array.isArray(batch?.items)) continue;
-    const results = new Map((Array.isArray(batch.results)
-      ? batch.results : []).map((item: any) => [String(item?.id ?? ""), item]));
+    const batchResults = batch.resolution?.results ?? batch.results;
+    const results = new Map((Array.isArray(batchResults)
+      ? batchResults : []).map((item: any) => [String(item?.id ?? ""), item]));
     for (const item of batch.items) {
       const id = String(item?.id ?? "");
       let existing = current.get(id);
       const source = String(item?.source ?? "") as FeedbackSource;
-      const sourceNeedsHumanAuthority = source === "workspace"
-        || source === "mr_discussion"
-        || source === "push_confirmation";
+      const sourceNeedsHumanAuthority = feedbackRequiresSourceAcceptance(source);
       const deferred = state.delivery_loop?.deferred_feedback?.[id];
       const published = state.delivery_loop?.published?.sha;
       // 与内核 historical_pipeline_item 使用同一份已签名发布事实。
@@ -45,6 +49,12 @@ export function projectKernelFeedback(state: Record<string, any>, store: Feedbac
       // 整批在等人工决定时，已解释的其他条目仍待核验；不能跟着变成人工问题。
       if (!deferred && status === "needs_human" && result
           && result.status !== "needs_human") projected = "awaiting_verification";
+      if (state.engine === "ts" && !deferred && result?.status === "needs_human") {
+        projected = "needs_human";
+      } else if (state.engine === "ts" && !deferred && !sourceNeedsHumanAuthority
+        && batch.resolution?.changed === false && status === "awaiting_verification" && result) {
+        projected = "closed";
+      }
       if (status === "superseded_by_merge" && !sourceNeedsHumanAuthority) {
         projected = "superseded_by_merge";
       } else if (historicalPipeline && status !== "closed" && !deferred) {

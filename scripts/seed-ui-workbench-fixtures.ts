@@ -571,9 +571,9 @@ for (const [index, scenario] of WORKBENCH_UI_SCENARIOS.entries()) {
       { id: "fb-ci-1", batch_id: "fixture-ci", source: "pipeline",
         source_id: "CodeCheck", source_revision: 0,
         observed_sha: git?.head ?? "c".repeat(40),
-        summary: "主 bundle 超过建议阈值。", material: "pipeline/codecheck.log",
-        verification: "后续拆包，不阻塞本轮纯界面重构",
-        status: "needs_human", updated_at: iso(5) },
+        summary: "前端主入口脚本的打包体积超过建议上限。", material: "pipeline/codecheck.log",
+        verification: "pipeline", resolution: "本轮可继续交付。后续拆分较大的依赖，减小首屏需要下载的脚本。",
+        status: "deferred", updated_at: iso(5) },
     ]);
 
     const invitation = reviewStore.create({ taskId: id, taskTitle: scenario.title,

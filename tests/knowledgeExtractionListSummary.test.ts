@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics, DATA_INTEGRITY_NOTICE } from "../src/dataIntegrity.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -38,7 +39,8 @@ test("领域列表不读取过程全文或携带归档副本，详情仍保留�
     const detail = manager.get(id);
     assert.equal(detail.repositories[0].name, "源码"); assert.equal(detail.documents[0].content, payload);
     assert.equal(detail.documents[0].history[0].content, payload); assert.equal(detail.turns[0].reply, payload);
-    assert.ok(manager.warnings().some(warning => warning.includes("过程文稿读取失败")));
+    assert.deepEqual(manager.warnings(), [DATA_INTEGRITY_NOTICE]);
+    assert.ok(dataIntegrityDiagnostics(dir).some(record => record.operation === "读取过程文稿" && record.task_id === id));
     writeFileSync(join(workRoot, "work.json"), JSON.stringify({ documents: [{ id: "inventory", title: "能力盘点", content: "第一版" }] }));
     assert.equal(manager.get(id).work_documents![0].content, "第一版");
     writeFileSync(join(workRoot, "work.json"), JSON.stringify({ documents: [{ id: "inventory", title: "能力盘点", content: "第二版" }] }));

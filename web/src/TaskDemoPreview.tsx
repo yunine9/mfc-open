@@ -15,7 +15,7 @@ const createdAt = "2026-10-22T01:00:00.000Z";
 const updatedAt = "2026-10-22T01:35:00.000Z";
 
 const documents: ReadonlyMap<string, string> = new Map([
-  ["task-materials/整体拆分方案.md", `# 示例材料 · 订单取消库存释放的任务拆分
+  ["task-materials/需求设计.md", `# 示例材料 · 订单取消库存释放的任务拆分
 
 > 以下交付单元、人员和依赖均为演示样例，没有创建真实开发任务。
 
@@ -365,7 +365,7 @@ export function createTaskDemoPreviewInput(): TaskDemoPreviewInput {
     luban_account: owner.username, collaborators: [reviewer.username], approval_mode: "manual",
     repo_url: "https://example.invalid/demo/order-service.git", repositories: ["https://example.invalid/demo/order-service.git", "https://example.invalid/demo/stock-service.git", "https://example.invalid/demo/acceptance.git"],
     baseline: "main", business_module: { id: "demo-order", name: "示例订单模块" },
-    ut_generation_method: "示例团队测试 Skill", push_confirmation: true,
+    ut_generation_method: "示例团队测试 Skill",
     knowledge_usage: exampleKnowledgeUsage(sourceId, "https://example.invalid/demo/order-service.git"),
     requirement_graph: {
       stage: "confirmed", projection_state: "ready", plan_revision: "example-split-1", source_document: "story.md",
@@ -393,13 +393,15 @@ export function createTaskDemoPreviewInput(): TaskDemoPreviewInput {
   };
 
   const relatedDocuments = new Map<string, Map<string, string>>();
+  const parentTicketDir = `${task.ticket}/`;
   const relatedSnapshots: TaskDemoSnapshot[] = task.requirement_graph!.repositories.map((unit, unitIndex) => {
     const childId = unit.task_id!;
     const unitName = unit.scope!.name;
-    const prefix = unitIndex === 0 ? "DEMO-001" : unit.ticket!;
+    const prefix = unit.ticket!;
     const childDocuments = unitIndex === 0
-      ? new Map([...documents].filter(([name]) => name !== "task-materials/整体拆分方案.md")
-        .map(([name, content]) => [name, `> 当前交付单元：${unitName}。本任务负责订单取消与事件记录；库存实现由关联任务负责。以下为虚构样例。\n\n${content}`]))
+      ? new Map([...documents].filter(([name]) => name !== "task-materials/需求设计.md")
+        .map(([name, content]) => [name.startsWith(parentTicketDir) ? `${prefix}/${name.slice(parentTicketDir.length)}` : name,
+          `> 当前任务：${unitName}。本任务负责订单取消与事件记录；库存实现由关联任务负责。以下为虚构样例。\n\n${content}`]))
       : new Map<string, string>([
         [`${prefix}/grill.md`, `# 示例澄清 · ${unitName}\n\n> 虚构样例，属于 ${childId}。\n\n${unit.responsibility}。\n\n范围由主需求确认，本任务进一步核对输入、异常情况和验收方式。`],
         [`${prefix}/spec.md`, `# 示例规格文档 · ${unitName}\n\n> 虚构样例，属于 ${childId}。\n\n## 验收范围\n\n${unit.responsibility}。\n\n${unitIndex === 1 ? "同一预占编号重复通知只释放一次；不存在的预占记录需要返回明确结果。" : "订单与库存任务完成后联调，分别覆盖正常取消、重复通知及库存失败重试。"}`],
@@ -416,14 +418,14 @@ export function createTaskDemoPreviewInput(): TaskDemoPreviewInput {
       const message = unitIndex === 0 ? examples[phase.name].message
         : `示例记录：${unitName}的${phase.name}阶段。${unit.responsibility}。当前材料只属于这个交付单元。`;
       return [{ kind: "turn", id: `example-turn-${index}`, ts: at(index), end_ts: at(index, 20),
-        texts: [{ ts: at(index), text: `当前交付单元：${unitName}。${message}`, truncated: false, role: "handoff" }],
+        texts: [{ ts: at(index), text: `当前任务：${unitName}。${message}`, truncated: false, role: "handoff" }],
         steps: { calls: 0, errors: 0, reads: 0, edits: 0, bash: 0, agents: 0, sample: [] }, open: false },
       { kind: "card", id: `example-card-${index}`, ts: at(index, 20), waiting_id: `example-waiting-${index}`,
         step: phase.steps[0], purpose: "confirmation", annotation_ids: [], status: "resolved",
         questions: [{ question: `示例确认：${unitName}，${examples[phase.name].question}`, options: ["确认，继续演示", "补充意见"] }] }];
     });
     const childTask: TaskSummary = { ...structuredClone(task), id: childId, title: `示例交付 · ${unitName}`,
-      ticket: unit.ticket, requirement: `【虚构样例】${unitName}：${unit.responsibility}。本任务仅负责当前交付单元。`,
+      ticket: unit.ticket, requirement: `【虚构样例】${unitName}：${unit.responsibility}。按上述职责完成实现与验证。`,
       repo_url: unit.url, repositories: [unit.url], requirement_graph: undefined,
       parent_task_id: sourceId, parent_task: { id: sourceId, title: task.title, ticket: task.ticket, status: "coordinating" },
       delivery_scope: structuredClone(unit.scope),

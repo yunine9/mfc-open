@@ -266,3 +266,29 @@ test("checkModelGateway:400——透出网关原文,建议核对模型名", asyn
     await gateway.close();
   }
 });
+
+test("developer 探针超时不抹掉已完成的网络和问答结果", async t => {
+  let requests = 0;
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    requests++;
+    if (JSON.parse(raw).stream) return;
+    response.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ choices: [{ message: { content: "正常" } }] }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  const result = await checkModelGateway({
+    baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    apiKey: "fixture", model: "fixture", api: "openai-completions",
+  }, 300);
+  assert.equal(requests, 2, "每项只请求一次");
+  assert.equal(item(result, "network").status, "ok");
+  assert.equal(item(result, "chat").status, "ok");
+  assert.equal(item(result, "developer_role").status, "warning");
+  assert.match(item(result, "developer_role").detail, /超时.*无法确认/);
+});

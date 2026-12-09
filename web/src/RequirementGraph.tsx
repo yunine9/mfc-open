@@ -81,11 +81,10 @@ export function RequirementGraph({
   const [annotationBusy, setAnnotationBusy] = useState(false);
   const [annotationError, setAnnotationError] = useState("");
   if (!graph || !requirementGraphVisible(task)) return null;
-  const candidateCount = graph.repository_assessments?.length
-    ?? task.repositories?.length
-    ?? graph.repositories.length;
   const projectionReady = graph.stage === "confirmed"
     || graph.projection_state === "ready";
+  const candidateCount = (projectionReady ? graph.repository_assessments?.length : task.repositories?.length)
+    ?? task.repositories?.length ?? graph.repositories.length;
   const participantNames = [...new Set([
     ...(task.collaborators ?? []),
     ...graph.repositories.map((repository) => repository.assignee)
@@ -148,9 +147,9 @@ export function RequirementGraph({
         <strong id="requirement-graph-title">模块拆分与依赖</strong>
       </div>
       <small>{!projectionReady
-        ? graph.projection_state === "invalid" ? "分析产物需要修正" : "正在生成分析产物"
-        : graph.repositories.length === 0 ? "确认后结束 · 无需开发"
-        : inMain ? graph.stage === "confirmed" ? "在本任务开发与交付" : "待确认 · 在本任务继续开发"
+        ? graph.projection_state === "invalid" ? "分析产物需要修正" : "待生成拆分图"
+        : graph.repositories.length === 0 ? graph.stage === "confirmed" ? "分析已完成 · 无需开发" : "待确认 · 无需开发"
+        : inMain ? graph.stage === "confirmed" ? "不拆分 · 在本任务开发与交付" : "待确认 · 不拆分，在本任务继续开发"
         : generated < graph.repositories.length
           ? `待确认 · ${graph.repositories.length} 个模块任务`
           : `${completed}/${graph.repositories.length} 个模块任务已完成`}</small>
@@ -163,7 +162,7 @@ export function RequirementGraph({
           <small>整体切法、某个模块或某条依赖都可以单独批注</small>
         </div>
         <button type="button" onClick={() => openAnnotation({
-          label: "整体拆分方案",
+          label: "模块划分方案",
           file: "模块拆分与依赖 / 整体方案",
           line: 1,
           anchor: planAnchor,
@@ -224,11 +223,11 @@ export function RequirementGraph({
           graph.projection_state === "invalid" ? "invalid" : "pending"}`}>
           <strong>{graph.projection_state === "invalid"
             ? "模块拆分与依赖图还不能确认"
-            : "Agent 正在生成模块拆分与依赖图"}</strong>
+            : "模块拆分与依赖图尚未生成"}</strong>
           <p>{graph.projection_error
             ?? "下面这些只是候选仓，分析完成后只有确实需要修改的模块才会生成任务。"}</p>
-          <div>{graph.repositories.map((repository) => (
-            <span key={repository.url}>{repository.name}</span>
+          <div>{(task.repositories ?? graph.repositories.map(repository => repository.url)).map(url => (
+            <span key={url} title={url}>{url.replace(/\/+$/, "").split("/").at(-1)?.replace(/\.git$/i, "") || url}</span>
           ))}</div>
         </section>
       )}

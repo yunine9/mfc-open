@@ -130,8 +130,8 @@ fi
 
 # 4.5 适配层可达(进场项:--adapter http://127.0.0.1:8790)。只打
 # 根路径冒烟——契约字段的真对拍走 adapter --selftest,这里不重复。
-# --noproxy '*':适配层是内网/回环服务,绝不该走公司代理——代理截
-# 内网请求正是报告里 push 撞 504 的同款失败模式(本机实测:代理连
+# --noproxy '*':适配层是私有网络/回环服务,绝不该走公司代理——代理截
+# 私有网络请求正是报告里 push 撞 504 的同款失败模式(本机实测:代理连
 # 127.0.0.1 都截,不加这个假阴性)。
 if [ -n "$ADAPTER" ]; then
   BODY=$(curl -sf --noproxy '*' --max-time 10 "$ADAPTER/" \
@@ -143,7 +143,7 @@ if [ -n "$ADAPTER" ]; then
     bad "4.5 适配层不可达或响应异常($ADAPTER;日志 /tmp/preflight-adapter.log)"
   fi
 else
-  skip "4.5 适配层可达:给 --adapter <url> 后执行(内网进场项)"
+  skip "4.5 适配层可达:给 --adapter <url> 后执行(私有网络进场项)"
 fi
 
 # 4.7 记忆检索旁路(docs/knowledge-memory-design.md §7/§11):给 venv 的

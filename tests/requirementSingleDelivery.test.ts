@@ -1,16 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { TaskService } from "../src/taskService.ts";
 import { writeStoryArtifacts } from "./requirementGraphFixture.ts";
 import { recoverTaskCwd } from "../src/taskWorkspaceRecovery.ts";
 import { ScriptedModelServer } from "../src/scriptedModel.ts";
+import { prepareAnalysisRepositories } from "../src/requirementAnalysisRepositories.ts";
 import { mainTaskDeliveryContext } from "../src/requirementSingleDelivery.ts";
 import { isMainTaskDelivery } from "../src/requirementDecisionContract.ts";
 import { readArchitectureStory } from "../src/storyArchitectureSource.ts";
+import { readCurrentStoryArchitecture } from "../src/overallStoryStore.ts";
+import { readCurrentStory, readStoryState, storyHash } from "../src/overallStoryStore.ts";
+import { collectStoryInput, restoreAnalysisStoryInput } from "../src/overallStoryInput.ts";
+import { currentRequirementPlan } from "../src/requirementPlan.ts";
 import { discoverKernelRoot } from "../src/kernelDiscovery.ts";
 import { compileWorkflow } from "../src/workflowCompiler.ts";
 import { createTaskServer } from "../src/server.ts";
@@ -73,6 +78,73 @@ test("单单元继续开发只为首次发布的分析 Story 自动补图一次�
   assert.equal(calls, 1);
 });
 
+test("拆分方案待确认时已经开始补图，确认和单单元切换继续沿用同一次架构生成", async t => {
+  const f = fixture(t, 1, true);
+  const coordinator = f.service.overallStories;
+  let release!: () => void, calls = 0;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  (coordinator as any).options.run = async (_task: unknown, job: import("../src/overallStory.ts").StoryRun) => {
+    calls++;
+    assert.match(job.before, /已确认设计/);
+    await hold;
+    writeFileSync(join(job.root, "architecture.json"), JSON.stringify({ schema_version: 1, diagrams: [{ id: "module", view: "logical", source: {
+      schema_version: 1, diagram_type: "architecture", meta: { title: "交付方案预览" },
+      components: [{ id: "api", type: "backend", label: "业务模块", pos: [40, 40], size: [180, 64] }], connections: [],
+    } }] }));
+  };
+  try {
+    assert.equal(coordinator.status(f.parent.id).job?.kind, "architecture");
+    assert.equal(coordinator.status(f.parent.id).current, undefined, "确认前就可准备架构图");
+    const result = await f.confirm();
+    assert.equal(result.status, "queued", "确认与切换开发无需等架构图生成");
+    assert.ok(coordinator.status(f.parent.id).confirmed);
+    release();
+    await coordinator.settled(f.parent.id);
+    assert.equal(calls, 1);
+    assert.match(readCurrentStoryArchitecture(result.workspace)!, /交付方案预览/);
+  } finally { release(); }
+});
+
+test("单单元开发承接已发布分析 Story，重启保留增量修改和原始追溯", async t => {
+  const f = fixture(t, 2);
+  await f.confirm();
+  const summary = f.state.summary;
+  const published = readCurrentStory(summary.workspace);
+  const source = readStoryState(summary.workspace);
+  const lookup = { task: (id: string) => f.internal.tasks.get(id), artifactRoot: (id: string) => f.service.artifactRoot(id) };
+  const input = collectStoryInput(f.state, lookup);
+  const story = join(f.code, ".mae-flow-work", "REQ-DELIVERY", "story.md");
+  const prompt = mainTaskDeliveryContext(summary, f.code);
+  assert.ok(existsSync(story), "交付 Story 应承接已确认分析稿，不再从零生成");
+  assert.equal(readFileSync(story, "utf8"), published);
+  assert.equal(storyHash(published), summary.requirement_graph.chain_sha256);
+  assert.match(published, /mae-flow-plan-revision: r1/);
+  assert.match(prompt, /story-review/);
+  assert.match(prompt, /不从零重写/);
+  const edited = `${published}\n补充实现细节和测试场景。\n`;
+  writeFileSync(story, edited);
+  const restored = f.recover();
+  mainTaskDeliveryContext(restored.get(summary.id)!, f.code);
+  assert.equal(readFileSync(story, "utf8"), edited);
+  assert.deepEqual(readStoryState(summary.workspace), source);
+  assert.equal(currentRequirementPlan(summary, f.code)?.content, published);
+  assert.deepEqual(collectStoryInput(f.state, lookup), input, "开发稿增量不改变已采纳分析来源和指纹");
+  assert.deepEqual(restoreAnalysisStoryInput(f.state, input), input);
+});
+
+for (const variant of ["chain", "analysis", "split", "child"] as const)
+test(`${variant} 不将整体分析 Story 写为单元交付 Story`, async t => {
+  const f = fixture(t);
+  await f.confirm();
+  const summary = structuredClone(f.state.summary);
+  if (variant === "chain") summary.requirement_graph.source_document = "chain";
+  if (variant === "analysis") summary.requirement_graph.stage = "analysis";
+  if (variant === "split") summary.requirement_graph.repositories.push({ ...summary.requirement_graph.repositories[0], id: "second" });
+  if (variant === "child") summary.parent_task_id = "parent";
+  mainTaskDeliveryContext(summary, f.code);
+  assert.equal(existsSync(join(f.code, ".mae-flow-work", "REQ-DELIVERY", "story.md")), false);
+});
+
 for (const candidates of [1, 2]) test(`${candidates} 个候选仓收敛为一个交付单元：确认后原任务继续，重复确认和重启不建子任务`, async t => {
   const f = fixture(t, candidates);
   assert.equal(f.internal.autoAnswerFor(f.state, true), undefined,
@@ -108,6 +180,53 @@ for (const candidates of [1, 2]) test(`${candidates} 个候选仓收敛为一个
   assert.equal((restored as any).tasks.get(result.id).cwd, f.code);
   assert.equal(recoverTaskCwd(saved, saved.workspace, f.code), f.code);
   assert.equal((restored as any).isRequirementAnalysis((restored as any).tasks.get(result.id)), false);
+});
+
+test("多仓分析收敛为第二个仓时，首次推送清单使用该仓的远端基线", async t => {
+  const f = fixture(t, 2);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd,
+    "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", ...args], { encoding: "utf8" }).trim();
+  const firstCode = join(f.state.cwd, "1-repo-0");
+  git(f.state.cwd, "init", "-q", "-b", "master", firstCode);
+  const [otherBase, selectedBase] = [firstCode, f.code].map((code, index) => {
+    const remote = f.repos[index];
+    git(f.state.cwd, "init", "-q", "--bare", remote);
+    writeFileSync(join(code, "README.md"), `仓库 ${index}\n`);
+    git(code, "add", "README.md");
+    git(code, "commit", "-qm", "base");
+    git(code, "remote", "add", "origin", remote);
+    git(code, "push", "-q", "origin", "master");
+    return git(code, "rev-parse", "HEAD");
+  });
+  assert.notEqual(selectedBase, otherBase);
+  assert.equal(f.state.summary.repo_url, f.repos[0]);
+  f.state.summary.baseline = "master";
+  await f.confirm();
+  const restored = f.recover() as any;
+  const task = restored.tasks.get(f.parent.id);
+  assert.equal(task.cwd, f.code);
+  git(f.code, "checkout", "-qb", "feature");
+  writeFileSync(join(f.code, "feature.ts"), "export const feature = true;\n");
+  git(f.code, "add", "feature.ts");
+  git(f.code, "commit", "-qm", "feature");
+  const head = git(f.code, "rev-parse", "HEAD");
+  assert.deepEqual(await restored.readPushFileList(task, "feature", head), {
+    branch: "feature", head_sha: head, base_sha: selectedBase, comparison: "target_branch",
+    files: [{ path: "feature.ts", label: "新增" }],
+  });
+
+  const peer = join(f.parent.workspace, "peer");
+  git(f.parent.workspace, "clone", "-q", "-b", "master", f.repos[1], peer);
+  writeFileSync(join(peer, "upstream.ts"), "export const upstream = true;\n");
+  git(peer, "add", "upstream.ts");
+  git(peer, "commit", "-qm", "upstream advanced");
+  git(peer, "push", "-q", "origin", "master");
+  assert.equal(git(f.code, "merge-base", "--all", "origin/master", head), selectedBase);
+  assert.deepEqual(await restored.readPushFileList(task, "feature", head), {
+    branch: "feature", head_sha: head, unavailable_reason: "远端目标分支的当前提交尚未在本地取得，暂时不能计算首次推送差异",
+  });
+  git(f.code, "fetch", "-q", "origin", "master");
+  assert.equal((await restored.readPushFileList(task, "feature", head)).base_sha, selectedBase);
 });
 
 test("单单元确认必须先停止分析资源，清理失败不启动开发，重试保持同一任务", async t => {
@@ -184,7 +303,7 @@ test("单单元继续开发后：过程文档与批注读取开发 Story，保�
   assert.ok(docs.some(item => item.name === "task-materials/overall-story.md"));
   assert.match(f.internal.annotationArtifactContent(f.state, "REQ-DELIVERY/story.md"), /实际实现细节/);
   assert.match((await f.internal.annotationArtifactContentAsync(f.state, "REQ-DELIVERY/story.md")), /实际实现细节/);
-  assert.match(readArchitectureStory(f.state.summary, f.service.artifactRoot(f.parent.id))!.content, /实际实现细节/);
+  assert.match(readArchitectureStory(f.state.summary, f.service.artifactRoot(f.parent.id))!.content, /已确认设计/, "全局架构图按已发布 Story 定位；开发文档仍可单独批注");
 });
 
 test("候选仓收敛后重编执行方案，只使用实际开发仓的固定 Skill", async t => {
@@ -272,6 +391,9 @@ test("分析确认后真实启动开发会话：工作区进入代码仓，内�
   await model.start();
   t.after(async () => { await f.service.cancel(f.parent.id, "test").catch(() => {}); await model.stop(); });
   await f.confirm();
+  // 全局 Story 已发布，但进程在同步本任务材料之前停止。
+  writeFileSync(join(f.parent.workspace, "chain-plan.md"), "上一版");
+  writeFileSync(join(f.code, ".mae-flow-chain.md"), "上一版");
   f.service.options.modelsJson = model.modelsJson();
   f.service.options.provider = "maeflow";
   f.service.options.model = "scripted-v1";
@@ -291,8 +413,12 @@ test("分析确认后真实启动开发会话：工作区进入代码仓，内�
   assert.equal(order["工号"], "developer");
   assert.equal(order["需求文档"], ".mae-flow-unit.md");
   assert.match(readFileSync(join(f.code, ".mae-flow-chain.md"), "utf8"), /已确认设计/);
+  assert.equal(readFileSync(join(f.parent.workspace, "chain-plan.md"), "utf8"), readCurrentStory(f.parent.workspace));
+  assert.equal(readFileSync(join(f.code, ".mae-flow-work", "REQ-DELIVERY", "story.md"), "utf8"),
+    readCurrentStory(f.state.summary.workspace), "首次模型调用前已写入原始分析稿");
   const opening = JSON.stringify(model.requests[0]);
   assert.match(opening, /需求分析与方案确认已完成/);
+  assert.match(opening, /不从零重写/);
   assert.match(opening, /inherited-decisions.json/);
   assert.doesNotMatch(opening, /你正在执行云端平台的需求分析/);
 });
@@ -314,4 +440,37 @@ test("磁盘旧待答卡重启后展示规范选项，旧答复仍可提交且�
   assert.equal(restored.list().length, 1);
   const resolved = (restored as any).tasks.get(f.parent.id).humanGate.get(waiting.waiting_id);
   assert.equal(resolved.answers["是否确认方案？"], "确认分析结论");
+});
+
+test("下单与分析仓准备均拒绝有路径分隔符的单号，分析材料不会从链接写出工作区", async t => {
+  const f = fixture(t);
+  const repo = f.repos[0];
+  assert.throws(() => f.service.create("非法单号", { ticket: "../outside", repo, requirementAnalysis: true }), /单号必须/);
+  assert.throws(() => f.service.create("非法逐仓单号", { repos: [repo], repositoryTickets: { [repo]: "..\\outside" } }), /单号必须/);
+  const workspace = f.state.summary.workspace;
+  const code = join(workspace, "candidate-workspace");
+  const outside = join(workspace, "outside-material");
+  mkdirSync(outside);
+  let calls = 0;
+  const options = { root: code, agentDir: workspace, active: () => true, entries: [{ url: repo, name: "repository" }],
+    clone: async (staging: string) => { calls++; symlinkSync(outside, join(staging, ".mae-flow-work")); } };
+  assert.throws(() => prepareAnalysisRepositories(options, "../outside"), /单号必须/);
+  assert.equal(calls, 0);
+  await assert.rejects(prepareAnalysisRepositories(options, "REQ-SAFE"), /任务材料目录必须是真实目录/);
+  assert.equal(existsSync(join(outside, "REQ-SAFE")), false);
+  assert.equal(existsSync(code), false);
+});
+
+test("单仓转开发以原子替换保存人工决定，不改动同名链接指向的文件", async t => {
+  const f = fixture(t);
+  const summary = await f.confirm();
+  const directory = join(f.code, ".mae-flow-work", "REQ-DELIVERY");
+  mkdirSync(directory, { recursive: true });
+  const external = join(summary.workspace, "outside-decision.json");
+  writeFileSync(external, "原文件");
+  const destination = join(directory, "inherited-decisions.json");
+  symlinkSync(external, destination);
+  assert.match(mainTaskDeliveryContext(summary, f.code), /历次人工答复和插话原文/);
+  assert.equal(readFileSync(external, "utf8"), "原文件");
+  assert.ok(JSON.parse(readFileSync(destination, "utf8")).records.length);
 });

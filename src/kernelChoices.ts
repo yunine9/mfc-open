@@ -1,7 +1,7 @@
 /**
  * 内核的交付方式选项——**问内核要,不在 TS 侧另抄一份**。
  *
- * 踩过的坑(2026-08-18 内网实战):下单表单曾自造一套"快速/慢速"车道,
+ * 踩过的坑(2026-08-18 私有网络实战):下单表单曾自造一套"快速/慢速"车道,
  * 而内核 `workflow_select` 步的真实选项是
  * full/hotfix/tweak/review → 完整开发 / 已定位问题修复 / 局部修改 /
  * 处理评审意见。两套话对不上,于是"下单已选"永远匹配不上内核举的卡,
@@ -112,7 +112,7 @@ function fromKernelCommand(kernelRoot: string): WorkflowEntry[] {
 /** 内核流程要求每个单元都写的规格产物在哪(flow.json 的 specs_truth,
  * 如 docs/specs、openspec/specs)。负责面门禁拿它判"这是流程产物,不是
  * 改动面"——每个交付单元都得往这里写规格,它们是全仓共用的流程真相,
- * 不属于任何一个单元认领的文件面(内网实锤:pnp-deploy-contract 单元
+ * 不属于任何一个单元认领的文件面(私有网络实锤:pnp-deploy-contract 单元
  * 因 docs/specs/index.md 被判越界)。模式从内核读,TS 不复刻。 */
 export function kernelSpecsTruth(kernelRoot: string | undefined): RegExp | undefined {
   if (!kernelRoot) return undefined;
@@ -174,6 +174,18 @@ export function workflowChoices(kernelRoot: string | undefined): WorkflowChoice[
   return allWorkflows(kernelRoot)
     .filter((item) => item.forNewOrders)
     .map(({ forNewOrders: _drop, ...choice }) => choice);
+}
+
+/** 只有选项都来自内核的交付方式菜单，才可代交下单时已选的原答案。 */
+export function preselectedWorkflow(kernelRoot: string | undefined, lane: string, options: string[] = []): string | undefined {
+  const workflows = allWorkflows(kernelRoot);
+  const entries = options.map(option => workflows.find(({ key, label }) => {
+    const text = option.trim().replace(/\s*[（(]([^()（）]+)[)）]$/, "($1)");
+    return text === label || text === `${label}(${key})`;
+  }));
+  if (entries.length < 2 || entries.some(entry => !entry) || new Set(entries).size !== entries.length) return;
+  const index = entries.findIndex(entry => entry!.label === lane);
+  return options[index];
 }
 
 /** 某个交付方式回传给内核的**选项原文**;问不到内核就回空串。

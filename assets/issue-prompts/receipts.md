@@ -39,7 +39,7 @@
 
 ## remove.remote_branch_left
 
-远端同名修复分支 {{branch}} 还在({{url}} @ {{tip}}),不可移除——请用户先在代码平台删除远端分支,再移除该仓
+远端同名修复分支 {{branch}} 仍在（{{url}} @ {{tip}}）。请用户核对分支归属，确认属于本会话后，先在代码平台删除远端分支，再移除该仓。
 
 ## push.no_ticket
 
@@ -47,7 +47,7 @@
 
 ## push.branch_mismatch
 
-分支名不符合交付规则: 应为 {{expected}},实际 {{branch}}。修复分支名由平台生成并全程固定(基线_工号_单号_时间戳),以 pull_repo 回执为准;不确定时省略 branch 参数,直接推送当前分支
+分支名不符合交付规则。应为 {{expected}}，实际为 {{branch}}。平台会固定会话的修复分支名（默认格式为基线_工号_单号_时间戳），以 pull_repo 回执为准。省略 branch 参数时推送当前分支。
 
 ## push.dirty
 
@@ -123,8 +123,8 @@
 
 ## sync.unavailable
 
-远端探针或取回失败,本次未同步:{{reason}}
-稍后重试;持续失败时检查网络或 Git 令牌配置,不要在未同步的状态下猜测远端内容
+本次未同步:{{reason}}
+请根据上述原因处理,未确认远端内容前不要猜测或推送
 
 ## sync.failed
 
@@ -161,6 +161,10 @@
 ## raisegate.env_verify_premature
 
 「提交 MR·跑绿」阶段还没收口(申报是出口的一半)——先调 complete_stage 申报 MR 清单,平台验绿收口后再举这张卡。
+
+## raisegate.env_verify_unverified
+
+当前流水线尚未确认全部通过或状态已变化，请检查流水线；修复后重新申报 MR 清单，通过后再发起环境验证。
 
 ## raisegate.repo_required
 

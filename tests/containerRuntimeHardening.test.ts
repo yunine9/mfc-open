@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
+import { perRepoBuildCacheMounts } from "../src/buildCacheMounts.ts";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   DockerCommandError,
+  type DockerCommandOptions,
   type DockerRunner,
   type DockerStreamOptions,
   type DockerStreamProcess,
@@ -16,6 +18,7 @@ import {
   sweepManagedTaskContainers,
   taskContainerInstance,
 } from "../src/containerRuntime.ts";
+import { startIssueContainer } from "../src/issueFlow/containerStart.ts";
 
 const ID = "a".repeat(64);
 const IMAGE_ID = `sha256:${"b".repeat(64)}`;
@@ -71,7 +74,7 @@ class FakeDockerRunner implements DockerRunner {
     if (args[0] === "image" && args[1] === "inspect") {
       return JSON.stringify([{ Id: IMAGE_ID, RepoDigests: [REPO_DIGEST] }]);
     }
-    if (args[0] === "logs") return "build environment is not writable: /home/builder/.m2";
+    if (args[0] === "logs") return "build environment is not writable: /home/platform/.m2";
     if (args[0] === "stop") {
       if (!this.exists) throw missing(args);
       this.running = false;
@@ -190,6 +193,137 @@ function container(
   );
 }
 
+for (const [exitCode, expected] of [[0, "自检成功"], [42, "未找到命令"], [124, "查询失败或超时"]] as const) {
+  test(`ec 启动自检返回 ${exitCode} 时记录查询结果，编码容器仍可使用`, async t => {
+    class ProbeRunner extends FakeDockerRunner {
+      probes = 0;
+      override async command(args: readonly string[], options?: DockerCommandOptions): Promise<string> {
+        const script = args.at(-1) ?? "";
+        if (args[0] === "exec" && script.includes("ec kw")) {
+          this.probes++;
+          assert.match(script, /command -v ec/);
+          assert.match(script, /no_proxy='\*' timeout .*ec kw/);
+          assert.ok(options?.timeoutMs);
+          if (exitCode) throw new DockerCommandError(args, "模拟查询失败", exitCode);
+          return "";
+        }
+        return super.command(args);
+      }
+    }
+    const runner = new ProbeRunner(workspace());
+    const subject = container(runner, { labels: { "com.mae-flow-cloud.role": "coding" } });
+    t.after(() => subject.stop());
+    await subject.start();
+    assert.equal(runner.probes, 1);
+    assert.equal(subject.isAlive, true);
+    assert.ok(subject.diagnostics.crossRepoSearch?.includes(expected));
+  });
+}
+
+test("问题容器创建超时先清理再重试，缓存初始化容器也使用 60 秒", async () => {
+  class TimeoutSeedRunner extends FakeDockerRunner {
+    readonly timeouts: Array<{ command: string; timeoutMs?: number; killSignal?: NodeJS.Signals }> = [];
+    runs = 0;
+    override async command(args: readonly string[], options?: DockerCommandOptions): Promise<string> {
+      this.timeouts.push({ command: args[0], timeoutMs: options?.timeoutMs, killSignal: options?.killSignal });
+      const result = await super.command(args);
+      if (args[0] === "run" && ++this.runs === 1) {
+        throw new DockerCommandError(args, "创建超时", null, true);
+      }
+      return result;
+    }
+  }
+  const runner = new TimeoutSeedRunner(workspace());
+  const mounts = perRepoBuildCacheMounts({ cacheRoot: join(runner.workspace, "cache"), cacheKeySource: "repo", volumes: [] });
+  const subject = container(runner, { runTimeoutMs: 60_000, environment: mounts.environment }, mounts.volumes);
+  await startIssueContainer(subject, { checkActive() {}, log() {}, wait: async () => {}, random: () => 0 });
+
+  assert.equal(runner.runs, 3, "缓存容器超时一次，重试后启动缓存和正式容器");
+  assert.ok(runner.timeouts.filter(item => item.command === "run").every(item =>
+    item.timeoutMs === 60_000 && item.killSignal === "SIGKILL"));
+  assert.ok(runner.timeouts.filter(item => item.command === "inspect").every(item => item.timeoutMs === 30_000));
+  const firstRun = runner.commands.findIndex(args => args[0] === "run");
+  const secondRun = runner.commands.findIndex((args, index) => index > firstRun && args[0] === "run");
+  assert.ok(runner.commands.slice(firstRun + 1, secondRun).some(args => args[0] === "stop"),
+    "重试前必须回收已创建但未返回 ID 的容器");
+  assert.equal(subject.isAlive, true);
+  await subject.stop();
+});
+
+test("创建超时后无法确认清理时停止重试", async () => {
+  class TimeoutRunner extends FakeDockerRunner {
+    override async command(args: readonly string[]): Promise<string> {
+      const result = await super.command(args);
+      if (args[0] === "run") throw new DockerCommandError(args, "创建超时", null, true);
+      return result;
+    }
+  }
+  const runner = new TimeoutRunner(workspace());
+  runner.stopRemoves = false;
+  runner.rmRemoves = false;
+  const subject = container(runner, { runTimeoutMs: 60_000 });
+  await assert.rejects(startIssueContainer(subject,
+    { checkActive() {}, log() {}, wait: async () => {} }), /未能确认清理/);
+  assert.equal(runner.commands.filter(args => args[0] === "run").length, 1);
+  assert.equal(runner.exists, true);
+});
+
+test("超时后迟到的同名容器先按归属清理，再进行最后一次重试", async () => {
+  class LateContainerRunner extends FakeDockerRunner {
+    runs = 0;
+    override async command(args: readonly string[]): Promise<string> {
+      const result = await super.command(args);
+      if (args[0] === "run") {
+        this.runs += 1;
+        if (this.runs === 1) throw new DockerCommandError(args, "创建超时", null, true);
+        if (this.runs === 2) throw new DockerCommandError(args,
+          'Conflict. The container name "/mfc-hardening-test" is already in use', 125);
+      }
+      return result;
+    }
+  }
+  const runner = new LateContainerRunner(workspace());
+  const subject = container(runner, { runTimeoutMs: 60_000 });
+  await startIssueContainer(subject, { checkActive() {}, log() {}, wait: async () => {}, random: () => 0 });
+  assert.equal(runner.runs, 3);
+  assert.equal(runner.commands.filter(args => args[0] === "stop").length, 2);
+  assert.equal(subject.isAlive, true);
+  await subject.stop();
+});
+
+test("检查容器超时不能被 stderr 中的 no such container 误判为不存在", async () => {
+  class InspectTimeoutRunner extends FakeDockerRunner {
+    override async command(args: readonly string[]): Promise<string> {
+      if (args[0] === "inspect") {
+        throw new DockerCommandError(args, "No such container", null, true);
+      }
+      return super.command(args);
+    }
+  }
+  const runner = new InspectTimeoutRunner(workspace());
+  await assert.rejects(container(runner).start(), (error: unknown) =>
+    error instanceof DockerCommandError && error.timedOut);
+  assert.equal(runner.commands.some(args => args[0] === "run"), false);
+});
+
+test("#612 Docker 参数给 CodeCheck 独立可写缓存，镜像初始文件先用隔离容器复制", async () => {
+  const runner = new FakeDockerRunner(workspace());
+  const mounts = perRepoBuildCacheMounts({ cacheRoot: join(runner.workspace, "cache"), cacheKeySource: "repo", volumes: [] });
+  const subject = container(runner, { environment: mounts.environment }, mounts.volumes);
+  await subject.start();
+  const runs = runner.commands.filter(args => args[0] === "run");
+  assert.equal(runs.length, 2);
+  assert.ok(runs[0].some(arg => arg.endsWith(":/cache/codecheck-seed:rw")));
+  const mount = runs[1].find(arg => arg.endsWith(":/usr1/codecheck/codecheckcli"));
+  assert.ok(mount);
+  assert.ok(existsSync(join(mount.split(":")[0], "logs")));
+  assert.ok(runs.every(args => args.includes("--read-only") && args.includes("1000:1000")));
+  assert.ok(!runs[1].some(arg => arg.includes(":/usr1/node_prefix")));
+  assert.ok(runner.streams[0].some(arg => arg.includes("seed_files /usr1/codecheck/codecheckcli /cache/codecheck-seed")));
+  assert.ok(runner.commands.some(args => args[0] === "stop"), "初始化容器应在正式启动前回收");
+  await subject.stop();
+});
+
 test("命令检查及运行期间标记活动，成功和失败后都释放", async () => {
   const runner = new FakeDockerRunner(workspace());
   const subject = container(runner);
@@ -206,13 +340,13 @@ test("命令检查及运行期间标记活动，成功和失败后都释放", as
 
 test("标准镜像原生 HOME 同步用户配置、tmpfs，镜像旧 Maven 目录被明确覆盖", async () => {
   const runner = new FakeDockerRunner(workspace());
-  const subject = container(runner, { environment: { HOME: "/home/builder" } });
+  const subject = container(runner, { environment: { HOME: "/home/platform" } });
   await subject.start();
   const run = runner.commands.find((args) => args[0] === "run")!;
-  assert.ok(run.includes("HOME=/home/builder"));
-  assert.ok(run.includes("MAVEN_CONFIG=/home/builder/.m2"));
-  assert.ok(run.includes("NPM_CONFIG_USERCONFIG=/home/builder/.npmrc"));
-  assert.ok(run.includes("/home/builder:rw,nosuid,nodev,size=256m,mode=1777"));
+  assert.ok(run.includes("HOME=/home/platform"));
+  assert.ok(run.includes("MAVEN_CONFIG=/home/platform/.m2"));
+  assert.ok(run.includes("NPM_CONFIG_USERCONFIG=/home/platform/.npmrc"));
+  assert.ok(run.includes("/home/platform:rw,nosuid,nodev,size=256m,mode=1777"));
   assert.ok(run.includes("--read-only"));
   assert.ok(runner.commands.some((args) => args[0] === "exec" && args.at(-1)?.includes('"$MAVEN_CONFIG/settings.xml"')),
     "原生镜像没有平台 entrypoint 时也接入部署 Maven settings");
@@ -224,7 +358,7 @@ test("entrypoint 退出 73 保留真实 ID、退出码和日志，取证后显�
   const runner = new FakeDockerRunner(workspace());
   runner.exitOnStart = true;
   const subject = container(runner);
-  await assert.rejects(subject.start(), /id=aaaaaaaaaaaa.*退出码 73.*\/home\/builder\/\.m2/);
+  await assert.rejects(subject.start(), /id=aaaaaaaaaaaa.*退出码 73.*\/home\/platform\/\.m2/);
   assert.equal(subject.metadata, undefined);
   assert.equal(subject.diagnostics.containerId, ID, "metadata 未赋值也能诊断真实 ID");
   assert.equal(subject.diagnostics.phase, "startup-inspect");
@@ -303,7 +437,7 @@ test("#75 npm_config_registry 以 -e 进容器创建参数,保留名单不拦", 
   const run = runner.commands.find((args) => args[0] === "run");
   assert.ok(run?.includes(
     "npm_config_registry=https://npm.intra.example/repository/npm-group/"),
-  "#75:registry 必须真的以 -e 进 docker run,内网 npm 才不打公网");
+  "#75:registry 必须真的以 -e 进 docker run,私有网络 npm 才不打公网");
   await subject.stop();
   assert.equal(subject.state, "stopped");
 });

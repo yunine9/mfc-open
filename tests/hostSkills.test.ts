@@ -1,5 +1,5 @@
 /**
- * 宿主级 skill 的契约:团队的两个 UT skill 在内网出不来仓,老宿主
+ * 宿主级 skill 的契约:团队的两个 UT skill 在私有网络出不来仓,老宿主
  * 是"每次手动集成进 ut-generator 子 agent";云端给它一个固定的家
  * ——`<数据目录>/skills` 放一次,每个任务自动带(子 Agent 经同一
  * openSession 装配,一并带上)。
@@ -126,7 +126,7 @@ async function runDirect(
 test("宿主级 skill 放一次,每个任务都带到模型眼前", async () => {
   const dataDir = mfcTemp("mfc-skill-");
   writeSkill(join(dataDir, "skills"), "java-autout",
-    "内网单测写法指南 JAVA-AUTOUT-MARKER");
+    "私有网络单测写法指南 JAVA-AUTOUT-MARKER");
   const seen = await runOnce(dataDir);
   assert.match(seen, /java-autout/, "skill 名字没到模型眼前");
   assert.match(seen, /JAVA-AUTOUT-MARKER/, "skill 描述没到模型眼前");
@@ -177,7 +177,7 @@ test("团队 Skill 在建任务时固定，货架更新与原位重跑都不改�
       "原位从头重跑必须复制旧快照，不能重新读取货架最新版");
   });
 
-test("没有 skill 目录照常跑——不是每个部署都有内网 skill", async () => {
+test("没有 skill 目录照常跑——不是每个部署都有私有网络 skill", async () => {
   const dataDir = mfcTemp("mfc-skill-none-");
   const seen = await runOnce(dataDir);
   assert.ok(!seen.includes("JAVA-AUTOUT-MARKER"));
@@ -436,13 +436,20 @@ test("精确选择仓 A 的 Skill,不会顺带装载同目录仓 B Skill", async
   assert.ok(!seen.includes("REPO-B-MARKER"));
 });
 
-test("知识只以索引进入首轮；正文被 Agent 按需读取后才进入上下文", async () => {
+test("知识入口支持先检索目录再读取正文，未命中的条目不进入上下文", async () => {
   const workspace = mfcTemp("mfc-repo-knowledge-");
   const businessPath = join(workspace, "team-build.md");
   writeFileSync(businessPath,
     "# 业务模块知识\n\nBUSINESS-KNOWLEDGE-BODY-MARKER\n");
+  const indexPath = join(workspace, ".mae-flow-work", "business-modules", "INDEX.md");
+  mkdirSync(dirname(indexPath), { recursive: true });
+  writeFileSync(indexPath, `- 构建超时：仅在构建超时时参考，路径：team-build.md\n`
+    + Array.from({ length: 120 }, (_, i) => `- UNRELATED-KNOWLEDGE-${i}：其他知识\n`).join(""));
   const model = new ScriptedModelServer([
-    { text: "索引显示业务模块知识相关，按需读取。", tool: {
+    { text: "先检索相关业务知识。", tool: {
+      name: "bash", input: { command: "grep -n -m 5 '构建超时' .mae-flow-work/business-modules/INDEX.md" },
+    } },
+    { text: "读取命中的知识正文。", tool: {
       name: "read", input: { path: businessPath },
     } },
     { text: "已读取所需正文，完成。" },
@@ -461,7 +468,7 @@ test("知识只以索引进入首轮；正文被 Agent 按需读取后才进入�
     transcript: new TranscriptStore(join(workspace, "transcript.jsonl"), "main"),
     gate: new GateService({ workspace, cwd: workspace }),
     humanGate: new HumanGate(join(workspace, "waiting.json")),
-    businessModuleKnowledge: { warnings: [], skill_paths: [], entries: [{
+    businessModuleKnowledge: { index_path: indexPath, warnings: [], skill_paths: [], entries: [{
       id: "business-1",
       title: "业务模块知识",
       summary: "仅在构建超时时参考",
@@ -480,10 +487,14 @@ test("知识只以索引进入首轮；正文被 Agent 按需读取后才进入�
     const outcome = await session.start("开始");
     assert.equal(outcome.status, "turn_finished", outcome.detail ?? "");
     const firstRequest = JSON.stringify(model.requests[0]);
-    assert.match(firstRequest, /本任务知识索引/);
-    assert.match(firstRequest, /仅在构建超时时参考/);
+    assert.match(firstRequest, /business-modules\/INDEX\.md/);
+    assert.doesNotMatch(firstRequest, /仅在构建超时时参考|team-build\.md/);
     assert.doesNotMatch(firstRequest, /BUSINESS-KNOWLEDGE-BODY-MARKER/,
       "默认勾选不能把业务模块知识正文偷渡进首轮上下文");
+    assert.match(JSON.stringify(model.requests[1]), /仅在构建超时时参考/,
+      "目录检索应返回命中的知识与正文路径");
+    assert.doesNotMatch(JSON.stringify(model.requests[1]), /BUSINESS-KNOWLEDGE-BODY-MARKER/);
+    assert.doesNotMatch(JSON.stringify(model.requests), /UNRELATED-KNOWLEDGE-/);
     assert.match(JSON.stringify(model.requests),
       /BUSINESS-KNOWLEDGE-BODY-MARKER/,
       "Agent 主动 Read 后，对应正文才应进入后续请求");

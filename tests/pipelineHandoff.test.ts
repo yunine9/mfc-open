@@ -1,10 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TaskService } from "../src/taskService.ts";
-import { confirmedPipelineRun, historicalPipelineFeedback, projectPushReceipt } from "../src/pipelineHandoff.ts";
+import { confirmedPipelineRun, historicalPipelineFeedback, projectPipelineRun, projectPushReceipt, recordedPipelineRun } from "../src/pipelineHandoff.ts";
+
+test("重建已观察运行时保留带诊断的状态，不把查询异常和旧提交当作本次结果", () => {
+  const field = { sha: "a", pipeline_run_id: "2" };
+  for (const [pipeline, expected] of [
+    ["failed(逐项质量结果未通过)", "failed"], ["running（等待质量检查）", "running"], ["查询失败，正在重试", undefined],
+  ] as const) assert.equal(recordedPipelineRun({ ...field, pipeline }, "a")?.status, expected);
+  assert.equal(recordedPipelineRun({ ...field, pipeline: "success" }, "b"), undefined);
+});
 
 test("推送结果晚于 MR 关闭返回：保留真实提交收据，不清除关闭原因", () => {
   const summary: any = { delivery: { sha: "old", mr_state: "已关闭", waiting_on: "MR 已关闭，请重新打开", pipeline: "failed" } };
@@ -12,6 +22,16 @@ test("推送结果晚于 MR 关闭返回：保留真实提交收据，不清除�
   assert.equal(summary.delivery.git_push.sha, "new");
   assert.equal(summary.delivery.waiting_on, "MR 已关闭，请重新打开");
   assert.equal(summary.delivery.pipeline, undefined);
+});
+
+test("正式交付查询中断时保留无运行编号的历史验证与人工等待，等平台回答后再裁决", () => {
+  const delivery = { sha: "a", git_push: { sha: "a" }, pipeline: "failed", checks: [{ dimension: "UT", status: "failed" }],
+    attested: "RED@a", evidence_gap: { sha: "a", human_evidence: "原文本" }, waiting_on: "请补测试日志" };
+  const task: any = { summary: { status: "verifying", delivery: structuredClone(delivery) } };
+  assert.equal(projectPipelineRun(task, "a", "unavailable"), undefined);
+  assert.deepEqual(task.summary.delivery, { ...delivery, pipeline_background: false });
+  assert.equal(task.summary.status, "verifying");
+  assert.match(task.summary.detail, /重试/);
 });
 
 test("新推送同步验证目标并清除旧绿灯；同 SHA 重试保留结果，上次派发修复锚不改", () => {
@@ -46,21 +66,66 @@ test("推送增量起点随新推送前进，同版本重试及重启恢复不�
   assert.equal(summary.delivery.last_push_base_sha, "second");
 });
 
+test("同一个提交换分支或仓库会清除旧流水线、触发记录和增量比较起点", () => {
+  const initial = { sha: "a", ref: "refs/heads/work", url: "repo-a", remote: "origin" };
+  for (const update of [{ ref: "refs/heads/next" }, { url: "repo-b" }]) {
+    const summary: any = { delivery: { sha: "a", git_push: initial, last_push_base_sha: "parent",
+      pipeline_run_id: "run-old", pipeline_trigger: { sha: "a" }, attested: "PASS@a", pipeline: "success" } };
+    projectPushReceipt(summary, { ...initial, remote: "renamed" });
+    assert.equal(summary.delivery.pipeline_run_id, "run-old", "同一仓库的远端别名变化仍是同一份推送");
+    projectPushReceipt(summary, { ...initial, ...update });
+    assert.equal(summary.delivery.pipeline_trigger, undefined);
+    assert.equal(summary.delivery.pipeline_run_id, undefined);
+    assert.equal(summary.delivery.last_push_base_sha, undefined);
+    assert.equal(summary.delivery.attested, undefined);
+    assert.equal(summary.delivery.pipeline, undefined);
+  }
+});
+
+test("同一提交重跑在取得新结果时撤回旧核销记录，旧平台没有运行编号也能继续观察", () => {
+  const task: any = { summary: { delivery: { git_push: { sha: "a" }, sha: "a", pipeline: "success",
+    pipeline_run_id: "one", attested: "PASS@a", evidence_gap: { sha: "a" } } } };
+  projectPipelineRun(task, "a", { status: "success", sha: "a", pipeline_id: "one" }, true);
+  assert.equal(task.summary.delivery.attested, "PASS@a");
+  projectPipelineRun(task, "a", { status: "success", sha: "a", pipeline_id: "two" }, true);
+  assert.equal(task.summary.delivery.pipeline, "success");
+  assert.equal(task.summary.delivery.pipeline_run_id, "two");
+  assert.equal(task.summary.delivery.attested, undefined);
+  assert.equal(task.summary.delivery.evidence_gap, undefined);
+  task.summary.delivery.attested = "PASS@a";
+  projectPipelineRun(task, "a", undefined, true);
+  assert.equal(task.summary.delivery.pipeline, "not_found");
+  assert.equal(task.summary.delivery.pipeline_run_id, undefined);
+  assert.equal(task.summary.delivery.attested, undefined);
+  projectPipelineRun(task, "a", { status: "failed" }, true);
+  assert.equal(task.summary.delivery.pipeline, "failed");
+  task.summary.delivery.pipeline_trigger = { generation: "initial", sha: "a", ref: "", repo: "", previous_run_id: "two" };
+  projectPipelineRun(task, "a", { status: "success", pipeline_id: "two" }, true);
+  assert.equal(task.summary.delivery.pipeline, "not_found", "手动重跑后仍可见旧运行时，继续等新运行");
+});
+
 test("绿灯后的旧流水线反馈不派会话，混合批次中的检视意见仍接续处理", async t => {
   const service: any = new TaskService({ dataDir: mkdtempSync(join(tmpdir(), "promoted-pipeline-")), provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
   t.after(() => service.shutdown());
   const task = service.create("检视与 CI");
   const state = service.tasks.get(task.id);
+  state.summary.status = "verifying";
   state.summary.delivery = { sha: "new", pipeline: "success", git_push: { sha: "new", ref: "work", remote: "origin" } };
   const items: any[] = [{ id: "old-ci", source: "pipeline", source_id: "old:COMPILE", summary: "旧失败" }];
   service.activeKernelFeedback = () => ({ batchId: "batch", current: "feedback_triage", items });
-  const missions: string[] = [];
-  service.enqueueRepair = (_task: unknown, mission: string) => missions.push(mission);
+
   assert.equal(service.dispatchPromotedFeedback(state), false);
   items.push({ id: "review", source: "workspace", summary: "仍需修改接口" });
   assert.equal(service.dispatchPromotedFeedback(state), true);
-  assert.match(missions[0], /仍需修改接口/);
-  assert.doesNotMatch(missions[0], /旧失败/);
+  assert.match(state.mission, /仍需修改接口/);
+  assert.doesNotMatch(state.mission, /旧失败/);
+  assert.equal(state.summary.status, "queued");
+  assert.equal(service.dispatchPromotedFeedback(state), false, "同一批已经排队，无须解析提示词去重");
+  state.summary.status = "verifying";
+  state.mission = "我还要核对接口兼容";
+  assert.equal(service.dispatchPromotedFeedback(state), false);
+  assert.equal(state.mission, "我还要核对接口兼容");
+  state.mission = undefined;
   state.summary.delivery.pipeline = undefined;
   items.pop();
   assert.equal(service.dispatchPromotedFeedback(state), false, "新推送尚未取到结果，先验证，不能继续派旧流水线反馈");
@@ -84,6 +149,271 @@ test("恢复已绿任务先核销流水线，不能抢先派反馈或重跑交�
   after.recover();
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.deepEqual(calls, ["new:success"]);
+});
+
+test("重新登记流水线结果与正常查询使用同一份当前提交记录", async t => {
+  let response: unknown;
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    requests.push(req.method!);
+    res.setHeader("Content-Type", "application/json");
+    res.end(typeof response === "string" ? response : JSON.stringify(response));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const dataDir = mkdtempSync(join(tmpdir(), "pipeline-current-result-"));
+  const service: any = new TaskService({ dataDir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
+    delivery: { platformUrl: `http://127.0.0.1:${address.port}` } });
+  t.after(async () => {
+    await service.shutdown();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const task = service.tasks.get(service.create("重新登记当前流水线").id);
+  let verdict: string | undefined;
+  let failureLog = "";
+  let polls = 0;
+  service.pipelineVerdict = async (_task: unknown, _sha: string, status: string, log: string) => { verdict = status; failureLog = log; };
+  service.pollPipeline = async () => { polls++; };
+  const currentFailure = { status: "failed", sha: "current", pipeline_id: "run-2" };
+  for (const [body, expected] of [
+    [currentFailure, "failed"],
+    [{ runs: [currentFailure, { status: "success", sha: "old" }] }, "failed"],
+    [{ runs: [currentFailure, { status: "running", sha: "current" }] }, "running"],
+    [{ runs: [currentFailure, { status: "success", sha: "current", is_valid: false }] }, "not_found"],
+    [{ runs: [] }, "not_found"],
+  ] as const) {
+    task.summary.delivery = { sha: "current", pipeline: "success" };
+    verdict = undefined;
+    polls = 0;
+    response = body;
+    await service.retryPipelineEvidence(task, "current", task.controlEpoch, Date.now() + 5_000, () => true);
+    assert.equal(task.summary.delivery.pipeline, expected);
+    assert.equal(task.summary.delivery.pipeline_run_id, expected === "failed" ? "run-2" : undefined);
+    assert.equal(verdict, expected === "failed" ? "failed" : undefined);
+    assert.equal(polls, expected === "failed" ? 0 : 1);
+  }
+  task.summary.delivery = { sha: "current", pipeline: "success",
+    pipeline_trigger: { generation: "initial", sha: "current", ref: "", repo: "", previous_run_id: "run-2" } };
+  response = currentFailure;
+  verdict = undefined;
+  await service.retryPipelineEvidence(task, "current", task.controlEpoch, Date.now() + 5000, () => true);
+  assert.equal(verdict, undefined);
+  assert.equal(task.summary.delivery.pipeline, "not_found");
+  task.summary.delivery = { sha: "current", pipeline: "success",
+    pipeline_trigger: { generation: "initial", sha: "current", ref: "", repo: "", previous_run_id: "run-2" } };
+  response = { observe_only: true, runs: [{ ...currentFailure, log: "UT: Expected accountId at example.test.ts:8" }] };
+  await service.retryPipelineEvidence(task, "current", task.controlEpoch, Date.now() + 5000, () => true);
+  assert.equal(verdict, "failed");
+  assert.match(failureLog, /Expected accountId at example\.test\.ts:8/);
+  assert.equal(task.summary.delivery.pipeline_trigger?.previous_run_id, undefined);
+  let retries = 0;
+  service.schedulePipelineEvidenceRetry = () => { retries++; };
+  for (const invalid of ["{", {}, { runs: [null] }]) {
+    task.summary.delivery = { sha: "current", pipeline: "success", attested: "INCOMPLETE@current" };
+    verdict = undefined;
+    polls = 0;
+    response = invalid;
+    await service.retryPipelineEvidence(task, "current", task.controlEpoch, Date.now() + 5_000, () => true);
+    assert.equal(verdict, undefined, "平台没有给出可核实的运行记录，不能登记旧绿灯");
+    assert.equal(task.summary.delivery.attested, "INCOMPLETE@current");
+    assert.equal(polls, 0);
+  }
+  assert.equal(retries, 3);
+  assert.deepEqual(requests, Array(10).fill("GET"));
+});
+
+test("证据重试的慢响应落后于同提交的新运行时，不覆盖新结果或继续重试", async t => {
+  let reply!: (body: string) => void;
+  let onRequest!: () => void;
+  const server = createServer((_req, res) => {
+    reply = body => res.end(body);
+    onRequest();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const dataDir = mkdtempSync(join(tmpdir(), "pipeline-evidence-late-run-"));
+  const service: any = new TaskService({ dataDir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
+    delivery: { platformUrl: `http://127.0.0.1:${address.port}` } });
+  t.after(async () => {
+    await service.shutdown();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const task = service.tasks.get(service.create("更新同一提交的运行记录").id);
+  const calls: string[] = [];
+  service.pipelineVerdict = async () => { calls.push("verdict"); };
+  service.schedulePipelineEvidenceRetry = () => { calls.push("retry"); };
+  for (const response of ['{"sha":"a","status":"success","pipeline_id":"one"}', "{"]) {
+    task.summary.delivery = { sha: "a", pipeline_run_id: "one", pipeline: "success" };
+    const received = new Promise<void>(resolve => { onRequest = resolve; });
+    const reading = service.retryPipelineEvidence(task, "a", task.controlEpoch, Date.now() + 5000, () => true);
+    await received;
+    task.summary.delivery = { sha: "a", pipeline_run_id: "two", pipeline: "running" };
+    reply(response);
+    await reading;
+    assert.deepEqual(task.summary.delivery, { sha: "a", pipeline_run_id: "two", pipeline: "running" });
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("已绿核销重试在平台响应体卡住时仍按截止时间挂起，保留同 SHA 证据", async t => {
+  const requests: string[] = [];
+  let disconnected = false;
+  const server = createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    res.on("close", () => { disconnected = true; });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.write('{"runs":[');
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const dataDir = mkdtempSync(join(tmpdir(), "pipeline-evidence-timeout-"));
+  const service: any = new TaskService({ dataDir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
+    delivery: { platformUrl: `http://127.0.0.1:${address.port}`, pollIntervalMs: 50, pollTimeoutMs: 300 } });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await service.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const task = service.create("已绿核销重试超时");
+  const state = service.tasks.get(task.id);
+  const checks = [{ dimension: "UT", status: "success" }];
+  state.summary.status = "verifying";
+  state.summary.delivery = { sha: "current", pipeline: "success", checks };
+  let verdicts = 0;
+  service.pipelineVerdict = async () => { verdicts++; };
+  service.schedulePipelineEvidenceRetry(state, "current", state.controlEpoch, false);
+  const watchdog = Date.now() + 2000;
+  while ((!state.summary.delivery.stalled || !disconnected) && Date.now() < watchdog) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(requests.length, 1);
+  assert.match(requests[0], /^GET \/pipeline\/status\?/);
+  assert.equal(state.summary.status, "verifying");
+  assert.equal(state.summary.delivery.stall_class, "evidence_missing");
+  assert.equal(state.summary.delivery.pipeline, "success");
+  assert.deepEqual(state.summary.delivery.checks, checks);
+  assert.equal(disconnected, true);
+  assert.equal(verdicts, 0);
+});
+
+test("刷新已绿证据后，内核登记只使用剩余核销预算", async t => {
+  const server = createServer((_req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ runs: [{ sha: "current", status: "success", checks: [{ dimension: "UT", status: "pending" }] }] }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const dataDir = mkdtempSync(join(tmpdir(), "pipeline-record-timeout-"));
+  const logs: string[] = [];
+  const service: any = new TaskService({ dataDir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0, log: (line: string) => logs.push(line),
+    delivery: { platformUrl: `http://127.0.0.1:${address.port}`, pollIntervalMs: 50, pollTimeoutMs: 1200 } });
+  const task = service.create("内核核销重试超时");
+  const pidPath = join(task.workspace, "record.pid");
+  let childExited = false;
+  t.after(async () => {
+    if (!childExited && existsSync(pidPath)) {
+      try { process.kill(Number(readFileSync(pidPath, "utf8")), "SIGKILL"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+    }
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await service.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const state = service.tasks.get(task.id);
+  state.cwd = task.workspace;
+  execFileSync("git", ["-C", state.cwd, "init", "--quiet"]);
+  const python = join(dataDir, "blocked-pipeline-record");
+  writeFileSync(python, "#!/bin/sh\nprintf '%s' \"$$\" > record.pid\nexec sleep 10\n", { mode: 0o700 });
+  service.options.host = { kernelRoot: dataDir, python };
+  state.summary.status = "verifying";
+  state.summary.delivery = { sha: "current", pipeline: "success", attested: "INCOMPLETE@current" };
+  service.schedulePipelineEvidenceRetry(state, "current", state.controlEpoch, false);
+  const watchdog = Date.now() + 3500;
+  while (!state.summary.delivery.stalled && Date.now() < watchdog) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.ok(existsSync(pidPath), logs.join("\n"));
+  const pid = Number(readFileSync(pidPath, "utf8"));
+  assert.ok(pid > 0);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  childExited = true;
+  assert.equal(state.summary.status, "verifying");
+  assert.equal(state.summary.delivery.stall_class, "evidence_missing");
+  assert.equal(state.summary.delivery.attested, "INCOMPLETE@current");
+  assert.deepEqual(state.summary.delivery.checks, [{ dimension: "UT", status: "pending" }]);
+});
+
+test("核销重试截止会落盘，重启遇到过期预算或已经挂起时不再核销", async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), "pipeline-evidence-restart-"));
+  const options = { dataDir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
+    delivery: { platformUrl: "http://127.0.0.1:1", pollIntervalMs: 5000, pollTimeoutMs: 100 } };
+  const before: any = new TaskService(options);
+  const services = [before];
+  t.after(async () => {
+    await Promise.all(services.map(service => service.shutdown()));
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const task = before.create("重启接续核销期限");
+  const state = before.tasks.get(task.id);
+  state.summary.status = "verifying";
+  state.summary.delivery = { sha: "current", pipeline: "success", waiting_on: "等待流水线证据核销：UT 结果未齐" };
+  before.schedulePipelineEvidenceRetry(state, "current", state.controlEpoch, false);
+  const saved = JSON.parse(readFileSync(join(task.workspace, "task.json"), "utf8"));
+  assert.ok(Number.isFinite(Date.parse(saved.summary.delivery.verify_deadline)));
+  await before.shutdown();
+  await new Promise(resolve => setTimeout(resolve, 150));
+
+  for (let restart = 0; restart < 2; restart++) {
+    const recovered: any = new TaskService(options);
+    services.push(recovered);
+    let verdicts = 0;
+    recovered.pipelineVerdict = async () => { verdicts++; };
+    recovered.recover();
+    const delivery = recovered.tasks.get(task.id).summary.delivery;
+    assert.equal(verdicts, 0);
+    assert.equal(delivery.pipeline, "success");
+    assert.equal(delivery.stall_class, "evidence_missing");
+    assert.match(delivery.stalled, /UT 结果未齐/);
+    assert.equal(delivery.verify_deadline, undefined);
+    await recovered.shutdown();
+  }
+});
+
+test("旧核销重试尚在排队时，新 SHA 和新会话代次仍能接手", async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), "pipeline-evidence-ownership-"));
+  const service: any = new TaskService({ dataDir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
+    delivery: { platformUrl: "http://127.0.0.1:1", pollIntervalMs: 50 } });
+  t.after(async () => {
+    await service.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const task = service.create("新提交接手续核销");
+  const state = service.tasks.get(task.id);
+  state.summary.status = "verifying";
+  state.summary.delivery = { sha: "old", pipeline: "success" };
+  const queried: Array<[string, number]> = [];
+  service.retryPipelineEvidence = async (_task: unknown, sha: string, epoch: number) => queried.push([sha, epoch]);
+
+  service.schedulePipelineEvidenceRetry(state, "old", state.controlEpoch, false);
+  projectPushReceipt(state.summary, { sha: "new", ref: "work", remote: "origin" });
+  state.summary.delivery.pipeline = "success";
+  service.schedulePipelineEvidenceRetry(state, "new", state.controlEpoch, false);
+  state.controlEpoch++;
+  service.schedulePipelineEvidenceRetry(state, "new", state.controlEpoch, false);
+
+  const watchdog = Date.now() + 1000;
+  while (!queried.length && Date.now() < watchdog) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(queried, [["new", state.controlEpoch]]);
 });
 
 test("新 SHA 首次失败正常派发修复并更新 last_sha，同 SHA 再失败刹车，迟到旧结果不影响新版本", async t => {
@@ -132,11 +462,11 @@ test("流水线触发和恢复查询只采信指定 SHA，拒绝过期结果及�
   }
 });
 
-for (const status of ["running", "success", "failed"] as const) test(`宿主接收新 SHA ${status}：旧使命退出，事实保留，交给现有验证裁决`, async () => {
+for (const status of ["running", "success", "failed"] as const) test(`宿主接收新 SHA ${status}：Agent 结束本轮后按已发布提交验证`, async () => {
   const service: any = new TaskService({ dataDir: mkdtempSync(join(tmpdir(), "pipeline-handoff-")), provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
   const task = service.create("验证新修复", { account: "owner" });
   const state = service.tasks.get(task.id);
-  state.mission = "当前目标是处理本轮流水线失败(1)。分支上提交 old 的权威流水线结果是 failed。[本轮流水线修复目标结束]";
+  state.mission = undefined;
   state.summary.status = "running";
   state.summary.delivery = { sha: "old", pipeline: "failed", checks: [{ dimension: "COMPILE", status: "failed" }],
     loop: { kind: "ci", round: 1, state: "repairing", last_sha: "old", failure: "旧失败原文" },
@@ -161,7 +491,6 @@ for (const status of ["running", "success", "failed"] as const) test(`宿主接�
 });
 
 test("同 SHA 会话换代后新轮询接棒，旧轮询退出不能清掉新标记", async t => {
-  const { createServer } = await import("node:http");
   let queries = 0;
   const server = createServer((_req, res) => { queries++; res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ runs: [{ sha: "new", status: "running" }] })); });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -177,14 +506,67 @@ test("同 SHA 会话换代后新轮询接棒，旧轮询退出不能清掉新标
   state.controlEpoch++;
   const newPoll = service.pollPipeline(state, state.controlEpoch);
   await oldPoll;
-  assert.equal(state.pipelinePollEpoch, state.controlEpoch);
+  assert.equal(state.pipelinePoll.epoch, state.controlEpoch);
   const deadline = Date.now() + 2000;
   while (!queries && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
   assert.ok(queries > 0);
   state.summary.status = "completed";
   await newPoll;
-  assert.equal(state.pipelinePollSha, undefined);
+  assert.equal(state.pipelinePoll, undefined);
 });
+
+for (const update of ["新编号", "同编号终态", "同编号检查", "无编号检查"] as const) {
+  for (const oldResponse of [200, 502]) test(`同一提交流水线有${update}，监听器丢弃迟到的 HTTP ${oldResponse} 后复核`, async t => {
+    let release!: () => void;
+    let begin!: () => void;
+    const pending = new Promise<void>(resolve => { begin = resolve; });
+    const oldId = update === "无编号检查" ? {} : { pipeline_id: "one" };
+    const newId = update === "新编号" ? { pipeline_id: "two" } : oldId;
+    const checks = [{ dimension: "UT" as const, status: "success" as const }];
+    const updated = [{ dimension: "UT" as const, status: "failed" as const }];
+    const initialStatus = update.endsWith("检查") ? "success" : "running";
+    const concurrentStatus = update === "新编号" ? "running" : "success";
+    let requests = 0;
+    const server = createServer((_req, res) => {
+      if (++requests === 1) {
+        release = () => res.writeHead(oldResponse).end(JSON.stringify({ status: "success", sha: "a", ...oldId, checks }));
+        begin();
+      } else {
+        res.end(JSON.stringify({ status: "success", sha: "a", ...newId, checks: updated }));
+      }
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const dataDir = mkdtempSync(join(tmpdir(), "pipeline-watch-late-run-"));
+    const service: any = new TaskService({ dataDir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
+      delivery: { platformUrl: `http://127.0.0.1:${address.port}`, pollIntervalMs: 5, pollTimeoutMs: 1500 } });
+    t.after(async () => {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await service.shutdown();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+    const task = service.tasks.get(service.create("同提交新运行").id);
+    task.summary.status = "verifying";
+    task.summary.delivery = { sha: "a", mr_id: 1, git_push: { sha: "a", ref: "work", remote: "origin" },
+      // 已过期的任务恢复时仍能查询一次；旧跑次的 502 不应耗尽新跑次的最后一次查询。
+      ...(oldResponse === 502 ? { verify_deadline: new Date(0).toISOString() } : {}),
+      pipeline: initialStatus, pipeline_run_id: oldId.pipeline_id, checks };
+    const verdicts: unknown[] = [];
+    const saved: string[] = [];
+    service.pipelineVerdict = async (_task: unknown, _sha: string, _status: string, _log: string, checks: unknown) => { verdicts.push(checks); };
+    service.persist = () => { saved.push(task.summary.delivery.pipeline); };
+    const watching = service.pollPipeline(task, task.controlEpoch, { immediately: true });
+    await pending;
+    projectPipelineRun(task, "a", { status: concurrentStatus, ...newId, checks: updated }, true);
+    release();
+    await watching;
+    assert.equal(requests, 2);
+    assert.deepEqual(verdicts, [updated], "正式交付只能用重新查到的检查结果裁决");
+    assert.deepEqual(saved.filter(status => status !== "running" && status !== "success"), []);
+  });
+}
 
 test("新验证接棒后，旧流水线批次不再生成回执补交任务；历史原文不改写", async () => {
   const { writeFileSync } = await import("node:fs");
@@ -261,4 +643,18 @@ for (const dirty of [false, true]) test(`交付 SHA 不变且工作区${dirty ? 
   if(dirty) assert.equal(readFileSync(join(state.cwd,"UnfinishedTest.java"),"utf8"),"class UnfinishedTest {}\n");
   await service.dispatchCiRepair(state,"same","UT coverage 68.25% expected 75%",2,state.controlEpoch);
   assert.equal(state.summary.delivery.loop.state,"exhausted", "既有预算仍能终止反复空转");
+});
+
+
+test("同一运行修正逐项质量结果后，原总体 PASS 不能继续用于新结果", async () => {
+  const { pipelineObservation } = await import("../src/pipelineHandoff.ts");
+  const previous = { pipeline: "success", pipeline_run_id: "one", attested: "PASS@A",
+    checks: [{ dimension: "UT", status: "success" }] } as const;
+  const current = { ...previous, checks: [...previous.checks] };
+  const changed = pipelineObservation(current, { status: "success", pipeline_id: "one",
+    checks: [{ dimension: "UT", status: "failed" }] });
+  assert.equal({ ...current, ...changed }.attested, undefined);
+  const unchanged = pipelineObservation(current, { status: "success", pipeline_id: "one",
+    checks: [{ dimension: "UT", status: "success", job: "补全了名称" }] });
+  assert.equal({ ...current, ...unchanged }.attested, "PASS@A");
 });

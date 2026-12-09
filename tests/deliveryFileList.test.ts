@@ -51,3 +51,23 @@ test("变更类型无法读取时仍列全路径，不伪造修改类型", async
   assert.deepEqual(files, [{ path: "a.ts", label: "变更" }, { path: "build/output.o", label: "变更" }]);
   assert.match(deliveryFileList(files), /部分变更类型暂不可读/);
 });
+
+test("首次推送分别报告无共同祖先和多个共同起点", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "push-file-list-ancestry-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", ["-C", cwd,
+    "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", ...args], { encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "master");
+  git("commit", "--allow-empty", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  const tree = git("rev-parse", "HEAD^{tree}");
+  const left = git("commit-tree", tree, "-p", base, "-m", "left");
+  const right = git("commit-tree", tree, "-p", base, "-m", "right");
+  const head = git("commit-tree", tree, "-p", left, "-p", right, "-m", "head");
+  const crossed = git("commit-tree", tree, "-p", right, "-p", left, "-m", "crossed");
+  const unrelated = git("commit-tree", tree, "-m", "unrelated");
+  assert.equal((await pendingPushFiles(cwd, "feature", head, null, unrelated)).unavailable_reason,
+    "目标分支与当前提交没有共同祖先，暂时不能计算首次推送差异");
+  assert.equal((await pendingPushFiles(cwd, "feature", head, null, crossed)).unavailable_reason,
+    "目标分支与当前提交有多个共同起点，暂时不能计算首次推送差异");
+});

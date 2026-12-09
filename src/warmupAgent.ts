@@ -9,7 +9,6 @@
  * SHA:基线红=环境或上游的锅,增量红才是 Agent 的锅,责任切得开。
  */
 
-import { MAE_FIRST_BUILD_GUIDANCE } from "./maeBuildSupport.ts";
 import { prePushBuildGuidance } from "./prepushBuildPlaybook.ts";
 import { describeAgentPlatformRoots } from "./agentPlatformPaths.ts";
 
@@ -47,7 +46,6 @@ export function warmupMission(
 ): string {
   return [
     "# 环境预热编译任务",
-    MAE_FIRST_BUILD_GUIDANCE,
     "",
     "你是环境预热编译专员。此刻主 Agent 正在需求澄清,还没人改代码;",
     `当前 HEAD ${request.sha.slice(0, 12)} 就是任务基线。你要做三件事:`,
@@ -60,7 +58,7 @@ export function warmupMission(
     "   前端仓(如 website/)的依赖安装也是预热的一部分:它就是",
     "   JS 仓最重的一步,必须先于 Maven 编译完成。",
     "   Java 仓预热必须跑到 Build-Fix 用的那个生命周期(package -DskipTests):",
-    "   只跑 compile/test 不会拉 jar/resources 插件,容器没外网时 Build-Fix 的",
+    "   只跑 compile/test 不会拉 jar/resources 插件,容器没通用环境时 Build-Fix 的",
     "   package 会在依赖解析上耗光预算(2026-09-06 跨仓演练门户仓子任务实锤)。",
     "   C++ 仓首次编译必须先执行 `mvn generate-sources -DDT_test=UT` 拉取/生成 UT 依赖,",
     "   再执行 `mvn compile -U -DDEBUG_FLAG=DEBUG -DDT_test=UT`;后一条命令会同时",

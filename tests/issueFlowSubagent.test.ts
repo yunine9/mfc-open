@@ -90,7 +90,7 @@ test("子 Agent 派发:Task 落账不阻断主流程,业务工具不进子会话
       account: "dev", title: "列表导出超时", repoUrl: origin,
       moduleId: MODULE_ID,
       environment: {
-        hosts: ["192.0.2.8"], backendPassword: "b",
+        hosts: ["10.0.0.8"], backendPassword: "b",
       },
     });
     // 派发不阻断主流程:分析照常提交,结论闸照常升起。
@@ -101,6 +101,8 @@ test("子 Agent 派发:Task 落账不阻断主流程,业务工具不进子会话
         ? issue : undefined;
     }, "结论确认闸(派发不阻断主流程)");
     assert.equal(gate.gate?.proposal?.conclusion, "issue");
+    assert.doesNotMatch(JSON.stringify(model.requests[0].system),
+      /同一条模型回复并列发出[^。]* Task 调用/);
 
     // 事件账:派发与收口都有据可查。
     const events = readFileSync(

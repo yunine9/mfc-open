@@ -18,6 +18,7 @@ import { isCodecheckPath } from "../codecheckArtifacts.ts";
  */
 
 import { spawnSync } from "node:child_process";
+import { createReadStream } from "node:fs";
 import {
   closeSync,
   existsSync,
@@ -30,7 +31,8 @@ import {
 } from "node:fs";
 import { join, resolve, sep, basename, dirname } from "node:path";
 import { createSafeGitView } from "../safeGit.ts";
-import { createZipArchive } from "../zipArchive.ts";
+import { zipArchiveChunks, type ZipStreamEntry } from "../zipArchive.ts";
+import { ISSUE_LOG_DIRECTORIES } from "./logDirectories.ts";
 import { issueRepoWorkspaces, type IssueSessionState } from "./state.ts";
 
 export interface WorkspaceChange {
@@ -391,7 +393,7 @@ export function readWorkspaceFile(
 // 旧清单却是不递归的 readdirSync 平铺:子目录点了就"日志不存在"。
 // 数据面把清单补齐成递归扁平条目,页面按它判定「拉取过没拉取过」。
 
-/** 日志条目(local-logs 相对路径,/ 分隔)。type=dir 的条目 size 恒 0,
+/** 日志条目(下载包内相对路径,/ 分隔)。type=dir 的条目 size 恒 0,
  * 前端组树用;archive 按扩展名认(.zip/.tar/.tar.gz/.tgz/.tar.bz2)。 */
 export interface LogEntry {
   path: string;
@@ -407,7 +409,7 @@ export interface LogListing {
   truncated: boolean;
 }
 
-/** 清单条数封顶(整个 local-logs,不分层):日志树再疯也不拖死页面。 */
+/** 日志清单总条数封顶，避免目录过大拖慢页面。 */
 const LOG_LIST_CAP = 2000;
 /** 递归深度封顶:防符号链接外的环(理论上不可能)与病态深目录。 */
 const LOG_WALK_DEPTH_CAP = 20;
@@ -419,15 +421,19 @@ export function isArchiveName(name: string): boolean {
     .some((ext) => lower.endsWith(ext));
 }
 
-/** local-logs/ 递归清单(新→旧;扁平条目,前端按 path 组树)。
- * 符号链接一律跳过不跟随(chownTree 同款纪律:链接指向哪儿都不可信),
- * 单条目 stat 失败(竞态消失/权限)跳过不砸整页,整目录读不动同理。 */
-export function listLogs(root: string): LogListing {
-  const dir = join(root, "local-logs");
-  if (!existsSync(dir)) return { entries: [], truncated: false };
-  const entries: LogEntry[] = [];
+type LogArchiveEntry = LogEntry & { workspacePath: string };
+
+function collectLogs(root: string): { entries: LogArchiveEntry[]; truncated: boolean } {
+  const directories = ISSUE_LOG_DIRECTORIES.filter(name => {
+    try {
+      return lstatSync(join(root, name)).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  const entries: LogArchiveEntry[] = [];
   let truncated = false;
-  const push = (entry: LogEntry): boolean => {
+  const push = (entry: LogArchiveEntry): boolean => {
     if (entries.length >= LOG_LIST_CAP) {
       truncated = true;
       return false;
@@ -435,88 +441,84 @@ export function listLogs(root: string): LogListing {
     entries.push(entry);
     return true;
   };
-  const visit = (relDir: string, depth: number): void => {
+  const visit = (directory: string, relDir: string, depth: number): void => {
     if (truncated || depth > LOG_WALK_DEPTH_CAP) {
       if (depth > LOG_WALK_DEPTH_CAP) truncated = true;
       return;
     }
     let names: string[];
     try {
-      names = readdirSync(join(dir, relDir));
+      names = readdirSync(join(root, directory, relDir));
     } catch {
       return;
     }
     for (const name of names) {
       const rel = relDir ? `${relDir}/${name}` : name;
+      const workspacePath = `${directory}/${rel}`;
       let info;
       try {
-        info = lstatSync(join(dir, rel));
+        info = lstatSync(join(root, workspacePath));
       } catch {
         continue;
       }
-      if (info.isSymbolicLink()) continue;
+      // 单独下载旧格式日志时沿用原包内路径，两种日志同时存在时按源目录分开。
+      const path = directory === "local-logs" && directories.length === 1 ? rel : workspacePath;
+      const mtime = info.mtime.toISOString();
       if (info.isDirectory()) {
-        if (!push({ path: rel, type: "dir", size: 0,
-          mtime: info.mtime.toISOString(), archive: false })) return;
-        visit(rel, depth + 1);
+        if (!push({ path, workspacePath, type: "dir", size: 0, mtime, archive: false })) return;
+        visit(directory, rel, depth + 1);
       } else if (info.isFile()) {
-        if (!push({ path: rel, type: "file", size: info.size,
-          mtime: info.mtime.toISOString(), archive: isArchiveName(name) })) {
+        if (!push({ path, workspacePath, type: "file", size: info.size, mtime, archive: isArchiveName(name) })) {
           return;
         }
       }
     }
   };
-  try {
-    visit("", 1);
-  } catch {
-    // 顶层都不行(目录被删等):给空清单,材料域 fail-open 不砸页面。
-    return { entries: [], truncated };
-  }
+  for (const directory of directories) visit(directory, "", 1);
   entries.sort((a, b) => b.mtime.localeCompare(a.mtime));
   return { entries, truncated };
 }
 
-/** 打包下载在内存里生成 ZIP,给个明确上限,避免一次下载把 serve 的堆
- * 占满(与过程文档打包同款纪律)。 */
-const LOG_ARCHIVE_MAX_BYTES = 256 * 1024 * 1024;
+/** 递归清单不跟随符号链接，读取失败的条目跳过。 */
+export function listLogs(root: string): LogListing {
+  const { entries, truncated } = collectLogs(root);
+  return { entries: entries.map(({ workspacePath: _workspacePath, ...entry }) => entry), truncated };
+}
 
-export class IssueLogsArchiveTooLargeError extends Error {}
+/** 打包下载不再有内存保护上限:ZIP 边读边发,serve 内存占用与日志
+ * 总量无关。剩下的 4 GiB 是 ZIP(非 ZIP64)的格式硬边界,减 64 MiB
+ * 给本地头/集中目录留余量,路由据此提前给 413 人话。 */
+export const LOG_ARCHIVE_MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+  - 64 * 1024 * 1024;
 
-/** 整包 local-logs 打成 ZIP(ADR-0026:日志的人读面收敛为下载)。
- * 边界 = listLogs 的白名单(路径全部来自 readdir、符号链接不进清单、
- * 条数/深度封顶),不收任何外部输入;扫描后消失的文件跳过,一个文件
- * 都没有返回 undefined(调用方出 404)。目录不在/为空同样 undefined。 */
-export function bundleSessionLogs(
+/** 打包预检(不读内容):文件条目与清单 size 合计,供路由决定
+ * 404/413。打包只收清单内条目,合计同口径;清单触 2000 条封顶时
+ * 合计是下界,但整包同样只装这些,行为一致。一个文件都没有返回
+ * undefined(调用方出 404)。 */
+export function prepareLogArchive(
   root: string,
-): { data: Buffer; files: number } | undefined {
-  const listing = listLogs(root);
-  if (!listing.entries.length) return undefined;
-  const dir = join(root, "local-logs");
-  const entries: Array<{ name: string; content: Buffer; modifiedAt: Date }> = [];
-  let totalBytes = 0;
-  for (const entry of listing.entries) {
-    if (entry.type !== "file") continue;
-    let info;
-    let content: Buffer;
-    try {
-      const abs = join(dir, entry.path);
-      info = statSync(abs);
-      if (!info.isFile()) continue;
-      content = readFileSync(abs);
-    } catch {
-      // 扫描后消失或暂时不可读:与清单同口径,跳过这一项。
-      continue;
-    }
-    totalBytes += content.length;
-    if (totalBytes > LOG_ARCHIVE_MAX_BYTES) {
-      throw new IssueLogsArchiveTooLargeError(
-        "拉取日志合计超过 256 MiB 上限,无法整包打包");
-    }
-    entries.push({ name: entry.path, content, modifiedAt: info.mtime });
-  }
-  if (!entries.length) return undefined;
-  return { data: createZipArchive(entries), files: entries.length };
+): { files: LogArchiveEntry[]; totalBytes: number } | undefined {
+  const files = collectLogs(root).entries
+    .filter((entry) => entry.type === "file");
+  if (!files.length) return undefined;
+  return { files, totalBytes: files.reduce((sum, e) => sum + e.size, 0) };
+}
+
+/** 现场日志打成 ZIP(ADR-0026:日志的人读面收敛为下载)。
+ * 流式形态:逐条目开读流喂 zipArchiveChunks,调用方拿到字节块直接
+ * 下发。边界 = prepareLogArchive 同源的清单白名单(路径全部来自
+ * readdir、符号链接不进清单),不收任何外部输入。压缩包扩展名免压
+ * 直通(fetch-logs 产物多为已压缩档),文本日志走 deflate。 */
+export function sessionLogZipChunks(
+  root: string,
+  files: LogArchiveEntry[],
+): AsyncGenerator<Buffer> {
+  return zipArchiveChunks(files.map((entry): ZipStreamEntry => ({
+    name: entry.path,
+    modifiedAt: new Date(entry.mtime),
+    store: entry.archive,
+    open: () => createReadStream(join(root, entry.workspacePath)),
+  })));
 }
 
 /** 原始事件流尾随(现场页签):只读尾窗,解析不动的行跳过。 */

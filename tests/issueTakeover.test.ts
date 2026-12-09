@@ -25,7 +25,7 @@ import {
 } from "../src/issueFlow/state.ts";
 import { mfcTemp } from "./mfcTmp.ts";
 
-const NOTE = "手工把网管侧 hosts 指回了备用环境,并重启了登录服务";
+const NOTE = "手工把服务侧 hosts 指回了备用环境,并重启了登录服务";
 const HANDOVER = "已按上面的记录核实现场,继续推进";
 
 async function until<T>(

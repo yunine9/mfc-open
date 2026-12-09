@@ -10,7 +10,14 @@ import type { MemoryUsageRow } from "./api";
  */
 export function visibleMemoryUsage(rows: MemoryUsageRow[]): MemoryUsageRow[] {
   return rows.filter((row) => {
-    if (row.moment === "component_plan" || row.moment === "component_check") return true;
+    if (row.moment === "component_plan") {
+      return (row.plan?.errors ?? 0) > 0 || (row.plan?.warnings ?? 0) > 0;
+    }
+    // 只有真正产生命中/需核对的组件检查才算使用记录；0 结果与未完成都不展示。
+    if (row.moment === "component_check") {
+      return row.status === "ready"
+        && ((row.check?.findings ?? 0) > 0 || (row.check?.hints ?? 0) > 0);
+    }
     // 第一次改某目录时推送的目录摘要：有内容，不靠逐条 id 表达。
     if (row.digest) return true;
     if (row.status && row.status !== "ready") return false;

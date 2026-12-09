@@ -23,7 +23,7 @@ test("团队任务统计以紧凑摘要展示规模，并用轻量筛选拆分�
   assert.match(app, /const CELL_BASE = "flex min-h-\[38px\][^"]*rounded-lg border border-line bg-surface px-\[11px\] py-1\.5[^"]*disabled:opacity-55"/,
     "概览格按钮配方:38px 高、8px 圆角、紧凑筛选");
   assert.match(app, /const CELL_SELECTED = "flex min-h-\[38px\][^"]*border-primary[^"]*bg-primary[^"]*text-primary/);
-  assert.match(app, /teamDeliveryStatusGroup\(item\.task\.status\)/);
+  assert.match(app, /teamDeliveryTaskStatusGroup\(item\.task\)/);
   // #233 收官:选中态强调/零状态退后/语义色克制契约由 CELL_SELECTED 与
   // 摘要工具类承担(强调只落在当前筛选项,已交付用 text-success 点到为止)。
   assert.match(app, /disabled:cursor-default disabled:opacity-55/,

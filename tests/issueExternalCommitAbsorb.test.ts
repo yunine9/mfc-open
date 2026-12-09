@@ -20,9 +20,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { IssueSessionState } from "../src/issueFlow/state.ts";
+import { recordTransition, type IssueSessionState } from "../src/issueFlow/state.ts";
 import { createIssueTools, type IssueToolContext } from "../src/issueFlow/tools.ts";
 import { externalHeadObservations } from "../src/issueFlow/ledgerFacts.ts";
+import { buildCodeOriginSnapshot } from "../src/issueFlow/codeOrigin.ts";
 import { mfcTemp } from "./mfcTmp.ts";
 
 const TICKET = "DTS2026082001317";
@@ -81,6 +82,7 @@ async function platformFirstPush(
     `[${TICKET}][fix] 修复登录超时`);
   const outcome = await pushText(pushTool(state, root), { branch: BRANCH });
   assert.equal(outcome.error, false, outcome.text);
+  assert.deepEqual(state.transitions?.at(-1)?.remote_push, { sha, updated: true, previous_sha: null });
   return sha;
 }
 
@@ -164,12 +166,12 @@ function remoteCommitSubject(origin: string, branch = BRANCH): string {
 // ---- 收据后代:推送前自动吸收再推 ----
 
 test("远端外部提交(收据后代):push_branch 自动并入再推,远端快进,吸收留痕", async () => {
-  const root = mfcTemp("mfc-issue-absorb-merge-");
+  const root = join(mfcTemp("mfc-issue-absorb-merge-"), "issues", "issue-1");
   const { origin, clone } = seedIssueRepo(root);
   const state = issueState(origin);
   const receiptSha = await platformFirstPush(root, origin, clone, state);
-  const userTip = userPush(root, origin, "user.txt", "用户的手改\n");
-  const localSha = commitIn(clone, "local.txt", "平台的后续修改\n",
+  const userTip = userPush(root, origin, "user.ts", "export const editedByUser = true;\n");
+  const localSha = commitIn(clone, "local.ts", "export const editedByPlatform = true;\n",
     `[${TICKET}][fix] 继续修改`);
   const push = pushTool(state, root);
   const outcome = await pushText(push, { branch: BRANCH });
@@ -201,6 +203,40 @@ test("远端外部提交(收据后代):push_branch 自动并入再推,远端快�
     .map((record) => record.sha);
   assert.ok(observed.includes(userTip.slice(0, 12)),
     `外部头观测投影应含被吸收提交,实际:${observed}`);
+  const snapshot = await buildCodeOriginSnapshot(root, state);
+  const repo = snapshot.by_repo[0]!;
+  assert.ok("lines" in repo, JSON.stringify(repo));
+  assert.equal(repo.lines.external, 1);
+  assert.equal(repo.commits.find((commit) => commit.sha === userTip)?.origin, "external");
+  assert.equal(repo.commits.find((commit) => commit.sha === localSha)?.origin, "first");
+});
+
+test("工作区已经包含两笔用户推送时，归档按实际推送区间归属", async () => {
+  const root = join(mfcTemp("mfc-issue-absorb-current-"), "issues", "issue-1");
+  const { origin, clone } = seedIssueRepo(root);
+  const state = issueState(origin);
+  const first = commitIn(clone, "first.ts", "export const first = true;\n", "首轮修复代码");
+  const receiptSha = await platformFirstPush(root, origin, clone, state);
+  recordTransition(state, { source: "platform", note: `流水线失败(${origin})@ ${receiptSha.slice(0, 12)}` });
+  const userFirst = userPush(root, origin, "user-one.ts", "export const firstEdit = true;\n");
+  const userTip = userPush(root, origin, "user-two.ts", "export const secondEdit = true;\n");
+  git(["-C", clone, "pull", "-q", "--ff-only", "origin", BRANCH]);
+  const repair = commitIn(clone, "repair.ts", "export const repaired = true;\n", "返工修复代码");
+  const outcome = await pushText(pushTool(state, root), { branch: BRANCH });
+  assert.equal(outcome.error, false, outcome.text);
+  assert.deepEqual(externalHeadObservations(state.transitions ?? []), [],
+    "用户提交在本地已存在，推送无需再执行合并，MR 也还没有看到它们");
+
+  const snapshot = await buildCodeOriginSnapshot(root, state);
+  const repo = snapshot.by_repo[0]!;
+  assert.ok("lines" in repo, JSON.stringify(repo));
+  assert.deepEqual(repo.lines, { first: 1, rework: 1, external: 2 });
+  const origins = new Map(repo.commits.map(({ sha, origin }) => [sha, origin]));
+  assert.equal(origins.get(first), "first");
+  assert.equal(origins.get(repair), "rework");
+  assert.equal(origins.get(userFirst), "external");
+  assert.equal(origins.get(userTip), "external");
+  assert.equal(state.transitions?.at(-1)?.remote_push?.previous_sha, userTip);
 });
 
 test("远端外部提交且本地无自有提交:快进吸收,不产生多余合并提交", async () => {
@@ -220,6 +256,8 @@ test("远端外部提交且本地无自有提交:快进吸收,不产生多余合
   assert.equal(parents.length, 2, "不应产生合并提交");
   assert.ok(state.transitions?.some((entry) =>
     entry.note.includes("外部提交合并")), "吸收仍要留痕(转移账)");
+  assert.deepEqual(state.transitions?.at(-1)?.remote_push,
+    { sha: userTip, updated: false, previous_sha: userTip });
 });
 
 // ---- 冲突:推送拒绝、现场还原、解决后重推 ----

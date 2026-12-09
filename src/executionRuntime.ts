@@ -37,6 +37,9 @@ import { sweepIssueAttachmentStaging } from "./issueFlowWorkspaceReclaim.ts";
 import { EnvironmentRegistry } from "./environmentRegistry.ts";
 import { startEnvironmentProbePolling } from "./environmentProbe.ts";
 import { createTaskServer } from "./server.ts";
+import { DtsStatisticsCollector } from "./dtsStatisticsCollector.ts";
+import { dtsStatisticsAccounts } from "./dtsStatistics.ts";
+import { listPlGroups } from "./teamConfiguration.ts";
 import { FakeLubanServer, Notifier } from "./notifier.ts";
 import {
   loadLubanPluginToken,
@@ -69,6 +72,7 @@ import {
 import { inspectDeploymentRuntime } from "./deploymentPreflight.ts";
 import { muzzleBrokenPipes } from "./processOutput.ts";
 import { guardProcess } from "./processGuard.ts";
+import { detectICodeDefaultModel, isICodeEngineEnabled } from "./icodeSessionDriver.ts";
 
 const REPO_ROOT = resolve(fileURLToPath(import.meta.url), "..", "..");
 
@@ -112,7 +116,7 @@ const DEMO_SCRIPT: Scene[] = [
 const CONFIG: Record<string, unknown> = (() => {
   const index = process.argv.indexOf("--config");
   // 显式 --config 给路径;不给则自动装载部署侧固定位置的 serve.json——
-  // 内网服务器 npm run serve 裸起即得全量配置,systemd 单元不必再拼一串
+  // 私有网络服务器 npm run serve 裸起即得全量配置,systemd 单元不必再拼一串
   // 参数。自动路径不存在不算错(视为无配置文件);显式给了 --config 却
   // 缺值/读不到才是错,照旧拒启。
   const DEFAULT_CONFIG_PATH = "/etc/mae-flow-cloud/serve.json";
@@ -233,7 +237,7 @@ async function main(): Promise<void> {
   // 云端服务默认静音内核桌面弹窗:该被叫的是控制台前的人,不是跑服务的
   // 那台机器。内核默认开弹窗,是为"人坐在终端旁"的单机场景设计的;放到
   // 服务里,同一台机器上跑几单就弹几倍的通知,而真正的送达通道是待办与
-  // 通知服务。要恢复单机手感就加 --desktop-notify。
+  // 小协作平台。要恢复单机手感就加 --desktop-notify。
   if (has("--desktop-notify")) {
     // TaskService 默认闸静音(防的是测试/probe 把用户 mac 弹一串),
     // 这里显式声明"人就在这台机器旁",闸才放行。
@@ -338,9 +342,17 @@ async function main(): Promise<void> {
     const scripted = new ScriptedModelServer(DEMO_SCRIPT);
     await scripted.start();
     modelsJson = scripted.modelsJson();
-    console.log("[serve] 演示模式:内置剧本假模型(接真模型用 --models)");
+    if (isICodeEngineEnabled()) {
+      const detected = detectICodeDefaultModel();
+      console.log(
+        `[serve] iCode ACP 引擎已启用 (${provider}/${model}` +
+          `${detected.version ? `, iCode ${detected.version}` : ""})`,
+      );
+    } else {
+      console.log("[serve] 演示模式:内置剧本假模型(接真模型用 --models)");
+    }
   }
-  // 窗口没声明就提醒一句(内网实测:网关上限 169984,pi 按自己估的
+  // 窗口没声明就提醒一句(私有网络实测:网关上限 169984,pi 按自己估的
   // 窗口做自动压缩,估大了就撞硬报错——宿主有一次压缩自愈,但那已经
   // 白跑一轮。声明了 pi 会提前压,根本不撞墙)。只提醒不拦路。
   if (!demoMode && !declaresContextWindow(modelsJson, provider, model)) {
@@ -379,7 +391,7 @@ async function main(): Promise<void> {
 
   // 调试形态(--debug-issue):问题流全链本机仿真——bare 镜像远端、
   // 进程内交付平台假件(FakeGitPlatform,恒绿)、调试专属 DTS 单、
-  // 罐头日志与假抓日志引擎、示例业务模块与假网管环境、dev 账号署名。
+  // 罐头日志与假抓日志引擎、示例业务模块与假服务环境、dev 账号署名。
   // 幂等播种,已存在不覆盖;旗标缺席时以下全程不执行,正式形态
   // 零改动(ADR-0028)。
   const debugSetup = debugIssue
@@ -449,7 +461,7 @@ async function main(): Promise<void> {
       + "正式部署请加 --kernel-mode；--repo 仅用于钉死单仓的试跑");
   }
 
-  // Git 交付链:--platform <url> 接真件(内网 MR/流水线网关);
+  // Git 交付链:--platform <url> 接真件(私有网络 MR/流水线网关);
   // --fake-platform 本地起假件——从 --repo 灌一个裸仓当远端,
   // 推送/MR/流水线全环回,与 pilot 同款(部署手册的切换点在此落地)。
   let delivery: { platformUrl: string } | undefined;
@@ -474,7 +486,7 @@ async function main(): Promise<void> {
     }
   }
   // --resolve-discussions:发布检视回复时顺手代点"已解决"。默认不开
-  // ——内网既有框架的实证(能力核对报告 D3):resolve 归检视人,
+  // ——私有网络既有框架的实证(能力核对报告 D3):resolve 归检视人,
   // 代点是越权;平台/团队明确允许的部署才加这个 flag。
   const resolveDiscussions = has("--resolve-discussions");
   // --unfixable-tools(配置文件里写数组):CODECHECK 红灯全部来自这些
@@ -513,7 +525,7 @@ async function main(): Promise<void> {
     : undefined;
   if (projection) console.log(`[serve] PostgreSQL 投影已接线`);
 
-  // 通知端点:--luban <endpoint> 接真件;不配则起假通知服务。原来这里
+  // 通知端点:--luban <endpoint> 接真件;不配则起假小协作平台。原来这里
   // 永远起假件——部署手册写着"换 endpoint 零改动",代码里却没有那个
   // 口子,真件根本切不过去(盘配置面时逮住的缺口)。
   // --luban-header "Name: value"(可重复)带鉴权头;头的值是密钥,
@@ -521,7 +533,7 @@ async function main(): Promise<void> {
   let lubanEndpoint = flag("--luban");
   let lubanIsFake = false;
   if (lubanEndpoint) {
-    console.log(`[serve] 通知服务真件: ${lubanEndpoint}`);
+    console.log(`[serve] 小协作平台真件: ${lubanEndpoint}`);
   } else if (issueOnly) {
     // 问题流专用部署:通知假件起不来也不许挡住问题处理(需求流程
     // 反正停用,没人消费通知)。完整部署保持 fail-loud 不变。
@@ -530,16 +542,16 @@ async function main(): Promise<void> {
       await luban.start();
       lubanEndpoint = luban.endpoint;
       lubanIsFake = true;
-      console.log("[serve] 假通知服务已就位(问题流专用部署)");
+      console.log("[serve] 假小协作平台已就位(问题流专用部署)");
     } catch (error) {
-      console.log(`[serve] 假通知服务启动失败,问题流专用模式继续(通知不可用): ${String(error)}`);
+      console.log(`[serve] 假小协作平台启动失败,问题流专用模式继续(通知不可用): ${String(error)}`);
     }
   } else {
     const luban = new FakeLubanServer();
     await luban.start();
     lubanEndpoint = luban.endpoint;
     lubanIsFake = true;  // 假件不索个人令牌(配置门禁据此放行)
-    console.log("[serve] 假通知服务已就位,消息可查: " + luban.endpoint.replace("/notify", ""));
+    console.log("[serve] 假小协作平台已就位,消息可查: " + luban.endpoint.replace("/notify", ""));
   }
   const lubanHeaders: Record<string, string> = {};
   for (const header of flags("--luban-header")) {
@@ -560,7 +572,7 @@ async function main(): Promise<void> {
   // 手机审批是入站回调，与上面的出站通知令牌是两套身份。Token 只从
   // 0600 文件读，不允许塞进命令行或 JSON 配置的明文字段。
   const lubanPluginTokenFile = flag("--luban-plugin-token-file");
-  // Token 只让 Cloud 的接收端点就绪；真实通知服务是否会把回复送进来是
+  // Token 只让 Cloud 的接收端点就绪；真实小协作平台是否会把回复送进来是
   // 另一项部署事实。未完成端到端验收时绝不能在通知里承诺“直接回复”。
   const lubanPluginReplies = has("--luban-plugin-replies");
   let lubanPluginToken: string | undefined;
@@ -568,10 +580,10 @@ async function main(): Promise<void> {
     try {
       lubanPluginToken = loadLubanPluginToken(
         resolve(lubanPluginTokenFile));
-      console.log("[serve] 通知服务 Cloud 回调端点已就绪: "
+      console.log("[serve] 小协作平台 Cloud 回调端点已就绪: "
         + "/integrations/luban/plugin");
     } catch (error) {
-      console.error(`[serve] 通知服务插件 Token 无效，拒绝启动: ${String(error)}`);
+      console.error(`[serve] 小协作平台插件 Token 无效，拒绝启动: ${String(error)}`);
       process.exit(2);
     }
   }
@@ -581,10 +593,10 @@ async function main(): Promise<void> {
     process.exit(2);
   }
   if (lubanPluginToken && !lubanPluginReplies) {
-    console.log("[serve] 通知服务回调端点已就绪，但尚未声明入站回复已接通；"
+    console.log("[serve] 小协作平台回调端点已就绪，但尚未声明入站回复已接通；"
       + "通知不会提示直接回复序号");
   } else if (lubanPluginReplies) {
-    console.log("[serve] 通知服务入站回复已由部署显式启用；通知将提供手机审批指令");
+    console.log("[serve] 小协作平台入站回复已由部署显式启用；通知将提供手机审批指令");
   }
 
   // 统一任务执行面:普通编码/修复/子 Agent/Build-Fix 的 Bash
@@ -609,21 +621,8 @@ async function main(): Promise<void> {
   const isolateUser = flag("--isolate-user");
   const isolateHome = flag("--isolate-home");
   if (isolateHome !== undefined) containerUserEnvironment(isolateHome);
-  // 容器里只有 npm_config_cache 没有源地址,内网 npm 会打公网直到超时
-  // (2026-09-03 issue #75)。显式配置优先;没配时按部署形态判定:挂载了
-  // Maven settings.xml 就是内网镜像形态,回落内置缺省源——与 DTS 网关
-  // 同款"值是死的就硬编码,但生效有门"(2026-09-03 部署反馈:零配置
-  // 部署要直接可用,不能指望多配一行)。URL 待 #77 与 issue-28 现场
-  // 对拍确认;演示/外网形态没有 settings.xml 挂载,npm 维持公网现状。
-  const NPM_REGISTRY_INTRANET_DEFAULT = "https://npm.example.com/npm/";
   const isolateVolumes = flags("--isolate-volume");
-  const isolateNpmRegistryExplicit = flag("--isolate-npm-registry");
-  const isolateNpmRegistry = isolateNpmRegistryExplicit
-    ?? (isolateVolumes.some((volume) =>
-          volume.split(":")[1]?.replace(/\/+$/, "")
-            === "/etc/mae-flow/maven/settings.xml")
-      ? NPM_REGISTRY_INTRANET_DEFAULT
-      : undefined);
+  const isolateNpmRegistry = flag("--isolate-npm-registry");
   const isolateCacheRoot = resolve(
     flag("--isolate-cache-root") ?? join(dataDir, "build-cache"),
   );
@@ -721,15 +720,15 @@ async function main(): Promise<void> {
     console.log(`[serve] 分仓构建缓存: ${isolateCacheRoot}`);
     console.log(`[serve] 容器 HOME: ${isolateHome ?? "/home/mae-flow"}（Maven/npm 用户配置与 tmpfs 同步）`);
     // registry 配错只会在容器内 npm 报错时才暴露,启动期摆到明面好排障;
-    // 来源(显式配置/内网形态缺省)也摆出来,运维一眼看出该不该改配置。
+    // 来源(显式配置/私有网络形态缺省)也摆出来,运维一眼看出该不该改配置。
     if (isolateNpmRegistry) {
       console.log(`[serve] 容器 npm 源: ${isolateNpmRegistry}${
-        isolateNpmRegistryExplicit ? ""
-          : "(内网形态缺省——挂载了 Maven settings.xml 自动注入,"
+        isolateNpmRegistry ? ""
+          : "(私有网络形态缺省——挂载了 Maven settings.xml 自动注入,"
             + "--isolate-npm-registry 可覆盖)"}`);
     } else {
       console.log("[serve] 容器 npm 源: 未注入,npm 将打公网"
-        + "(内网部署请挂载 Maven settings.xml 或配置 --isolate-npm-registry)");
+        + "(私有网络部署请挂载 Maven settings.xml 或配置 --isolate-npm-registry)");
     }
     console.log(`[serve] 构建缓存策略:连续 ${buildCacheRetentionDays} 天未使用回收，`
       + `总量上限 ${buildCacheMaxGb > 0 ? `${buildCacheMaxGb}GB` : "不限"}`);
@@ -757,7 +756,9 @@ async function main(): Promise<void> {
         + "每一单都会卡在验证中且无法自愈。");
       process.exit(2);
     }
-    if (!isolateImage) {
+    const localDevelopment = demoMode && process.env.NODE_ENV !== "production"
+      && ["127.0.0.1", "::1", "localhost"].includes(bindHost);
+    if (!isolateImage && !(localDevelopment && isICodeEngineEnabled() && process.env.MFC_ALLOW_UNISOLATED_ICODE === "1")) {
       console.error(
         "[serve] 内核模式要求统一任务容器:请加 --isolate-image <构建镜像>。\n"
         + "        原因:编码、修复、子 Agent 及 push 前编译/UT 的业务命令"
@@ -766,11 +767,15 @@ async function main(): Promise<void> {
       );
       process.exit(2);
     }
-    console.log("[serve] Cloud 执行契约:所有任务 Bash 进入加固容器;每次 push 前"
-      + "由独立 Agent 在新构建容器完成编译与 UT，CodeCheck 和最终复核仍由流水线执行");
+    if (isICodeEngineEnabled() && !isolateImage) {
+      console.log("[serve] 仅限本地开发：MFC_ALLOW_UNISOLATED_ICODE=1，任务未使用隔离容器");
+    } else {
+      console.log("[serve] Cloud 执行契约:所有任务 Bash 进入加固容器;每次 push 前"
+        + "由独立 Agent 在新构建容器完成编译与 UT，CodeCheck 和最终复核仍由流水线执行");
+    }
   }
 
-  // 提交信息规范:平台 pre-receive 钩子按正则拒收不合规提交(内网
+  // 提交信息规范:平台 pre-receive 钩子按正则拒收不合规提交(私有网络
   // 实测),规矩要开场就进提示词。部署级给一句,管理页可热改覆盖。
   const commitConvention = flag("--commit-convention");
   if (commitConvention) {
@@ -782,22 +787,10 @@ async function main(): Promise<void> {
   // token 只从文件读(缺省 /etc/mae-flow-cloud/mcp-token,文件在场即
   // 自动装载,可用 --mcp-token-file 覆盖)——命令行/JSON 配置里不许
   // 出现明文密钥。
-  // DTS 网关地址是站点固定值(2026-08-28 拍板:内网唯一实例,值是死
-  // 的),直接给代码缺省——serve.json 不必为 DTS 写任何键。两条护栏:
-  // ①缺省 URL 仅在 token 文件在场时生效,否则开发机/演示形态会被
-  // "配了 URL 没 token 拒启"的 fail-fast 干掉;②显式 --dts-mock 压过
-  // 缺省(生产机想开 mock 测试不该撞互斥),互斥只拦显式 --dts-mcp-url。
-  // --dts-mock:过渡期假单据(真实网关完整实现在位),供外部环境跑通
-  // 全流程。
-  const DEFAULT_DTS_MCP_URL =
-    "http://mcp.example.com/mcp/route";
   const dtsMock = has("--dts-mock") || debugIssue;
   const explicitDtsMcpUrl = flag("--dts-mcp-url");
-  const mcpTokenFile = flag("--mcp-token-file")
-    ?? (existsSync("/etc/mae-flow-cloud/mcp-token")
-      ? "/etc/mae-flow-cloud/mcp-token" : undefined);
-  const dtsMcpUrl = explicitDtsMcpUrl
-    ?? (dtsMock || !mcpTokenFile ? undefined : DEFAULT_DTS_MCP_URL);
+  const mcpTokenFile = flag("--mcp-token-file");
+  const dtsMcpUrl = explicitDtsMcpUrl;
   // 问题流的网关配置坏了,不许连累需求流。--issue-only 下问题处理就是
   // 全部业务,配置坏了必须当场拒启;完整部署下 DTS 网关只是问题域的一路
   // 旁路,按红线"旁路一律 fail-open"降级成不接线并大声记账——需求流程
@@ -869,7 +862,7 @@ async function main(): Promise<void> {
   // 走同一个网关实例,未配置时由占位网关说人话,不静默 404。
   const issueDtsGateway = issueDts ?? new UnconfiguredDtsGateway();
   const issueLog = (message: string) => console.log(`  [issue] ${message}`);
-  // issue-only 下假通知服务起不来时 endpoint 缺席:通知器整个不接
+  // issue-only 下假小协作平台起不来时 endpoint 缺席:通知器整个不接
   // (notifier 是可选项),不让它变成问题流的启动依赖。
   const notifier = lubanEndpoint
     ? new Notifier({
@@ -916,6 +909,7 @@ async function main(): Promise<void> {
     gitCredential: (account) => auth.gitCredential(account),
     // 个人模型网关(ADR-0068):问题会话按责任人现取,配齐即整体换装。
     personalModels: (account) => auth.personalModels(account),
+    personalThinkingLevel: (account) => auth.thinkingLevel(account),
     // 登记指派校验(ADR-0031):责任人是存在的普通开发账号才放行——
     // 管理员不写问题会话,指派即造死会话。
     userRole: (username) => auth.roleOf(username),
@@ -964,7 +958,7 @@ async function main(): Promise<void> {
         }
       : {}),
     log: issueLog,
-    // 通知服务通知是公共能力:问题流 AI 举卡等决策时也提醒归属用户
+    // 小协作平台通知是公共能力:问题流 AI 举卡等决策时也提醒归属用户
     // (与需求侧同一实例;--issue-only 专用部署同样接线)。
     ...(notifier ? { notifier } : {}),
     // 通知深链落到问题会话工作台 /issues/<id>(与需求侧 /work 同一地位)。
@@ -982,7 +976,7 @@ async function main(): Promise<void> {
   // 任务日志环形缓冲(诊断包切片用):进程存活期间保留最近几千行。
   const taskLogRing: string[] = [];
   const deploymentRuntime = inspectDeploymentRuntime();
-  const service = new TaskService({
+  const service: TaskService = new TaskService({
     dataDir, provider, model, modelsJson, maxConcurrent, settings,
     autoArchitecture: !demoMode,
     deploymentRuntime,
@@ -1000,6 +994,7 @@ async function main(): Promise<void> {
     // 个人模型网关(ADR-0068,个人设置自助配):会话启动解析时按归属人
     // 现取,配齐则名下任务的主模型调用整体走它;没配走平台网关。
     personalModels: (account) => auth.personalModels(account),
+    personalThinkingLevel: (account) => auth.thinkingLevel(account),
     platformGitCredential: () => {
       const tokenFile = flag("--codehub-token-file");
       if (!tokenFile) return undefined;
@@ -1012,7 +1007,6 @@ async function main(): Promise<void> {
     // 每张卡到达时现读——开着的直行,关了的恢复审批。
     moonlight: (account) => auth.moonlightEnabled(account),
     // push 前清单过目(需求侧独立的交付轴):同样现读个人默认(真人缺省即开)。
-    pushConfirmation: (account) => auth.pushConfirmationEnabled(account),
     collaborationAssigneeReadiness: (account) => {
       const needs = {
         git_token: !!host,
@@ -1045,6 +1039,10 @@ async function main(): Promise<void> {
     workspaceRetentionDays: retentionDays,
     buildCacheRetentionDays,
     buildCacheMaxGb,
+    externalBuildCacheKeys: () => [
+      ...issueFlow.activeBuildCacheKeys(),
+      ...pipelineRepairs.activeBuildCacheKeys(),
+    ],
     commitConvention,
     isolation: isolateImage
       ? {
@@ -1063,7 +1061,7 @@ async function main(): Promise<void> {
     ...(notifier ? { notifier } : {}),
     projection,
     // 正式部署建议固定 public-url；未配置时，服务会从已登录用户的
-    // 实际请求 Host 学到内网入口，绝不再默认写死 127.0.0.1。
+    // 实际请求 Host 学到私有网络入口，绝不再默认写死 127.0.0.1。
     linkBase: publicUrl,
     // 任务日志除了进 stdout,还进内存环形缓冲——诊断包(问题定位
     // 一键采集)靠它切最近日志;进程重启缓冲清零,历史看 stdout 归档。
@@ -1185,7 +1183,7 @@ async function main(): Promise<void> {
 
   // 环境台账探活(#151,ADR-0020):约 10 分钟一轮全量扫描(环境变量
   // MFC_ENVIRONMENT_PROBE_INTERVAL_MS 可覆盖),按条目后台密码以
-  // operator 发起 SSH 认证,三态写回。与现场回收同一套旁路纪律:逐条
+  // sopuser 发起 SSH 认证,三态写回。与现场回收同一套旁路纪律:逐条
   // 串行、单条失败只记日志不抛;unref() 不阻进程退出。定时器只接在
   // 正式入口 serve.ts——createTaskServer(测试/旁路直连形态)不带任何
   // 定时器,测试环境永不起新轮询。
@@ -1217,10 +1215,6 @@ async function main(): Promise<void> {
       });
     }
   };
-  const issueDiskSweepTimer = setTimeout(issueDiskSweep, 60_000);
-  const issueDiskSweepInterval = setInterval(issueDiskSweep, 3_600_000);
-  issueDiskSweepTimer.unref?.();
-  issueDiskSweepInterval.unref?.();
 
   // 问题流自动接单(ADR-0061;开关在个人设置,缺省关闭):定时扫描
   // 已开启自动接单的责任人名下的 DTS 单,同尺校验全过才发起,发不了
@@ -1236,6 +1230,25 @@ async function main(): Promise<void> {
     log: (message) => console.log(`  ${message}`),
   });
 
+  function dtsStatisticsSetting(name: string, defaultValue: number, min: number, max: number): number {
+    const configured = flag(`--${name}`);
+    if (configured === undefined) return defaultValue;
+    const value = Number(configured);
+    if (configured.trim() && Number.isInteger(value) && value >= min && value <= max) return value;
+    console.warn(`[serve] ${name} 配置无效，使用 ${defaultValue}`);
+    return defaultValue;
+  }
+  const dtsStatistics = new DtsStatisticsCollector({
+    dataDir,
+    accounts: () => dtsStatisticsAccounts(listPlGroups(dataDir)),
+    gateway: issueDts instanceof McpDtsGateway ? issueDts : undefined,
+    createdField: flag("--dts-stats-created-field")?.trim() || undefined,
+    intervalMs: dtsStatisticsSetting("dts-stats-interval-s", 86_400, 0, 7 * 86_400) * 1000,
+    retentionDays: dtsStatisticsSetting("dts-stats-retention-days", 30, 1, 3650),
+    log: message => console.warn(`[dts-statistics] ${message}`),
+  });
+  dtsStatistics.start();
+
   // 正式前端:--web <dist> 显式指定;web/dist 存在时自动接上
   // (构建过就用正式版,没构建就是零构建演示页,永远有页面可开)。
   const webRoot = flag("--web")
@@ -1243,12 +1256,12 @@ async function main(): Promise<void> {
          existsSync(join(dir, "index.html")));
   if (webRoot) console.log(`[serve] 正式前端: ${webRoot}`);
   warnStaleWeb(webRoot);
-  // --host 0.0.0.0 = 暴露给内网同事用(默认只听本机回环——不声明
+  // --host 0.0.0.0 = 暴露给私有网络同事用(默认只听本机回环——不声明
   // 就不上网,是姿态不是疏忽)。暴露时登录/权限本来就在,但要认两条:
-  // 内网是明文 http(会话 cookie 可被同网段嗅探,正式部署前加反代
+  // 私有网络是明文 http(会话 cookie 可被同网段嗅探,正式部署前加反代
   // TLS);工作机合盖=全员断线,它是工作站不是服务器。
   const server = createTaskServer(service, {
-    webRoot, auth, lubanApproval, lubanKnowledgeToken: lubanPluginToken, issueFlow, pipelineRepairs, mcpGateway,
+    webRoot, auth, lubanApproval, lubanKnowledgeToken: lubanPluginToken, issueFlow, pipelineRepairs, mcpGateway, dtsStatistics,
     // 问题路由直连所需的 DTS 网关与台账日志(与问题服务同一实例/口径)。
     dts: issueDtsGateway,
     log: issueLog,
@@ -1258,6 +1271,7 @@ async function main(): Promise<void> {
   const terminate = async (signal: "SIGTERM" | "SIGINT") => {
     if (terminating) return;
     terminating = true;
+    dtsStatistics.stop();
     await stopDiagnostics();
     console.log(`[serve] 收到 ${signal}，停止接单并清理会话/任务容器...`);
     // Docker 默认只给 10 秒优雅退出。任务容器清理或外部连接偶发卡住
@@ -1333,7 +1347,7 @@ async function main(): Promise<void> {
     console.log(`[serve] http://${bindHost}:${actual}  (数据目录 ${dataDir})`);
     if (publicUrl) console.log(`[serve] 通知访问地址:${publicUrl}`);
     if (bindHost !== "127.0.0.1") {
-      console.log("[serve] 已对外监听:同事经内网 IP 访问;明文 http,"
+      console.log("[serve] 已对外监听:同事经私有网络 IP 访问;明文 http,"
         + "正式部署前套反代 TLS");
     }
     console.log("[serve] 前台进程:关掉这个终端/断开 SSH 服务就没了。"
@@ -1341,6 +1355,9 @@ async function main(): Promise<void> {
     listening();
   }));
   if (await startup.run(restoreTasks, console.error) && !terminating) {
+    // 遗留容器清理和任务恢复成功后，才能删除问题工作区。
+    setTimeout(issueDiskSweep, 60_000).unref();
+    setInterval(issueDiskSweep, 3_600_000).unref();
     setImmediate(() => void sweepStorage());
     setInterval(() => void sweepStorage(), 24 * 60 * 60_000).unref();
   }
@@ -1350,7 +1367,7 @@ async function main(): Promise<void> {
  *
  * `web/dist` 是 gitignore 的(构建产物不进仓),所以**拉了新代码不重新
  * 构建,页面就还是旧的**——而页面不会自己声明版本,人只会觉得"这个功能
- * 坏了/点不了",其实是他手上那份前端根本没有这段代码(内网实测:界面
+ * 坏了/点不了",其实是他手上那份前端根本没有这段代码(私有网络实测:界面
  * 是 25 个提交之前构建的)。零构建是本仓的原则,但 web/ 是唯一例外,
  * 这一句提醒就是那个例外的守卫。
  *

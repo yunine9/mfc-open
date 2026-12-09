@@ -178,7 +178,7 @@ def _standalone_config(terminal_state=None):
     return merged
 
 # 自动推导范围的上限。用户没点名文件时范围来自"整棵工作树的脏文件",
-# 而脏文件数量不受流程控制:内网实测有仓没忽略 node_modules,几千个依赖文件
+# 而脏文件数量不受流程控制:私有网络实测有仓没忽略 node_modules,几千个依赖文件
 # 全成了范围,被拼进任务卡的"本次子任务范围"一行里无穷重复,Agent 当场卡死。
 # 依赖目录与编译产物已在 source_paths 统一排除,这里再留一道有界防线。
 #

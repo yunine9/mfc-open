@@ -252,7 +252,7 @@ test("/environments/test:用现输密码探测、不落任何存储;坏入参 40
     assert.equal(untouched.targets.length, 0, "校验打回时不发起探测");
   }
 
-  // 未登录:与 CRUD 同一口径 401,连接器不被调用(匿名不能借接口扫内网)。
+  // 未登录:与 CRUD 同一口径 401,连接器不被调用(匿名不能借接口扫私有网络)。
   const anonProbe = fakeConnector(() => ({ ok: true }));
   const anon = await drive("POST", ["environments", "test"],
     { registry, authEnabled: true, probeConnector: anonProbe.connector },

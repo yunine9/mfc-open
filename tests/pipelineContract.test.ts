@@ -1,6 +1,6 @@
 /**
  * 流水线契约纯函数:防过期结果选取、结构化失败摘要、不可修工具分诊。
- * 全部来自 2026-08-28 内网对比报告(mae-flow-cloud vs toolkit)的
+ * 全部来自 2026-08-28 私有网络对比报告(mae-flow-cloud vs toolkit)的
  * 差距修复——修复环"一直拿不全/拿不准流水线信息"的根子。
  */
 import { test } from "node:test";
@@ -10,10 +10,10 @@ import { type AddressInfo } from "node:net";
 import {
   onlyUnfixableToolFailures,
   parsePipelineChecks,
-  selectTerminalRun,
   summarizeFailedChecks,
 } from "../src/pipelineContract.ts";
-import { getPipelineStatus } from "../src/pipelineClient.ts";
+import { observedPipelineRun } from "../src/pipelineHandoff.ts";
+import { getPipelineStatus, parsePipelineStatus } from "../src/pipelineClient.ts";
 
 const SHA = "a".repeat(40);
 const OTHER = "b".repeat(40);
@@ -36,34 +36,43 @@ test("超限指标不被普通缺陷摘要预算挤掉，不解释 DT 的含义"
 test("防过期结果:is_valid=false 与绑错 SHA 的 run 一律拒收", () => {
   // MR 头上无有效流水线时平台挂旧分支的灯(对比报告头号根因):
   // 旧绿灯不背书新代码,旧红灯也不许触发白烧的修复轮。
-  const stale = selectTerminalRun([
-    { status: "success", is_valid: false },
-    { status: "failed", sha: OTHER },
-  ], SHA);
-  assert.equal(stale.run, undefined);
-  assert.equal(stale.rejected.length, 2);
-  assert.match(stale.rejected[0], /is_valid/);
-  assert.match(stale.rejected[1], /过期结果/);
+  assert.equal(observedPipelineRun(SHA, { status: "failed", runs: [
+    { status: "success", is_valid: false }, { status: "failed", sha: OTHER },
+  ] }), undefined);
+  assert.equal(observedPipelineRun(SHA, { status: "failed", runs: [
+    { status: "running" }, { status: "failed", sha: SHA, is_valid: true },
+  ] })?.status, "failed");
+  assert.equal(observedPipelineRun(SHA, { status: "success" })?.status, "success");
+});
 
-  // 绑对 SHA 的终态照常选中;不带回显字段的老配置保持旧行为。
-  const good = selectTerminalRun([
-    { status: "running" },
-    { status: "failed", sha: SHA, is_valid: true },
-  ], SHA);
-  assert.equal(good.run?.status, "failed");
-  const legacy = selectTerminalRun([{ status: "success" }], SHA);
-  assert.equal(legacy.run?.status, "success");
-  assert.equal(legacy.rejected.length, 0);
+test("同一提交重跑时保留本次运行编号，尚在运行或失效的最新记录会覆盖旧绿灯", () => {
+  const result = (extra: Record<string, unknown>) => parsePipelineStatus({ runs: [
+    { sha: SHA, status: "success", pipeline_id: 21 },
+    { sha: SHA, status: "running", pipeline_id: "123456789012345678901", ...extra },
+  ] });
+  const running = observedPipelineRun(SHA, result({}));
+  assert.equal(running?.status, "running");
+  assert.equal(running?.pipeline_id, "123456789012345678901");
+  assert.equal(observedPipelineRun(SHA, result({ is_valid: false })), undefined);
+  assert.equal(observedPipelineRun(SHA, parsePipelineStatus({ status: "success", pipeline_id: 21 }))?.pipeline_id, "21");
+});
+
+test("适配层返回损坏的提交、运行编号或有效性标记时，不能降级成无身份的旧版绿灯", () => {
+  for (const invalid of [{ sha: 42 }, { sha: " " }, { pipeline_id: {} }, { pipeline_id: Number.MAX_SAFE_INTEGER + 1 },
+    { is_valid: "false" }, { is_valid: null }]) {
+    assert.throws(() => parsePipelineStatus({ runs: [{ status: "success", ...invalid }] }));
+  }
+  assert.equal(parsePipelineStatus({ status: "success" }).runs[0].status, "success");
 });
 
 test("checks 粒度:stage/tool/details 宽进,畸形明细丢弃不整包作废", () => {
   const checks = parsePipelineChecks([
     {
       dimension: "CODECHECK", status: "failed",
-      job: "codecheck", stage: "quality", tool: "CodeCheck",
+      job: "codecheck", stage: "quality", tool: "CodeCCP",
       details: [
         { rule: "G.FMT.01", file: "src/a.cpp", line: 42,
-          severity: "major", tool: "CodeCheck", message: "缺少空格" },
+          severity: "major", tool: "CodeCCP", message: "缺少空格" },
         { message: "" },              // 空 message 丢弃
         "not-an-object",              // 畸形丢弃
         { message: "无定位也算数" },
@@ -73,7 +82,7 @@ test("checks 粒度:stage/tool/details 宽进,畸形明细丢弃不整包作废"
   ]);
   assert.ok(checks);
   assert.equal(checks![0].stage, "quality");
-  assert.equal(checks![0].tool, "CodeCheck");
+  assert.equal(checks![0].tool, "CodeCCP");
   assert.equal(checks![0].details?.length, 2);
   assert.equal(checks![0].details?.[0].line, 42);
   const mrLevel = parsePipelineChecks([{
@@ -91,7 +100,7 @@ test("结构化失败摘要:点名 stage/job/工具与缺陷定位,超量截断"
   const lines = summarizeFailedChecks([
     {
       dimension: "CODECHECK", status: "failed", stage: "quality",
-      job: "codecheck-job", tool: "CodeCheck",
+      job: "codeccp-job", tool: "CodeCCP",
       details: Array.from({ length: 10 }, (_ignored, index) => ({
         rule: "R" + index, file: "src/f.cpp", line: index + 1,
         message: "问题 " + index,
@@ -99,7 +108,7 @@ test("结构化失败摘要:点名 stage/job/工具与缺陷定位,超量截断"
     },
     { dimension: "UT", status: "success" },
   ], 3);
-  assert.match(lines[0], /CODECHECK\(stage=quality job=codecheck-job tool=CodeCheck\)/);
+  assert.match(lines[0], /CODECHECK\(stage=quality job=codeccp-job tool=CodeCCP\)/);
   assert.match(lines[0], /缺陷 10 条/);
   assert.match(lines[1], /src\/f\.cpp:1 \[R0\] 问题 0/);
   assert.match(lines[4], /还有 7 条/);
@@ -131,7 +140,7 @@ test("不可修工具分诊:全体命中且有证据才成立,拿不准照常派
     dimension: "CODECHECK", status: "failed",
     details: [
       { tool: "SuperChecker", message: "x" },
-      { tool: "CodeCheck", message: "y" },
+      { tool: "CodeCCP", message: "y" },
     ],
   }], ["SuperChecker"]), false);
   // 名单没配 = 分诊关闭。

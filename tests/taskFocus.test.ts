@@ -1,6 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { projectTaskFocus } from "../src/taskFocus.ts";
+import { projectStatusLabel, projectTaskFocus } from "../src/taskFocus.ts";
+
+test("Agent 修改需求期间显示处理中，结束后恢复等待确认", () => {
+  const task = { status: "waiting_for_human", waiting: {
+    step: "cloud_requirement_analysis_confirm", question: { questions: [{}] },
+  }, requirement_revision: { state: "running" } };
+  assert.equal(projectStatusLabel(task), "正在修改需求");
+  assert.equal(projectTaskFocus(task).headline, "Agent 正在修改需求文档");
+  assert.equal(projectTaskFocus(task).needs_attention, false);
+  const done = { ...task, requirement_revision: undefined };
+  assert.equal(projectStatusLabel(done), "等你决定");
+  assert.equal(projectTaskFocus(done).needs_attention, true);
+});
 
 test("任务焦点:人工决定明确说明数量与放行后的动作", () => {
   const result = projectTaskFocus({

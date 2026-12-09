@@ -24,7 +24,7 @@ test("工作台后台轮询保留文档、图表和差异正文，真实改动�
     const html = join(dir, "check.html");
     writeFileSync(html, '<!doctype html><meta charset="utf-8"><div id="app"></div><pre id="result"></pre><script>'
       + built.outputFiles[0].text.replaceAll("</script", "<\\/script") + "</script>");
-    for (const mode of ["doc", "diff"]) {
+    for (const mode of ["doc", "diff", "waiting-review"]) {
       const dump = join(dir, `${mode}.html`);
       
       await browserResultDump(chrome, ["--headless=new", "--disable-gpu", "--no-first-run",
@@ -37,10 +37,9 @@ test("工作台后台轮询保留文档、图表和差异正文，真实改动�
       assert.equal(value.error, undefined, `${mode}: ${value.error}`);
       assert.equal(value.stable, true);
       assert.equal(value.updated, true);
-      if (mode === "doc") {
-        assert.equal(value.storyFullscreen, true);
-        assert.equal(value.documentBeforeGit, true);
-      }
+      if (mode === "doc") assert.equal(value.storyFullscreen, true);
+      if (mode === "diff") assert.ok(value.diffListRequests > 0);
+      else assert.equal(value.diffListRequests, 0);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

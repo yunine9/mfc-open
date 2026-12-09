@@ -1,3 +1,4 @@
+import { addDataIntegrityNotice, reportDataIntegrity } from "./dataIntegrity.ts";
 import { resolveBusinessModuleIds } from "./businessModuleIdentity.ts";
 /** Human-maintained manuals. One atomic record holds original text and its audit trail. */
 import { createHash, randomUUID } from "node:crypto";
@@ -63,7 +64,8 @@ function readStoredKnowledgeDocument(dir: string, id: string): KnowledgeDocument
   try { return storedDocument(JSON.parse(readFileSync(path, "utf8")), id); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw error;
-    throw new Error(`记录损坏：knowledge-documents/${id}.json`);
+    reportDataIntegrity(dir, path, error, { area: "knowledge-documents", operation: "读取知识记录" });
+    throw new Error("知识记录损坏，暂时无法读取", { cause: error });
   }
 }
 export function readKnowledgeDocument(dir: string, id: string): KnowledgeDocument {
@@ -92,8 +94,7 @@ export function listKnowledgeDocumentFacts(dir: string, warnings?: string[]): Kn
   for (const name of readdirSync(root(dir)).filter(name => /^kd-[a-f0-9-]{36}\.json$/.test(name) && !knowledgeDeleted(dir, name.slice(0, -5)))) {
     try { facts.push(readKnowledgeDocumentFacts(dir, name.slice(0, -5))); }
     catch {
-      const warning = `请检查损坏的知识记录：knowledge-documents/${name}；其余任务照常可用`;
-      if (warnings && !warnings.includes(warning)) warnings.push(warning);
+      addDataIntegrityNotice(warnings);
     }
   }
   return facts;
@@ -108,8 +109,7 @@ export function listKnowledgeDocuments(dir: string, warnings?: string[]): Knowle
   for (const name of readdirSync(root(dir)).filter(name => /^kd-[a-f0-9-]{36}\.json$/.test(name) && !knowledgeDeleted(dir, name.slice(0, -5)))) {
     try { documents.push(readKnowledgeDocument(dir, name.slice(0, -5))); }
     catch {
-      const warning = `请检查损坏的知识记录：knowledge-documents/${name}；其余任务照常可用`;
-      if (warnings && !warnings.includes(warning)) warnings.push(warning);
+      addDataIntegrityNotice(warnings);
     }
   }
   return documents.sort((a, b) => b.history.at(-1)!.at.localeCompare(a.history.at(-1)!.at));
@@ -129,7 +129,7 @@ export function listFormalKnowledgeDocumentMetadata(dir: string): KnowledgeDocum
         const metadata = documentMetadata.read(file(dir, id), () => metadataOf(readStoredKnowledgeDocument(dir, id)));
         const resolved = { ...metadata, module_ids: resolveBusinessModuleIds(dir, metadata.module_ids) };
         if (withoutBoundModuleDrafts(dir, [{ ...resolved, content: "" }]).length) documents.push(resolved);
-      } catch { /* 与正文目录一致：坏记录由任务中心报告，其余知识继续可读。 */ }
+      } catch { /* 读取端已记录诊断，其余知识仍可读。 */ }
     }
   }
   documents.sort((a, b) => b.history.at(-1)!.at.localeCompare(a.history.at(-1)!.at));
@@ -162,7 +162,12 @@ export function readKnowledgeDocumentVersion(dir: string, id: string, revision: 
   const current = readStoredKnowledgeDocument(dir, id);
   if (current.revision !== revision && !current.history.some(h => h.revision === revision)) throw new Error("该版本尚未发布或不存在");
   if (current.revision === revision) retainVersion(dir, current);
-  return JSON.parse(readFileSync(join(versionRoot(dir, id), `${revision}.json`), "utf8"));
+  const path = join(versionRoot(dir, id), `${revision}.json`);
+  try { return JSON.parse(readFileSync(path, "utf8")); }
+  catch (error) {
+    reportDataIntegrity(dir, path, error, { area: "knowledge-documents", operation: "读取知识版本" });
+    throw new Error("知识版本暂时无法读取", { cause: error });
+  }
 }
 /** 归档删除操作只读取删除记录绑定的精确版本；普通读取和知识消费仍拒绝已删除知识。 */
 export function readKnowledgeArchiveVersion(dir: string, id: string, revision: string): KnowledgeDocumentVersion {
@@ -178,8 +183,9 @@ export function readKnowledgeArchiveVersion(dir: string, id: string, revision: s
         || typeof value.operator !== "string" || !value.operator.trim()) throw new Error("归档版本形状不正确");
     return { document, published_at: value.published_at, operator: value.operator };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("已删除知识的精确归档版本未保留，请检查删除记录与版本文件");
-    throw new Error(`归档版本记录损坏：knowledge-document-versions/${id}/${revision}.json`);
+    reportDataIntegrity(dir, path, error, { area: "knowledge-documents", operation: "读取归档版本" });
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("已删除知识的精确归档版本未保留");
+    throw new Error("归档版本记录损坏，暂时无法读取", { cause: error });
   }
 }
 const archiveVersionFacts = new FileProjectionCache<KnowledgeDocumentFacts>();

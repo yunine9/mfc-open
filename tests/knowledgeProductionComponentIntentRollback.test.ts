@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics } from "../src/dataIntegrity.ts";
 import assert from "node:assert/strict";
 import { seedTechnologyStacks } from "./fixtures/technologyStacks.ts";
 import fs from "node:fs";
@@ -83,7 +84,7 @@ for (const boundary of ["record"] as const) test(`生产线验收10/14（F8）�
     f.research.recoverPublications();
     assert.equal(fs.readFileSync(f.formalPath, "utf8"), bytes, "恢复必须保留人工restore后的内容、元信息和历史，不能再安装冻结B");
     assert.deepEqual(readKnowledgeDocument(f.dir, f.first.id).history, restored.history);
-    assert.ok(f.research.warnings().some(warning => warning.includes(f.id) && /新版本|人工|变化|历史|覆盖/.test(warning)), "回到旧内容也是新的人为事实，必须点名解释冲突");
+    assert.ok(dataIntegrityDiagnostics(f.dir).some(record => record.task_id === f.id && /新版本|人工|变化|历史|覆盖/.test(record.reason)), "回到旧内容也是新的人为事实，必须点名解释冲突");
     assert.ok(JSON.parse(fs.readFileSync(f.recordPath, "utf8")).publication_intent);
     assert.equal(f.manager.componentArchive(f.id), undefined, "发布与恢复均不能创建归档任务");
   } finally { renameMock?.mock.restore(); syncBuiltinESMExports(); await f.close(); }

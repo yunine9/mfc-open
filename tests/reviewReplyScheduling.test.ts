@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TaskService } from "../src/taskService.ts";
+import { AnnotationStore } from "../src/annotations.ts";
 import { DeliveryOutbox } from "../src/deliveryOutbox.ts";
 
 function fixture() {
@@ -17,12 +18,13 @@ function fixture() {
   Object.assign(api, { options: { delivery: { pollIntervalMs: 1 } },
     tasks: new Map([["t", task]]), effectivePlatformUrl: () => "http://platform",
     deliveryOutbox: () => outbox, platformIdentity: () => ({}), persist: () => {},
+    annotations: () => new AnnotationStore(join(workspace, "annotations.jsonl")),
     refreshOwnerInputs: () => {},
     bypass: (_task: unknown, _name: string, promise: Promise<unknown>) => {
       if (promise) background.push(promise);
     } });
   const enqueue = (id: string) => outbox.enqueueReviewReply({ discussion_id: id,
-    repo: "repo", mr: 1, body: "已修", resolve: false, expected_sha: "abc" });
+    repo: "repo", mr: 1, body: "已修", source_revision: 1, resolve: false, expected_sha: "abc" });
   return { api, task, outbox, enqueue, background,
     cleanup: () => rmSync(workspace, { recursive: true, force: true }) };
 }
@@ -45,7 +47,7 @@ test("慢回复耗尽预算后，重启仍先发没轮到的回复；并发 flus
         init.signal!.addEventListener("abort", () => reject(new Error("timeout")), { once: true });
       });
     }
-    return new Response("{}", { status: 200 });
+    return Response.json({ replied: true, resolved: false });
   });
   try {
     f.enqueue("slow"); f.enqueue("fast");
@@ -60,7 +62,7 @@ test("慢回复耗尽预算后，重启仍先发没轮到的回复；并发 flus
     controller = new AbortController();
     retry = true;
     await f.api.flushReviewReplyOutbox(f.task);
-    assert.match(calls[1], /\/fast\/reply$/);
+    assert.match(calls[1], /\/fast\/reply-versioned$/);
     assert.equal(f.outbox.list().find(item => item.payload.discussion_id === "fast")?.state, "delivered");
     await f.api.flushReviewReplyOutbox(f.task);
     assert.equal(calls.filter(url => url.includes("/fast/")).length, 1);
@@ -72,19 +74,23 @@ for (const terminal of ["completed", "canceled", "settling", "new_push"]) {
     const f = fixture();
     let release!: (response: Response) => void;
     let calls = 0;
+    let onStart!: () => void;
+    const started = new Promise<void>(resolve => { onStart = resolve; });
     t.mock.method(globalThis, "fetch", () => {
       calls++;
+      onStart();
       return new Promise<Response>(resolve => { release = resolve; });
     });
     try {
       f.enqueue("one"); f.enqueue("two");
       const running = f.api.flushReviewReplyOutbox(f.task);
+      await started;
       f.task.summary.status = ["settling", "new_push"].includes(terminal) ? "verifying" : terminal;
       if (terminal === "settling") f.task.mergeSettlement = Promise.resolve();
       if (terminal === "new_push") f.task.summary.delivery.git_push.sha = "new-sha";
       const status = f.task.summary.status;
       f.task.summary.detail = "终态";
-      release(new Response("{}", { status: 200 }));
+      release(Response.json({ replied: true, resolved: false }));
       await running;
       assert.equal(calls, 1);
       assert.equal(f.outbox.list()[0].state, "delivered");
@@ -113,8 +119,23 @@ test("MR 监控在回复请求未完成时仍能发现合入，且不会重新�
     await f.api.watchMerge(f.task, 0);
     assert.equal(settled, true);
     assert.equal(f.outbox.list()[0].state, "pending", "合入观察无需等回复完成");
-    release(new Response("{}", { status: 200 }));
+    release(Response.json({ replied: true, resolved: false }));
     await Promise.all(f.background);
     assert.equal(f.task.summary.status, "completed");
   } finally { clearInterval(keepAlive); f.cleanup(); }
+});
+
+test("已有发布记录缺少解决证明时，提示人工核对并保留已回复事实", async t => {
+  const f = fixture();
+  const sent = t.mock.method(globalThis, "fetch", () => assert.fail("升级时不重复发布旧正文"));
+  try {
+    const item = f.outbox.enqueueReviewReply({ discussion_id: "legacy", source_revision: 1, repo: "repo", mr: 1,
+      body: "已经回复", resolve: true, expected_sha: "abc" });
+    f.outbox.markDelivered(item.id);
+    assert.equal(await f.api.flushReviewReplyOutbox(f.task), true);
+    assert.equal(sent.mock.callCount(), 0);
+    assert.equal(f.outbox.list()[0].state, "delivered");
+    assert.equal(f.outbox.list()[0].resolved, undefined);
+    assert.match(f.task.summary.delivery.waiting_on, /尚未确认讨论已解决/);
+  } finally { f.cleanup(); }
 });

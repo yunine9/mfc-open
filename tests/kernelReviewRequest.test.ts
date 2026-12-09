@@ -15,8 +15,8 @@ import { KernelHost } from "../src/kernelHost.ts";
 import { TaskService, type TaskSummary } from "../src/taskService.ts";
 
 const kernel = resolve(process.env.MAE_FLOW_HOME ?? "kernel");
-const confirm = "交付增量无需调整，确认推送";
-for (const answer of [confirm, "先调整"]) {
+const confirm = "代码检视通过";
+for (const answer of [confirm, "交付增量无需调整，确认推送", "先调整"]) {
   test(`真实 Cloud 回答 ${answer} 经 Hook 回传，旧指纹不再制造第二张卡`, async t => {
     const cwd = mkdtempSync(join(tmpdir(), "mfc-kernel-review-"));
     t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -32,8 +32,9 @@ for (const answer of [confirm, "先调整"]) {
     }));
     writeFileSync(join(cwd, "a.txt"), "final version before first question\n");
     const command = `python3 '${join(kernel, "scripts/mae-flow.py")}' done`;
+    const accept = answer === "先调整" ? confirm : answer;
     const model = new ScriptedModelServer([
-      { tool: { name: "AskUserQuestion", input: { questions: [{ question: "交付是否确认？", options: [confirm, "先调整"], recommended: confirm }] } } },
+      { tool: { name: "AskUserQuestion", input: { questions: [{ question: "本次代码是否需要调整？", options: [accept, "先调整"], recommended: accept }] } } },
       { tool: { name: "bash", input: { command } } }, { text: "已处理真实决定" },
     ]);
     await model.start(); t.after(() => model.stop());
@@ -54,12 +55,12 @@ for (const answer of [confirm, "先调整"]) {
     assert.equal(outcome.status, "waiting_for_human", readFileSync(join(cwd, "events.jsonl"), "utf8"));
     const waiting = outcome.waiting!;
     const resolved = gate.resolve(waiting.waiting_id, { stateVersion: waiting.state_version,
-      decision: answer, answers: { "交付是否确认？": answer }, notes: "通知服务手机审批" });
+      decision: answer, answers: { "本次代码是否需要调整？": answer }, notes: "小协作平台手机审批" });
     assert.equal((await session.resumeWithDecision(resolved)).status, "turn_finished");
     assert.equal(gate.all().length, 1, "只出现 Agent 最初的问题");
     const after = JSON.parse(readFileSync(join(cwd, ".mae-flow.json"), "utf8"));
-    assert.equal(after.current, answer === confirm ? "push" : "delivery_review");
-    if (answer === confirm) assert.equal(after.approval_request, undefined);
+    assert.equal(after.current, answer === "先调整" ? "delivery_review" : "push");
+    if (answer !== "先调整") assert.equal(after.approval_request, undefined);
   });
 }
 

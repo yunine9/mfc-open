@@ -1,16 +1,4 @@
-/**
- * 模型网关连通性测试(管理页「测试连通」的后半边)。
- *
- * 一次 POST 同时回答两件事:
- * 1. 网络连通——网关可解析、可建连、TLS 正常(收到任何 HTTP 状态码即算通,
- *    拒连/超时/DNS/证书按原因分类报给人);
- * 2. 模型问答——与生产同款的 Anthropic Messages 请求(pi 走官方 SDK,
- *    同一发 x-api-key + /v1/messages),验证 200 且回复非空,并区分
- *    密钥错/路径错/模型名错/限流/网关 5xx/空回复。
- *
- * 刻意不引新依赖:pi-ai 只是传递依赖,直接 import 它是拿解析器赌博;
- * 裸 fetch 复刻线上流量,诊断粒度(HTTP 状态码原文)反而更细。
- */
+/** 模型网关自检：基础问答核对网络与响应，OpenAI Chat 另发一条小请求探测 developer 角色。 */
 
 import type {
   SystemCheckItem,
@@ -18,6 +6,9 @@ import type {
   SystemCheckStatus,
 } from "./taskService.ts";
 import { jsonProviders, type ModelsFormPatch, type ModelsSettings } from "./settings.ts";
+
+import { formatModelFailure, looksLikeRateLimited, modelFailureFromBody, parseModelFailure } from "./modelFailure.ts";
+import { sseEventData } from "./modelStreamErrors.ts";
 
 export class GatewayCheckError extends Error {}
 
@@ -124,16 +115,13 @@ function chatItem(
   elapsedMs: number,
   endpoint: string,
 ): SystemCheckItem {
-  const gatewayMessage = (() => {
-    try {
-      const parsed = JSON.parse(bodyText) as {
-        error?: { message?: unknown }; message?: unknown };
-      const message = parsed.error?.message ?? parsed.message;
-      return message ? String(message).slice(0, 160) : "";
-    } catch {
-      return "";
-    }
-  })();
+  const failure = parseModelFailure(bodyText);
+  const gatewayMessage = failure ? formatModelFailure({ ...failure, http_status: status }) : "";
+  if (status === 200 && failure) {
+    return { key: "chat", label: "模型问答", status: "error",
+      detail: `网关返回错误(HTTP 200):${gatewayMessage}`,
+      suggestion: "按错误类型、代码和原文核对网关配置" };
+  }
   if (status === 200) {
     const reply = extractReply(api, bodyText);
     if (!reply) {
@@ -152,7 +140,7 @@ function chatItem(
   }
   if (status === 404) {
     return { key: "chat", label: "模型问答", status: "error",
-      detail: "网关返回 404:接口路径不存在",
+      detail: `网关返回 404:接口路径不存在${gatewayMessage ? `:${gatewayMessage}` : ""}`,
       suggestion: `按 ${WIRE[api].label} 格式,测试请求发往 ${endpoint};`
         + "确认网关地址与所选接口格式匹配" };
   }
@@ -163,19 +151,19 @@ function chatItem(
   }
   if (status === 429) {
     return { key: "chat", label: "模型问答", status: "warning",
-      detail: "网关可达且密钥有效,但当前限流(429)",
-      suggestion: "网关与密钥本身没问题;稍后重试或调大配额" };
+      detail: `网关返回 HTTP 429${gatewayMessage ? `:${gatewayMessage}` : ""}`,
+      suggestion: "按错误原文核对网关限流、配额与请求兼容性" };
   }
   if (status >= 500) {
     return { key: "chat", label: "模型问答", status: "error",
       detail: `网关服务端错误(HTTP ${status})`
         + (gatewayMessage ? `:${gatewayMessage}` : ""),
-      suggestion: "网络与密钥已通过;联系网关维护方排查服务端" };
+      suggestion: "联系网关维护方按错误原文排查服务端" };
   }
   return { key: "chat", label: "模型问答", status: "warning",
     detail: `网关返回了非预期状态 HTTP ${status}`
       + (gatewayMessage ? `:${gatewayMessage}` : ""),
-    suggestion: "网络与密钥大概率没问题;核对网关对该接口的支持程度" };
+    suggestion: "核对网关对该接口的支持程度" };
 }
 
 function extractReply(api: GatewayApi, bodyText: string): string {
@@ -218,8 +206,67 @@ const WIRE: Record<GatewayApi, {
   },
 };
 
-/** 一次真实请求,两项结论。网络项看"有没有 HTTP 响应",问答项看
- * "响应说了什么"——同一发请求,不重复打网关。 */
+/** 错误帧或结束帧一到就返回，避免网关不关连接时把已有错误覆盖成超时。 */
+async function developerProbeBody(response: Response): Promise<string> {
+  if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return response.text();
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
+  let reply = "";
+  const result = () => JSON.stringify({ choices: [{ message: { content: reply } }] });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      pending += decoder.decode(value, { stream: !done });
+      const frames = pending.split(/\r?\n\r?\n|\r\r/);
+      pending = frames.pop() ?? "";
+      if (done) frames.push(pending);
+      for (const frame of frames) {
+        const data = sseEventData(frame) as any;
+        const error = modelFailureFromBody(data, response.status);
+        if (error) return formatModelFailure(error);
+        reply += data?.choices?.[0]?.delta?.content ?? "";
+        if (data?.choices?.[0]?.finish_reason || /^data: *\[DONE\]\s*$/m.test(frame)) return result();
+      }
+      if (done) return result();
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+/** 不改保存的配置。探测失败只报告证据，不把限流或超时判成角色不受支持。 */
+async function checkDeveloperRole(
+  target: GatewayTarget, endpoint: string, signal: AbortSignal,
+): Promise<SystemCheckItem> {
+  const base = { key: "developer_role", label: "developer 角色兼容性" };
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST", signal,
+      headers: { "content-type": "application/json", ...WIRE[target.api].headers(target.apiKey) },
+      body: JSON.stringify({ model: target.model, max_tokens: 256, stream: true,
+        messages: [{ role: "developer", content: "连通性测试，请只回复：正常" },
+          { role: "user", content: "开始测试" }] }),
+    });
+    const body = await developerProbeBody(response);
+    const check = chatItem("openai-completions", response.status, body, 0, endpoint);
+    if (check.status === "ok") return { ...base, status: "ok", detail: "网关接受 developer 角色并返回了文本" };
+    const failure = parseModelFailure(body);
+    const roleRejected = !looksLikeRateLimited(body)
+      && /developer/i.test(failure?.message ?? body)
+      && /unsupported|not supported|not allowed|invalid|不支持|不允许/i.test(`${failure?.code ?? ""} ${failure?.message ?? body}`);
+    return { ...base, status: "warning", detail: `developer 角色探测未通过：${check.detail}`,
+      suggestion: roleRejected
+        ? "在该模型的 compat 中设置 supportsDeveloperRole:false，使用 system 角色；保存后重跑任务"
+        : "本次无法确认角色兼容性；按网关原文排查后重测" };
+  } catch (error) {
+    return { ...base, status: "warning",
+      detail: signal.aborted ? "developer 角色探测超时，无法确认兼容性" : `developer 角色探测失败：${flattenError(error)}`,
+      suggestion: "基础问答结果仍有效；检查网关后重测角色兼容性" };
+  }
+}
+
+/** 基础问答成功后才探测角色；两次请求共用总超时预算，均不自动重试。 */
 export async function checkModelGateway(
   target: GatewayTarget,
   timeoutMs = 15_000,
@@ -231,7 +278,8 @@ export async function checkModelGateway(
   const startedAt = Date.now();
   let bodyText = "";
   let network: SystemCheckItem;
-  let chat: SystemCheckItem | undefined;
+  let chat: SystemCheckItem;
+  let developerRole: SystemCheckItem | undefined;
   try {
     const response = await fetch(endpoint, {
       method: "POST",
@@ -259,6 +307,12 @@ export async function checkModelGateway(
     network = { key: "network", label: "网络连通", status: "ok",
       detail: `网关可达,已收到 HTTP 响应(${elapsed}ms)` };
     chat = chatItem(target.api, status, bodyText, elapsed, endpoint);
+    if (target.api === "openai-completions") {
+      developerRole = chat.status === "ok"
+        ? await checkDeveloperRole(target, endpoint, controller.signal)
+        : { key: "developer_role", label: "developer 角色兼容性", status: "warning",
+          detail: "基础问答未通过，角色测试已跳过" };
+    }
   } catch (error) {
     if (controller.signal.aborted) {
       network = { key: "network", label: "网络连通", status: "error",
@@ -272,7 +326,7 @@ export async function checkModelGateway(
   } finally {
     clearTimeout(timer);
   }
-  const items = [network, chat];
+  const items = [network, chat, ...(developerRole ? [developerRole] : [])];
   const overall: SystemCheckStatus = items.some((item) => item.status === "error")
     ? "error"
     : items.some((item) => item.status === "warning") ? "warning" : "ok";

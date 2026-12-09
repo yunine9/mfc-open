@@ -7,7 +7,22 @@ import { HumanGate } from '../src/humanGate.ts';
 import { AnnotationStore, type Annotation } from '../src/annotations.ts';
 import { collectOwnerInstructions, submittedReviewInputs, projectOwnerInstructions, renderAgentDecision, readMrDiscussionInputs } from '../src/ownerDecisionContext.ts';
 import { TaskService } from '../src/taskService.ts';
-import { recordTaskHostInstruction, taskOwnerInstructions, refreshOwnerInputProjection, createTaskHostTools } from '../src/taskHostTools.ts';
+import { recordTaskConversationInput, recordTaskHostInstruction, taskOwnerInstructions, refreshOwnerInputProjection, createTaskHostTools } from '../src/taskHostTools.ts';
+
+test('系统代交不产生责任人授权，兼容旧系统记录和真正的匿名答复', () => {
+  const gate = new HumanGate(join(mkdtempSync(join(tmpdir(), 'owner-decision-source-')), 'waiting.json'));
+  const resolve = (call: string, notes: string, source?: string) => {
+    const card = gate.createWaiting({ taskId: 'task', callId: call, step: 'inspect', questionInput: { questions: [{ question: '选哪种？' }] } });
+    return gate.resolve(card.waiting_id, { stateVersion: card.state_version, decision: '通过', notes,
+      continuation: source ? { decision_source: source } : undefined });
+  };
+  const system = resolve('current', '沿用已有授权', 'automatic');
+  resolve('legacy', '系统自动交卷(月光模式选择:通过),非人工现场答复；已提交结构化选项');
+  const human = resolve('anonymous', '采用旧系统的实际方案');
+  assert.deepEqual(collectOwnerInstructions('本地用户', [], gate.resolved()).map(item => item.id), [human.waiting_id]);
+  assert.doesNotMatch(renderAgentDecision(system), /答复人 本地用户|用户答复来源/);
+  assert.match(renderAgentDecision(human), /答复人 本地用户/);
+});
 
 test('task-21：真实决定账恢复后保留最终答复、问题语境和旧指令，原话不能被目标/回执替代', async t => {
   const root = mkdtempSync(join(tmpdir(), 'owner-decision-'));
@@ -130,10 +145,15 @@ test('入口拒绝的插话不进入后续决定上下文', async t => {
   t.after(() => service.shutdown());
   const id = service.create('保留当前行为').id;
   const task = (service as any).tasks.get(id);
+  task.summary.status = 'paused';
   await assert.rejects(service.interrupt(id, '这个请求未被送出', '本地用户'), /没有在跑/);
   task.summary.status = 'waiting_for_human';
   await assert.rejects(service.interrupt(id, '决定卡之外未送出的改口', '本地用户'), /决定卡/);
-  assert.deepEqual(taskOwnerInstructions((service as any).taskHostRuntime(task)).map(row => row.id), ['requirement']);
+  const host = (service as any).taskHostRuntime(task);
+  assert.deepEqual(taskOwnerInstructions(host).map(row => row.id), ['requirement']);
+  task.summary.status = 'queued';
+  await service.interrupt(id, '等待执行时补充覆盖租户边界', '本地用户');
+  assert.ok(taskOwnerInstructions(host).some(row => row.text === '等待执行时补充覆盖租户边界'));
 });
 
 test('批注送达附带的平台回执指令不能冒充责任人插话', async t => {
@@ -181,4 +201,27 @@ test('MR 原始意见与跨仓通知可恢复读取，显示名和观察时间�
   assert.equal(readMrDiscussionInputs(task.summary.workspace)[0].at, '2026-09-12T01:00:00.000Z');
   writeFileSync(path, '[]');
   assert.deepEqual(readMrDiscussionInputs(task.summary.workspace), [], '观察快照已空时不复活旧讨论');
+});
+
+test('记录临时工作只接受本任务已送达的版本和消息，保留责任人操作权限', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'work-context-'));
+  const service = new TaskService({dataDir:root,provider:'test',model:'test',modelsJson:{},maxConcurrent:0});
+  t.after(()=>service.shutdown());
+  const task = (service as any).tasks.get(service.create('检查临时工作权限').id);
+  task.summary.luban_account = 'owner';
+  const store = (service as any).annotations(task) as AnnotationStore;
+  const note = store.add({kind:'code',file:'a.ts',artifact:'diff',note:'修订',anchor:'a',line:1,author:'reviewer'});
+  const host = (service as any).taskHostRuntime(task);
+  const tools = createTaskHostTools(host);
+  const context = (args: object) => (tools.find(tool => tool.name === 'task_context')!.execute as any)('work', {view:'work', ...args});
+  assert.equal((await context({review:{id:note.id,revision:0}})).isError,true);
+  store.markSent([note.id],'interrupt');
+  assert.equal((await context({review:{id:note.id,revision:12}})).isError,true);
+  assert.equal((await context({review:{id:note.id,revision:0}})).isError,false);
+  assert.equal((await context({request_id:'其他任务的消息'})).isError,true);
+  const id = recordTaskConversationInput(task.summary,'补一份文档','reviewer').id;
+  assert.equal((await context({request_id:id})).isError,false);
+  assert.equal((await context({request_id:id,resume:true})).isError,true);
+  assert.equal((await context({resume:true})).isError,false);
+  assert.equal(recordTaskHostInstruction(task.summary,'改授权目标','reviewer'),undefined);
 });

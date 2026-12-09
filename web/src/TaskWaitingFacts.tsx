@@ -1,3 +1,4 @@
+import { visibleDecisionOptions } from "./taskWaiting";
 import { PersonName } from "./People";
 import type { TaskSummary } from "./api";
 import { Markdown } from "./markdown";
@@ -6,7 +7,7 @@ import { Markdown } from "./markdown";
 export function TaskWaitingFacts({ task }: { task: TaskSummary }) {
   const waiting = task.waiting;
   if (!waiting) return null;
-  const questions = waiting.question?.questions ?? [];
+  const questions = (waiting.question?.questions ?? []).map(item => ({ ...item, options: visibleDecisionOptions(waiting, item.options) }));
   return <section className="decision-card" aria-labelledby={`waiting-facts-${task.id}`}>
     <header className="decision-head">
       <div>

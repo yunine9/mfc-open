@@ -63,7 +63,7 @@ async function run() {
     await until(() => document.getElementById("app")?.textContent?.includes(task.title!), `${scenario.name}: workspace missing`);
     check(!retryButtons().length, `${scenario.name}: workspace still offers a participant retry`);
     check(!document.getElementById("app")?.textContent?.includes("账号未添加"), `${scenario.name}: workspace displays the participant error`);
-    const details = buttons().find(button => button.textContent?.trim().startsWith("任务详情"));
+    const details = buttons().find(button => button.getAttribute("aria-label") === "任务详情");
     check(details, `${scenario.name}: details action missing`);
     details!.click();
     await until(() => document.querySelector('[role="dialog"]')?.textContent?.includes("合入请求"), `${scenario.name}: MR details missing`);

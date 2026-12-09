@@ -23,6 +23,7 @@ import { resolve } from "node:path";
 import { deflateSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { DtsGatewayUnconfiguredError, McpGatewayError } from "./errors.ts";
+import type { DtsStatisticsTicket } from "../dtsStatisticsTypes.ts";
 
 export interface McpGatewayConfig {
   url: string;
@@ -59,7 +60,7 @@ export class McpGateway {
   }
 
   /** 用 MCP 网关同源 token 请求 DTS 域的文件(如问题单描述里的图片),
-   * 返回二进制与 MIME。描述内嵌图是内网地址且无 cookie 可带,浏览器
+   * 返回二进制与 MIME。描述内嵌图是私有网络地址且无 cookie 可带,浏览器
    * 直连必跨域失败——由后端代理一次,AI 会话页才有完整现场。 */
   async fetchWithAuth(url: string): Promise<{ data: Buffer; contentType: string }> {
     const headers: Record<string, string> = {};
@@ -110,8 +111,12 @@ export class McpGateway {
       if (sessionHeader) this.mcpSessionId = sessionHeader;
       if (!response.ok) {
         const text = await response.text().catch(() => "");
+        const retryAfter = response.headers.get("retry-after");
+        const retryAfterMs = retryAfter === null ? undefined
+          : /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
         throw new McpGatewayError(
-          `MCP 网关 HTTP ${response.status}: ${text.slice(0, 400)}`);
+          `MCP 网关 HTTP ${response.status}: ${text.slice(0, 400)}`, response.status,
+          Number.isFinite(retryAfterMs) ? retryAfterMs : undefined);
       }
       const contentType = response.headers.get("content-type") ?? "";
       if (contentType.includes("text/event-stream")) {
@@ -175,7 +180,7 @@ export class McpGateway {
     if (reply.error) {
       throw new McpGatewayError(
         `MCP ${method} 失败(${reply.error.code ?? "?"}): `
-        + String(reply.error.message ?? "").slice(0, 400));
+        + String(reply.error.message ?? "").slice(0, 400), reply.error.code);
     }
     return reply.result;
   }
@@ -199,7 +204,7 @@ export class McpGateway {
     args: Record<string, unknown>,
     timeoutMs = 60_000,
   ): Promise<unknown> {
-    // 华为 MCP 网关把 Java 方法参数映射成 arg0/arg1/... 且不保留参数
+    // 服务提供方 MCP 网关把 Java 方法参数映射成 arg0/arg1/... 且不保留参数
     // 名(实测:命名参数传过去被丢弃为 null,见 docs/mcp-dynamic-token-
     // and-healthcheck.md),所以按 Object.entries 的声明顺序补一份
     // argN;原始命名参数同时保留——标准 MCP 网关忽略 argN 不受影响。
@@ -216,7 +221,8 @@ export class McpGateway {
       return await this.rpc("tools/call", { name: tool, arguments: arguments_ }, timeoutMs);
     } catch (error) {
       const message = String((error as Error)?.message ?? error);
-      const sessionLost = /404|session|expired|not found/i.test(message);
+      const sessionLost = !(error instanceof McpGatewayError && error.status === 429)
+        && /404|session|expired|not found/i.test(message);
       if (!sessionLost || this.ready === false) throw error;
       this.ready = false;
       this.mcpSessionId = undefined;
@@ -227,7 +233,7 @@ export class McpGateway {
 
   /** 健康检查:握手 + tools/list。失败返回 ok:false 而不抛异常——健康
    * 检查的语义是"如实报告网关状态",不是把故障再炸一次给路由层。
-   * inputSchema 原样带回,华为网关的 arg0/arg1 形状要靠它对拍。
+   * inputSchema 原样带回,服务提供方网关的 arg0/arg1 形状要靠它对拍。
    * tokenSource 按此刻实际取没取到 token 区分:provider 配了但文件刚
    * 被删空,要显形为 未配置,不能谎报动态读取正常。 */
   async healthCheck(timeoutMs = 15_000): Promise<{
@@ -289,10 +295,18 @@ export function mcpResultText(result: unknown): string {
 
 // ---- DTS 问题单网关 ----
 
-/** DTS 文件域域名(描述内嵌图的 host)。与 MCP 网关不是一域,当前
- * 内网部署只有这一个文件域,先写死;多环境再升配置。ticketImages 的
- * 站内路径归一(#42)用同一常量判"绝对地址是不是本域",别抄两份。 */
-export const DTS_FILE_ORIGIN = "https://dts.example.com";
+function configuredAttachmentOrigin(): string | undefined {
+  const value = process.env.MFC_ISSUE_ATTACHMENT_ORIGIN?.trim();
+  if (!value) return undefined;
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.username || url.password
+      || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("附件服务需配置 HTTPS 来源地址");
+  }
+  return url.origin;
+}
+
+export const DTS_FILE_ORIGIN = configuredAttachmentOrigin() ?? "https://issues.example.test";
 
 export interface DtsTicketBrief {
   ticket: string;
@@ -388,23 +402,76 @@ function fieldText(value: unknown): string | undefined {
   return text ? text : undefined;
 }
 
+export const DTS_STATISTICS_PAGE_SIZE = 200;
+export const DTS_STATISTICS_HANDLER_FIELD = "last_dts009_handler";
+
+function statisticsPayload(result: unknown): unknown {
+  const envelope = result as { content?: unknown; structuredContent?: unknown; isError?: boolean } | undefined;
+  if (envelope?.isError) {
+    throw new McpGatewayError("DTS 查询失败", /\b429\b/.test(mcpResultText(result)) ? 429 : undefined);
+  }
+  if (envelope?.structuredContent !== undefined) return envelope.structuredContent;
+  if (!Array.isArray(envelope?.content)) return result;
+  const raw = mcpResultText(result);
+  try { return JSON.parse(raw); }
+  catch { throw new McpGatewayError("DTS 返回了无法识别的数据", /\b429\b/.test(raw) ? 429 : undefined); }
+}
+
+function statisticsResult(payload: unknown): unknown {
+  const result = payload as { status?: string; result?: unknown; code?: unknown; error?: unknown } | null;
+  if (result?.status === "success") return result.result;
+  if (result?.status === undefined && result?.error == null && result?.code === undefined) return payload;
+  const rateLimited = /\b429\b/.test(JSON.stringify([result?.status, result?.code, result?.error]));
+  throw new McpGatewayError("DTS 查询失败", rateLimited ? 429 : undefined);
+}
+
+function findDtsCreatedField(metadata: unknown): string | undefined {
+  if (!metadata || typeof metadata !== "object") return undefined;
+  const fields = Object.entries(metadata);
+  const isCreationLabel = (value: unknown) => typeof value === "string"
+    && /^(创建时间|创建日期|creation (?:time|date)|created (?:at|time|date))$/i.test(value.trim());
+  const isFieldName = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z][\w.]*$/.test(value);
+  const field = metadata as Record<string, unknown>;
+  if (fields.some(([, value]) => isCreationLabel(value))) {
+    const name = [field.fieldCode, field.fieldName, field.fieldKey, field.code, field.key, field.value, field.name, field.id].find(isFieldName);
+    if (name) return name;
+    const key = fields.find(([key, value]) => isFieldName(key) && /creat/i.test(key) && isCreationLabel(value))?.[0];
+    if (key) return key;
+  }
+  for (const [, value] of fields) {
+    const found = findDtsCreatedField(value);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** DTS 不带时区的日期按站点时间（UTC+8）解释。 */
+function dtsCreatedAt(value: unknown): string | undefined {
+  const text = fieldText(value);
+  if (!text) return undefined;
+  const date = /^\d{10}(?:\d{3})?$/.test(text) ? Number(text) * (text.length === 10 ? 1000 : 1)
+    : Date.parse(/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(text)
+      ? `${text.replace(" ", "T")}+08:00` : text);
+  return Number.isFinite(date) ? new Date(date).toISOString() : undefined;
+}
+
 export class McpDtsGateway implements DtsGateway {
   constructor(private readonly gateway: McpGateway) {}
 
   async proxyFile(path: string): Promise<{ data: Buffer; contentType: string }> {
-    return this.gateway.fetchWithAuth(`${DTS_FILE_ORIGIN}${path}`);
+    if (!configuredAttachmentOrigin()) throw new Error("附件服务尚未配置");
+    const address = new URL(path, DTS_FILE_ORIGIN);
+    if (address.origin !== DTS_FILE_ORIGIN) throw new Error("附件地址不属于已配置的服务");
+    return this.gateway.fetchWithAuth(address.href);
   }
 
-  async listByOwner(account: string): Promise<DtsTicketBrief[]> {
-    // 工具名与参数形状按真实 DTS 网关对拍落地(占位名 list_issues 在
-    // 真实网关不存在):listByVersionAndHead 共 14 参按声明顺序映射
-    // arg0-arg13;查本人名下用 otherConditions.currentHandler 精确
-    // 匹配(EqualName),pageIndex/pageSize 是前两个位置参数。
-    const result = await this.gateway.call(
+  private listByHandler(fieldName: "currentHandler" | typeof DTS_STATISTICS_HANDLER_FIELD, account: string, pageIndex: number, fields: string[]) {
+    // listByVersionAndHead 的 14 个参数按声明顺序映射为 arg0–arg13。
+    return this.gateway.call(
       this.gateway.toolName("list", "listByVersionAndHead"),
       {
-        pageIndex: 1,
-        pageSize: 200,
+        pageIndex,
+        pageSize: DTS_STATISTICS_PAGE_SIZE,
         pbiId: "",
         productType: "PBI",
         filterId: "",
@@ -414,17 +481,46 @@ export class McpDtsGateway implements DtsGateway {
         dtsStatus: [],
         severity: [],
         convertAttachment: false,
-        // 特性名是模块强匹配的关键字段(ADR-0056),列表也要显式请求
-        // 才返回——与 detail 的 batchQueryTicket 同一纪律。
-        fields: ["sFeatureNoName"],
+        fields,
         otherConditions: [{
-          fieldName: "currentHandler",
+          fieldName,
           operator: "EqualName",
           value: [account],
         }],
         orderBy: [],
       },
     );
+  }
+
+  async statisticsCreatedField(): Promise<string> {
+    const result = await this.gateway.call(this.gateway.toolName("allFields", "getAllField"), {});
+    const name = findDtsCreatedField(statisticsResult(statisticsPayload(result)));
+    if (!name) throw new McpGatewayError("DTS 字段元数据里未识别到创建时间，请核对 getAllField 后配置 dts-stats-created-field");
+    return name;
+  }
+
+  async listStatisticsPage(account: string, pageIndex: number, createdField: string): Promise<{
+    tickets: DtsStatisticsTicket[]; total?: number;
+  }> {
+    // 按最后实施修改人归属，状态过滤为空以包含已关闭的问题单。
+    const result = await this.listByHandler(DTS_STATISTICS_HANDLER_FIELD, account, pageIndex, [createdField, "sFeatureNoName"]);
+    const page = statisticsResult(statisticsPayload(result)) as { datas?: unknown; total?: unknown } | undefined;
+    if (!Array.isArray(page?.datas)) throw new McpGatewayError("DTS 问题单列表格式无效");
+    const tickets = page.datas.map((item: Record<string, unknown> | null) => {
+      const ticket = fieldText(item?.dtsBizNo);
+      const created_at = dtsCreatedAt(item?.[createdField]);
+      if (!ticket || !created_at) throw new McpGatewayError(`DTS 单据缺少有效单号或创建时间字段 ${createdField}`);
+      const module = fieldText(item?.sFeatureNoName);
+      return { ticket, created_at, title: fieldText(item?.briefDesc) ?? ticket, status: fieldText(item?.dtsStatusName), ...(module ? { module } : {}) };
+    });
+    const total = typeof page.total === "number" || typeof page.total === "string" && /^\d+$/.test(page.total)
+      ? Number(page.total) : undefined;
+    return { tickets, total: total !== undefined && Number.isSafeInteger(total) && total >= 0 ? total : undefined };
+  }
+
+  async listByOwner(account: string): Promise<DtsTicketBrief[]> {
+    // 特性名是模块强匹配的关键字段（ADR-0056），列表也要显式请求。
+    const result = await this.listByHandler("currentHandler", account, 1, ["sFeatureNoName"]);
     const raw = mcpResultText(result);
     // 真实返回形状 {"status":"success","result":{"datas":[...]}}(单号
     // 在 dtsBizNo/简要描述在 briefDesc/状态名在 dtsStatusName);解不动

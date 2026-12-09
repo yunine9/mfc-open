@@ -26,8 +26,10 @@ import { MockDtsGateway } from "../src/issueFlow/gateways.ts";
 import { FakeGitPlatform } from "../src/gitPlatform.ts";
 import {
   FIXED_TICKET_STAGES,
+  loadState,
   type IssuePipelineWatch,
 } from "../src/issueFlow/state.ts";
+import { createBranchTransferMutex } from "../src/issueFlow/turnStartAbsorb.ts";
 import { mfcTemp } from "./mfcTmp.ts";
 
 const TICKET = "DTS-2026-1002";
@@ -334,6 +336,45 @@ test("切换清账+同一 sourceSha 重复感知不重复切换(幂等)", async 
   } finally {
     await service.shutdown().catch(() => undefined);
     await model.stop();
+    await platform.stop();
+  }
+});
+
+test("远端已更新而推送记录尚未写入，MR 查询等下一次再确认来源", async () => {
+  const dataDir = mfcTemp("mfc-issue-follow-push-");
+  const platform = new FakeGitPlatform();
+  await platform.start();
+  const service = new IssueFlowService({
+    dataDir, provider: "maeflow", model: "scripted-v1", modelsJson: {},
+    platformUrl: platform.baseUrl, deferRecovery: true,
+  });
+  try {
+    const registered = await registerBranchMr(dataDir, platform);
+    seedFollowIssue(dataDir, registered);
+    platform.nextPipelineStatus = "running";
+    const root = join(dataDir, "issues", "issue-1");
+    const state = loadState(root)!;
+    const branchTransfer = createBranchTransferMutex();
+    const live = { id: state.id, root, state, branchTransfer } as
+      Parameters<IssueFlowService["syncMergeFacts"]>[0];
+    branchTransfer.acquire();
+    const repair = await externalPush({
+      dataDir, platform, origin: registered.origin,
+      message: `[${TICKET}][fix] 流水线修复`,
+    });
+    await service.syncMergeFacts(live);
+    assert.equal(state.pipelines?.[registered.origin]?.sha, registered.sha);
+    assert.ok(!state.transitions?.some((entry) => entry.note.includes("平台外提交")));
+
+    state.pushes = [{
+      repo: registered.origin, branch: BRANCH, sha: repair, at: new Date().toISOString(),
+    }];
+    branchTransfer.release();
+    await service.syncMergeFacts(live);
+    assert.equal(state.pipelines?.[registered.origin]?.sha, repair);
+    assert.equal(state.pipelines?.[registered.origin]?.external_head, undefined);
+  } finally {
+    await service.shutdown();
     await platform.stop();
   }
 });

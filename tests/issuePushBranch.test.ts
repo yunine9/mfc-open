@@ -23,6 +23,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ScriptedModelServer, type Scene } from "../src/scriptedModel.ts";
 import { IssueFlowService } from "../src/issueFlow/service.ts";
+import { TaskContainer } from "../src/containerRuntime.ts";
 import type { IssueFlowOptions } from "../src/issueFlow/service.ts";
 import type { IssueSessionState } from "../src/issueFlow/state.ts";
 import { createIssueTools, type IssueToolContext } from "../src/issueFlow/tools.ts";
@@ -124,6 +125,160 @@ function pushReceipts(dataDir: string, id: string): Array<{
     .filter((event) => event.kind === "tool_finished"
       && event.payload?.name === "push_branch")
     .map((event) => event.payload);
+}
+
+test("#632 推送检查期间提交检视意见时说明等待原因，检查结束后送达", async () => {
+  const dataDir = mfcTemp("mfc-issue-632-push-steer-");
+  const origin = bareOrigin(dataDir);
+  const model = new ScriptedModelServer([
+    { tool: { name: "pull_repo", input: { url: origin } } },
+    { tool: { name: "bash", input: { command: COMMIT } } },
+    { tool: { name: "push_branch", input: { branch: BRANCH } } },
+    { text: "已收到检视意见。" },
+  ], "scripted-v1", { linear: true });
+  await model.start();
+  const { id } = seedFixedIssue(dataDir, origin);
+  const issueRoot = join(dataDir, "issues", id);
+  writeFileSync(join(issueRoot, "issue-analysis.md"), "# 分析报告\n根因待核对。\n");
+  let release!: () => void;
+  let started = false;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const service = new IssueFlowService(baseOptions(dataDir, model));
+  (service as any).checkCodecheckBeforePush = async () => {
+    started = true;
+    await blocked;
+    return "检查完成";
+  };
+  try {
+    await until(() => started ? true : undefined, "推送前检查开始", 10_000);
+    assert.match(service.get(id).stage_note, /推送前代码检查正在执行，已耗时 \d+ 秒/);
+    service.addReview(id, { line: 2, anchor: "根因待核对。", note: "请核对这个证据" });
+    const submitted = service.submitReviews(id);
+    assert.match(submitted.stage_note, /推送前代码检查正在执行，检查结束后交给 AI 处理/);
+    assert.match(readFileSync(join(issueRoot, "events.jsonl"), "utf8"), /推送前代码检查正在执行/);
+    release();
+    await until(() => JSON.stringify(model.requests).includes("请核对这个证据") ? true : undefined,
+      "检查结束后检视意见进入模型", 10_000);
+  } finally {
+    release();
+    await service.shutdown().catch(() => undefined);
+    await model.stop();
+  }
+});
+
+test("#632 检查运行目录不可写时不启动检查会话、不推送并保留主容器", async () => {
+  const dataDir = mfcTemp("mfc-issue-632-probe-");
+  const origin = bareOrigin(dataDir);
+  const { id } = seedFixedIssue(dataDir, origin);
+  const issueRoot = join(dataDir, "issues", id);
+  const repo = join(issueRoot, "repo", "origin");
+  mkdirSync(join(issueRoot, "repo"), { recursive: true });
+  execFileSync("git", ["clone", "-q", origin, repo], { env: GIT_ENV });
+  execFileSync("git", ["-C", repo, "checkout", "-qb", BRANCH], { env: GIT_ENV });
+  execFileSync("git", ["-C", repo, "commit", "-q", "--allow-empty", "-m", `[${TICKET}][fix] 测试`], { env: GIT_ENV });
+  mkdirSync(join(dataDir, "skills", "codecheck-prepush"), { recursive: true });
+  writeFileSync(join(dataDir, "skills", "codecheck-prepush", "SKILL.md"),
+    "---\nname: codecheck-prepush\ndescription: 自查\nknowledge_nature: engineering\ntechnologies: [agnostic]\n---\n执行检查\n");
+  const containers: FakeCheckContainer[] = [];
+  class FakeCheckContainer extends TaskContainer {
+    alive = false;
+    stopped = false;
+    commands: string[] = [];
+    constructor() { super("fake", issueRoot, `fake-${containers.length}`); }
+    override get isAlive() { return this.alive; }
+    override async start() { this.alive = true; }
+    override async stop() { this.alive = false; this.stopped = true; }
+    override async exec(command: string) {
+      this.commands.push(command);
+      return { exitCode: command.includes(".mfc-probe.") ? 1 : 0 };
+    }
+  }
+  const model = new ScriptedModelServer([
+    { tool: { name: "push_branch", input: { branch: BRANCH } } },
+    { tool: { name: "push_branch", input: { branch: BRANCH } } },
+    { text: "检查环境异常。" },
+  ], "scripted-v1", { linear: true });
+  await model.start();
+  const service = new IssueFlowService({ ...baseOptions(dataDir, model), isolation: {
+    image: "fake", volumes: [], cacheRoot: join(dataDir, "cache"), memory: "1g", cpus: "1",
+    pidsLimit: 100, network: "none", containerFactory: () => {
+      const container = new FakeCheckContainer(); containers.push(container); return container;
+    },
+  } });
+  try {
+    const receipts = await until(() => {
+      try { const found = pushReceipts(dataDir, id); return found.length >= 2 ? found : undefined; } catch { return undefined; }
+    }, "推送失败回执", 20_000);
+    const receipt = receipts[0];
+    assert.equal(receipt.is_error, true);
+    assert.match(receipt.result ?? "", /运行目录无法创建或删除文件/);
+    assert.match(receipts[1].result ?? "", /本回合不会重复启动检查/);
+    assert.equal(containers.length, 2);
+    assert.equal(containers[0].isAlive, true);
+    assert.equal(containers[1].stopped, true);
+    assert.ok(containers[1].commands.some(command => command.includes(".mfc-probe.")));
+    assert.equal(spawnSync("git", ["-C", origin, "show-ref", "--verify", "--quiet", `refs/heads/${BRANCH}`]).status, 1);
+    assert.equal(spawnSync("test", ["-f", join(issueRoot, "codecheck", "events.jsonl")]).status, 1);
+  } finally {
+    await service.shutdown().catch(() => undefined);
+    await model.stop();
+  }
+});
+
+for (const timedOut of [false, true]) {
+test(timedOut ? "#632 检查命令超时会中止辅助会话且不能推送" : "#632 正常检查在独立容器执行，退出后主容器继续推送", async () => {
+  const dataDir = mfcTemp("mfc-issue-632-healthy-");
+  const origin = bareOrigin(dataDir);
+  const { id } = seedFixedIssue(dataDir, origin);
+  const issueRoot = join(dataDir, "issues", id);
+  const repo = join(issueRoot, "repo", "origin");
+  mkdirSync(join(issueRoot, "repo"), { recursive: true });
+  execFileSync("git", ["clone", "-q", origin, repo], { env: GIT_ENV });
+  execFileSync("git", ["-C", repo, "checkout", "-qb", BRANCH], { env: GIT_ENV });
+  execFileSync("git", ["-C", repo, "commit", "-q", "--allow-empty", "-m", `[${TICKET}][fix] 测试`], { env: GIT_ENV });
+  mkdirSync(join(dataDir, "skills", "codecheck-prepush"), { recursive: true });
+  writeFileSync(join(dataDir, "skills", "codecheck-prepush", "SKILL.md"),
+    "---\nname: codecheck-prepush\ndescription: 自查\nknowledge_nature: engineering\ntechnologies: [agnostic]\n---\n执行检查\n");
+  const containers: HealthyCheckContainer[] = [];
+  class HealthyCheckContainer extends TaskContainer {
+    alive = false;
+    stopped = false;
+    commands: string[] = [];
+    constructor() { super("fake", issueRoot, `fake-${containers.length}`); }
+    override get isAlive() { return this.alive; }
+    override async start() { this.alive = true; }
+    override async stop() { this.alive = false; this.stopped = true; }
+    override async exec(command: string) { this.commands.push(command); return { exitCode: timedOut && command === "codecheck" ? 124 : 0 }; }
+  }
+  const model = new ScriptedModelServer([
+    { tool: { name: "push_branch", input: { branch: BRANCH } } },
+    { tool: { name: "bash", input: { command: "codecheck" } } },
+    { text: "CodeCheck 检查完成。" },
+    { text: "推送已完成。" },
+  ], "scripted-v1", { linear: true });
+  await model.start();
+  const service = new IssueFlowService({ ...baseOptions(dataDir, model), isolation: {
+    image: "fake", volumes: [], cacheRoot: join(dataDir, "cache"), memory: "1g", cpus: "1",
+    pidsLimit: 100, network: "none", containerFactory: () => {
+      const container = new HealthyCheckContainer(); containers.push(container); return container;
+    },
+  } });
+  try {
+    const receipt = await until(() => {
+      try { return pushReceipts(dataDir, id)[0]; } catch { return undefined; }
+    }, "推送回执", 20_000);
+    assert.equal(receipt.is_error, timedOut, receipt.result);
+    if (timedOut) assert.match(receipt.result ?? "", /本次检查和推送已停止/);
+    assert.equal(containers.length, 2);
+    assert.equal(containers[0].isAlive, true);
+    assert.equal(containers[1].stopped, true);
+    assert.ok(containers[1].commands.some(command => command.includes("codecheck")));
+    assert.equal(spawnSync("git", ["-C", origin, "show-ref", "--verify", "--quiet", `refs/heads/${BRANCH}`]).status, timedOut ? 1 : 0);
+  } finally {
+    await service.shutdown().catch(() => undefined);
+    await model.stop();
+  }
+});
 }
 
 test("全档直推(含三档优先对齐):push_branch 不举卡直接推送成功", async () => {
@@ -316,8 +471,10 @@ test("强制覆盖直推(三档):force=true 直接覆盖远端同名分支,不�
     const receipt = pushReceipts(dataDir, created.id)[0];
     assert.equal(receipt.is_error, false);
     assert.match(String(receipt.result), /强制覆盖/);
-    assert.ok(readStateFile(dataDir, created.id).transitions?.some((entry) =>
-      entry.note.includes("强制覆盖远端同名分支")), "覆盖要留痕(转移账)");
+    const push = readStateFile(dataDir, created.id).transitions?.find((entry) =>
+      entry.note.includes("强制覆盖远端同名分支"));
+    assert.ok(push, "覆盖要留痕(转移账)");
+    assert.deepEqual(push.remote_push, { sha: idle.pushes![0].sha, updated: true, previous_sha: leftover.tip });
   } finally {
     await service.shutdown().catch(() => undefined);
     await model.stop();

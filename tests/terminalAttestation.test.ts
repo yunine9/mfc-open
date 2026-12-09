@@ -10,6 +10,7 @@ import {
   inspectKernelDeliveryReady,
   inspectKernelTaskCompletion,
 } from "../src/terminalAttestation.ts";
+import { HumanGate } from "../src/humanGate.ts";
 import { TaskService } from "../src/taskService.ts";
 import { KERNEL_UNAVAILABLE, createKernelHostProof } from "../src/kernelDelivery.ts";
 import { discoverKernelRoot } from "../src/kernelDiscovery.ts";
@@ -91,7 +92,7 @@ function taskState(root: string, cwd: string, id = "task-1"): any {
       workspace,
     },
     cwd,
-    humanGate: {},
+    humanGate: new HumanGate(join(workspace, "waiting.json")),
     controlEpoch: 0,
     driver: undefined,
   };
@@ -253,11 +254,98 @@ test("grill/build 多次 end_turn 只会停机，绝不能强行完成或交付"
       Promise.resolve({ status: "turn_finished", reason: "end_turn" }),
       0,
     );
-    assert.equal(continues, 5, `${current} 只有有界催办`);
+    assert.equal(continues, 1, `${current} 没有新进展时只提醒一次`);
     assert.equal(task.summary.status, "failed", current);
     assert.match(task.summary.detail, new RegExp(current));
     assert.equal(task.summary.delivery, undefined, "不得触发交付旁路");
   }
+});
+
+test("同一步准备好确认单可以再提醒，刷新同一张单不重复", async () => {
+  const { root, cwd, kernelRoot } = fixture("config_confirm", false);
+  const service = serviceFor(root, kernelRoot);
+  const task = taskState(root, cwd);
+  (service as any).tasks.set(task.summary.id, task);
+  const prompts: string[] = [];
+  const turnFinished = { status: "turn_finished", reason: "end_turn" };
+  task.driver = {
+    takeUndeliveredSteers: () => [],
+    continueWith: async (prompt: string) => {
+      prompts.push(prompt);
+      writeFileSync(join(cwd, ".mae-flow.json"), JSON.stringify({
+        current: "config_confirm", revision: prompts.length,
+        config_review: {
+          step: "config_confirm", config: { 单号: "REQ-NUDGE" }, created_at: String(prompts.length),
+        },
+      }));
+      return turnFinished;
+    },
+    finalReply: () => "我先停在这里",
+    dispose: () => undefined,
+  };
+  await (service as any).settleTurn(task, Promise.resolve(turnFinished));
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /配置确认单已准备好/);
+  assert.equal(task.summary.status, "failed");
+  assert.equal(task.summary.delivery, undefined);
+});
+
+test("流程检查途中收到的用户补充优先送达，原地停滞不会丢掉插话", async () => {
+  const { root, cwd, kernelRoot } = fixture("build", false);
+  const service = serviceFor(root, kernelRoot);
+  const task = taskState(root, cwd);
+  const internal = service as any;
+  internal.tasks.set(task.summary.id, task);
+  const steers: string[] = [];
+  const prompts: string[] = [];
+  const turnFinished = { status: "turn_finished", reason: "end_turn" };
+  let checks = 0;
+  internal.reviewProcessingGap = async () => {
+    await Promise.resolve();
+    if (++checks === 2) steers.push("先检查缓存清理是否影响其他仓库");
+    return { pending: [] };
+  };
+  task.driver = {
+    takeUndeliveredSteers: () => steers.splice(0),
+    continueWith: async (prompt: string) => {
+      prompts.push(prompt);
+      return turnFinished;
+    },
+    finalReply: () => "本轮结束",
+    dispose: () => undefined,
+  };
+  await internal.settleTurn(task, Promise.resolve(turnFinished));
+  assert.match(prompts[0], /当前步骤是 build/);
+  assert.deepEqual(prompts.slice(1), ["先检查缓存清理是否影响其他仓库"]);
+  assert.equal(task.summary.status, "failed");
+});
+
+test("同一实现步骤有新进展可以继续，重复登记同一项不再次唤醒", async () => {
+  const { root, cwd, kernelRoot } = fixture("build", false);
+  const service = serviceFor(root, kernelRoot);
+  const task = taskState(root, cwd);
+  const internal = service as any;
+  internal.tasks.set(task.summary.id, task);
+  mkdirSync(join(cwd, ".mae-flow-work"));
+  writeFileSync(join(cwd, ".mae-flow-work", "panel-pulse.js"), 'const pulse = {"step":"build"};');
+  const prompts: string[] = [];
+  const turnFinished = { status: "turn_finished", reason: "end_turn" };
+  task.driver = {
+    takeUndeliveredSteers: () => [],
+    continueWith: async (prompt: string) => {
+      prompts.push(prompt);
+      writeFileSync(join(cwd, ".mae-flow.json.build-milestones"), JSON.stringify({ events: [{
+        event: "completed", task_id: "1", task_title: "实现核心规则", at: String(prompts.length),
+      }] }));
+      return turnFinished;
+    },
+    finalReply: () => "本轮结束",
+    dispose: () => undefined,
+  };
+  await internal.settleTurn(task, Promise.resolve(turnFinished));
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /实现任务 1 已完成/);
+  assert.equal(task.summary.status, "failed");
 });
 
 test("external_verify 的 end_turn 是宿主等待，不催 Agent 也不 completed", async () => {

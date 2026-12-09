@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { test, type TestContext } from "node:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentReviewAnnotations } from "../src/feedbackPolicy.ts";
 import { TaskService } from "../src/taskService.ts";
 import { readArtifact, listArtifactDocuments } from "../src/artifacts.ts";
-import { OVERALL_STORY_ARTIFACT, readCurrentStory, readStoryState } from "../src/overallStoryStore.ts";
-import type { StoryRun } from "../src/overallStory.ts";
+import { OVERALL_STORY_ARTIFACT, readCurrentStory, readStoryState, storyHash, storyPath, writeStoryState } from "../src/overallStoryStore.ts";
+import type { StoryInput, StoryRun } from "../src/overallStory.ts";
+import { overallStoryMission } from "../src/overallStoryAgent.ts";
 import { REQUIREMENT_GRAPH_ARTIFACT } from "../src/annotations.ts";
 import { writeStoryArtifacts } from "./requirementGraphFixture.ts";
 import { KERNEL_ROOT } from "./kernelFixture.ts";
 
-function fixture(autoArchitecture = false) {
+function fixture(autoArchitecture = false, singleDelivery = false) {
   const root = mkdtempSync(join(tmpdir(), "mfc-main-story-"));
   const options = { autoArchitecture, dataDir: root, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
     host: { kernelRoot: KERNEL_ROOT } };
@@ -29,7 +32,7 @@ function fixture(autoArchitecture = false) {
       outcome: "change_required", reason: "通知和查询模块需要实现" }],
     repositories: [
       { id: "notify", name: "通知", url: parent.repositories![0], responsibility: "发送通知及模块验证" },
-      { id: "query", name: "查询", url: parent.repositories![0], responsibility: "查询通知及模块验证" },
+      ...(!singleDelivery ? [{ id: "query", name: "查询", url: parent.repositories![0], responsibility: "查询通知及模块验证" }] : []),
     ], dependencies: [],
   };
   const draft = writeStoryArtifacts(directory, parent.ticket!, "# Story\n\n通知接口契约\n", definition).chain;
@@ -66,6 +69,161 @@ test("确认建单发布 Story 后只补图一次，重复采用不重复调用�
     assert.equal(calls, 1);
     assert.equal(coordinator.status(f.parent.id).error_kind, "architecture");
   } finally { await f.dispose(); }
+});
+
+async function confirmSingleStory(t: TestContext) {
+  const f = fixture(false, true);
+  let restored: TaskService | undefined;
+  t.after(async () => { await restored?.shutdown(); await f.dispose(); });
+  const repository = join(f.state.cwd, "1-svc");
+  execFileSync("git", ["init", "-q", "-b", "master", repository]);
+  const opened = f.state.humanGate.createWaiting({ taskId: f.parent.id, step: "requirement-analysis", callId: "confirm-single-story",
+    questionInput: { questions: [{ question: "是否确认方案？", options: ["确认并生成任务", "需要修改"] }] } });
+  f.state.summary.waiting = opened;
+  f.state.summary.status = "waiting_for_human";
+  f.service["sealRequirementGraphReview"](f.state, opened);
+  const approved = await f.service.confirmRequirementGraph(f.parent.id, { repository_tickets: { notify: "REQ-DEV" } });
+  assert.equal(approved.requirement_graph?.source_document, "story.md");
+  assert.equal(approved.requirement_graph?.repositories[0].task_id, approved.id);
+  assert.equal(approved.ticket, "REQ-DEV");
+  assert.equal(f.state.cwd, repository);
+  assert.equal(existsSync(join(f.parent.workspace, "repositories", ".mae-flow-chain.md")), false);
+  assert.equal(readCurrentStory(approved.workspace), f.draft);
+  return { ...f, approved, repository, async restart() {
+    await f.service.shutdown();
+    restored = new TaskService(f.options);
+    restored.recover();
+    return restored;
+  } };
+}
+
+test("单仓开发的整体 Story 更新持续采用已采纳分析，重启后来源一致", async t => {
+  const f = await confirmSingleStory(t);
+  const { approved, repository } = f;
+  const initial = readStoryState(approved.workspace).revisions[0];
+  const materials = join(repository, ".mae-flow-work");
+  const old = "# 旧仓内 Story\n仓内留档。\n", openspec = "# OpenSpec\n辅助说明。\n";
+  const development = "# 开发 Story\n只记录本仓实现。\n";
+  for (const [subdir, file, content] of [["old", "story.md", old], ["openspec", "STORY.md", openspec]]) {
+    mkdirSync(join(materials, subdir), { recursive: true });
+    writeFileSync(join(materials, subdir, file), content);
+  }
+  assert.equal(f.service.artifactRoot(approved.id), repository);
+  const runs: StoryRun[] = [];
+  const generate = async (service: TaskService, change: string) => {
+    const coordinator = service.overallStories;
+    (coordinator as any).options.ready = () => {};
+    (coordinator as any).options.run = async (_task: unknown, job: StoryRun) => {
+      runs.push(job);
+      mkdirSync(job.root, { recursive: true });
+      writeFileSync(join(job.root, "story.md"), `${job.before}${change}\n`);
+    };
+    coordinator.generate(approved.id, "owner");
+    await coordinator.settled(approved.id);
+    assert.equal(coordinator.status(approved.id).error, undefined);
+  };
+  await generate(f.service, "补充全局验收一。");
+  const developmentDir = join(materials, approved.ticket!);
+  mkdirSync(developmentDir, { recursive: true });
+  writeFileSync(join(developmentDir, "story.md"), development);
+  assert.equal(readCurrentStory(approved.workspace), `${f.draft}补充全局验收一。\n`);
+  await generate(f.service, "补充全局验收二。");
+  const beforeRestart = readCurrentStory(approved.workspace);
+  const restored = await f.restart();
+  assert.equal(readCurrentStory(approved.workspace), beforeRestart);
+  await generate(restored, "补充全局验收三。");
+
+  assert.equal(runs.length, 3);
+  assert.deepEqual(runs.map(run => run.before), [f.draft, `${f.draft}补充全局验收一。\n`, beforeRestart]);
+  assert.equal(readCurrentStory(approved.workspace), `${beforeRestart}补充全局验收三。\n`);
+  assert.equal(readFileSync(join(developmentDir, "story.md"), "utf8"), development);
+  for (const { input } of runs) {
+    assert.ok(input.sources.every(source => !source.missing), `实际来源：${JSON.stringify(input.sources)}`);
+    assert.ok(Object.values(input.files).includes(f.draft), "送入模型的实际材料包含已采纳分析全文");
+    assert.ok(!Object.values(input.files).includes(development));
+    assert.ok(!Object.values(input.files).includes(openspec));
+  }
+  const revisions = readStoryState(approved.workspace).revisions;
+  assert.equal(revisions.length, 4);
+  assert.equal(restored.overallStories.revision(approved.id, initial.id).content, f.draft);
+  assert.ok(revisions.every(revision => revision.sources.every(source => !source.missing)));
+  assert.ok(revisions.every(revision => revision.sources.some(source => source.sha256 === storyHash(f.draft))),
+    "每版都可以追溯到原始分析 Story 字节");
+  assert.ok(revisions.every(revision => !revision.source_changes?.length), "同一分析源持续使用无需记录切换");
+});
+
+test("重启后处理旧整体 Story 批注，恢复分析来源并保留已发布的人工作品", async t => {
+  const f = await confirmSingleStory(t);
+  const { approved, repository } = f, { workspace, id } = approved;
+  const adoptedState = readStoryState(workspace), adopted = adoptedState.revisions[0];
+  const initialInputPath = storyPath(workspace, `revisions/${adopted.id}/inputs.json`);
+  const initial = JSON.parse(readFileSync(initialInputPath, "utf8")) as StoryInput;
+  const unit = approved.requirement_graph!.repositories[0];
+  const source = { id: unit.id, name: unit.name, task_id: id };
+  const legacyInput = (sources: StoryInput["sources"], children: Record<string, string> = {}) => {
+    const files = { "requirement.md": initial.files["requirement.md"], "decomposition.json": initial.files["decomposition.json"],
+      ...children, "sources.json": JSON.stringify(sources, null, 2) };
+    return { files, sources, fingerprint: storyHash(JSON.stringify(files)) };
+  };
+  const first = legacyInput([{ ...source, missing: "存在多份 Story，无法确定当前版本" }]);
+  writeFileSync(initialInputPath, JSON.stringify(first));
+  adoptedState.revisions[0] = { ...adopted, sources: first.sources, fingerprint: first.fingerprint };
+  writeStoryState(workspace, adoptedState);
+  const recovered = f.service.overallStories.status(id);
+  assert.equal(recovered.stale, false, "只修复旧版缺失来源记录，不能把已确认正文标成过期");
+  assert.equal(recovered.can_confirm, true);
+  assert.deepEqual(recovered.confirmed, adoptedState.confirmed);
+  assert.deepEqual(readStoryState(workspace), adoptedState, "读取时不改写历史版本与确认记录");
+  const developmentDir = join(repository, ".mae-flow-work", approved.ticket!);
+  mkdirSync(developmentDir, { recursive: true });
+  const development = "# 开发 Story\n本仓实现细节。\n";
+  writeFileSync(join(developmentDir, "story.md"), development);
+  const second = legacyInput([{ ...source, artifact: `${approved.ticket}/story.md`, sha256: storyHash(development),
+    input_file: "children/1.md" }], { "children/1.md": development });
+  const oldRevision = randomUUID();
+  const oldRoot = storyPath(workspace, `revisions/${oldRevision}`);
+  const previous = `${f.draft}人工补充的回滚验收口径。\n`;
+  mkdirSync(oldRoot, { recursive: true });
+  writeFileSync(join(oldRoot, "story.md"), previous);
+  writeFileSync(join(oldRoot, "inputs.json"), JSON.stringify(second));
+  writeStoryState(workspace, { current: oldRevision, revisions: [
+    { id: adopted.id, at: adopted.at, by: adopted.by, additions: adopted.additions, deletions: adopted.deletions,
+      annotation_ids: [], sources: first.sources, fingerprint: first.fingerprint },
+    { id: oldRevision, at: new Date().toISOString(), by: "owner", additions: 1, deletions: 0,
+      annotation_ids: [], sources: second.sources, fingerprint: second.fingerprint },
+  ] });
+
+  const service = await f.restart();
+  const coordinator = service.overallStories;
+  const runs: StoryRun[] = [];
+  (coordinator as any).options.ready = () => {};
+  (coordinator as any).options.run = async (_task: unknown, job: StoryRun) => {
+    runs.push(job);
+    mkdirSync(job.root, { recursive: true });
+    writeFileSync(join(job.root, "story.md"), `${job.before}明确回滚后保留历史通知。\n`);
+    writeFileSync(join(job.root, "receipts.json"), JSON.stringify(job.annotations.map(item => ({
+      annotation_id: item.id, outcome: "fixed", summary: "已补充回滚后的历史通知验收", evidence: ["story.md:6"],
+    }))));
+  };
+  const note = service.addAnnotation(id, { author: "owner", kind: "doc", artifact: OVERALL_STORY_ARTIFACT,
+    file: OVERALL_STORY_ARTIFACT, anchor: "人工补充的回滚验收口径。", line: 5, note: "明确回滚后历史通知是否保留" });
+  assert.deepEqual((await service.sendAnnotations(id, [note.id], "owner")).sent, [note.id]);
+  await coordinator.settled(id);
+  assert.equal(coordinator.status(id).error, undefined);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].before, previous, "仍以最新发布正文处理批注，保留人工修改");
+  assert.ok(Object.values(runs[0].input.files).includes(f.draft), "旧版开发材料不再污染本轮输入");
+  assert.ok(!Object.values(runs[0].input.files).includes(development));
+  assert.equal(service.listAnnotations(id).items.find(item => item.id === note.id)?.response?.outcome, "fixed");
+  assert.equal(readCurrentStory(workspace), `${previous}明确回滚后保留历史通知。\n`);
+  const change = readStoryState(workspace).revisions.at(-1)?.source_changes?.find(item => item.kind === "source");
+  assert.equal(change?.before?.sha256, storyHash(development));
+  assert.equal(change?.after?.sha256, storyHash(f.draft));
+  assert.deepEqual(runs[0].sourceChanges, [change]);
+  const mission = overallStoryMission(runs[0]);
+  assert.ok(mission.includes(storyHash(development)), "模型任务和会话事件可追溯旧开发稿");
+  assert.ok(mission.includes(storyHash(f.draft)), "模型任务和会话事件可追溯已确认分析稿");
+  assert.equal(readFileSync(join(oldRoot, "inputs.json"), "utf8"), JSON.stringify(second), "旧版本冻结的来源记录原样保留");
 });
 
 test("分析 Story 使用稳定入口：可批注、仍走分析 Agent；缺少同步摘要不能建单", async () => {
@@ -110,6 +268,12 @@ test("已确认 Story 更新同步子任务材料和通知；恢复幂等，保�
     children[0].summary.status = "running";
     children[0].cwd = join(children[0].summary.workspace, "code");
     mkdirSync(children[0].cwd);
+    children[1].cwd = join(children[1].summary.workspace, "code");
+    mkdirSync(children[1].cwd);
+    const localPath = join(children[1].cwd, ".mae-flow-chain.md");
+    const local = f.draft + "\n本模块已按批注改好流程图。";
+    writeFileSync(localPath, local);
+    utimesSync(localPath, 1234567890, 1234567890);
     children[0].driver = { steer: async (text: string) => { steered.push(text); } };
     const statuses = children.map((child: any) => child.summary.status);
     coordinator.options.ready = () => {};
@@ -130,6 +294,10 @@ test("已确认 Story 更新同步子任务材料和通知；恢复幂等，保�
       child.driver = undefined;
     }
     assert.equal(readFileSync(join(children[0].cwd, ".mae-flow-chain.md"), "utf8"), published);
+    assert.equal(readFileSync(localPath, "utf8"), local, "父 Story 新版保存在任务根，保留尚未合入的批注修改");
+    const host = (f.service as any).taskHostRuntime(children[1], children[1].controlEpoch);
+    assert.equal(await host.document(f.parent.id, OVERALL_STORY_ARTIFACT), published);
+    assert.ok(steered[0].includes(OVERALL_STORY_ARTIFACT));
     assert.equal(steered.length, 1);
     assert.deepEqual(children.map((child: any) => child.summary.status), statuses);
     assert.deepEqual(f.state.summary.requirement_graph, graph);
@@ -142,6 +310,8 @@ test("已确认 Story 更新同步子任务材料和通知；恢复幂等，保�
     assert.equal(readStoryState(f.parent.workspace).revisions.length, 2);
     assert.equal(children[0].summary.cross_repository_updates.length, 2);
     assert.equal(readFileSync(join(children[0].cwd, ".mae-flow-chain.md"), "utf8"), published);
+    assert.equal(readFileSync(localPath, "utf8"), local, "重复采用同一版也要保留工作稿");
+    assert.equal(statSync(localPath).mtimeMs, 1234567890000);
     // 真实落盘恢复：父任务与子任务均为暂停状态，不启动测试外的 Agent。
     children[1].summary.delivery = { stalled: true, scope_violation: { paths: ["shared.ts"], noted_at: "old" } };
     for (const task of [f.state, ...children]) {

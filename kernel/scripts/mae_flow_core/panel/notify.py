@@ -70,7 +70,7 @@ def desktop_enabled(root="."):
     它只在"需要你裁决"和"跨入新阶段"两种时刻响,一单几次而已;而这个流程真正
     的痛点恰恰是"你不知道它什么时候需要你"——通知就是为解决它而生的。
     更要紧的是,要用户先知道有这功能、再去建一个 JSON 文件才生效的贴心功能,
-    等于没有(内网反馈"Windows 下通知未生效",真因就是它压根没开)。
+    等于没有(私有网络反馈"Windows 下通知未生效",真因就是它压根没开)。
     """
     if os.environ.get(ENV_OFF):
         return False
@@ -90,11 +90,11 @@ def _command(title, body):
                 % (_applescript(body), _applescript(title))]
     if os.name == "nt":
         # 先走 WinRT toast:Win10/11 上 NotifyIcon.ShowBalloonTip 已被系统当作
-        # 过时接口,常常直接不显示(内网实测"通知未生效")。toast 用 PowerShell
+        # 过时接口,常常直接不显示(私有网络实测"通知未生效")。toast 用 PowerShell
         # 自己的 AppId,无需注册应用。失败再退回气泡提示——两条都不成也无所谓,
         # 正文那一行始终会打印,通知只是加强,从不承担告知责任。
         #
-        # 2026-08-12 内网真机确认可弹(此前一直挂着"未证实"标记)。真因是两条:
+        # 2026-08-12 私有网络真机确认可弹(此前一直挂着"未证实"标记)。真因是两条:
         # ShowBalloonTip 不显示,以及桌面通知当时默认关闭——后者才是主因。
         safe_title = title.replace("'", " ")
         safe_body = body.replace("'", " ")
@@ -130,7 +130,7 @@ def _command(title, body):
 
 
 def _windows_shell():
-    """powershell 不在 PATH 时退到绝对路径:内网机器的 PATH 常被裁剪。"""
+    """powershell 不在 PATH 时退到绝对路径:私有网络机器的 PATH 常被裁剪。"""
     import shutil
     for name in ("powershell", "powershell.exe", "pwsh"):
         if shutil.which(name):
@@ -245,7 +245,7 @@ def _ring(lines, root, ticket):
         if not _popup("Mae-Flow · " + label.rstrip(" ·· ").strip(),
                       "；".join(item.replace("🔔 ", "") for item in lines)):
             # 弹窗失败要说一声。静默失败的后果是用户以为功能坏了却查不到原因
-            # (内网实测"Windows 下通知未生效",而真因可能只是没开开关)。
+            # (私有网络实测"Windows 下通知未生效",而真因可能只是没开开关)。
             print("[mae-flow] （桌面通知这次没弹出来;上面这行才是正文,"
                   "不影响流程。反复不弹可把「桌面通知」预设关掉免打扰。）",
                   file=sys.stderr)

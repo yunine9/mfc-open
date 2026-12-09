@@ -1,10 +1,14 @@
+import { CONTINUE_CURRENT_WORK } from "./concurrentWorkPrompt.ts";
+import { deliveryMrIid } from "./mrImportTypes.ts";
+import { MergeWorktreeBlockedError } from "./errors.ts";
+import { taskDiagramTool } from "./taskDiagramCheck.ts";
+import { taskDocumentPage } from "./taskHostDocuments.ts";
 import { collectOwnerInstructions, submittedReviewInputs, readMrDiscussionInputs, latestInstructionsText, projectOwnerInstructions, DECISION_SYNC_GUIDANCE, type OwnerInstruction } from "./ownerDecisionContext.ts";
 import type { WaitingRecord } from "./humanGate.ts";
-import { observedPipelineRun, historicalPipelineFeedback, projectPushReceipt, validPushReceipt } from "./pipelineHandoff.ts";
-import { remainingCiMission } from "./ciMission.ts";
-import { canHandoffReview, REVIEW_MISSION_END } from "./reviewHandoff.ts";
+import { historicalPipelineFeedback, projectPushReceipt, validPushReceipt, type PipelineObservation } from "./pipelineHandoff.ts";
 import { scopePipelineArtifacts } from "./pipelineArtifactScope.ts";
 import { pushWithFreshBranch, RemoteBranchBusyError } from "./pushRace.ts";
+import { LEGACY_HOST_PUSH_REPAIR } from "./taskPushConfirmation.ts";
 /** Task-scoped host tools. Transport operations are handed off at a turn boundary,
  * so the existing single-writer Git/container contract also covers Agent requests. */
 import { defineTool } from "@earendil-works/pi-coding-agent";
@@ -18,12 +22,16 @@ import type { TaskSummary } from "./taskService.ts";
 import type { Annotation } from "./annotations.ts";
 import { deliveryChangeSnapshot } from "./artifacts.ts";
 import { FeedbackStore } from "./feedbackStore.ts";
+import { resolvePullRepository, resolveAuxiliaryRepository, readCheckoutGit, taskRepositoryPath, type AuxiliaryRepository, type PullRepositoryMode } from "./taskRepositories.ts";
 import { listBusinessModules, readBusinessKnowledgeAsset } from "./businessModuleLibrary.ts";
-import { getPipelineStatus, triggerPipeline, type PipelineCredential, type PipelineRun } from "./pipelineClient.ts";
+import { publicationScope, receiptTargetsRepository, samePublication, type PublicationScope } from "./taskPublicationScope.ts";
+import { requestPublishedPipeline, StaleTaskPublicationError } from "./taskPipelinePublication.ts";
+import type { PipelineCredential, PipelineRun } from "./pipelineClient.ts";
 import { captureOriginalMr } from "./taskFinalMr.ts";
 import { createMergeRequest } from "./mrClient.ts";
 import { mrParticipantsMessage, type MrParticipants, type MrParticipantsResult } from "./mrParticipants.ts";
 import { controlKernelFeedback, attestKernelHost, type KernelDeliveryHost } from "./kernelDelivery.ts";
+import { FEEDBACK_RESULT_STATUSES, writeTaskFeedbackResult, type ActiveFeedbackReceipt } from "./taskFeedbackReceipt.ts";
 
 const HOST_ACTIONS = ["set_target", "defer_feedback", "push", "create_mr", "retry_verification", "sync_branch", "pull_repo", "trigger_pipeline", "stop_verification", "restart_session"] as const;
 export type HostAction = typeof HOST_ACTIONS[number] | "restore_delivery_paths"; // 仅兼容旧的已排队操作
@@ -35,6 +43,7 @@ export interface HostRequest {
   feedback_id?: string;
   paths?: string[];
   repo?: string;
+  mode?: PullRepositoryMode;
 }
 export interface HostOperation {
   id: string;
@@ -44,19 +53,37 @@ export interface HostOperation {
   sha?: string;
   branch?: string;
   target_branch?: string;
+  repo_url?: string;
   result?: string;
   push_confirmed?: boolean;
   /** 待确认卡的展示快照；确认后文件增减不撤销推送决定。 */
   push_paths?: string[];
   push_waiting_id?: string;
+  /** 旧版本在检视回复已登记并交给宿主后写入，仅供重启恢复读取。 */
   review_handoff?: boolean;
   push_receipt?: NonNullable<NonNullable<TaskSummary["delivery"]>["git_push"]>;
   mr_receipt?: { url: string; id?: string | number; participants?: MrParticipantsResult };
+  /** 兼容升级前已发起的操作；新请求由交付记录里的 pipeline_trigger 负责恢复。 */
   trigger_started?: boolean;
+  pipeline_scope?: PublicationScope;
   pipeline_receipt?: PipelineRun;
 }
 type Instruction = OwnerInstruction;
-interface Ledger { instructions: Instruction[]; operations: HostOperation[] }
+export interface TaskMrReplySource {
+  id: string;
+  revision: number;
+  mr_url?: string;
+  mr_id?: string | number;
+  body_sha256?: string;
+  /** 兼容升级前已写入的回复。 */
+  mr?: string;
+  bodyHash?: string;
+}
+interface Ledger {
+  instructions: Instruction[];
+  operations: HostOperation[];
+  mr_reply_sources?: TaskMrReplySource[];
+}
 
 /** This ledger is outside the Agent's mounted task directory. It records host
  * execution, not a second workflow or a shadow copy of Kernel feedback status. */
@@ -69,9 +96,9 @@ export class TaskHostLedger {
   read(): Ledger {
     if (!existsSync(this.path)) return { instructions: [], operations: [] };
     if (!lstatSync(this.path).isFile() || lstatSync(this.path).isSymbolicLink()) throw new Error("宿主操作记录不是普通文件");
-    const data = JSON.parse(readFileSync(this.path, "utf8"));
+    const data: Ledger = JSON.parse(readFileSync(this.path, "utf8"));
     if (!Array.isArray(data.instructions) || !Array.isArray(data.operations)) throw new Error("宿主操作记录损坏");
-    return data;
+    return { ...data, instructions: data.instructions.map(({ id, actor, text, at, source }) => ({ id, actor, text, at, source })) };
   }
   write(data: Ledger): void {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
@@ -91,14 +118,29 @@ export class TaskHostLedger {
   }
 }
 
-export function recordTaskHostInstruction(summary: TaskSummary, text: string, actor?: string): string | undefined {
+export function recordTaskConversationInput(summary: TaskSummary, text: string, actor?: string, id: string = randomUUID()): Instruction {
   const owner = summary.luban_account ?? "本地用户";
   const isOwner = (actor ?? "本地用户") === owner;
   const ledger = new TaskHostLedger(summary), data = ledger.read();
-  const id = randomUUID();
-  data.instructions.push({ id, actor: actor ?? "本地用户", text, at: new Date().toISOString(), source: isOwner ? "message" : "collaboration" });
+  const existing = data.instructions.find(item => item.id === id);
+  if (existing) return existing;
+  const input = { id, actor: actor ?? "本地用户", text, at: new Date().toISOString(),
+    source: isOwner ? "message" : "collaboration" };
+  data.instructions.push(input);
   ledger.write(data);
-  return isOwner ? id : undefined; // 协作者原话可读，但不能取得责任人操作授权。
+  return input;
+}
+
+export function recordTaskHostInstruction(summary: TaskSummary, text: string, actor?: string): string | undefined {
+  const input = recordTaskConversationInput(summary, text, actor);
+  return input.source === "message" ? input.id : undefined; // 协作者原话可读，但不能取得责任人操作授权。
+}
+
+function supersededPush(summary: TaskSummary, operation?: HostOperation): boolean {
+  const delivery = summary.delivery;
+  const sha = operation?.push_receipt?.sha;
+  return operation?.input.action === "push" && !operation.repo_url && !!sha
+    && delivery?.last_push_base_sha === sha && delivery.sha !== sha && delivery.git_push?.sha !== sha;
 }
 
 /** 恢复“远端收据已落盘、任务投影未落盘”的窗口；完成后的旧操作不能覆盖更新的正常推送。 */
@@ -106,57 +148,75 @@ export function recoverHostPushProjection(summary: TaskSummary): boolean {
   if (["completed", "canceled"].includes(summary.status)) return false;
   const ledger = new TaskHostLedger(summary);
   const pending = ledger.pending();
-  const receipt = [pending?.push_receipt, summary.delivery?.git_push,
-    ...ledger.read().operations.slice().reverse().map(op => op.push_receipt)].find(validPushReceipt);
+  const interrupted = pending?.input.action === "push" && !pending.repo_url ? pending.push_receipt : undefined;
+  const receipt = [supersededPush(summary, pending) ? undefined : interrupted, summary.delivery?.git_push]
+    .filter(validPushReceipt).find(row => receiptTargetsRepository(row.url, summary.repo_url)
+      && (!summary.delivery?.source_branch || row.ref === `refs/heads/${summary.delivery.source_branch}`));
   if (!receipt) return false;
   scopePipelineArtifacts(join(summary.workspace, "pipeline"), receipt.sha);
-  if (summary.delivery?.sha === receipt.sha && summary.delivery.git_push?.sha === receipt.sha) return false;
+  const current = summary.delivery?.git_push;
+  if (summary.delivery?.sha === receipt.sha && current?.sha === receipt.sha && current.ref === receipt.ref
+      && current.remote === receipt.remote && current.url === receipt.url) {
+    if (pending?.review_handoff && receipt === interrupted && summary.delivery.mr_url
+        && ["verifying", "await_merge"].includes(summary.status)) {
+      ledger.update({ ...pending, state: "succeeded" });
+    }
+    return false;
+  }
   projectPushReceipt(summary, receipt);
   return true;
 }
 
 export interface TaskHostRuntime {
   summary: TaskSummary;
+  analysisOnly?: boolean;
+  tsFlow?: boolean;
   cwd?: string;
   dataDir: string;
   kernel?: KernelDeliveryHost;
   platformUrl?: string;
   credential?: PipelineCredential;
-  mrParticipants?(): MrParticipants | undefined;
+  mrParticipants?(repo?: string): MrParticipants | undefined;
   assertActive(): void;
   annotations(): Annotation[];
+  reviewWork?: {
+    takeReview(id: string, revision: number): Promise<void>;
+    takeMessage(id: string): Promise<void>;
+    resume(): Promise<void> | void;
+  };
   decisions?(): WaitingRecord[];
   related(): unknown;
   gates(): Promise<unknown>;
-  /** 纯 CI 使命已发布修复版本时直接交给宿主验证，保留其他人工目标。 */
-  resumePipelineAfterPush?: (sha: string) => boolean;
+  pipelineArtifacts?(signal?: AbortSignal): Promise<unknown>;
   recordPublishedPush?: (receipt: NonNullable<NonNullable<TaskSummary["delivery"]>["git_push"]>) => void;
   reviews?(): Promise<unknown>;
-  reply(id: string, revision: number, outcome: "fixed" | "not_fixed" | "needs_clarification", summary: string, evidence: string[]): void;
+  reply(id: string, revision: number | undefined, outcome: "fixed" | "not_fixed" | "needs_clarification", summary: string, evidence: string[]): void | Promise<void>;
   release(action?: HostAction): Promise<void>;
   persist(): void;
   resume(message: string, target?: string, operation?: HostOperation): void;
   fail?(message: string): void;
   stopVerification?(): Promise<void>;
   diagnostics?(): Promise<string>;
+  diagramDocument?(artifact: string): Promise<string | undefined>;
   document?(taskId: string, artifact: string): Promise<string | undefined>;
-  activeFeedback?(): { batchId: string; items: any[]; path: string } | undefined;
+  activeFeedback?(): ActiveFeedbackReceipt | undefined;
   allowPush(): Promise<boolean>;
-  confirmPush?(operation: HostOperation): Promise<boolean>;
   preparePush?(operation: HostOperation): Promise<void>;
-  finishReviewAfterPush?(operation: HostOperation): Promise<boolean>;
   /** 缺少已确认 AR 描述时举起现有填写卡，返回 undefined 暂停本操作。 */
   mrTitle?(operation: HostOperation): string | undefined;
-  push(branch: string, sha: string): Promise<NonNullable<NonNullable<TaskSummary["delivery"]>["git_push"]>>;
+  deliverMainMr?(): Promise<void>;
+  createMainMr?(input: Parameters<typeof createMergeRequest>[0]): ReturnType<typeof createMergeRequest>;
+  push(branch: string, sha: string, auxiliary?: AuxiliaryRepository): Promise<NonNullable<NonNullable<TaskSummary["delivery"]>["git_push"]>>;
   verify(): Promise<unknown>;
   watch(createdMr?: boolean): void;
   /** 已到交付等待点且尚无 MR 时，true 表示宿主接续创建 MR，不再唤醒 Agent。 */
   watchPush?(): boolean | void;
   /** false 表示仅记录提前验证，调用者继续原目标；true/旧接口 void 表示交付接管。 */
-  acceptPipeline(sha: string, run?: PipelineRun): Promise<boolean | void>;
+  acceptPipeline(sha: string, run?: PipelineObservation, mode?: "observe" | "tool"): Promise<boolean | void>;
   syncFeedback(): void;
   syncBranch?(branch: string, target: string): Promise<string>;
-  cloneReference?(url: string): Promise<string>;
+  primaryRepository?: string;
+  pullRepository?(url: string, mode: PullRepositoryMode, signal?: AbortSignal): Promise<{ path: string; head: string; branch?: string; target_branch?: string }>;
   collaborate?(text: string): Promise<unknown>;
   deferAnnotation?(id: string, revision: number, actor: string, reason: string): void;
 }
@@ -199,8 +259,64 @@ function safeMessage(host: TaskHostRuntime, value: unknown, limit = 8000): strin
   return text.replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/g, "$1[凭据已隐藏]@").slice(0, limit);
 }
 
-export async function queueTaskHostOperation(host: TaskHostRuntime, id: string, input: HostRequest): Promise<HostOperation> {
+const inlinePulls = new WeakSet<TaskSummary>();
+
+async function pullTaskRepository(host: TaskHostRuntime, id: string, input: HostRequest, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (host.analysisOnly || host.summary.status !== "running") throw new Error("仅需求开发运行期间可以拉取代码仓");
+  if (!host.pullRepository || !input.repo?.trim()) throw new Error("请提供仓名或克隆地址，并确认当前部署支持拉仓");
+  if (!input.reason.trim()) throw new Error("请说明本次操作的目的");
+  const mode = input.mode ?? "reference";
+  if (mode !== "reference" && mode !== "auxiliary") throw new Error("未知的拉仓用途");
+  const ledger = new TaskHostLedger(host.summary);
+  if (ledger.pending() || inlinePulls.has(host.summary)) throw new Error("已有宿主操作正在执行");
+  const instruction = input.request_id ? ownerInstruction(host, input.request_id) : undefined;
+  const decision = instruction?.source === "decision"
+    ? host.decisions?.().find(row => row.waiting_id === instruction.id) : undefined;
+  // 卡片的提问和选项来自 Agent，只有责任人实际提交的答复可以授权。
+  const originals = decision?.decided_by === (host.summary.luban_account ?? "本地用户")
+    ? [decision.decision, ...Object.values(decision.answers ?? {}), decision.notes ?? ""]
+    : instruction && (instruction.source === "message" || instruction.id === "requirement") ? [instruction.text] : [];
+  const lookup = input.repo.trim();
+  const main = host.primaryRepository ?? host.summary.repo_url;
+  const url = resolvePullRepository(host.dataDir, [main, ...(host.summary.repositories ?? [])]
+    .filter((entry): entry is string => !!entry), lookup, originals.join("\n"));
+  if (mode === "auxiliary" && !host.summary.auxiliary_repositories?.some(repo => repo.url === url)) {
+    const names = decision ? [url] : [url, lookup];
+    if (!originals.some(text => text.split(/\r?\n/).some(line =>
+      names.some(name => line.trim() === `确认辅助交付仓 ${name}`)))) {
+      throw new Error(`需要责任人明确确认。请引用包含「确认辅助交付仓 ${url}」的责任人消息或实际选择该选项的答复编号。`);
+    }
+  }
+  const previous = ledger.read().operations.find(op => op.id === id);
+  if (previous && JSON.stringify(previous.input) !== JSON.stringify(input)) {
+    throw new Error("同一次工具调用不能更换操作参数");
+  }
+  inlinePulls.add(host.summary);
+  try {
+    const checkout = await host.pullRepository(url, mode, signal);
+    signal?.throwIfAborted();
+    host.assertActive();
+    const result = { status: "ready", repo: url, mode, ...checkout };
+    ledger.update({ id, input, state: "succeeded", at: new Date().toISOString(), result: JSON.stringify(result) });
+    return result;
+  } finally {
+    inlinePulls.delete(host.summary);
+  }
+}
+
+function auxiliaryHead(host: TaskHostRuntime, repo: AuxiliaryRepository): string {
+  if (!host.cwd) throw new Error("任务没有代码工作区");
+  const cwd = taskRepositoryPath(host.cwd, repo.url, "auxiliary");
+  if (readCheckoutGit(cwd, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${repo.branch}`) {
+    throw new Error(`只能发布辅助仓已绑定的工作分支 ${repo.branch}`);
+  }
+  return readCheckoutGit(cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
+}
+
+export async function queueTaskHostOperation(host: TaskHostRuntime, id: string, input: HostRequest, signal?: AbortSignal): Promise<HostOperation> {
   host.assertActive();
+  if (host.analysisOnly) throw new Error("需求分析期间只读取候选代码仓，方案确认后才能执行交付操作");
   if (input.action !== "restore_delivery_paths" && !HOST_ACTIONS.includes(input.action)) throw new Error("未知的宿主操作");
   const ledger = new TaskHostLedger(host.summary);
   const existing = ledger.read().operations.find(op => op.id === id);
@@ -211,12 +327,9 @@ export async function queueTaskHostOperation(host: TaskHostRuntime, id: string, 
   if (!input.reason.trim()) throw new Error("请说明本次操作的目的");
   if (input.action === "stop_verification" && !host.stopVerification) throw new Error("当前部署未提供验证停止接口");
   if (input.action === "sync_branch" && !host.syncBranch) throw new Error("当前部署未提供分支同步能力");
-  if (input.action === "pull_repo") {
-    if (!host.cloneReference || !input.repo) throw new Error("缺少关联仓地址或当前部署未提供拉仓能力");
-    const known = new Set([host.summary.repo_url, ...(host.summary.repositories ?? []),
-      ...listBusinessModules(host.dataDir).modules.filter(m => m.status === "active").flatMap(m => m.repositories)]);
-    const instruction = input.request_id ? ownerInstruction(host, input.request_id) : undefined;
-    if (!known.has(input.repo) && !instruction?.text.includes(input.repo)) throw new Error("该仓尚未关联到本任务；请引用责任人提供此仓地址的原始指令");
+  if (input.action === "pull_repo") throw new Error("拉仓直接返回结果，无需排队");
+  if (input.repo && input.action !== "push" && input.action !== "create_mr") {
+    throw new Error("只有拉仓、推送和创建 MR 支持指定代码仓");
   }
   if (["set_target", "defer_feedback"].includes(input.action)) {
     ownerInstruction(host, input.request_id);
@@ -225,12 +338,18 @@ export async function queueTaskHostOperation(host: TaskHostRuntime, id: string, 
     if (input.action === "defer_feedback" && !input.feedback_id) throw new Error("请指定一条反馈的完整 ID，不能批量忽略");
   }
   const operation: HostOperation = { id, input, state: "queued", at: new Date().toISOString() };
-  if (input.action === "push" || input.action === "create_mr" || input.action === "sync_branch") {
+  if (input.repo) {
+    const repo = resolveAuxiliaryRepository(host.summary, input.repo.trim());
+    operation.repo_url = repo.url;
+    operation.branch = repo.branch;
+    operation.target_branch = repo.target_branch;
+    operation.sha = auxiliaryHead(host, repo);
+  } else if (input.action === "push" || input.action === "create_mr" || input.action === "sync_branch") {
     const state = kernelState(host);
     const branch = String(state.config?.["分支名"] ?? ""), baseline = String(host.summary.delivery?.target_branch ?? host.summary.baseline ?? state.config?.["基线分支"] ?? "");
     const current = String(runSafeWorktreeGit(host.cwd!, ["branch", "--show-current"], { timeoutMs: 10000 }).stdout ?? "").trim();
     const boundBranch = host.summary.delivery?.source_branch
-      ?? ledger.read().operations.find(op => op.branch)?.branch;
+      ?? ledger.read().operations.find(op => op.branch && !op.repo_url)?.branch;
     const baselines = new Set([baseline, host.summary.baseline, host.summary.delivery?.target_branch].filter(Boolean));
     if (!branch || !baseline || baselines.has(branch) || current !== branch
       || (boundBranch && boundBranch !== branch)) throw new Error("只能发布当前任务已绑定的工作分支");
@@ -241,32 +360,26 @@ export async function queueTaskHostOperation(host: TaskHostRuntime, id: string, 
     operation.target_branch = baseline;
   }
   if (input.action === "trigger_pipeline") {
-    operation.sha = host.summary.delivery?.git_push?.sha ?? host.summary.delivery?.sha;
+    operation.pipeline_scope = publicationScope(host.summary);
+    operation.sha = operation.pipeline_scope.sha;
     if (!operation.sha || !host.platformUrl) throw new Error("尚无已推送提交或未配置流水线平台");
   }
-  // Snapshot reading yields. Recheck both ownership and the queue before writing.
+  // Snapshot reading yields. A tool can be canceled without changing the task owner.
+  signal?.throwIfAborted();
   host.assertActive();
-  if (ledger.pending()) throw new Error("已有宿主操作排队；请结束本轮让它执行，再根据结果继续");
+  if (ledger.pending() || inlinePulls.has(host.summary)) throw new Error("已有宿主操作正在执行或等待执行");
   ledger.update(operation);
   return operation;
 }
 
-/** Runs only after the model turn has finished. It never waits for its own tool
- * call, and recovery can replay a running record using its pinned SHA/op ID. */
 /** 成功收据只结束旧推送调整指令；其他目标、失败与会话重建仍保留原使命。 */
-export function hostResumeMission(mission: string | undefined, message: string, target?: string, operation?: HostOperation, summary?: TaskSummary): string {
-  if (!target && summary && canHandoffReview(mission, summary)) {
-    // 机械执行结果属于本轮上下文，不是用户追加目标；分次推送后仍可自动交接。
-    return `${mission!.slice(0, mission!.lastIndexOf(REVIEW_MISSION_END)).trimEnd()}\n\n${message}\n\n${REVIEW_MISSION_END}`;
+export function goalAfterHostOperation(mission: string | undefined, target?: string, operation?: HostOperation): string | undefined {
+  if (target) return `[责任人调整后的目标]\n${target}\n不再执行已暂缓事项。`;
+  if (mission?.startsWith(LEGACY_HOST_PUSH_REPAIR) && operation?.input.action === "push"
+      && !operation.repo_url && operation.state === "succeeded" && operation.push_receipt) {
+    return mission.slice(LEGACY_HOST_PUSH_REPAIR.length).trim() || undefined;
   }
-  if (summary && operation?.state === "succeeded"
-      && ((operation.input.action === "push" && operation.push_receipt) || operation.input.action === "trigger_pipeline"))
-    mission = remainingCiMission(mission, summary);
-  const completedAdjustment = operation?.input.action === "push" && operation.state === "succeeded"
-    && !!operation.push_receipt && mission?.startsWith("用户要求调整推送，请整理后重新发起：");
-  return [target ? `[责任人调整后的目标]\n${target}\n不再执行已暂缓事项。`
-    : completedAdjustment ? "本次推送已成功，先前的推送调整指令已结束；依据责任人最新要求继续，不要重新询问旧的‘先调整’。" : mission,
-    message].filter(Boolean).join("\n\n");
+  return mission;
 }
 
 export async function finishTaskHostOperation(host: TaskHostRuntime): Promise<boolean> {
@@ -281,30 +394,15 @@ export async function finishTaskHostOperation(host: TaskHostRuntime): Promise<bo
 
 async function executeTaskHostOperation(host: TaskHostRuntime): Promise<boolean> {
   const ledger = new TaskHostLedger(host.summary), operation = ledger.pending();
-  if (!operation) {
-    const loop = host.summary.delivery?.loop;
-    const latest = ledger.read().operations.at(-1);
-    if (latest?.input.action === "push" && latest.state === "succeeded" && latest.push_receipt
-        && latest.sha === host.summary.delivery?.git_push?.sha && host.platformUrl
-        && host.resumePipelineAfterPush?.(latest.sha!)) {
-      host.assertActive(); await host.release();
-      if (!await verifyPublishedCi(host, latest, ledger)) host.resume("流水线监听已恢复，继续当前目标。", undefined, latest);
-      return true;
-    }
-    if (loop?.kind !== "ci" || loop.state !== "repairing"
-        || latest?.input.action !== "trigger_pipeline" || latest.state !== "succeeded"
-        || !latest.sha || latest.sha === loop.last_sha
-        || latest.sha !== host.summary.delivery?.git_push?.sha
-        || (host.resumePipelineAfterPush && !host.resumePipelineAfterPush(latest.sha))) return false;
-    host.assertActive();
-    await host.release();
-    const response = await getPipelineStatus({ platformUrl: host.platformUrl!, sha: latest.sha,
-      repo: host.summary.repo_url, mr: host.summary.delivery?.mr_id === undefined ? undefined : String(host.summary.delivery.mr_id), credential: host.credential });
-    host.assertActive();
-    const handedOff = await host.acceptPipeline(latest.sha, observedPipelineRun(latest.sha, response));
-    if (handedOff === false) host.resume("已恢复流水线监听，继续当前目标。", undefined, latest);
-    return true;
+  if (host.analysisOnly) {
+    if (operation) ledger.update({ ...operation, state: "failed", result: "需求分析期间不执行交付操作" });
+    return false;
   }
+  if (operation && supersededPush(host.summary, operation)) {
+    ledger.update({ ...operation, state: "succeeded", result: "该推送已完成，收据已作为历史记录保留。" });
+    return false;
+  }
+  if (!operation || liveTriggers.get(host.summary)?.id === operation.id) return false;
   host.assertActive();
   try {
     if (operation.input.action === "stop_verification") await host.stopVerification?.();
@@ -333,12 +431,47 @@ async function executeTaskHostOperation(host: TaskHostRuntime): Promise<boolean>
         actor: instruction.actor, requestId: instruction.id,
         reason: `${input.reason.slice(0, 1000)}\n责任人原话摘要（完整消息见指令 ${instruction.id}）：${instruction.text.slice(0, 2800)}`,
         ...(input.action === "defer_feedback" ? { feedbackId: input.feedback_id } : {}) });
-      target = input.target;
+      if (input.action === "set_target") target = input.target;
       host.syncFeedback();
       if (feedback?.source === "workspace") host.deferAnnotation?.(feedback.source_id, feedback.source_revision, instruction.actor, input.reason);
-      operation.result = `当前目标：${target}。${input.feedback_id ? `已暂缓 ${input.feedback_id} 的自动修复；原失败和意见仍保留。` : "未取消其他反馈。"}`;
+      operation.result = `当前目标：${input.target}。${input.feedback_id ? `已暂缓 ${input.feedback_id} 的自动修复；原失败和意见仍保留。` : "未取消其他反馈。"}`;
     } else if (input.action === "restore_delivery_paths") {
       operation.result = "文件勾选机制已取消，无需恢复清单，可直接继续修复和提交。";
+    } else if (operation.repo_url && (input.action === "push" || input.action === "create_mr")) {
+      const repo = resolveAuxiliaryRepository(host.summary, operation.repo_url);
+      if (repo.branch !== operation.branch || repo.target_branch !== operation.target_branch) {
+        throw new Error("辅助交付仓的分支绑定已变化，请重新发起操作");
+      }
+      if (input.action === "push") {
+        if (!operation.push_receipt) {
+          if (auxiliaryHead(host, repo) !== operation.sha) throw new Error("辅助仓 HEAD 已变化，请重新发起推送");
+          host.assertActive();
+          operation.push_receipt = await host.push(repo.branch, operation.sha!, repo);
+          ledger.update(operation);
+        }
+        operation.result = `辅助仓 ${repo.url} 已推送 ${operation.push_receipt.sha} 到 ${operation.push_receipt.ref}。`;
+      } else {
+        const lastMr = ledger.read().operations.findLast(op => op.repo_url === repo.url && op.mr_receipt);
+        if (lastMr?.mr_receipt) {
+          operation.result = `辅助仓 ${repo.url} 已有 MR：${lastMr.mr_receipt.url}。`;
+        } else {
+          if (!host.platformUrl) throw new Error("未配置 MR 平台");
+          const pushed = ledger.read().operations.findLast(op => op.repo_url === repo.url && op.push_receipt);
+          if (pushed?.push_receipt?.sha !== operation.sha) throw new Error("请先推送该辅助仓的当前提交");
+          const title = host.mrTitle?.(operation);
+          if (!title) {
+            if (!host.mrTitle) throw new Error("缺少 AR 描述确认入口");
+            return true;
+          }
+          host.assertActive();
+          const receipt = await createMergeRequest({ platformUrl: host.platformUrl, repo: repo.url,
+            sourceBranch: repo.branch, targetBranch: repo.target_branch, title,
+            dtsNo: host.summary.ticket, credential: host.credential, participants: host.mrParticipants?.(repo.url) });
+          operation.mr_receipt = { url: receipt.url, id: receipt.id, participants: receipt.participants };
+          ledger.update(operation);
+          operation.result = `辅助仓 ${repo.url} 已创建 MR：${receipt.url}。`;
+        }
+      }
     } else if (input.action === "push") {
       const allowed = async () => {
         if (await host.allowPush()) return true;
@@ -352,7 +485,7 @@ async function executeTaskHostOperation(host: TaskHostRuntime): Promise<boolean>
       const prepare = async () => {
         if (!await allowed()) return false;
         if (host.preparePush) { await host.preparePush(operation); host.assertActive(); ledger.update(operation); }
-        return !host.confirmPush || await host.confirmPush(operation);
+        return true;
       };
       if (!operation.push_receipt && !await prepare()) return true;
       const receipt = operation.push_receipt ?? await pushWithFreshBranch(async () => {
@@ -364,43 +497,56 @@ async function executeTaskHostOperation(host: TaskHostRuntime): Promise<boolean>
       // partially persisted result must not repeat a transport operation.
       operation.push_receipt = receipt;
       operation.sha = receipt.sha;
+      try { host.assertActive(); }
+      catch {
+        operation.state = "succeeded";
+        operation.result = `提交 ${receipt.sha} 已推送到 ${receipt.ref}；执行权已交接，收据保留在操作记录中。`;
+        ledger.update(operation);
+        return true;
+      }
       ledger.update(operation);
-      // Persist the transport fact even when cancellation races the response.
       projectPushReceipt(host.summary, receipt);
       host.persist();
       scopePipelineArtifacts(join(host.summary.workspace, "pipeline"), receipt.sha);
       host.recordPublishedPush?.(receipt);
-      operation.result = `已确认提交 ${receipt.sha} 已发布到远端 ${receipt.ref}。当前验证目标已同步到本次提交；旧失败保留在历史，不能用于判定新提交，推送本身不表示验证通过或反馈闭环；未提交改动不包含在内。`;
+      operation.result = `提交 ${receipt.sha} 已发布到远端 ${receipt.ref}。当前验证目标已同步到本次提交；旧失败保留在历史，不能用于判定新提交，推送本身不表示验证通过或反馈闭环；未提交改动不包含在内。`;
       host.assertActive();
-      if (await host.finishReviewAfterPush?.(operation)) {
-        const handedOff = await verifyPublishedCi(host, operation, ledger);
-        operation.state = "succeeded"; ledger.update(operation);
-        if (!handedOff) host.resume("检视修改已推送，流水线继续监听；按新增要求继续。", undefined, operation);
-        return true;
-      }
-      if (host.platformUrl && host.resumePipelineAfterPush?.(receipt.sha)) {
-        const handedOff = await verifyPublishedCi(host, operation, ledger);
-        operation.state = "succeeded"; ledger.update(operation);
-        if (handedOff) return true;
-      }
       if (host.watchPush?.()) {
         operation.state = "succeeded"; ledger.update(operation);
         return true;
       }
     } else if (input.action === "create_mr") {
+      if (host.deliverMainMr) {
+        await host.deliverMainMr();
+        if (host.summary.delivery?.mr_url) {
+          operation.state = "succeeded";
+          operation.result = `MR 已关联：${host.summary.delivery.mr_url}`;
+          ledger.update(operation);
+        }
+        return true;
+      }
       if (!host.platformUrl) throw new Error("未配置 MR 平台");
       const createdMr = !host.summary.delivery?.mr_url && !operation.mr_receipt;
       if (host.summary.delivery?.mr_url) {
         operation.result = `已存在 MR：${host.summary.delivery.mr_url}。${mrParticipantsMessage(host.summary.delivery.mr_participants)}`;
       } else {
-        if (host.summary.delivery?.git_push?.sha !== operation.sha) throw new Error("当前提交尚未取得真实推送收据，请先推送");
+        const pushed = host.summary.delivery?.git_push;
+        if (pushed?.sha !== operation.sha) throw new Error("当前提交尚未取得真实推送收据，请先推送");
         if (!operation.target_branch) throw new Error("旧操作缺少固定的 MR 目标分支，请重新发起创建 MR");
+        if (host.tsFlow && !operation.mr_receipt) {
+          const ref = `refs/heads/${operation.branch}`;
+          if (!host.cwd || !validPushReceipt(pushed) || pushed.ref !== ref
+              || readCheckoutGit(host.cwd, ["symbolic-ref", "--quiet", "HEAD"]) !== ref
+              || readCheckoutGit(host.cwd, ["rev-parse", "--verify", "HEAD^{commit}"]) !== pushed.sha) {
+            throw new Error("工作分支或当前提交已变化，请核对推送后重新发起创建 MR");
+          }
+        }
         const title = operation.mr_receipt ? undefined : host.mrTitle?.(operation);
         if (!operation.mr_receipt && !title) {
           if (!host.mrTitle) throw new Error("缺少 AR 描述确认入口，不能以任务标题代替");
           return true;
         }
-        const receipt = operation.mr_receipt ?? await createMergeRequest({ platformUrl: host.platformUrl,
+        const receipt = operation.mr_receipt ?? await (host.createMainMr ?? createMergeRequest)({ platformUrl: host.platformUrl,
           repo: host.summary.repo_url, sourceBranch: operation.branch!, targetBranch: operation.target_branch,
           title: title!, dtsNo: host.summary.ticket, credential: host.credential, participants: host.mrParticipants?.() });
         operation.mr_receipt = { url: receipt.url, id: receipt.id, participants: receipt.participants };
@@ -416,39 +562,15 @@ async function executeTaskHostOperation(host: TaskHostRuntime): Promise<boolean>
     } else if (input.action === "sync_branch") {
       operation.result = await host.syncBranch!(operation.branch!, operation.target_branch!);
     } else if (input.action === "pull_repo") {
-      operation.result = `关联仓已就绪：${await host.cloneReference!(input.repo!)}。用于本任务分析，不改变交付仓或分支。`;
+      // 兼容升级前已入队的参考仓操作。
+      if (!host.pullRepository || !input.repo) throw new Error("缺少已登记的代码仓地址或拉仓能力");
+      const checkout = await host.pullRepository(input.repo, "reference");
+      operation.result = `参考仓已就绪：${checkout.path}（HEAD ${checkout.head}）`;
     } else if (input.action === "trigger_pipeline") {
-      const call = { platformUrl: host.platformUrl!, sha: operation.sha!, repo: host.summary.repo_url, mr: host.summary.delivery?.mr_id === undefined ? undefined : String(host.summary.delivery.mr_id), credential: host.credential };
-      if (!operation.pipeline_receipt) {
-        const recovering = operation.trigger_started;
-        operation.trigger_started = true;
-        ledger.update(operation);
-        let response;
-        try { response = recovering ? await getPipelineStatus(call) : await triggerPipeline(call); }
-        catch (error) {
-          host.assertActive();
-          operation.result = `流水线请求结果尚未核实：${safeMessage(host, error)}。宿主继续查询该 SHA，不重复触发。`;
-          operation.state = "failed"; ledger.update(operation);
-          const handedOff = await host.acceptPipeline(operation.sha!, undefined);
-          host.summary.delivery = { ...host.summary.delivery, pipeline: "查询失败，正在重试" }; host.persist();
-          if (handedOff === false) {
-            operation.result += EARLY_PIPELINE_CONTINUATION;
-            ledger.update(operation);
-            host.resume(operation.result, undefined, operation);
-          }
-          return true;
-        }
-        host.assertActive();
-        operation.pipeline_receipt = observedPipelineRun(operation.sha!, response);
-        ledger.update(operation);
-      }
-      operation.result = `流水线结果（${operation.sha}）：${safeMessage(host, JSON.stringify(operation.pipeline_receipt))}。宿主监听本次提交，旧 SHA 告警仅作历史。`;
-      if (!operation.pipeline_receipt) operation.result = `已查询提交 ${operation.sha}，尚未发现有效流水线；宿主将继续监听。推送不保证自动触发，MR 尚未创建时可按需要创建 MR。`;
-      const handedOff = await host.acceptPipeline(operation.sha!, operation.pipeline_receipt);
-      if (handedOff === false) operation.result += EARLY_PIPELINE_CONTINUATION;
-      operation.state = "succeeded";
-      ledger.update(operation);
-      if (handedOff !== false) return true; // 正式验证接管；提前验证则继续走下方同一目标续接。
+      // 升级前的待执行请求及进程中断的工具调用，由原交接入口恢复。
+      const handedOff = await runPipelineOperation(host, ledger, operation, "tool");
+      if (!handedOff) host.resume(operation.result!, undefined, operation);
+      return true;
     } else if (input.action === "stop_verification") {
       operation.result = "验证已停止；未跳过测试、未推送，按当前要求继续。";
     } else if (input.action === "restart_session") {
@@ -458,6 +580,16 @@ async function executeTaskHostOperation(host: TaskHostRuntime): Promise<boolean>
     }
     operation.state = "succeeded";
   } catch (error) {
+    if (error instanceof StaleTaskPublicationError) {
+      operation.state = "failed"; operation.result = error.message; ledger.update(operation);
+      // 同一轮还在工作时，把版本变化告知原会话。接手或开启新交付后由新负责人继续。
+      if (host.summary.status === "running"
+          && operation.pipeline_scope?.generation === publicationScope(host.summary).generation) {
+        try { host.assertActive(); } catch { return true; }
+        host.resume(operation.result, undefined, operation);
+      }
+      return true;
+    }
     if (operation.push_receipt || operation.mr_receipt || operation.trigger_started) {
       operation.result = operation.push_receipt || operation.mr_receipt || operation.pipeline_receipt
         ? `远端操作已有收据，本地状态更新未完成：${safeMessage(host, error)}`
@@ -468,6 +600,7 @@ async function executeTaskHostOperation(host: TaskHostRuntime): Promise<boolean>
     }
     operation.state = "failed";
     operation.result = safeMessage(host, error);
+    if (error instanceof MergeWorktreeBlockedError) { ledger.update(operation); return true; }
     if (error instanceof RemoteBranchBusyError) {
       ledger.update(operation); host.fail?.(operation.result); return true;
     }
@@ -477,36 +610,109 @@ async function executeTaskHostOperation(host: TaskHostRuntime): Promise<boolean>
   if (operation.input.action === "push" && operation.state === "failed"
       && host.summary.status === "failed") return true;
   // A canceled/taken-over task retains receipts but must never resume itself.
+  if (operation.input.action === "pull_repo" && host.summary.status !== "running") return true;
   try { host.assertActive(); } catch { return true; }
   try { host.resume(`[宿主操作 ${operation.id} ${operation.state}]\n${operation.result}\n按当前目标继续；失败不代表旧问题已通过。`, target, operation); }
   catch (error) { host.fail?.(`宿主操作已记账，但会话续接失败：${safeMessage(host, error)}`); }
   return true;
 }
 
-async function verifyPublishedCi(host: TaskHostRuntime, operation: HostOperation, ledger: TaskHostLedger): Promise<boolean> {
-  const sha = operation.push_receipt!.sha;
-  const call = { platformUrl: host.platformUrl!, sha, repo: host.summary.repo_url,
-    mr: host.summary.delivery?.mr_id === undefined ? undefined : String(host.summary.delivery.mr_id), credential: host.credential };
-  host.assertActive();
-  // 先查同 SHA，已有运行不重复触发；触发响应丢失时只查询，不重启旧修复。
-  let queryError: unknown;
-  const observed = await getPipelineStatus(call).catch(error => { queryError = error; return undefined; });
-  host.assertActive();
-  operation.pipeline_receipt = observed && observedPipelineRun(sha, observed);
-  if (observed && !operation.pipeline_receipt && !operation.trigger_started) {
-    operation.trigger_started = true; ledger.update(operation);
-    const triggered = await triggerPipeline(call).catch(error => { queryError = error; return undefined; });
-    operation.pipeline_receipt = triggered && observedPipelineRun(sha, triggered);
-  }
-  host.assertActive(); ledger.update(operation);
-  const handedOff = (await host.acceptPipeline(sha, operation.pipeline_receipt)) !== false;
-  if (queryError) {
+/** 启动请求和重启恢复共用提交身份与远端记录。正常工具调用只观察，Agent 继续持有会话。 */
+async function runPipelineOperation(host: TaskHostRuntime, ledger: TaskHostLedger, operation: HostOperation,
+  mode: "observe" | "tool", signal?: AbortSignal): Promise<boolean> {
+  const scope = operation.pipeline_scope ?? publicationScope(host.summary);
+  const sha = operation.sha;
+  const assertCurrent = () => {
     host.assertActive();
-    operation.result = `${operation.result ?? "推送已核实"} 流水线请求尚未核实：${safeMessage(host, queryError)}，继续查询，不重复推送或触发。`;
-    ledger.update(operation);
-    host.summary.delivery = { ...host.summary.delivery, pipeline: "查询失败，正在重试" }; host.persist();
+    signal?.throwIfAborted();
+    if (!sha || sha !== scope.sha || !samePublication(scope, publicationScope(host.summary))) throw new StaleTaskPublicationError();
+  };
+  assertCurrent();
+  operation.pipeline_scope = scope;
+  operation.state = "running";
+  ledger.update(operation);
+  const call = { platformUrl: host.platformUrl!, sha: scope.sha, repo: host.summary.repo_url,
+    mr: deliveryMrIid(host.summary.delivery), credential: host.credential, signal };
+  let run: PipelineRun | undefined;
+  let failure: string | undefined;
+  try {
+    run = await requestPublishedPipeline({ summary: host.summary, call,
+      mode: operation.trigger_started || operation.pipeline_receipt ? "observe" : "start",
+      recoveredReceipt: operation.pipeline_receipt, assertActive: assertCurrent, persist: host.persist });
+  } catch (error) {
+    assertCurrent();
+    if (error instanceof StaleTaskPublicationError) throw error;
+    failure = `流水线请求结果尚未核实：${safeMessage(host, error)}。宿主继续查询该 SHA，不重复触发。`;
   }
+  assertCurrent();
+  if (!failure) operation.pipeline_receipt = run;
+  operation.result = failure ?? (run ? `流水线结果（${sha}）：${safeMessage(host, JSON.stringify(run))}`
+    : `已查询提交 ${sha}，尚未发现有效流水线；宿主将继续监听。`);
+  ledger.update(operation);
+  const handedOff = (await host.acceptPipeline(scope.sha, failure ? "unavailable" : run, mode)) !== false;
+  if (!samePublication(scope, publicationScope(host.summary))) throw new StaleTaskPublicationError();
+  if (!handedOff || mode === "observe") assertCurrent();
+  if (!handedOff) operation.result += " " + pipelineContinuation(host);
+  operation.state = failure ? "failed" : "succeeded";
+  ledger.update(operation);
   return handedOff;
+}
+
+function pipelineToolResult(host: TaskHostRuntime, sha: string, run: PipelineRun | undefined) {
+  return { sha, status: run?.status ?? "not_found", run, message: pipelineContinuation(host) };
+}
+
+async function observePublishedRun(host: TaskHostRuntime, sha: string, signal?: AbortSignal, receipt?: PipelineRun) {
+  const run = await requestPublishedPipeline({ summary: host.summary,
+    call: { platformUrl: host.platformUrl!, sha, repo: host.summary.repo_url,
+      mr: deliveryMrIid(host.summary.delivery), credential: host.credential, signal },
+    mode: "observe", recoveredReceipt: receipt, assertActive: host.assertActive, persist: host.persist });
+  signal?.throwIfAborted();
+  return run;
+}
+
+// The SDK can replay a tool call. Join a live call, or query its publication
+// after a restart: the historical receipt may belong to a superseded run.
+const liveTriggers = new WeakMap<TaskSummary, { id: string; result: Promise<ReturnType<typeof pipelineToolResult>> }>();
+
+async function requestHostAction(host: TaskHostRuntime, id: string, input: HostRequest, signal?: AbortSignal) {
+  if (input.action === "pull_repo") return pullTaskRepository(host, id, input, signal);
+  signal?.throwIfAborted();
+  const op = await queueTaskHostOperation(host, id, input, signal);
+  if (input.action !== "trigger_pipeline") {
+    if (op.state === "failed") throw new Error(op.result);
+    return op.state === "succeeded" ? op : { ...op, next: "请结束本轮，由宿主执行后带回结果。" };
+  }
+  const active = liveTriggers.get(host.summary);
+  if (active?.id === id) {
+    const response = await active.result;
+    host.assertActive();
+    signal?.throwIfAborted();
+    return response;
+  }
+  if (op.state === "succeeded" || op.state === "failed") {
+    const scope = publicationScope(host.summary);
+    if (!op.sha || op.sha !== scope.sha || (op.pipeline_scope && !samePublication(op.pipeline_scope, scope))) {
+      throw new StaleTaskPublicationError();
+    }
+    if (op.state === "failed" && !op.trigger_started && !op.pipeline_receipt
+        && !(host.summary.delivery?.pipeline_trigger && samePublication(host.summary.delivery.pipeline_trigger, scope))) {
+      throw new Error(op.result);
+    }
+    return pipelineToolResult(host, op.sha, await observePublishedRun(host, op.sha, signal, op.pipeline_receipt));
+  }
+  const ledger = new TaskHostLedger(host.summary);
+  const result = runPipelineOperation(host, ledger, op, "observe", signal).then(() => {
+    if (op.state === "failed") throw new Error(op.result);
+    return pipelineToolResult(host, op.sha!, op.pipeline_receipt);
+  }).catch(error => {
+    host.assertActive(); // A replacement executor may already have recorded the actual remote result.
+    if (ledger.pending()?.id === op.id) ledger.update({ ...op, state: "failed", result: safeMessage(host, error) });
+    throw error;
+  });
+  liveTriggers.set(host.summary, { id, result });
+  try { return await result; }
+  finally { if (liveTriggers.get(host.summary)?.result === result) liveTriggers.delete(host.summary); }
 }
 
 function feedback(host: TaskHostRuntime) {
@@ -555,27 +761,36 @@ export function refreshOwnerInputProjection(host: TaskHostRuntime): string {
   return projectOwnerInstructions(host.cwd, host.summary.id, taskOwnerInstructions(host));
 }
 
-export function taskHostGoal(host: TaskHostRuntime): string {
-  const recent = new TaskHostLedger(host.summary).read().operations.slice(-5)
-    .map(op => `${op.id} (${op.input.action}) ${op.state}: ${op.result ?? "尚无执行结果"}`).join("\n");
-  const verification = host.summary.delivery?.loop?.kind === "ci" && host.summary.delivery.loop.state === "verifying"
-    ? `当前正在验证提交 ${host.summary.delivery.sha}；旧 SHA 失败只作历史，不能据此重复修复。流水线的新结果由宿主监听，完成其他明确要求后结束本轮。` : "";
-  const inputs = taskOwnerInstructions(host);
-  const operations = [DECISION_SYNC_GUIDANCE, latestInstructionsText(inputs),
-    projectOwnerInstructions(host.cwd, host.summary.id, inputs), verification, recent ? `[最近宿主操作，按记录核对结果]\n${recent}` : ""].filter(Boolean).join("\n");
-  if (!host.cwd || !host.kernel || !existsSync(join(host.cwd, ".mae-flow.json"))) return operations;
+function signedTaskTarget(host: TaskHostRuntime, inputs: OwnerInstruction[]): string | undefined {
+  if (!host.cwd || !host.kernel || !existsSync(join(host.cwd, ".mae-flow.json"))) return;
   const state = kernelState(host);
   const target = state.delivery_loop?.target;
-  if (!target) return operations;
+  if (!target) return;
   if (!attestKernelHost({ host: host.kernel, cwd: host.cwd, state, feedbackLoop: true }).feedbackLoop) throw new Error("当前目标记录未通过宿主收据核对");
   const source = inputs.findIndex(row => row.id === target.request_id);
   const newer = source < 0 || source < inputs.length - 1;
-  return `${operations}\n[${newer ? "先前执行目标，需结合后续答复判断是否仍适用" : "执行目标摘要，不替代需求决定"}] ${target.target}\n来源指令：${target.request_id}；这是 Agent 登记的概括，不能据此重新解释用户原话。无关目标可保留，明确被新答复推翻的内容先同步文档再实施。已暂缓的反馈不自动恢复。`;
+  return `[${newer ? "先前执行目标，需结合后续答复判断是否仍适用" : "执行目标摘要，不替代需求决定"}] ${target.target}\n来源指令：${target.request_id}。按责任人原话判断；已暂缓的反馈不自动恢复。`;
 }
 
-const GUIDANCE = DECISION_SYNC_GUIDANCE + " 原始答复可用 task_context(view=instructions, keyword=来源编号) 查询。" + "任务内已有授权贯穿宿主操作，不因工作阶段重复确认。先查 task_context 了解真实现场；代码编辑、提交、编译和 UT 继续使用任务容器的文件/Bash 工具。基线预热保留，但最终交付不自动补跑 Build-Fix；过程中可以自主编译和执行 UT，无需等待审批；按改动影响选择验证范围，记录命令、范围、版本和结果。独立 Build-Fix 仅在需要时用 retry_verification 主动请求，预热成功不代表改动验证通过。需要平台能力时直接调用宿主工具。文件勾选机制已取消，旧清单不限制当前任务，不需要恢复路径或扩大范围。责任人改变目标后用 task_control 登记，不能只口头答应；只有明确放弃或延期的条目才 defer_feedback。宿主操作返回 queued 后结束本轮，让平台执行；普通操作完成后沿用原会话，只需处理返回结果和受影响的内容，不要重新熟悉整个任务；queued 不等于成功。不要读取令牌或修改平台控制文件。";
+export function taskHostGoal(host: TaskHostRuntime): string {
+  const recent = new TaskHostLedger(host.summary).read().operations.slice(-5)
+    .map(op => `${op.id} (${op.input.action}) ${op.state}: ${op.result?.slice(0, 600) ?? "尚无执行结果"}`).join("\n");
+  const verification = host.summary.delivery?.loop?.kind === "ci" && host.summary.delivery.loop.state === "verifying"
+    ? `宿主正在验证提交 ${host.summary.delivery.sha}，请继续其他已交办的工作。` : "";
+  const inputs = taskOwnerInstructions(host);
+  return [CONTINUE_CURRENT_WORK, latestInstructionsText(inputs), projectOwnerInstructions(host.cwd, host.summary.id, inputs),
+    signedTaskTarget(host, inputs), verification, recent && `[最近宿主操作，可用 task_context(view=operations) 查全文]\n${recent}`]
+    .filter(Boolean).join("\n");
+}
+
+const GUIDANCE = "原始答复可用 task_context(view=instructions, keyword=来源编号) 查询。" + "任务内已有授权贯穿宿主操作，不因工作阶段重复确认。需要核对任务现场时可查 task_context；代码编辑、提交、编译和 UT 继续使用任务容器的文件/Bash 工具。基线预热保留，但最终交付不自动补跑 Build-Fix；过程中可以自主编译和执行 UT，无需等待审批；按改动影响选择验证范围，记录命令、范围、版本和结果。独立 Build-Fix 仅在需要时用 retry_verification 主动请求，预热成功不代表改动验证通过。需要平台能力时直接调用宿主工具。代码到交付点后由平台自动推送；按云端指引登记交付清单，无需请求人工确认推送。文件勾选机制已取消，旧清单不限制当前任务，不需要恢复路径或扩大范围。只有责任人明确替换原目标才用 task_control 的 set_target 登记。新交办与原要求结合处理，自主选择顺序；需要单独展示临时修改的差异时，可用 task_context 的 work 视图标记开始与返回；只有明确放弃或延期的条目才 defer_feedback。拉仓和流水线直接返回当前结果，可继续工作；只有工具返回 queued 才结束本轮，让平台执行；普通操作完成后沿用原会话，只需处理返回结果和受影响的内容，不要重新熟悉整个任务；queued 不等于成功。不要读取令牌或修改平台控制文件。";
 
 const EARLY_PIPELINE_CONTINUATION = "提前验证由宿主在后台监听，继续按 current 完成当前步骤；build 的实现、自检和提交完成后执行 done，流水线通过不是 build done 的前提。到 current 明确的宿主等待点再结束回合等待。";
+
+function pipelineContinuation(host: TaskHostRuntime): string {
+  return host.tsFlow ? '后台流水线由宿主监听；编码与自测提交完成后调用 advance_stage(target="external_verify") 交接宿主验证。'
+    : EARLY_PIPELINE_CONTINUATION;
+}
 
 export function createTaskHostTools(host: TaskHostRuntime) {
   const reply = (value: unknown, error = false) => ({ content: [{ type: "text" as const,
@@ -589,10 +804,31 @@ export function createTaskHostTools(host: TaskHostRuntime) {
     catch (error) { return reply(safeMessage(host, error), true); }
   };
   return [
-    defineTool({ name: "task_context", label: "任务现场", description: "随时查询任务、反馈、平台、关联任务、知识和宿主操作；不受阶段限制。", promptGuidelines: [GUIDANCE],
-      parameters: Type.Object({ view: Type.Union(["overview", "instructions", "feedback", "platform", "related", "knowledge", "operations", "reviews"].map(value => Type.Literal(value))), keyword: Type.Optional(Type.String()) }),
-      execute: async (_id: string, input: { view: string; keyword?: string }) => guarded(async () => {
+    defineTool({ name: "task_context", label: "任务现场", description: host.tsFlow ? "查询任务进度、反馈、责任人要求和平台状态。" : "查询任务现场。view=work 用于标记即将开始的检视批次（review）或临时修改（request_id），临时修改完成用 resume=true 接回原工作。", promptGuidelines: host.tsFlow ? undefined : host.analysisOnly ? [DECISION_SYNC_GUIDANCE] : [DECISION_SYNC_GUIDANCE, GUIDANCE],
+      parameters: Type.Unsafe<{ view: string; keyword?: string; review?: { id: string; revision: number }; request_id?: string; resume?: boolean }>(Type.Object({
+        view: Type.Union(["overview", "instructions", "feedback", "platform", "related", "knowledge", "operations", "reviews", ...(host.tsFlow ? [] : ["work"])].map(value => Type.Literal(value))),
+        keyword: Type.Optional(Type.String()),
+        ...(host.tsFlow ? {} : {
+          review: Type.Optional(Type.Object({ id: Type.String(), revision: Type.Integer({ minimum: 0 }) })),
+          request_id: Type.Optional(Type.String()), resume: Type.Optional(Type.Boolean()),
+        }),
+      })),
+      execute: async (_id: string, input: { view: string; keyword?: string; review?: { id: string; revision: number }; request_id?: string; resume?: boolean }) => guarded(async () => {
         const ledger = new TaskHostLedger(host.summary).read();
+        if (host.tsFlow && (input.view === "work" || input.review !== undefined || input.request_id !== undefined || input.resume !== undefined)) {
+          throw new Error("需求交付会话通过 iCode 记录改动，当前查询不接受轮次标记参数");
+        }
+        if (input.view === "work") {
+          if (!host.reviewWork) throw new Error("当前会话无法记录改动轮次");
+          if ([input.review, input.request_id, input.resume].filter(Boolean).length !== 1) throw new Error("请选择一项：开始处理检视意见、处理独立插话，或接回原工作");
+          if (input.review) await host.reviewWork.takeReview(input.review.id, input.review.revision);
+          if (input.request_id) {
+            if (!ledger.instructions.some(row => row.id === input.request_id)) throw new Error("未找到本任务的这条插话");
+            await host.reviewWork.takeMessage(input.request_id);
+          }
+          if (input.resume) await host.reviewWork.resume();
+          return "已记录当前工作";
+        }
         if (input.view === "instructions") return taskOwnerInstructions(host).filter(row => !input.keyword || `${row.id} ${row.text}`.includes(input.keyword));
         if (input.view === "feedback") return feedback(host);
         if (input.view === "platform") return host.gates();
@@ -603,52 +839,69 @@ export function createTaskHostTools(host: TaskHostRuntime) {
           .filter(module => module.status === "active" && (!input.keyword || `${module.name} ${module.description}`.toLowerCase().includes(input.keyword.toLowerCase())))
           .map(module => ({ id: module.id, name: module.name, description: module.description, repositories: module.repositories, assets: module.assets.filter(a => a.status === "published") }));
         if (input.view !== "overview") throw new Error("未知任务视图");
+        const instructions = taskOwnerInstructions(host);
         return { task: host.summary.id, status: host.summary.status, detail: host.summary.detail,
           owner: host.summary.luban_account, delivery: { sha: host.summary.delivery?.sha, push: host.summary.delivery?.git_push,
             mr: host.summary.delivery?.mr_url, pipeline: host.summary.delivery?.pipeline, prepush: host.summary.delivery?.prepush?.state },
-          instructions: taskOwnerInstructions(host).slice(-15),
-          target: taskHostGoal(host), operations: ledger.operations.slice(-5),
-          capabilities: { read: ["task_context", "task_pipeline", "task_knowledge", ...(host.document ? ["task_document"] : []), ...(host.diagnostics ? ["task_diagnostics"] : [])], control: HOST_ACTIONS,
-            code_and_ut: "通过任务容器的文件/Bash 工具执行；Story、Spec、架构图均可按授权修订", feedback: ["task_feedback_reply", ...(host.activeFeedback ? ["task_feedback_result"] : [])],
+          instructions: instructions.slice(-15),
+          auxiliary_repositories: host.summary.auxiliary_repositories,
+          target: signedTaskTarget(host, instructions) ?? host.summary.requirement, operations: ledger.operations.slice(-5),
+          capabilities: host.analysisOnly ? { scope: "只读分析候选代码仓，写入需求方案与检视回执" } : { read: ["task_context", "task_pipeline", "task_knowledge", ...(host.document ? ["task_document"] : []), ...(host.diagramDocument ? ["task_diagram_check"] : []), ...(host.diagnostics ? ["task_diagnostics"] : [])], control: HOST_ACTIONS,
+            code_and_ut: "通过任务容器的文件/Bash 工具执行；Story、Spec、架构图均可按授权修订", feedback: ["task_feedback_reply", ...(!host.tsFlow && host.activeFeedback ? ["task_feedback_result"] : [])],
             collaboration: host.collaborate ? "task_collaborate" : "未配置", acceptance: "责任人最终验收不由 Agent 代签",
             kernel_configured: Boolean(host.kernel), platform_configured: Boolean(host.platformUrl) } };
       }) }),
-    defineTool({ name: "task_control", label: "任务宿主操作", description: GUIDANCE + " 每次 push 前（包括首次交付、检视意见修复和流水线修复后）都先提交本次有意交付的修改，再用 sync_branch 拉取并合并最新远端任务分支与目标分支，结束本轮等待宿主结果。有冲突时读取双方上下文、解决并提交，不要直接选 ours/theirs。同步后执行受影响的编译与 UT，再走原 push/MR 流程。按与最新目标分支的共同祖先核对 MR 净改动，不把从 master 等目标分支合入的代码算成本任务新增。编译前后对照 git status，区分源码和生成产物，按明确路径暂存，不用 git add . 夹带产物；不要删除或覆盖原有未提交修改，无法确认文件用途时向责任人说明并请求处理意见。MR 已报告冲突时主动按此处理，不等待流水线出现或失败。pull_repo 只克隆关联仓。",
+    defineTool({ name: "task_control", label: "任务宿主操作", description: host.tsFlow
+      ? "执行已授权的任务操作。返回 queued 后结束本轮，由平台接手。推送工作分支无需另行确认。"
+      : "执行任务内已授权的操作。返回 queued 后结束本轮，宿主接手操作并带回结果。"
+      + "主仓 push 会自动同步远端任务分支和目标分支，发布本地已提交的改动。开发中需要提前取得上游变更或处理 MR 已报告的冲突时，可调用 sync_branch。"
+      + "解决冲突时保留双方必要改动，业务取舍不明确才问责任人。按实际影响选择编译和 UT。MR 净改动以与目标分支的共同祖先为准，只提交有意交付的文件，保留原有未提交修改。"
+      + "pull_repo 返回仓库路径和提交 SHA。用 reference 阅读代码。辅助交付须引用责任人明确确认的原始消息或答复，用 auxiliary 加仓；在返回的目录和工作分支修改、验证并提交，push 和 create_mr 都指定该仓。",
       parameters: Type.Object({ action: Type.Union(HOST_ACTIONS.map(value => Type.Literal(value))),
-        reason: Type.String(), request_id: Type.Optional(Type.String({ description: "目标变更所依据的责任人指令编号，来自 task_context" })),
-        target: Type.Optional(Type.String()), repo: Type.Optional(Type.String({ description: "pull_repo 仅克隆关联仓供分析，不更新当前 MR 分支；当前分支用 sync_branch 同步。地址须来自任务或责任人指令" })), feedback_id: Type.Optional(Type.String({ description: "暂缓时指定一条完整反馈 ID，原样复制" })) }),
-      execute: async (id: string, input: HostRequest) => guarded(async () => ({ ...await queueTaskHostOperation(host, id, input),
-        next: "立即结束本轮，平台执行后会带结果继续。不要在 queued 时报告成功。" })) }),
-    defineTool({ name: "task_pipeline", label: "流水线查询与触发", description: "查询本任务已推送提交的流水线状态和日志，或在已有交付授权下触发验证；不改变工作目标。" + EARLY_PIPELINE_CONTINUATION + "尚无运行记录不等于验证失败，不要反复触发或修复旧 SHA 告警。",
-      parameters: Type.Object({ action: Type.Union([Type.Literal("status"), Type.Literal("trigger")]) }),
-      execute: async (id: string, input: { action: string }) => guarded(async () => {
+        reason: Type.String(), request_id: Type.Optional(Type.String({ description: "目标变更或辅助交付仓确认所依据的责任人原始指令编号，来自 task_context" })),
+        target: Type.Optional(Type.String()),
+        repo: Type.Optional(Type.String({ description: "拉仓可用仓名、模块/仓名或已知克隆地址。推送或创建 MR 时用它指定已登记的辅助交付仓。" })),
+        mode: Type.Optional(Type.Union([Type.Literal("reference"), Type.Literal("auxiliary")], {
+          description: "仅用于 pull_repo，默认 reference。auxiliary 首次登记时须引用责任人明确同意该仓交付的消息或答复。",
+        })),
+        feedback_id: Type.Optional(Type.String({ description: "暂缓时指定一条完整反馈 ID，原样复制" })) }),
+      execute: async (id: string, input: HostRequest, signal) => guarded(() => requestHostAction(host, id, input, signal)) }),
+    defineTool({ name: "task_pipeline", label: "流水线查询与触发", description: "status 查询当前提交的验证结果。artifacts 获取原始日志，返回只读目录和文件名，按需读取。trigger 在已有交付授权下触发验证。" + pipelineContinuation(host) + "尚无运行记录不等于验证失败，不要反复触发或修复旧 SHA 告警。",
+      parameters: Type.Object({ action: Type.Union([Type.Literal("status"), Type.Literal("artifacts"), Type.Literal("trigger")]) }),
+      execute: async (id: string, input: { action: string }, signal) => guarded(async () => {
         const sha = host.summary.delivery?.git_push?.sha ?? host.summary.delivery?.sha;
         if (!sha || !host.platformUrl) throw new Error("尚无已推送提交或未配置流水线平台");
-        const call = { platformUrl: host.platformUrl, sha, repo: host.summary.repo_url, mr: host.summary.delivery?.mr_id === undefined ? undefined : String(host.summary.delivery.mr_id), credential: host.credential };
+        if (input.action === "artifacts") {
+          if (!host.pipelineArtifacts) throw new Error("当前任务没有可用的流水线材料目录");
+          return host.pipelineArtifacts(signal);
+        }
         if (input.action === "status") {
-          const run = observedPipelineRun(sha, await getPipelineStatus(call));
-          return run ? { ...run, message: EARLY_PIPELINE_CONTINUATION }
-            : { sha, status: "not_found", message: "尚未发现本次提交的有效流水线；不代表运行中或失败。" + EARLY_PIPELINE_CONTINUATION };
+          const run = await observePublishedRun(host, sha, signal);
+          return run ? { ...run, message: pipelineContinuation(host) }
+            : { sha, status: "not_found", message: "尚未发现本次提交的有效流水线；不代表运行中或失败。" + pipelineContinuation(host) };
         }
         if (input.action !== "trigger") throw new Error("未知流水线操作");
-        return { ...await queueTaskHostOperation(host, id, { action: "trigger_pipeline", reason: "触发当前已推送提交的流水线" }), next: "立即结束本轮，由宿主执行并带回结果；queued 不等于成功。" };
+        return requestHostAction(host, id, { action: "trigger_pipeline", reason: "触发当前已推送提交的流水线" }, signal);
       }) }),
-    defineTool({ name: "task_feedback_reply", label: "逐条反馈回执", description: "提交一条工作台意见的处理结果；填写原始 ID 与当前 revision，平台写结构化回执。fixed 表示 Agent 已修复，最终验收仍由责任人决定。",
-      parameters: Type.Object({ annotation_id: Type.String(), revision: Type.Integer({ minimum: 0 }),
+    ...(host.diagramDocument ? [taskDiagramTool(artifact => { host.assertActive(); return host.diagramDocument!(artifact); }, join(host.dataDir, "diagram-cache"))] : []),
+    defineTool({ name: "task_feedback_reply", label: "逐条反馈回执", description: host.tsFlow
+      ? "逐条记录实际处理情况，再继续当前阶段。annotation_id 可填工作台意见、MR 讨论或当前反馈编号。返工意见请保留编号中的 @rN，或在 revision 参数填写实际处理的版本号。"
+      : "每条检视意见处理完即刻登记答复（填 annotation_id、outcome 和 summary；fixed 可附改动位置）。调用后继续手头主线工作。",
+      parameters: Type.Object({ annotation_id: Type.String(), revision: Type.Optional(Type.Integer({ minimum: 0 })),
         outcome: Type.Union([Type.Literal("fixed"), Type.Literal("not_fixed"), Type.Literal("needs_clarification")]),
-        summary: Type.String(), evidence: Type.Array(Type.String()) }),
-      execute: async (_id: string, input: { annotation_id: string; revision: number; outcome: "fixed" | "not_fixed" | "needs_clarification"; summary: string; evidence: string[] }) => guarded(() => {
-        host.reply(input.annotation_id, input.revision, input.outcome, input.summary, input.evidence);
-        return "已记录这一条 Agent 处理结果，未代替责任人验收。";
+        summary: Type.String(), evidence: Type.Optional(Type.Array(Type.String({ description: "改动位置 path:line" }))) }),
+      execute: async (_id: string, input: { annotation_id: string; revision?: number; outcome: "fixed" | "not_fixed" | "needs_clarification"; summary: string; evidence?: string[] }) => guarded(async () => {
+        await host.reply(input.annotation_id, input.revision, input.outcome, input.summary, input.evidence ?? []);
+        return "本条已登记，继续手头工作。";
       }) }),
     ...(host.document ? [defineTool({ name: "task_document", label: "读取任务设计材料",
-      description: "读取当前或关联模块任务的 Story、Spec、设计和测试材料。返回行号，便于讨论职责与接口；不会改动其他任务。",
-      parameters: Type.Object({ task_id: Type.Optional(Type.String()), artifact: Type.String(), start_line: Type.Optional(Type.Integer({ minimum: 1 })) }),
-      execute: async (_id: string, input: { task_id?: string; artifact: string; start_line?: number }) => guarded(async () => {
+      description: "读取当前任务或关联任务的设计材料。填工作台材料名或批注给出的工作文件路径；读父任务发布稿时填父 task_id。返回行号，有 next 时把其中的参数用于下一页。",
+      parameters: Type.Object({ task_id: Type.Optional(Type.String()), artifact: Type.String(), start_line: Type.Optional(Type.Integer({ minimum: 1 })),
+        start_column: Type.Optional(Type.Integer({ minimum: 1 })) }),
+      execute: async (_id: string, input: { task_id?: string; artifact: string; start_line?: number; start_column?: number }) => guarded(async () => {
         const body = await host.document!(input.task_id ?? host.summary.id, input.artifact);
         if (body === undefined) throw new Error("未找到该设计材料，可先查 task_context related 或使用 story.md、spec.md");
-        const lines = body.split("\n"), start = input.start_line ?? 1;
-        return { total_lines: lines.length, start_line: start, content: safeMessage(host, lines.slice(start - 1, start + 159).map((line, i) => `${start + i}: ${line}`).join("\n"), 24000) };
+        return taskDocumentPage(safeMessage(host, body, Infinity), input.start_line ?? 1, input.start_column ?? 1);
       }) })] : []),
     defineTool({ name: "task_knowledge", label: "读取模块知识",
       description: "读取 task_context knowledge 中发布的模块知识正文及版本，不要求重新圈选技能或退回分析阶段。",
@@ -667,10 +920,14 @@ export function createTaskHostTools(host: TaskHostRuntime) {
         const content = safeMessage(host, await host.diagnostics!(), 512000), offset = input.offset ?? 0;
         return { offset, total: content.length, content: content.slice(offset, offset + 20000) };
       }) })] : []),
-    ...(host.activeFeedback ? [defineTool({ name: "task_feedback_result", label: "记录一条验证反馈的处理结果",
-      description: "提交当前批次一条流水线、Build-Fix 等反馈的处理结果。ID 原样使用 task_context feedback 返回值，平台生成准确的回执文件，保留其他条目；这是处理结果，不宣告质量通过。工作台批注用 task_feedback_reply。",
-      parameters: Type.Object({ feedback_id: Type.String(), status: Type.Union(["fixed", "explained", "needs_human", "not_applicable"].map(value => Type.Literal(value))), summary: Type.String(), evidence: Type.Optional(Type.String()) }),
-      execute: async (_id: string, input: { feedback_id: string; status: string; summary: string; evidence?: string }) => guarded(() => writeTaskFeedbackResult(host, input)) })] : []),
+    ...(!host.tsFlow && host.activeFeedback ? [defineTool({ name: "task_feedback_result", label: "记录一条验证反馈的处理结果",
+      description: "按批次指引用完整 ID 登记一条处理结果，平台保留其他条目，并返回还需登记的 ID。纯工作台批注批次用 task_feedback_reply，纯 MR 回复批次按提示写 review_replies.md。",
+      parameters: Type.Object({ feedback_id: Type.String(), status: Type.Union(FEEDBACK_RESULT_STATUSES.map(value => Type.Literal(value))), summary: Type.String(), evidence: Type.Optional(Type.String()) }),
+      execute: async (_id: string, input: { feedback_id: string; status: string; summary: string; evidence?: string }) => guarded(() => {
+        const active = host.activeFeedback?.();
+        if (!active) throw new Error("当前没有可用此工具登记的批次，请用 task_context 的 feedback 视图核对，并按当前批次指引操作");
+        return writeTaskFeedbackResult(active, input);
+      }) })] : []),
     ...(host.collaborate ? [defineTool({ name: "task_collaborate", label: "同步模块协作信息",
       description: "根据责任人已有的协作要求，将接口约定或设计变更同步给关联模块任务；使用同一任务的协作通道，不修改别人的分工或替其确认。",
       parameters: Type.Object({ text: Type.String(), request_id: Type.String() }),
@@ -679,7 +936,7 @@ export function createTaskHostTools(host: TaskHostRuntime) {
         if (!input.text.trim()) throw new Error("协作消息不能为空");
         return host.collaborate!(input.text);
       }) })] : []),
-  ];
+  ].filter(tool => !host.analysisOnly || !["task_control", "task_pipeline", "task_feedback_result", "task_collaborate"].includes(tool.name));
 }
 
 
@@ -696,27 +953,4 @@ export async function settleVerificationStop(active: Promise<unknown>, abort: ()
     if (await Promise.race([closed, new Promise<false>(resolve => setTimeout(() => resolve(false), 200))])) return;
     if (Date.now() >= deadline) throw new Error("验证执行未在 60 秒内确认停止；保留现场，请诊断后重试");
   }
-}
-
-export function writeTaskFeedbackResult(host: TaskHostRuntime, input: { feedback_id: string; status: string; summary: string; evidence?: string }): string {
-  const active = host.activeFeedback?.(), item = active?.items.find(item => item.id === input.feedback_id);
-  if (!active || !item) throw new Error("反馈不属于当前活动批次，请读取 task_context feedback 后使用完整 ID");
-  if (item.source === "workspace" || item.source === "mr_discussion") throw new Error("工作台批注使用 task_feedback_reply；MR 意见按任务给出的 review_replies.md 逐条准备回复");
-  if (!["fixed", "explained", "needs_human", "not_applicable"].includes(input.status) || !input.summary.trim() || input.summary.length > 4000) throw new Error("请填写有效处理状态和 1～4000 字的说明");
-  let results: any[] = [];
-  if (existsSync(active.path)) {
-    if (lstatSync(active.path).isSymbolicLink() || !lstatSync(active.path).isFile()) throw new Error("当前回执不是普通文件");
-    const raw = readFileSync(active.path, "utf8").trim();
-    const existing = raw ? JSON.parse(raw) : { schema: "mae-flow-feedback-results/1", batch_id: active.batchId, results: [] };
-    if (existing.schema !== "mae-flow-feedback-results/1" || existing.batch_id !== active.batchId || !Array.isArray(existing.results)) throw new Error("已有回执格式异常，请先修正，避免覆盖其他条目");
-    results = existing.results;
-  }
-  results = results.filter(row => row.id !== item.id);
-  results.push({ id: item.id, status: input.status, summary: input.summary, ...(input.evidence ? { evidence: input.evidence } : {}) });
-  mkdirSync(dirname(active.path), { recursive: true });
-  if (lstatSync(dirname(active.path)).isSymbolicLink()) throw new Error("回执目录不能是软链接");
-  // This file may be bind-mounted individually into the coding container.
-  // Keep its inode: rename would leave the Agent reading the obsolete mount.
-  writeFileSync(active.path, JSON.stringify({ schema: "mae-flow-feedback-results/1", batch_id: active.batchId, results }, null, 2));
-  return `已记录 ${item.id}；${results.length}/${active.items.length} 条已有处理结果。回合结束时沿原链路登记，未代替核验。`;
 }

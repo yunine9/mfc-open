@@ -339,6 +339,8 @@ export async function collectDeliveryCode(summary: CollectionTask, cwd: string, 
   return metric;
 }
 
+const ongoingDelivery = new Set<TaskSummary["status"]>(["running", "pausing", "waiting_for_human", "verifying", "await_merge"]);
+
 /** No Git work in an HTTP request; unavailable history stays visibly unavailable. */
 export function buildDeliveryAnalysis(tasks: TaskSummary[], modules: Array<{ id: string; name: string }> = [], repositoryProfiles: RepositoryProfile[] = []): DeliveryAnalysisReport {
   const byId = new Map(tasks.map(task => [task.id, task]));
@@ -397,10 +399,11 @@ export function buildDeliveryAnalysis(tasks: TaskSummary[], modules: Array<{ id:
       }
       const evidenceMetric = metric ?? exactFinalMetric;
       const size = (finalSizeMatches ? stored?.final_size?.counts : undefined) ?? (evidenceMetric ? metricSize(evidenceMetric) : undefined);
+      const task_state = task.status === "completed" ? "completed" : ongoingDelivery.has(task.status) ? "in_progress" : undefined;
       return { ...(size ? { final_code_lines: size.lines, final_deleted_lines: size.deleted } : {}),
         ...(task.delivery?.final_mr || (task.delivery?.foreign_commits?.count ?? 0) > 0 ? { external_collaboration: true as const } : {}),
-        id: task.id, delivery_id: task.delivery_generation ?? "initial", started_at: task.delivery_started_at ?? task.created_at, title: task.title || task.requirement.split("\n")[0], parent_id: task.parent_task_id,
-        parent_title: task.parent_task_id ? names.get(task.parent_task_id) : undefined,
+        id: task.id, delivery_id: task.delivery_generation ?? "initial", task_state, started_at: task.delivery_started_at ?? task.created_at, title: task.title || task.requirement.split("\n")[0], parent_id: task.parent_task_id,
+        parent_title: task.parent_task_id ? names.get(task.parent_task_id) : undefined, account: task.luban_account,
         repo: cleanRepository(task.repo_url ?? ""), languages, modules: businessModule ? [businessModule.name] : [], business_module: businessModule,
         merged, completed_at: task.status === "completed" ? task.completed_at : undefined,
         at: task.completed_at ?? task.updated_at ?? task.created_at, mr_url: safeMrUrl(final?.url ?? task.delivery?.mr_url), initial_mr_url: safeMrUrl(task.delivery?.initial_mr?.url), mr_comparison: comparison, metric,

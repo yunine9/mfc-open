@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics, DATA_INTEGRITY_NOTICE } from "../src/dataIntegrity.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -35,11 +36,13 @@ test("#450：旧 Skill 缺基线仍可读，非法基线和 JSON 损坏分别说
     assert.equal(fs.readFileSync(path, "utf8"), bytes, "列表和预览不能自动改写旧记录");
     fs.writeFileSync(path, JSON.stringify({ ...good, base_package_digest: "invalid" }));
     assert.deepEqual(library.listSkillSubmissions(dir, warnings), []);
-    assert.match(warnings[0], /base_package_digest/);
+    assert.deepEqual(warnings, [DATA_INTEGRITY_NOTICE]);
+    assert.match(dataIntegrityDiagnostics(dir)[0].reason, /base_package_digest/);
     fs.writeFileSync(path, '{"private_note":"DO_NOT_EXPOSE_450",');
     warnings.length = 0; library.listSkillSubmissions(dir, warnings);
-    assert.match(warnings[0], /JSON/);
-    assert.doesNotMatch(warnings[0], /DO_NOT_EXPOSE_450/);
+    assert.deepEqual(warnings, [DATA_INTEGRITY_NOTICE]);
+    assert.match(dataIntegrityDiagnostics(dir)[0].reason, /JSON/);
+    assert.doesNotMatch(dataIntegrityDiagnostics(dir)[0].reason, /DO_NOT_EXPOSE_450/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 const recordPath = (dir: string, record: Pick<SkillSubmissionRecord, "directory" | "id">) => join(dir, "skill-submissions", record.directory, record.id, "submission.json");
@@ -128,11 +131,11 @@ test("生产线验收3（F20）：submission 坏 JSON 和坏形状逐条隔离�
     }
     const warnings: string[] = [];
     assert.deepEqual(listWithWarnings(dir, warnings).map(record => record.id), [good.id]);
-    assert.equal(warnings.length, bad.length);
+    assert.deepEqual(warnings, [DATA_INTEGRITY_NOTICE]);
     for (const item of bad) {
-      assert.ok(warnings.some(warning => warning.includes(item.relative) && warning.includes("记录损坏")), item.relative);
+      assert.ok(dataIntegrityDiagnostics(dir).some(record => record.path === item.relative), item.relative);
       assert.equal(fs.readFileSync(join(dir, item.relative), "utf8"), item.content);
-      assert.throws(() => library.readSkillSubmissionPackage(dir, directory, item.id), error => error instanceof Error && error.message.includes(item.relative));
+      assert.throws(() => library.readSkillSubmissionPackage(dir, directory, item.id), /Skill 提交记录暂时无法读取/);
     }
     assert.equal(library.readSkillSubmissionPackage(dir, directory, good.id).record.status, "pending");
     await library.rejectSkillSubmission(dir, directory, good.id, "admin", "补使用例");

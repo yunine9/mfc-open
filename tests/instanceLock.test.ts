@@ -78,7 +78,7 @@ test("跨机共享数据目录直接拒绝:本机判不了对端 pid 死活,判�
   const dir = newDataDir();
   writeFileSync(join(dir, INSTANCE_LOCK_FILE), JSON.stringify({
     pid: 4242,
-    host: "另一台内网机器",
+    host: "另一台私有网络机器",
     nonce: "n",
     startedAt: new Date().toISOString(),
   }));

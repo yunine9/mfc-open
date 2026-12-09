@@ -8,7 +8,7 @@
  *   (临时文件原子落盘/只读位/路径穿越防线/"成功查询但零
  *   产物也必须清空上一轮")。
  * - isBlindPipelineInput: 盲输入判据——失败摘要抠掉链接后没有诊断
- *   内容 = 修复会话手里没有可信失败证据。内网实锤:适配层把 log 填成
+ *   内容 = 修复会话手里没有可信失败证据。私有网络实锤:适配层把 log 填成
  *   流水线页面链接(会话没有登录态,打不开),使命却把它包装成"失败
  *   详情(平台原文)"——会话以为自己有输入,硬着头皮定位→修改→提交,
  *   看着专业实为猜改。判据从需求侧修复使命组装的内联逻辑抽出,语义
@@ -34,9 +34,9 @@ export const MISSING_FAILURE_PLACEHOLDER = "(平台未提供失败详情)";
  * - 有镜像产物就不算盲——产物全文比任何摘要都可信;
  * - 占位符"(平台未提供失败详情)"算盲;
  * - 其余按"抠链接后还剩多少诊断内容"判:剩下的比原文短(说明链接在
- *   替内容站岗)且剩不足 120 字 = 盲。判据不能只认裸链接:内网真实
+ *   替内容站岗)且剩不足 120 字 = 盲。判据不能只认裸链接:私有网络真实
  *   形态是"标签 + 链接"
- *   (`FAILED stage=CodeCheck2.0 job=CodeCheck2.0  detail: https://…`),
+ *   (`FAILED stage=CodeCCP2.0 job=CodeCCP2.0  detail: https://…`),
  *   只认裸链接的第一版正好漏掉了它要防的那个场景(2026-08-21 读进场
  *   报告逮住)。没有链接则不论长短都是平台给的真内容(如
  *   "BUILD FAILURE: 模块 x 编译失败"),不算无证据。
@@ -69,6 +69,8 @@ export function isBlindPipelineInput(
 export async function mirrorPipelineArtifacts(input: {
   platformUrl: string;
   sha: string;
+  /** 需求任务核对平台返回的版本；已知运行编号时还须证明确实属于该次运行。 */
+  verifyRun?: { id?: string };
   /** 仓地址(明文,这里统一 percent 编码)。 */
   repo: string;
   /** 完整 MR URL(不是仅供 status 用的 MR iid)。 */
@@ -82,13 +84,16 @@ export async function mirrorPipelineArtifacts(input: {
   log?: (message: string, retryable?: boolean) => void;
   timeoutMs?: number;
   current?: () => boolean;
+  /** 需求修复已开启的目录代次。并行补取沿用该代次，保留当前材料。 */
+  generation?: string;
 }): Promise<string[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), input.timeoutMs ?? 120_000);
   let readingRemote = false;
   try {
     if (input.current && !input.current()) return [];
-    const generation = scopePipelineArtifacts(input.dir, input.sha, true);
+    const generation = input.generation ?? scopePipelineArtifacts(input.dir, input.sha, true);
+    if (input.generation && !currentPipelineArtifactScope(input.dir, generation)) return [];
     const repo = encodeURIComponent(input.repo);
     readingRemote = true;
     const response = await fetch(
@@ -103,9 +108,9 @@ export async function mirrorPipelineArtifacts(input: {
       input.log?.(`流水线产物镜像失败(HTTP ${response.status}),走摘要通道`, retryable);
       return [];
     }
-    let body: { files?: unknown; sha?: string };
+    let body: { files?: unknown; sha?: string; pipeline_id?: string | number };
     try {
-      body = await response.json() as { files?: unknown; sha?: string };
+      body = await response.json() as typeof body;
     } catch (error) {
       input.log?.(`流水线产物镜像失败(响应非 JSON),走摘要通道: ${
         String(error)}`, !(error instanceof SyntaxError));
@@ -117,6 +122,18 @@ export async function mirrorPipelineArtifacts(input: {
         && typeof file?.text === "string");
     if ((body.sha && body.sha !== input.sha) || (input.current && !input.current())
         || !currentPipelineArtifactScope(input.dir, generation)) return [];
+    if (input.verifyRun) {
+      const summary = files.find(file => file.name === "pipeline_log_summary.json");
+      let collected: { pipeline_id?: string | number; observed_sha?: string; sha?: string; mr_url?: string } | undefined;
+      if (summary) {
+        try { collected = JSON.parse(summary.text); } catch { return []; }
+      }
+      const expectedId = input.verifyRun.id;
+      const ids = [body.pipeline_id, collected?.pipeline_id].filter(id => id != null);
+      if ((expectedId && (!ids.length || ids.some(id => String(id) !== expectedId)))
+          || [collected?.sha, collected?.observed_sha].some(sha => sha && sha !== input.sha)
+          || (input.mrUrl && collected?.mr_url && input.mrUrl !== collected.mr_url)) return [];
+    }
     // 成功查询但本轮没有材料,也必须把上一轮清空;否则修复会话会
     // 在稳定挂载里读到旧 SHA 的日志,按错误现场继续改代码。
     if (!files.length) return [];

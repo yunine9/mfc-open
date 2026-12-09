@@ -40,13 +40,11 @@ test("原位重跑沿用已受邀的参与人:别人的个人设置过期不挡�
   await service.shutdown();
 });
 
-test("下单页:没有大需求开关(2026-09-03 起单仓也没有);名单读不到就清空邀请并说清", () => {
+test("单仓和多仓同样可邀请分析参与人，名单读不到就清空邀请并说清", () => {
   const launch = readFileSync(join(process.cwd(), "web/src/LaunchWorkspace.tsx"), "utf-8");
-  // 多仓天然先形成主任务共同分析;单仓拆不拆由 Agent 读完仓后提议,下单页
-  // 不再摆任何"大需求"开关。
+  // 单仓同样进入需求分析，拆不拆由方案确认决定。
   assert.doesNotMatch(launch, /analysisEligible && !multiRepository && \(/);
-  assert.match(launch, /analysisEligible && multiRepository && \(/);
-  assert.match(launch, /多个代码仓会先形成主任务共同分析/);
+  assert.match(launch, /const analysisTeamVisible = analysisEligible;/);
   // 名单读不到时文案说"本次不邀请其他人",动作也真的清空——不再让草稿里的
   // 参与人以"未就绪"卡住发起。
   assert.match(launch, /setCollaborators\(\[\]\);\s*setCollaborationAssigneesError\(/);

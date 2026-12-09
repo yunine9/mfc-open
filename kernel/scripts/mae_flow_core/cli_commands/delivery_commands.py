@@ -195,6 +195,8 @@ def _open(flow, state, args):
     if payload.get("mode") == "published":
         from .published_feedback import record_publication
         return record_publication(state, payload, proof_nonce)
+    if payload.get("mode") == "workspace-resolution":
+        return _close_workspace_feedback(state, payload, proof_nonce)
     _capability(state)
     batch_id = _text(payload.get("batch_id"), "batch_id", 200)
     if host_managed_continuous_review():
@@ -318,6 +320,54 @@ def _promote(state, loop):
     return queued
 
 
+def _close_workspace_feedback(state, payload, proof_nonce):
+    """Apply Cloud's confirmed workspace decisions without a quality verdict."""
+    _capability(state)
+    verify_feedback_facts(state)
+    batch_ids = payload.get("batch_ids")
+    if not isinstance(batch_ids, list) or not batch_ids:
+        _die("缺少已闭环的工作台批次")
+    requested = {_text(value, "batch_ids", 200) for value in batch_ids}
+    loop = _loop(state)
+    batches = [_batch(loop, batch_id) for batch_id in sorted(requested)]
+    for batch in batches:
+        if not batch or not batch.get("items") or any(
+                item.get("source") != "workspace" for item in batch["items"]):
+            _die("只能闭环由工作台意见组成的批次")
+    current = str(state.get("current") or "")
+    closed = set()
+    if current != "end":
+        for batch in batches:
+            if batch.get("status") not in (
+                    "queued", "repairing", "needs_human", "awaiting_verification",
+                    "addressed", "deferred"):
+                continue
+            batch_id = batch["batch_id"]
+            batch["status"] = "closed"
+            batch["closed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            closed.add(batch_id)
+            _history(state, current, "feedback-owner-closed:" + batch_id,
+                     "责任人已逐条闭环工作台意见")
+        active_id = loop.get("active_batch_id")
+        if active_id in closed:
+            clear_feedback_authorization(state)
+            promoted = _promote(state, loop)
+            if promoted and current in (_WAITING | _WRITER):
+                state["current"] = "feedback_triage"
+                state.setdefault("step_heads", {})["feedback_triage"] = _head()
+            elif current == "feedback_triage":
+                active = _batch(loop, active_id)
+                head = _head()
+                previous = active.get("from_step")
+                next_step = previous if previous in _WAITING and head == active.get("base_sha") else "build"
+                state["current"] = next_step
+                state.setdefault("step_heads", {})[next_step] = head
+        if closed:
+            save_with_host_proof(state, proof_nonce)
+    print(json.dumps({"schema": STATE_SCHEMA, "current": state.get("current"),
+                      "idempotent": not closed}, ensure_ascii=False))
+
+
 def complete_verified_feedback(state, verified_sha):
     """Close an addressed code-changing batch after authoritative PASS."""
     loop = state.get("delivery_loop") or {}
@@ -395,11 +445,15 @@ def complete_superseded_pipeline_feedback(state, verified_sha):
 
 def _handoff_host_feedback(state, batch):
     # Cloud 已提交逐条处理结果；后续推送和权威验证由宿主负责。
-    # 不再要求 Agent 为推进步骤重走 build/归档/检视，不产生质量 PASS。
+    # 责任人补充要求引起的改码沿正常代码检视进入 push；其他反馈沿用直接验证。
+    current = state.get("current")
+    owner_input = any(item.get("source") == "scope"
+                      and str(item.get("source_id", "")).startswith(("owner-input:", "requirement:"))
+                      for item in batch.get("items", []))
     if (host_managed_continuous_review()
             and batch.get("status") == "awaiting_verification"
             and batch.get("batch_id") == (state.get("delivery_loop") or {}).get("active_batch_id")
-            and state.get("current") in _WRITER):
+            and current in _WRITER and (not owner_input or current == "push")):
         state["current"] = "external_verify"
         state.setdefault("step_heads", {})["external_verify"] = _head()
 

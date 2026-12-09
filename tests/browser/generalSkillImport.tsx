@@ -30,8 +30,21 @@ async function run() {
   rows.forEach((file, index) => Object.defineProperty(file, "webkitRelativePath", { value: ["package/SKILL.md", "package/bin/check", "package/bin/native-cli"][index] }));
   const transfer = new DataTransfer(); rows.forEach(row => transfer.items.add(row));
   const input = document.querySelector<HTMLInputElement>('input[webkitdirectory]')!;
-  input.files = transfer.files; input.dispatchEvent(new Event("change", { bubbles: true }));
+  const select = (files: FileList) => { input.files = files; input.dispatchEvent(new Event("change", { bubbles: true })); };
+  let finishPrevious!: (text: string) => void;
+  const previous = new File(["name: obsolete-package"], "SKILL.md");
+  const previousText = new Promise<string>(resolve => { finishPrevious = resolve; });
+  Object.defineProperty(previous, "text", { value: () => previousText });
+  Object.defineProperty(previous, "webkitRelativePath", { value: "obsolete/SKILL.md" });
+  const first = new DataTransfer(); first.items.add(previous);
+  select(first.files);
+  select(transfer.files);
   await until(() => document.body.textContent?.includes("bin/native-cli"), "完整 Skill 包保留 CLI 相对目录");
+  const name = document.querySelector<HTMLInputElement>('input[placeholder="例如 alarm-check"]')!;
+  await until(() => name.value === "general-triage", "从当前包的 SKILL.md 读取名称");
+  finishPrevious("name: obsolete-package");
+  await pause();
+  check(name.value === "general-triage", "迟到的旧包名称覆盖了当前选择");
   document.querySelector<HTMLButtonElement>('[role="combobox"]')!.click(); await pause();
   const general = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(button => button.textContent === "通用");
   check(general, "通用是工程知识内的固定可选项"); general!.click(); await pause();
@@ -47,4 +60,7 @@ async function run() {
   check(!errors.length, errors.join("\n"));
   document.getElementById("result")!.textContent = JSON.stringify({ passed: true, width: innerWidth });
 }
-run().catch(error => { document.getElementById("result")!.textContent = JSON.stringify({ error: String(error) }); });
+run().catch(error => { document.getElementById("result")!.textContent = JSON.stringify({
+  error: String(error), alert: document.querySelector('[role="alert"]')?.textContent,
+  submitted: Boolean(submitted), created, errors,
+}); });

@@ -21,7 +21,7 @@ _DEADLINE = None
 def arm(seconds):
     """Start one invocation's budget; returns the absolute deadline."""
     global _DEADLINE
-    _DEADLINE = time.time() + float(seconds)
+    _DEADLINE = time.monotonic() + float(seconds)
     return _DEADLINE
 
 
@@ -34,7 +34,7 @@ def remaining():
     """Seconds left, or None when no budget is armed (CLI/test use)."""
     if _DEADLINE is None:
         return None
-    return max(0.0, _DEADLINE - time.time())
+    return max(0.0, _DEADLINE - time.monotonic())
 
 
 def timeout_for(preferred, reserve=1.5, floor=0.5):

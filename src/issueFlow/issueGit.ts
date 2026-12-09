@@ -375,6 +375,10 @@ export interface PushReceipt {
   branch: string;
   sha: string;
   url: string;
+  /** Git 确认该分支实际更新，或已处于同一个提交。 */
+  remoteUpdated?: boolean;
+  /** 推送前远端分支的提交。新建分支为 null。 */
+  previousSha?: string | null;
   /** 本次推送按强制覆盖执行(租赁式核对过远端旧 tip)。 */
   forced?: boolean;
 }
@@ -416,6 +420,8 @@ export async function pushFromIssueWorkspace(options: {
   repoUrl: string;
   branch: string;
   credential?: GitCredential;
+  /** 首次推送固定名称的分支时，要求远端引用不存在。 */
+  createOnly?: boolean;
   force?: boolean;
   /** force 收据门的凭据(ADR-0074):本会话在本仓本分支的推送收据投影
    * (ledgerPushes,ADR-0064 去重)。force=true 时远端 tip 必须是其中
@@ -423,7 +429,11 @@ export async function pushFromIssueWorkspace(options: {
   forceReceiptShas?: string[];
   /** 显式放行(人工核对后):跳过收据门完成覆盖;租赁核对保留。 */
   forceOverrideExternal?: boolean;
+  /** 已同步的 MR 源分支和目标分支。推送只接受在此源分支上的快进。 */
+  mrRepair?: { sourceSha: string; targetSha: string };
   log?: (message: string) => void;
+  /** 远端分支核验成功后调用，随后才同步 Git AI 附注。 */
+  onVerified?: (receipt: PushReceipt) => void;
 }): Promise<PushReceipt> {
   if (!existsSync(join(options.repoDir, ".git"))) {
     throw new Error(`代码克隆不存在: ${options.repoDir}`);
@@ -482,7 +492,16 @@ export async function pushFromIssueWorkspace(options: {
         : { state: "absent" };
     };
     let forceLease: string[] = [];
-    if (options.force === true) {
+    if (options.mrRepair) {
+      const { sourceSha, targetSha } = options.mrRepair;
+      const env = view.environment(sandbox.env);
+      await assertMrChangesPreserved(sourceSha, targetSha, sha, (...args) => runGit(
+        [...sandbox.args, ...args], { cwd: options.repoDir, env, timeoutMs: 30_000 }));
+      // 已确认是快进。远端若在检查期间前进，等同步后重新核对。
+      forceLease = [`--force-with-lease=${ref}:${sourceSha}`];
+    } else if (options.createOnly) {
+      forceLease = [`--force-with-lease=${ref}:`];
+    } else if (options.force === true) {
       const probed = await probeRemoteTip();
       if (probed.state === "tip") {
         // 租赁核对照旧锚定探到的 tip(防探测到推送之间远端又动)。
@@ -507,9 +526,19 @@ export async function pushFromIssueWorkspace(options: {
       // 远端还没有同名分支:无从覆盖,按普通推送走(不带租赁参数)。
     }
     const pushed = await runGit([
-      ...sandbox.args, `--git-dir=${staging}`, "push", "--no-verify",
+      ...sandbox.args, "-c", "core.abbrev=40", `--git-dir=${staging}`, "push", "--no-verify",
       "--porcelain", ...forceLease, remoteUrl, `${sha}:${ref}`,
     ], { env: { ...sandbox.env, ...objectEnv }, timeoutMs: GIT_TRANSFER_TIMEOUT_MS });
+    const status = pushed.stdout.split("\n").map((line) => line.split("\t"))
+      .find(([, refs]) => refs?.endsWith(`:${ref}`));
+    const [flag, , summary] = status ?? [];
+    const occupied = `远端已有同名修复分支 ${options.branch}。请与责任人核对已有分支，或取消后使用默认分支名重新发起。`;
+    // 同一提交时 Git 可能直接返回 up-to-date，不执行租赁核对。
+    if (options.createOnly && (flag === "=" || /stale info|already exists/i.test(
+      `${pushed.stderr}\n${pushed.stdout}`,
+    ))) {
+      throw new Error(occupied);
+    }
     if (pushed.code !== 0) {
       // porcelain 的拒收摘要(! [rejected] (non-fast-forward))走 stdout,
       // 人话 hint 走 stderr——检测要两路合看,展示仍 stderr 优先。
@@ -522,7 +551,9 @@ export async function pushFromIssueWorkspace(options: {
       // 不盲盖;强制尝试被拒则提示核对远端,不教盲目重试)。
       const rejected = /non-fast-forward|fetch first|stale info|already exists|\[rejected\]|behind its remote counterpart/i
         .test(`${stderrText}\n${stdoutText}`);
-      const staleBranch = !rejected ? "" : options.force === true
+      const staleBranch = !rejected ? "" : options.mrRepair
+        ? " MR 源分支在检查后有变化，请同步最新提交后重试。"
+        : options.force === true
         ? " 强制覆盖被拒:远端分支状态与推送时不一致,或受平台分支保护"
           + "限制——先与用户核对远端分支状态再决定,不要盲目重试。"
         : " 远端同名分支已存在且非快进(新命名下正常流程不会撞名,"
@@ -531,6 +562,9 @@ export async function pushFromIssueWorkspace(options: {
           + "不要盲目重试。";
       throw new Error(authFailureHint("推送代码", options.credential, raw)
         ?? `宿主推送失败: ${raw.slice(0, 500)}${staleBranch}`);
+    }
+    if (options.createOnly && flag !== "*") {
+      throw new Error(`Git 未确认创建远端分支 ${options.branch}，请检查远端状态后再试`);
     }
     const verified = await runGit([
       ...sandbox.args, `--git-dir=${staging}`,
@@ -541,22 +575,86 @@ export async function pushFromIssueWorkspace(options: {
       throw new Error(`远端 SHA 复核失败: 本地 ${sha.slice(0, 12)},`
         + `远端 ${remoteSha ? remoteSha.slice(0, 12) : "缺失"}`);
     }
-    await publishGitAiNotes({ cwd: options.repoDir, sha, remote: remoteUrl, staging,
-      args: sandbox.args, env: { ...sandbox.env, ...objectEnv }, log: options.log });
-    return {
+    // Git 为每个目标分支返回状态。空格、'*'、'+' 都表示实际更新，
+    // '=' 表示远端已经是这个提交。
+    const receipt: PushReceipt = {
       branch: options.branch, sha, url: remoteUrl,
       ...(options.force === true ? { forced: true } : {}),
     };
+    if (flag === "=") {
+      receipt.remoteUpdated = false;
+      receipt.previousSha = sha;
+    } else if (flag === "*") {
+      receipt.remoteUpdated = true;
+      receipt.previousSha = null;
+    } else if (flag === " " || flag === "+") {
+      receipt.remoteUpdated = true;
+      // Git 报告实际更新的旧头，避免把并发期间提前观察的头当作区间起点。
+      const range = /^([0-9a-f]{40})\.{2,3}([0-9a-f]{40})(?: |$)/.exec(summary ?? "");
+      if (range?.[2] === sha) receipt.previousSha = range[1];
+    }
+    options.onVerified?.(receipt);
+    await publishGitAiNotes({ cwd: options.repoDir, sha, remote: remoteUrl, staging,
+      args: sandbox.args, env: { ...sandbox.env, ...objectEnv }, log: options.log });
+    return receipt;
   } finally {
     view?.cleanup();
     sandbox.cleanup();
   }
 }
 
+async function assertMrChangesPreserved(
+  sourceSha: string, targetSha: string, candidateSha: string,
+  git: (...args: string[]) => Promise<RunOutcome>,
+): Promise<void> {
+  if (sourceSha === candidateSha) return;
+  const [ancestor, base] = await Promise.all([
+    git("merge-base", "--is-ancestor", sourceSha, candidateSha),
+    git("merge-base", sourceSha, targetSha),
+  ]);
+  if (ancestor.code !== 0) {
+    throw new Error("待推送提交未包含 MR 源分支的最新提交，请先同步源分支再重试。");
+  }
+  if (base.code !== 0 || !base.stdout.trim()) {
+    throw new Error("无法比对 MR 源分支与目标分支的历史，请核对分支后重试。");
+  }
+  const baseSha = base.stdout.trim();
+  if (baseSha === sourceSha) return;
+  // Git 对象和文件模式能识别完整复原，也能覆盖新增、删除和二进制文件。
+  // 比对最终内容，允许修复期间调整过但在推送前已恢复的文件。
+  const readChanges = async (from: string, to: string) => {
+    const diff = await git("diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff",
+      "--ignore-submodules=none", "-z", from, to, "--");
+    if (diff.code !== 0) throw new Error("无法读取 MR 文件差异，请核对仓库后重试。");
+    const fields = diff.stdout.split("\0");
+    const changes = new Map<string, { before: string; after: string }>();
+    for (let index = 0; index + 1 < fields.length; index += 2) {
+      const [oldMode, newMode, oldObject, newObject] = fields[index].slice(1).split(" ");
+      changes.set(fields[index + 1], {
+        before: `${oldMode}:${oldObject}`,
+        after: `${newMode}:${newObject}`,
+      });
+    }
+    return changes;
+  };
+  const [mrChanges, repairChanges] = await Promise.all([
+    readChanges(baseSha, sourceSha),
+    readChanges(sourceSha, candidateSha),
+  ]);
+  const restored = [...repairChanges].flatMap(([path, change]) =>
+    mrChanges.get(path)?.before === change.after ? [path] : []);
+  if (restored.length) {
+    const files = restored.slice(0, 10).map(path => JSON.stringify(path)).join("、");
+    const remaining = restored.length > 10 ? `等 ${restored.length} 个文件` : "";
+    throw new Error(`待推送代码恢复了已有 MR 变更前的内容，已拒绝推送。涉及 ${files}${remaining}。`
+      + "请保留已有业务行为。旧测试与已确认的新行为冲突时，更新测试并重跑。需求语义不明确时，说明冲突并请 MR 作者确认。");
+  }
+}
+
 export type BaselineSyncOutcome =
-  | { kind: "current" }
+  | { kind: "current"; sha: string }
   | { kind: "synced"; record: IssueBaselineSyncRecord }
-  | { kind: "conflict"; files: string[] }
+  | { kind: "conflict"; files: string[]; sha: string }
   | { kind: "unavailable"; reason: string }
   | { kind: "failed"; reason: string };
 
@@ -581,6 +679,7 @@ export async function syncBaselineBeforePush(options: {
   baseline: string;
   ticket: string;
   credential?: GitCredential;
+  repairOwnership?: (dir: string) => void;
 }): Promise<BaselineSyncOutcome> {
   const baseline = options.baseline.trim();
   if (!existsSync(join(options.repoDir, ".git"))) {
@@ -596,6 +695,7 @@ export async function syncBaselineBeforePush(options: {
   const sandbox = prepareSandbox(options.dataDir, options.credential,
     options.repoDir);
   let view: ReturnType<typeof createSafeGitView> | undefined;
+  let ownershipPath: string | undefined;
   const name = options.credential?.username ?? "mae-flow-cloud";
   const email = options.credential?.email
     ?? `${name.replace(/[^a-zA-Z0-9_.+-]/g, "-")}@localhost`;
@@ -610,6 +710,8 @@ export async function syncBaselineBeforePush(options: {
         timeoutMs: args[0] === "fetch" || args[0] === "merge"
           ? GIT_TRANSFER_TIMEOUT_MS : 30_000,
       });
+    // fetch 可能在失败前写入对象或引用，返回前也要交还 Git 目录属主。
+    ownershipPath = join(options.repoDir, ".git");
     const fetched = await git("fetch", "--quiet", "--no-tags",
       "--no-recurse-submodules", remoteUrl,
       `+refs/heads/${baseline}:${baseRef}`);
@@ -629,8 +731,8 @@ export async function syncBaselineBeforePush(options: {
         reason: `远端基线 ${baseline} 取回后读不到分支头`,
       };
     }
-    const ancestor = await git("merge-base", "--is-ancestor", baseRef, "HEAD");
-    if (ancestor.code === 0) return { kind: "current" };
+    const ancestor = await git("merge-base", "--is-ancestor", tip, "HEAD");
+    if (ancestor.code === 0) return { kind: "current", sha: tip };
     if (ancestor.code !== 1) {
       // 非 0/1 的退出码是环境怪状(仓损坏之类),不是"有新提交"。
       return {
@@ -649,6 +751,7 @@ export async function syncBaselineBeforePush(options: {
     const counted = await git("rev-list", "--count", `HEAD..${baseRef}`);
     const commits = Number.parseInt(counted.stdout.trim(), 10);
     const message = `[${options.ticket}][fix] 同步基线 ${baseline} 至 ${tip.slice(0, 12)}`;
+    ownershipPath = options.repoDir;
     const merged = await git("merge", "-m", message, baseRef);
     if (merged.code === 0) {
       return {
@@ -700,10 +803,14 @@ export async function syncBaselineBeforePush(options: {
       await git("merge", "--abort");
       return { kind: "failed", reason: `冲突现场落盘失败: ${String(error)}` };
     }
-    return { kind: "conflict", files: conflicted };
+    return { kind: "conflict", files: conflicted, sha: tip };
   } finally {
-    view?.cleanup();
-    sandbox.cleanup();
+    try {
+      view?.cleanup();
+      sandbox.cleanup();
+    } finally {
+      if (ownershipPath) options.repairOwnership?.(ownershipPath);
+    }
   }
 }
 
@@ -722,8 +829,8 @@ export async function syncBaselineBeforePush(options: {
  *   流程(推送链路的门在远端拒收);
  * - failed:merge 失败且无冲突文件,现场已 abort 还原。 */
 export type ExternalAbsorbOutcome =
-  | { kind: "current" }
-  | { kind: "synced"; remoteTip: string; commits: string[] }
+  | { kind: "current"; remoteSha?: string }
+  | { kind: "synced"; remoteTip: string; remoteSha: string; commits: string[] }
   | { kind: "conflict"; files: string[] }
   | { kind: "dirty"; files: string[] }
   | { kind: "blocked";
@@ -755,6 +862,7 @@ export async function absorbExternalCommits(options: {
    * 平台从未推过)。 */
   receiptSha?: string;
   credential?: GitCredential;
+  repairOwnership?: (dir: string) => void;
 }): Promise<ExternalAbsorbOutcome> {
   if (!existsSync(join(options.repoDir, ".git"))) {
     return { kind: "failed", reason: `代码克隆不存在: ${options.repoDir}` };
@@ -763,6 +871,7 @@ export async function absorbExternalCommits(options: {
   const sandbox = prepareSandbox(options.dataDir, options.credential,
     options.repoDir);
   let view: ReturnType<typeof createSafeGitView> | undefined;
+  let ownershipPath: string | undefined;
   const receipt = options.receiptSha?.trim().toLowerCase();
   const name = options.credential?.username ?? "mae-flow-cloud";
   const email = options.credential?.email
@@ -795,9 +904,11 @@ export async function absorbExternalCommits(options: {
     // 远端头就是最后一笔收据 → 无事。纯短码比对,不用取回对象——常态
     // 回合(用户没在回合之间推代码)到这里就收工,零 fetch/merge(ADR-0074
     // 探针经济:探针本身是常态下唯一的开销)。
-    if (receipt && tip12 === receipt.slice(0, 12)) return { kind: "current" };
+    if (receipt && tip12 === receipt.slice(0, 12)) return { kind: "current", remoteSha: tip };
     // 远端对象进不了本地判不了祖先关系,先 fetch(只动远端跟踪引用,
     // 不碰工作区)。
+    // fetch 可能在失败前写入对象或引用，返回前也要交还 Git 目录属主。
+    ownershipPath = join(options.repoDir, ".git");
     const fetched = await git("fetch", "--quiet", "--no-tags",
       "--no-recurse-submodules", remoteUrl, `+refs/heads/${options.branch}:${baseRef}`);
     if (fetched.code !== 0) {
@@ -822,17 +933,17 @@ export async function absorbExternalCommits(options: {
       // 该分支平台从未推过:远端头是本地起点(导入 MR 等形态)照常
       // 放行;本地头不含它 = 平台不知道的外部提交,fail-closed。
       const contained = await isAncestor(tip, head);
-      if (contained === true) return { kind: "current" };
+      if (contained === true) return { kind: "current", remoteSha: tip };
       if (contained === false) return { kind: "blocked", form: "unbacked", remoteTip: tip12 };
-      return { kind: "unavailable", reason: "无法比对远端头与本地历史" };
+      return { kind: "unavailable", reason: "无法读取本地提交历史，无法比对远端头；请检查 Git 对象库" };
     }
     const descended = await isAncestor(receipt, tip);
     if (descended === true) {
       // 严格后代:本地已含(Agent 自己并过)就无事,否则吸收。
       const contained = await isAncestor(tip, head);
-      if (contained === true) return { kind: "current" };
+      if (contained === true) return { kind: "current", remoteSha: tip };
       if (contained === "unknown") {
-        return { kind: "unavailable", reason: "无法比对远端头与本地历史" };
+        return { kind: "unavailable", reason: "无法读取本地提交历史，无法比对远端头；请检查 Git 对象库" };
       }
       // 机械合并要求干净的树(同 ADR-0071 脏工作区口径);推送链路
       // 的脏熔断在先,这里是回合开始探针等复用方的自家守门。
@@ -845,9 +956,10 @@ export async function absorbExternalCommits(options: {
             (line) => /^[0-9a-f]{40}$/i.test(line))
         : [];
       const message = `[${options.ticket}][fix] 并入远端外部提交 ${tip12}`;
+      ownershipPath = options.repoDir;
       const merged = await git("merge", "-m", message, baseRef);
       if (merged.code === 0) {
-        return { kind: "synced", remoteTip: tip12, commits };
+        return { kind: "synced", remoteTip: tip12, remoteSha: tip, commits };
       }
       const conflicted = String((await git(
         "diff", "--no-ext-diff", "--no-textconv",
@@ -870,10 +982,18 @@ export async function absorbExternalCommits(options: {
         return { kind: "blocked", form: "rewritten", remoteTip: tip12 };
       }
     }
-    return { kind: "unavailable", reason: "无法比对远端头与推送收据" };
+    const receiptObject = await git("cat-file", "-e", `${receipt}^{commit}`);
+    if (receiptObject.code !== 0) {
+      return { kind: "unavailable", reason: `无法读取推送记录 ${receipt.slice(0, 12)} 对应的提交对象，请检查本地 Git 对象库` };
+    }
+    return { kind: "unavailable", reason: "无法读取本地提交历史，无法比对远端头与推送记录；请检查 Git 对象库" };
   } finally {
-    view?.cleanup();
-    sandbox.cleanup();
+    try {
+      view?.cleanup();
+      sandbox.cleanup();
+    } finally {
+      if (ownershipPath) options.repairOwnership?.(ownershipPath);
+    }
   }
 }
 

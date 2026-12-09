@@ -6,7 +6,7 @@ import type { ArchitectureNode } from "../../src/architectureDetails";
 import { Empty, EmptyMedia, EmptyTitle, EmptyDescription, EmptyContent } from "@/components/Empty";
 
 interface Projection {
-  revision: string; renderer: string; warnings: string[];
+  revision: string; renderer: string; warnings: string[]; generation?: string;
   diagrams: Array<{ id: string; title: string; type: string; renderer?: string; line?: number; view?: StoryViewCoverage["id"]; nodes?: ArchitectureNode[]; overview_id?: string; focus_node?: string }>;
   views?: StoryViewCoverage[];
 }
@@ -91,7 +91,7 @@ export function StoryArchitecture({ taskId, onOpenStory, requestedLine, onOpenVi
       try {
         const next = await read<Projection>(base, controller.signal);
         if (!controller.signal.aborted) {
-          setProjection((previous) => previous?.revision === next.revision ? previous : next);
+          setProjection((previous) => previous?.revision === next.revision && previous.generation === next.generation ? previous : next);
           setError("");
         }
       } catch (reason) {
@@ -126,9 +126,15 @@ export function StoryArchitecture({ taskId, onOpenStory, requestedLine, onOpenVi
   const overview = parent ?? diagram;
   const detailScope = `${base}/${projection?.revision}/${overview?.id}`;
   const [nodeSelection, setNodeSelection] = useState<{scope:string; id:string}>();
+  const [camera, setCamera] = useState<{ key: string; scale: number }>();
+  const [canvasSize, setCanvasSize] = useState<{ key: string; height: number }>();
   const node = nodeSelection?.scope === detailScope ? overview?.nodes?.find(n => n.id === nodeSelection.id) : undefined;
   const related = node && diagrams.find(item => item.overview_id === overview?.id && item.focus_node === node.id);
   const key = `${base}/${projection?.revision}/${diagram?.id}/${pulse}`;
+  const zoom = camera?.key === key ? camera.scale : undefined;
+  const canvasHeight = canvasSize?.key === key ? canvasSize.height : undefined;
+  const moveCamera = (action: "in" | "out" | "fit") =>
+    frame.current?.contentWindow?.postMessage({ type: "mfc:archify-view", action }, "*");
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       // 沙箱图的 origin 是 null，只接受当前 iframe 的窗口，忽略其他页面/旧图。
@@ -137,6 +143,11 @@ export function StoryArchitecture({ taskId, onOpenStory, requestedLine, onOpenVi
         && diagram?.nodes?.some(n => n.id === event.data.id)) {
         setNodeSelection({scope:detailScope, id:event.data.id});
       } else if (event.data?.type === "mfc:archify-presentation") setPresenting(event.data.active === true ? key : "");
+      else if (event.data?.type === "mfc:archify-zoom" && Number.isFinite(event.data.scale)) setCamera({ key, scale: event.data.scale });
+      else if (event.data?.type === "mfc:archify-size" && Number.isFinite(event.data.height) && event.data.height > 0) {
+        const height = Math.min(4000, Math.ceil(event.data.height));
+        setCanvasSize(previous => previous?.key === key && previous.height === height ? previous : { key, height });
+      }
     };
     const onEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || presenting !== key) return;
@@ -155,7 +166,7 @@ export function StoryArchitecture({ taskId, onOpenStory, requestedLine, onOpenVi
     ).then((result) => {
       if (!controller.signal.aborted) setRendered({ key, ...result,
         error: result.error || (!result.html ? "渲染器未返回图像" : undefined),
-        html: result.html ? withArchifyPresentation(result.html, !!diagram.nodes?.length) : undefined });
+        html: result.html ? withArchifyPresentation(result.html, !!diagram.nodes?.length, diagram.id === "archify-module-collaboration") : undefined });
     }).catch((reason) => {
       if (!controller.signal.aborted) setRendered({ key, error: reason instanceof Error ? reason.message : String(reason) });
     });
@@ -174,7 +185,19 @@ export function StoryArchitecture({ taskId, onOpenStory, requestedLine, onOpenVi
   return <section className={shell} aria-label="Story 架构图">
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div><strong className="text-[18px]">架构图</strong><p className="text-xs leading-[1.7] text-muted-foreground">这里只展示已经生成的图；完整 4+1 设计与未涉及原因请阅读 Story</p></div>
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {zoom !== undefined && <div className="flex items-center gap-1" role="group" aria-label="架构图缩放">
+          <button type="button" className={btn} aria-label="缩小架构图"
+            disabled={zoom <= 1} onClick={() => moveCamera("out")}>－</button>
+          <span className="min-w-11 text-center text-xs text-muted-foreground">{Math.round(zoom * 100)}%</span>
+          <button type="button" className={btn} aria-label="放大架构图"
+            disabled={zoom >= 3} onClick={() => moveCamera("in")}>＋</button>
+          <button type="button" className={btn} onClick={() => moveCamera("fit")}>恢复默认</button>
+        </div>}
+        <button type="button" className={btn}
+          onClick={() => setPresenting(presenting === key ? "" : key)}>
+          {presenting === key ? "退出全屏" : "全屏查看"}
+        </button>
         {onAnnotate && <button type="button" className={btn} onClick={() => setCommentOpen(true)}>对架构设计提批注</button>}
         <button type="button" className={btn} onClick={onOpenStory}>阅读完整 Story ↗</button>
         {canUpdate && <button type="button" className={btn} onClick={() => void updateArchitecture()} disabled={submitting || job.busy}
@@ -184,7 +207,7 @@ export function StoryArchitecture({ taskId, onOpenStory, requestedLine, onOpenVi
     {commentOpen && <form className="my-4 rounded-lg border border-line bg-surface p-4" onSubmit={event => {event.preventDefault(); void saveComment();}}>
       <label className="block text-sm font-semibold" htmlFor="architecture-comment">对整体模块划分、职责或协作关系的意见</label>
       <textarea id="architecture-comment" autoFocus className="mt-2 min-h-24 w-full rounded-md border border-line bg-surface p-3 text-[15px]" value={comment} onChange={event=>setComment(event.target.value)} disabled={commentBusy} />
-      <p className="my-2 text-xs leading-relaxed text-muted-foreground">保存后进入检视意见，统一提交给 Agent。修改 Story 后需更新架构图；新版图与职责生成后页面会自动刷新。</p>
+      <p className="my-2 text-xs leading-relaxed text-muted-foreground">保存后进入检视意见，统一提交给 Agent。Story 更新后，架构图会自动更新。</p>
       {commentError && <p role="alert" className="my-2 text-sm text-danger">{commentError}</p>}
       <div className="flex gap-2"><button type="submit" className={btn} disabled={commentBusy || !comment.trim()}>{commentBusy ? "保存中…" : "保存批注"}</button><button type="button" className={btn} disabled={commentBusy} onClick={()=>setCommentOpen(false)}>取消</button></div>
     </form>}
@@ -231,11 +254,14 @@ export function StoryArchitecture({ taskId, onOpenStory, requestedLine, onOpenVi
             <p role="status">这张图暂时无法展示。请在完整 Story 中批注反馈；图源修订后会自动更新。</p>
             <button type="button" className="mt-1 cursor-pointer border-0 bg-transparent p-0 text-xs text-primary hover:underline" onClick={onOpenStory}>打开 Story 提意见</button>
             <details><summary>查看失败详情</summary><pre>{current.error}</pre></details>
-          </div> : current?.html ? <iframe key={key} ref={frame} title={diagram.title} srcDoc={current.html}
-            className={presenting === key
-              ? "fixed inset-0 z-(--z-modal) h-dvh w-screen max-w-none rounded-none border-0 bg-[#101620]"
-              : "block h-[max(560px,65vh)] w-full rounded-[10px] border border-line bg-[#101620] max-[600px]:h-[65vh] max-[600px]:min-h-[460px]"}
-            allow="fullscreen *" allowFullScreen sandbox="allow-scripts allow-downloads" referrerPolicy="no-referrer" />
+          </div> : current?.html ? <div className="rounded-[10px]">
+            <iframe key={key} ref={frame} title={diagram.title} srcDoc={current.html}
+              style={presenting !== key && canvasHeight ? { height: `max(560px, 65vh, ${canvasHeight}px)` } : undefined}
+              className={presenting === key
+                ? "fixed inset-0 z-(--z-modal) h-dvh w-screen max-w-none rounded-none border-0 bg-[#101620]"
+                : "block h-[max(560px,65vh)] w-full rounded-[10px] border border-line bg-[#101620]"}
+              allow="fullscreen *" allowFullScreen sandbox="allow-scripts allow-downloads" referrerPolicy="no-referrer" />
+          </div>
             : <p className="grid min-h-80 place-items-center text-[13px] text-muted-foreground" role="status">正在生成架构图…</p>}
         </div>
         {node && <aside aria-label="节点职责详情" className="rounded-xl border border-line bg-surface p-4 text-[15px] leading-relaxed">
@@ -253,8 +279,8 @@ export function StoryArchitecture({ taskId, onOpenStory, requestedLine, onOpenVi
       </div>
       </> : <Empty className="min-h-[280px]">
         <EmptyMedia className="text-3xl font-light text-muted-foreground">◇</EmptyMedia>
-        <EmptyTitle>尚无可展示的架构图</EmptyTitle>
-        <EmptyDescription>平台尚未成功生成 Archify 图；完整 PlantUML 设计请在 Story 中查看。</EmptyDescription>
+        <EmptyTitle>{projection.generation ?? "尚无可展示的架构图"}</EmptyTitle>
+        <EmptyDescription>完整设计可在 Story 中查看。</EmptyDescription>
         <EmptyContent><button type="button" onClick={onOpenStory}>阅读完整 Story ↗</button></EmptyContent>
       </Empty>}
       {(projection.warnings.length > 0) && <details className="mt-3 text-[11px] text-muted-foreground [&_summary]:cursor-pointer"><summary>{projection.warnings.length} 条图源提示</summary>

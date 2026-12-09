@@ -55,7 +55,7 @@ window.fetch = async (url, options) => {
     const turn = record.review_turns!.find(t => t.id === body.turn_id)!;
     const index = record.document!.sections.findIndex(s => s.id === turn.proposal!.section.id);
     record.document!.sections[index] = turn.proposal!.section; turn.proposal!.status = "accepted"; record.production = projections.accepted; result = record;
-  } else if (path === "/component-research/cr-browser") result = record;
+  } else if (path === "/component-research/cr-browser/reader") result = record;
   else throw new Error(`unexpected request: ${path}`);
   return new Response(JSON.stringify(result),{headers:{"Content-Type":"application/json"}});
 };

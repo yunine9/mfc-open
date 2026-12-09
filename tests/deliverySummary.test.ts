@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeliverySummaries, DELIVERY_SUMMARY_FILE, DELIVERY_SUMMARY_ARTIFACT, deliveryReportRevision, deliveryReportView } from "../src/deliverySummary.ts";
 import { deliverySourceTool, runDeliverySummaryAgent, validateSummaryDiagrams, DELIVERY_SUMMARY_MISSION, summaryLanguageIssue, type DeliverySummaryInput } from "../src/deliverySummaryAgent.ts";
 import { collectReportEvidence, reportEvidenceTool } from "../src/deliveryReportEvidence.ts";
+import { findJava } from "../src/plantumlRender.ts";
 import { TaskService } from "../src/taskService.ts";
 import { createTaskServer } from "../src/server.ts";
 import { LocalAuth } from "../src/auth.ts";
@@ -288,6 +289,39 @@ test("失败不改变交付状态，不发布半份文档，也不随 loop 重�
   } finally { f.dispose(); }
 });
 
+test("报告超时后释放独立会话，同一版本不再自重试，等待合入的旧容器不阻挡负责人插话", async t => {
+  const f = fixture(), data = mkdtempSync(join(tmpdir(), "report-steer-"));
+  const service = new TaskService({ dataDir: data, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
+  try {
+    const summary = service.create("补充交付要求", { deferQueue: true, account: "owner" });
+    const task = (service as any).tasks.get(summary.id);
+    task.cwd = f.repo; task.summary.delivery = structuredClone(f.task.summary.delivery); task.summary.status = "await_merge";
+    let expire!: () => void, started!: () => void, finishModel!: () => void, runs = 0, stops = 0;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const timer = globalThis.setTimeout;
+    t.mock.method(globalThis, "setTimeout", (callback: () => void, delay: number, ...args: unknown[]) => {
+      if (delay === 600_000) expire = callback;
+      return timer(callback, delay, ...args);
+    });
+    const reports = new DeliverySummaries<any>(() => ({ model: { json: {} }, log: () => {} }), async () => {
+      runs++; started();
+      await new Promise<void>(resolve => { finishModel = resolve; });
+      return { body: "迟到的报告", status: "completed" };
+    });
+    (service as any).deliverySummaries = reports;
+    reports.start(task); await ready; expire(); await reports.flush();
+    reports.start(task); assert.equal(runs, 1); assert.equal(reports.isRunning(summary.id), false);
+    assert.match(JSON.parse(readFileSync(join(summary.workspace, "delivery-summary/state.json"), "utf8")).error, /超过 10 分钟/);
+    assert.equal(task.assistantActive, undefined);
+    task.container = { stop: async () => { stops++; } };
+    const result = await service.interrupt(summary.id, "请补上边界测试", "owner");
+    assert.equal(stops, 1); assert.equal(result.status, "queued");
+    assert.match(task.pendingMainSteers.join("\n"), /请补上边界测试/);
+    finishModel(); await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(existsSync(join(summary.workspace, DELIVERY_SUMMARY_FILE)), false);
+  } finally { await service.shutdown(); f.dispose(); rmSync(data, { recursive: true, force: true }); }
+});
+
 test("shutdown 取消独立子会话，不留下后台发布", async () => {
   const f = fixture();
   try {
@@ -306,7 +340,7 @@ test("shutdown 取消独立子会话，不留下后台发布", async () => {
 test("4+1 的图真实渲染，其他章节或代码示例中的图不能代替", async (t) => {
   // PlantUML 改参考实现服务端出图后要真 Java(df128f53);无 JDK 的测试
   // 环境跳过——与容器真件/PG 缺环境自动跳过同款分层纪律。
-  if (spawnSync("java", ["-version"], { stdio: "ignore" }).status !== 0) {
+  if (!findJava()) {
     return t.skip("宿主无 JDK,真实出图用例跳过(生产宿主应带 JDK)");
   }
   assert.equal(await validateSummaryDiagrams(diagram), undefined);
@@ -323,7 +357,7 @@ test("4+1 的图真实渲染，其他章节或代码示例中的图不能代替"
 });
 
 for (const failed of [false, true]) {
-  test(`通知服务通知责任人一次，通知失败=${failed} 不影响摘要或任务`, async () => {
+  test(`小协作平台通知责任人一次，通知失败=${failed} 不影响摘要或任务`, async () => {
     const f = fixture();
     try {
       f.task.summary.luban_account = "owner";
@@ -350,7 +384,7 @@ for (const failed of [false, true]) {
 
 test("真实 Pi 子会话只读固定 diff/源码及执行证据，修正图后发布并通知", async (t) => {
   // 同上:修正图后发布要真渲染 PlantUML,无 JDK 环境整用例跳过。
-  if (spawnSync("java", ["-version"], { stdio: "ignore" }).status !== 0) {
+  if (!findJava()) {
     return t.skip("宿主无 JDK,真实出图用例跳过(生产宿主应带 JDK)");
   }
   const f = fixture();
@@ -663,4 +697,52 @@ for (const cancel of [false, true]) test(`停止报告（取消任务=${cancel}�
     assert.equal(reports.isRunning(f.task.summary.id), false); assert.equal(runs, 1);
     assert.equal(existsSync(join(f.repo, DELIVERY_SUMMARY_FILE)), false);
   } finally { await reports.shutdown(); f.dispose(); }
+});
+
+test("首次人工代码检视前发布当前工作区报告，返工重新生成，失败不沿用旧报告", async () => {
+  const f = fixture(), workspace = mkdtempSync(join(tmpdir(), "report-materials-"));
+  try {
+    f.task.summary.workspace = workspace;
+    f.task.summary.delivery = undefined;
+    f.task.summary.status = "running";
+    writeFileSync(join(f.repo, ".mae-flow.json"), JSON.stringify({ step_heads: { branch_create: f.base } }));
+    writeFileSync(join(f.repo, "new.ts"), "export const initial = true;");
+    f.git("add", "new.ts");
+    const index = f.git("write-tree");
+    writeFileSync(join(f.repo, "new.ts"), "export const revised = true;");
+    writeFileSync(join(f.repo, "test.js"), "// new test");
+    rmSync(join(f.repo, "service.cpp"));
+    mkdirSync(join(f.repo, "service.cpp"));
+    writeFileSync(join(f.repo, "service.cpp/entry.js"), "// replacement");
+    writeFileSync(join(f.repo, ".gitignore"), "local-only.txt\n");
+    writeFileSync(join(f.repo, "service.cpp/local-only.txt"), "local");
+    const runs: string[] = [];
+    let fail = false;
+    const reports = new DeliverySummaries<any>(() => ({ model: { json: {} } }), async input => {
+      runs.push(input.head);
+      if (fail) throw new Error("生成失败");
+      assert.equal(input.mrUrl, undefined);
+      assert.equal(JSON.parse(input.context).test_records.pipeline, "pending");
+      assert.equal(f.git("show", input.head + ":test.js"), "// new test");
+      assert.equal(f.git("ls-tree", "--name-only", input.head + ":service.cpp"), "entry.js");
+      return { status: "completed", body: f.git("show", input.head + ":new.ts") };
+    });
+    const prepare = (id: string) => reports.prepareForReview(f.task, id, () => true);
+    await Promise.all([prepare("first"), prepare("first")]);
+    const report = () => readFileSync(join(workspace, DELIVERY_SUMMARY_FILE), "utf8");
+    assert.match(report(), /revised/);
+    assert.doesNotMatch(report(), /MR：/);
+    assert.equal(runs.length, 1);
+    assert.equal(f.git("write-tree"), index);
+    assert.equal(f.git("rev-parse", "HEAD"), f.head);
+    writeFileSync(join(f.repo, "new.ts"), "export const corrected = true;");
+    await prepare("second");
+    assert.match(report(), /corrected/);
+    assert.notEqual(runs[0], runs[1]);
+    assert.equal(deliveryReportView(workspace)?.review_waiting_id, "second");
+    fail = true;
+    await assert.rejects(prepare("third"), /生成失败/);
+    assert.equal(deliveryReportView(workspace)?.status, "failed");
+    assert.match(report(), /corrected/);
+  } finally { f.dispose(); rmSync(workspace, { recursive: true, force: true }); }
 });

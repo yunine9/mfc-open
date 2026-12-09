@@ -9,7 +9,7 @@ import { browserResultDump } from "./fixtures/browserResultDump.ts";
 const chrome = process.env.MFC_TEST_CHROME
   ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
-for (const scenario of ["pipeline", "build_fix", "readonly", "imported"] as const) {
+for (const scenario of ["assistant_diagram", "pipeline", "build_fix", "readonly", "imported", "clarification", "delivery_only", "live_result", "verified_reviews", "stage_review", "review_scroll", "follow_decision", "stage_adjust", "stage_adjust_direct", "stage_adjust_with_notes", "stage_adjust_single", "source_review", "push_choice", "delivery_review_report", "review_documents", "failed_recovery"] as const) {
   test(`任务验证人工反馈展示与处置：${scenario}`, {
     skip: !existsSync(chrome) && "需要真实 Chrome；设置 MFC_TEST_CHROME 后运行",
   }, async () => {

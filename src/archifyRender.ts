@@ -20,8 +20,22 @@ export function isolateArchifyHtml(html: string): string {
   return html.replace(/<head[^>]*>/i, (head) => `${head}<meta http-equiv="Content-Security-Policy" content="${policy}">`);
 }
 
-/** 使用上游原生渲染器。限时、限量、临时目录和小缓存均只影响预览，不改变任务状态。 */
-export async function renderArchify(source: Record<string, unknown>): Promise<ArchifyResult> {
+/** 展示布局不影响已发布图的可见性；优化失败时仍渲染原图，不改写文档。 */
+export async function renderArchifyForDisplay(source: Record<string, unknown>,
+  relayout?: (source: Record<string, unknown>) => Promise<Record<string, unknown>>,
+): Promise<ArchifyResult> {
+  if (relayout) {
+    try {
+      const result = await renderArchify(await relayout(source));
+      // 和发布校验复用同一个真实渲染器，不另跑一次重复校验。
+      if (result.html && !result.error) return result;
+    } catch { /* 布局器失败也不能吞掉可渲染的已发布图源。 */ }
+  }
+  return renderArchify(source);
+}
+
+/** 页面预览在渲染繁忙时即时返回；后台校验传入取消信号后可等候空位。 */
+export async function renderArchify(source: Record<string, unknown>, signal?: AbortSignal): Promise<ArchifyResult> {
   let text: string;
   try {
     if (!ARCHIFY_TYPES.includes(source.diagram_type as typeof ARCHIFY_TYPES[number])) throw new Error("不支持的图类型");
@@ -30,9 +44,15 @@ export async function renderArchify(source: Record<string, unknown>): Promise<Ar
     assertOfflineDiagram(source);
   } catch (error) { return { error: String(error) }; }
   const key = createHash("sha256").update(`${ARCHIFY_COMMIT}\0${text}`).digest("hex");
-  if (cache.has(key)) return { html: cache.get(key) };
-  if (pending.has(key)) return pending.get(key)!;
-  if (pending.size >= 2) return { error: "架构图正在生成，请稍后重试" };
+  while (true) {
+    signal?.throwIfAborted();
+    if (cache.has(key)) return { html: cache.get(key) };
+    const current = pending.get(key);
+    if (current) return current;
+    if (pending.size < 2) break;
+    if (!signal) return { error: "架构图正在生成，请稍后重试" };
+    await Promise.race(pending.values());
+  }
   const work = (async (): Promise<ArchifyResult> => {
     let dir: string | undefined;
     try {

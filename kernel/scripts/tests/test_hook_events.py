@@ -422,30 +422,51 @@ class MetaBoundTranscriptTests(unittest.TestCase):
         with open(os.path.join(sub, "agent-y.meta.json"), "w",
                   encoding="utf-8") as stream:
             jsonlib.dump({"toolUseId": "toolu_P"}, stream)
-        with open(os.path.join(sub, "agent-y.jsonl"), "w",
+        transcript = os.path.join(sub, "agent-y.jsonl")
+        with open(transcript, "w",
                   encoding="utf-8") as stream:
-            stream.write("{broken\n")
-        attempts_seen = {"n": 0}
+            stream.write("{")
+        parsed_versions = []
 
-        def load(_path):
-            attempts_seen["n"] += 1
-            if attempts_seen["n"] < 3:
-                raise ValueError("半行 JSON:还在刷盘")
-            return ["ok"]
+        def load(path):
+            with open(path, encoding="utf-8") as stream:
+                parsed_versions.append(stream.read())
+            return [jsonlib.loads(parsed_versions[-1])]
+
+        waits = iter((False, True))
+
+        def flush_after_two_waits(_seconds):
+            if next(waits):
+                with open(transcript, "a", encoding="utf-8") as stream:
+                    stream.write("}\n")
 
         class Call:
             result_seen = True
         call = transcript_quality_call(
             {"transcript_path": os.path.join(root, "s.jsonl")}, "toolu_P",
             load_calls=load, pick_call=lambda calls: Call(),
-            attempts=6, delay=0, sleep=lambda _s: None)
+            attempts=6, delay=0, sleep=flush_after_two_waits)
         self.assertIsNotNone(call)         # 半行 JSON 重试后成功
+        self.assertEqual(["{", "{}\n"], parsed_versions)
         # 永远等不到 → None,fail-closed 语义交还调用方
         missing = transcript_quality_call(
             {"transcript_path": os.path.join(root, "s.jsonl")}, "toolu_NONE",
             load_calls=lambda p: [], pick_call=lambda c: None,
             attempts=3, delay=0, sleep=lambda _s: None)
         self.assertIsNone(missing)
+
+    def test_quality_transcript_read_stops_when_budget_reaches_write_reserve(self):
+        from unittest import mock
+        from mae_flow_core.adapters import hook_budget, hook_transcript_paths
+
+        # A large transcript may exhaust the read budget during one attempt.
+        # Only the first row can be read before we need to finish the Hook.
+        stream = mock.Mock()
+        stream.readline.side_effect = ("{}\n", AssertionError("read past budget"))
+        with mock.patch.object(hook_budget, "remaining", side_effect=(4.1, 4.0)):
+            with self.assertRaises(hook_transcript_paths.QualityBudgetExhausted):
+                list(hook_transcript_paths._read_quality_rows(stream))
+        stream.readline.assert_called_once()
 
     def test_sparse_payload_resolves_via_project_root_scan(self):
         """实测(第三次编译):后台代理的 SubagentStop 是贫载荷——无任何

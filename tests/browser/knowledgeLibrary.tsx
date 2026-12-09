@@ -26,8 +26,8 @@ const governance: ComponentGovernanceSnapshot = { revision: 3, warnings: [], cha
     evidence: [{ repository_id: "file", path: "src/file.cpp", revision: "a".repeat(40), start: 1, end: 9 }], usage_evidence: [] },
   samples: [], stats: { observed: 2, reviewed: 0, exempt: 0, exemption_rate: null }, feedback: [], needs_review: false }] };
 const modules = [
-  { id: "trade", name: "交易业务", description: "交易规则与团队资产", status: "active", repositories: [repository.repository], assets: [] },
-  { id: "alarm", name: "告警管理", description: "告警规则", status: "active", repositories: ["https://example.test/alarm.git"], assets: [] },
+  { id: "trade", name: "交易业务", description: "交易规则与团队资产", status: "active", knowledge_location: job.knowledge_target, repositories: [repository.repository], assets: [] },
+  { id: "alarm", name: "告警管理", description: "告警规则", status: "active", knowledge_location: { ...job.knowledge_target, docs_path: "docs/alarm" }, repositories: ["https://example.test/alarm.git"], assets: [] },
 ];
 const calls: Array<{ path: string; input?: any }> = [], errors: string[] = [];
 const deletionView = () => ({ documents: documents.filter(doc => doc.id === "kd-file-guide" || doc.id === "kd-date-guide"), pending: [], git_message: "平台删除不改动 Git 归档，请自行决定是否在归档仓删除对应文件。" });
@@ -36,12 +36,12 @@ window.addEventListener("unhandledrejection", e => errors.push(String(e.reason))
 window.fetch = async (url, options) => {
   const path = String(url), input = options?.body ? JSON.parse(String(options.body)) : undefined;
   calls.push({ path, input }); let result: unknown;
-  if (path === "/knowledge-tasks") {
+  if (path === "/knowledge-tasks" || path === "/knowledge-tasks?summary=1") {
     const tasks = jobs.map(item => ({ ...fixtures.taskRows[item.id], status_label: item.production!.status_label, group: item.production!.group, next_action: item.production!.next_action, production: item.production }));
     result = { tasks, warnings: [], summary: { running: tasks.filter(t => t.group === "running").length, attention: tasks.filter(t => t.group === "attention").length, total: tasks.length } };
-  } else if (path === "/knowledge-documents") result = { documents };
+  } else if (path === "/knowledge-documents?view=directory") result = { documents };
   else if (path.startsWith("/knowledge-documents/")) { const id = decodeURIComponent(path.split("/")[2]); result = documents.find(item => item.id === id); }
-  else if (path === "/skills") result = { skills: [], operations: [], warnings: [] };
+  else if (path === "/skills?view=directory") result = { skills: [], operations: [], warnings: [] };
   else if (path === "/business-modules") result = { modules, warnings: [], operations: [] };
   else if (path === "/technology-stacks") result = { stacks: [{ id: "cpp", name: "C++", enabled: true }] };
   else if (path === "/component-repositories") result = { components: [{ id: "file", name: "基础仓", repository: "https://example.test/file.git", branch: "master", path: "", languages: ["cpp"], enabled: true, description: "" }] };
@@ -54,7 +54,7 @@ window.fetch = async (url, options) => {
     result = deletionView();
   }
   else if (path === "/component-research") result = { records: [] };
-  else if (path.startsWith("/knowledge-review/")) result = { notes: [] };
+  else if (path.startsWith("/knowledge-review/")) result = { notes: [], submissions: {} };
   else if (path === "/domain-extraction") {
     if (input) { const created = { ...structuredClone(fixtures.created), module_id: input.module_id }; jobs.push(created); result = created; }
     else result = { records: jobs, knowledge_target: null };
@@ -62,21 +62,21 @@ window.fetch = async (url, options) => {
     for (const item of job.documents) if (input.ids.includes(item.id)) item.selected = input.selected;
     job.production = input.selected ? fixtures.projections.initial : fixtures.projections.none;
     result = job;
-  } else if (path === `/domain-extraction/${job.id}/publish`) {
-    for (const item of job.documents.filter(document => input.document_ids.includes(document.id))) {
-      check(input.expected_revisions[item.id] === item.revision, "publication submits the reviewed draft revision");
-      const formal = fixtures.publishedJob.documents.find(document => document.id === item.id)!;
-      Object.assign(item, { knowledge_document_id: formal.knowledge_document_id, published_document_revision: formal.published_document_revision, published_revision: formal.published_revision });
-      documents.push({ ...documents[0], id: item.knowledge_document_id, title: item.title, content: item.content, revision: item.published_revision, repositories: item.layer === "repository" ? [repository.repository] : [], source: { ...documents[0].source!, path: item.path } });
-    }
-    job.production = fixtures.projections.published; result = job;
+  } else if (path === "/business-modules/trade/knowledge-location") {
+    result = { location: job.knowledge_target };
+  } else if (path === `/domain-extraction/${job.id}/archive-targets/preview`) {
+    result = fixtures.targetPreview;
+  } else if (path === `/domain-extraction/${job.id}/archive-targets`) {
+    const preview = calls.find(call => call.path === `${path}/preview`);
+    check(preview && JSON.stringify(preview.input.targets) === JSON.stringify(input.targets), "提交用户预览过的归档目标");
+    result = fixtures.configuredJob;
   } else if (path === `/domain-extraction/${job.id}/archive/preview`) {
     result = fixtures.archivePreview;
   } else if (path === `/domain-extraction/${job.id}/archive/create`) {
-    check(JSON.stringify(input.expected_revisions) === JSON.stringify(fixtures.archivePreview.expected_revisions), "manual archive binds every current formal version");
+    check(JSON.stringify(input.expected_revisions) === JSON.stringify(fixtures.archivePreview.expected_revisions), "MR 提交时携带已核对的各篇任务文稿版本");
     check(input.target_ids === undefined, "manual creation archives every target");
     Object.assign(job, structuredClone(fixtures.openedJob)); result = fixtures.archivedPreview;
-  } else if (/^\/domain-extraction\/dkx-[^/]+$/.test(path)) {
+  } else if (/^\/domain-extraction\/dkx-[^/]+\/reader$/.test(path)) {
     result = jobs.find(item => item.id === path.split("/")[2]);
   }
   else if (path === "/skills/order-check/submissions") result = { directory: "order-check", id: "submission-1", status: "pending" };
@@ -87,7 +87,7 @@ window.fetch = async (url, options) => {
 };
 const root = createRoot(document.getElementById("app")!);
 root.render(<KnowledgeLibrary onOpenTask={() => {}} />);
-const visible = (element: Element) => !!element.getClientRects().length;
+const visible = (element: Element) => !!element.getClientRects().length && !element.closest("[data-closed]");
 const button = (text: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find(item => visible(item) && item.textContent?.trim() === text);
 async function click(text: string) { const target = button(text); check(target, `missing button ${text}`); for (let i = 0; i < 60 && target!.disabled; i++) await pause(); check(!target!.disabled, `button not ready ${text}`); target!.click(); await pause(); }
 async function chooseNew(text: string) {
@@ -131,17 +131,17 @@ async function run() {
   await waitFor('[aria-label="交易业务知识阅读器"] .knowledge-markdown');
   check(document.querySelector('[aria-label="知识正文"]')?.textContent?.includes("当前正式知识仍可使用"), "module/file deep link loads the formal document");
   checkFocusedReader('[aria-label="交易业务知识阅读器"]', "published module");
-  await click("返回知识库"); await waitFor('[aria-label="查看交易业务最新萃取任务"]');
+  await click("返回知识库"); await waitFor('[aria-label="打开交易业务知识目录"]');
   checkLibraryNavigationRestored();
-  check(document.querySelector('[aria-label="业务模块"]') && document.querySelector('[aria-label="技术栈"]'), "home groups modules and languages");
+  check(document.querySelector('[aria-label="业务模块"]') && document.querySelector('[aria-label="工程知识"]'), "home groups modules and languages");
   check(button("新增") && !button("研究知识") && !button("导入 Skill"), "home exposes one new menu without duplicate research or import buttons");
   await clickSelector('button[aria-label="管理知识"]'); await waitFor('[role="menuitem"]');
-  const deleteMenu = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent?.includes("删除组件知识"));
+  const deleteMenu = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => visible(item) && item.textContent?.includes("删除组件知识"));
   check(deleteMenu, "library home exposes component knowledge deletion"); deleteMenu!.click();
-  await waitFor('input[aria-label="全选组件知识"]');
-  check(document.querySelectorAll('[role="dialog"] input[type="checkbox"]:checked').length === 0, "batch management does not preselect unrelated knowledge");
-  check(document.querySelector('[role="dialog"]')?.textContent?.includes("平台删除不改动 Git 归档"), "delete dialog explains the Git archive boundary");
-  await clickSelector('[role="dialog"] [data-slot="dialog-close"]');
+  await waitFor('[role="dialog"][data-open] input[aria-label="全选组件知识"]');
+  check(document.querySelectorAll('[role="dialog"][data-open] input[type="checkbox"]:checked').length === 0, "batch management does not preselect unrelated knowledge");
+  check(document.querySelector('[role="dialog"][data-open]')?.textContent?.includes("平台删除不改动 Git 归档"), "delete dialog explains the Git archive boundary");
+  await clickSelector('[role="dialog"][data-open] [data-slot="dialog-close"]');
   // 组件逐篇可直接打开，来源相同也不能合并目录或串用规则。
   await clickSelector('[aria-label="打开C++知识目录"]'); await waitFor('[aria-label="模块知识目录"] [aria-label="基础组件"]');
   const componentRows = [...document.querySelectorAll<HTMLButtonElement>('[aria-label="基础组件"] button')];
@@ -156,8 +156,8 @@ async function run() {
   const rulesTab = [...document.querySelectorAll<HTMLElement>('[aria-label="文件组件指南知识"] [role="tab"]')].find(item => item.textContent?.startsWith("规则"));
   check(rulesTab?.textContent?.includes("1"), "rules tab shows the rule count"); rulesTab!.click(); await waitFor('[aria-label="组件规则"] table');
   check(document.querySelector('[aria-label="组件规则"] table')?.textContent?.includes("用文件组件打开文件"), "rules tab lists the component's rules");
-  await clickSelector('button[aria-label="设置级别：用文件组件打开文件"]'); await waitFor('[role="dialog"] select[aria-label="使用状态"]');
-  const levelSelect = document.querySelector<HTMLSelectElement>('[role="dialog"] select[aria-label="使用状态"]')!, levelDialog = levelSelect.closest<HTMLElement>('[role="dialog"]')!;
+  await clickSelector('button[aria-label="设置级别：用文件组件打开文件"]'); await waitFor('[role="dialog"][data-open] select[aria-label="使用状态"]');
+  const levelSelect = document.querySelector<HTMLSelectElement>('[role="dialog"][data-open] select[aria-label="使用状态"]')!, levelDialog = levelSelect.closest<HTMLElement>('[role="dialog"][data-open]')!;
   check(levelDialog.textContent?.includes("检查 fopen") && levelSelect.value === "shadow" && [...levelSelect.options].map(o => o.textContent).join("/") === "只记录/提示/关闭", "level button opens the shared policy dialog");
   levelDialog.querySelector<HTMLButtonElement>('[data-slot="dialog-close"]')?.click(); await pause();
   check(!calls.some(call => call.path.endsWith("/policy")), "opening the level dialog does not change the policy");
@@ -170,24 +170,23 @@ async function run() {
   dateRules!.click(); await pause();
   check(!document.querySelector('[aria-label="组件规则"] table') && !document.querySelector('[aria-label="组件规则"]')?.textContent?.includes("fopen"), "component rules stay isolated by document");
   await clickSelector('button[aria-label="管理组件知识"]'); await waitFor('[role="menuitem"]');
-  [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent?.includes("删除组件知识"))!.click();
-  await waitFor('input[aria-label="全选组件知识"]');
-  check(document.querySelectorAll('[role="dialog"] input[type="checkbox"]:checked').length === 1, "reader preselects only the current component");
+  [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => visible(item) && item.textContent?.includes("删除组件知识"))!.click();
+  await waitFor('[role="dialog"][data-open] input[aria-label="全选组件知识"]');
+  const choices = [...document.querySelectorAll<HTMLInputElement>('[role="dialog"][data-open] input[type="checkbox"]')].filter(visible);
+  check(choices.filter(input => input.checked).length === 1 && choices.some(input => input.checked && input.closest("label")?.textContent?.includes("日期组件指南")),
+    `当前文稿的删除选项：${choices.map(input => [input.closest("label")?.textContent, input.checked]).join(",")}`);
   await click("删除所选（1）");
-  check(document.querySelector('[role="dialog"]')?.textContent?.includes("日期组件指南") && !document.querySelector('[role="dialog"]')?.textContent?.includes("文件组件指南"), "confirmation lists only the selected component");
+  check(document.querySelector('[role="dialog"][data-open]')?.textContent?.includes("日期组件指南") && !document.querySelector('[role="dialog"][data-open]')?.textContent?.includes("文件组件指南"), "confirmation lists only the selected component");
   await click("返回选择");
   check(!calls.some(call => call.path === "/component-knowledge/delete"), "cancelling confirmation sends no delete request");
   await click("删除所选（1）"); await click("确认删除知识及索引");
-  check(document.querySelector('[role="dialog"]')?.textContent?.includes("知识及 memsearch 索引已删除"), "completed deletion remains visible after the reader refreshes");
-  await clickSelector('[role="dialog"] [data-slot="dialog-close"]');
+  check(document.querySelector('[role="dialog"][data-open]')?.textContent?.includes("知识及 memsearch 索引已删除"), "completed deletion remains visible after the reader refreshes");
+  await clickSelector('[role="dialog"][data-open] [data-slot="dialog-close"]');
   await fill('input[aria-label="搜索组件或 Skill"]', "");
   check(document.querySelectorAll('[aria-label="基础组件"] button').length === 1 && !document.querySelector('[aria-label="基础组件"]')?.textContent?.includes("日期组件指南"), "deleted component disappears without a page reload");
   check(document.querySelector('[aria-label="知识正文"]')?.textContent?.includes("打开文件后必须关闭句柄"), "reader moves to a remaining component instead of showing deleted content");
-  await click("返回知识库"); await waitFor('[aria-label="查看交易业务最新萃取任务"]');
-  await clickSelector('[aria-label="查看交易业务最新萃取任务"]'); await waitFor('[aria-label="研究过程与文稿"]');
-  check(new URLSearchParams(location.search).get("kbTask") === job.id, "未归档模块卡片进入最新任务");
-  const moduleUrl = new URL(location.href); moduleUrl.search = new URLSearchParams({ kbPage: "module", kbModule: "business:trade", knowledgeDocument: documents[0].id }).toString();
-  history.pushState({}, "", moduleUrl); dispatchEvent(new PopStateEvent("popstate"));
+  await click("返回知识库"); await waitFor('[aria-label="打开交易业务知识目录"]');
+  await clickSelector('[aria-label="打开交易业务知识目录"]');
   await waitFor('[aria-label="模块知识目录"]');
   check(["领域模块知识", "仓内知识", "Skill"].every(label => document.querySelector(`[aria-label="模块知识目录"] [aria-label="${label}"]`)), "business reader has the three agreed groups");
   checkFocusedReader('[aria-label="交易业务知识阅读器"]', "formal module remains available by document link");
@@ -208,32 +207,24 @@ async function run() {
   checkLibraryNavigationRestored();
   await clickSelector('[aria-label$="打开领域萃取：交易规则更新"]'); await waitFor('[aria-label="领域知识文件导航"]');
   checkFocusedReader('[aria-label="领域知识审查工作区"]', "reopened manuscript review");
-  check(button("确认并发布（2）"), "unchanged published file excluded from this batch");
-  await clickSelector('input[aria-label="批量选择发布 全部变化文稿"]');
-  check(button("确认并发布（0）")?.disabled, "empty selection cannot publish");
-  await clickSelector('input[aria-label="批量选择发布 全部变化文稿"]');
-  const filename = document.querySelector<HTMLButtonElement>('button[title="docs/business/integration.md · 订单服务职责"]')!; filename.click(); await pause();
-  check(job.documents.every(item => item.selected), "opening a file does not change selection");
-  await click("确认并发布（2）");
-  const published = calls.filter(call => call.path.endsWith("/publish"));
-  check(published.length === 1 && JSON.stringify(published[0].input.document_ids) === JSON.stringify(["states", "integration"]), "one POST publishes exactly the two changed manuscripts");
-  check(published[0].input.expected_revisions.states === 2 && published[0].input.expected_revisions.integration === 1, "batch carries each draft revision");
-  check(new URLSearchParams(location.search).get("kbReview") === "1", "publication stays in review");
-  check(!job.archive_batches?.length && !calls.some(call => /\/archive(?:\/|$)/.test(call.path)), "platform publication neither prepares archive nor creates MR");
-  check(fixtures.publishedJob.documents.every(document => documents.some(item => item.id === document.knowledge_document_id)), "platform knowledge is immediately live before manual archive");
-  await click("归档"); await waitFor('[role="dialog"] input[aria-label="归档关联单号"]');
-  check(document.querySelector<HTMLInputElement>('[aria-label="归档关联单号"]')?.value === job.issue_no, "archive uses the task's issue number");
-  for (const file of fixtures.archivePreview.targets.flatMap(target => target.files)) check(document.querySelector('[role="dialog"]')?.textContent?.includes(file.path), "archive lists every formal file, including unchanged knowledge");
-  const create = fixtures.archivePreview.actions.find(action => action.id === "create-archive")!;
-  await click(create.label);
-  check(document.querySelector('[role="dialog"]')?.textContent?.includes(fixtures.archivedPreview.status_label), "manual creation displays backend archived fact");
-  check(document.querySelector('a[href="https://example.test/mr/1"]'), "created MR is directly accessible");
-  check(calls.filter(call => call.path.endsWith("/archive/create")).length === 1 && !calls.some(call => /\/(refresh|remote|reconcile|cleanup-preview)$/.test(call.path)), "one manual archive request ends at MR creation");
-  document.querySelector<HTMLButtonElement>('[role="dialog"] [data-slot="dialog-close"]')!.click(); await pause();
-  await clickSelector('button[title="docs/business/states.md · 订单状态规则"]');
-  await click("查看正式知识"); await waitFor('[aria-label="交易业务知识阅读器"] .knowledge-markdown');
-  check(document.querySelector('[aria-label="知识正文"]')?.textContent?.includes("取消前核对发货状态"), "published file resolves real module from fallback route");
-  checkFocusedReader('[aria-label="交易业务知识阅读器"]', "newly published knowledge");
+  const selection = 'input[aria-label="批量选择发布 全部变化文稿"]';
+  await clickSelector(selection);
+  check(job.documents.every(item => !item.selected), "批量清除只更改任务文稿选择");
+  await clickSelector(selection);
+  await clickSelector('button[title="docs/business/integration.md · 订单服务职责"]');
+  check(job.documents.every(item => item.selected), "阅读文件保留已选文稿");
+  await click("创建 MR"); await waitFor('[aria-label="文档路径预览"]');
+  check(document.querySelector<HTMLInputElement>('[aria-label="本次归档单号"]')?.value === job.issue_no, "归档沿用研究任务的单号");
+  for (const file of fixtures.targetPreview.documents) check(document.querySelector('[aria-label="文档路径预览"]')?.textContent?.includes(file.path), "逐篇预览待提交文稿路径");
+  await click("确认并创建 MR"); await waitFor('a[href="https://example.test/mr/1"]');
+  check(calls.filter(call => call.path.endsWith("/archive/create")).length === 1, "一次确认只创建一次 MR");
+  check(!calls.some(call => call.path.endsWith("/publish")), "创建 MR 不提前发布正式知识");
+  await clickSelector('[role="dialog"][data-open] [data-slot="dialog-close"]');
+  await click("返回任务中心"); await waitFor('[aria-label="按任务状态筛选"]');
+  await click("返回知识库"); await waitFor('[aria-label="知识目录"]');
+  await clickSelector('[aria-label="打开交易业务知识目录"]'); await waitFor('[aria-label="模块知识目录"]');
+  check(document.querySelector('[aria-label="知识正文"]')?.textContent?.includes("当前正式知识仍可使用"), "MR 待合入期间继续展示原正式版本");
+  check(!document.querySelector('[aria-label="模块知识目录"]')?.textContent?.includes("states.md"), "尚未合入的候选文稿保留在任务");
   await click("返回知识库"); await waitFor('[aria-label="知识目录"]');
   checkLibraryNavigationRestored(); await chooseNew("研究知识");
   await chooseDestination("告警", "告警管理");
@@ -280,6 +271,6 @@ async function run() {
   check(document.documentElement.scrollWidth <= innerWidth + 2, "desktop shell has no horizontal overflow");
   check(!errors.length, errors.join("; "));
   root.unmount();
-  return { passed: true, width: innerWidth, published: published.length, created: created?.input.module_id };
+  return { passed: true, width: innerWidth, created: created?.input.module_id };
 }
 if (!scrollCheck) run().then(value => { document.getElementById("result")!.textContent = JSON.stringify(value); }).catch(error => { document.getElementById("result")!.textContent = JSON.stringify({ error: String(error) }); root.unmount(); });

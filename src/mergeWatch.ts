@@ -21,28 +21,16 @@ export interface GateView {
   sourceSha?: string;
 }
 
-export type RepairKind = "review" | "conflict" | "ci";
-
-/** 冲突与客观 CI 失败可自动修复。MR 检视意见交责任人判断，
- * 不能因出现新报告就自动改代码；其余审批门禁继续等真实平台结果。 */
-export const REPAIRABLE_GATES: Record<
-  string,
-  { kind: RepairKind; priority: number }
-> = {
-  conflict_passed: { kind: "conflict", priority: 15 },
-  ci_state_passed: { kind: "ci", priority: 20 },
-  // 代码质量门禁(内网 2026-08-18 首次拿到真实门禁集才发现有这一项)。
-  // 它是**改代码能解决的**——CodeCheck/CodeCC 那类扫描结论,正是 CI
-  // 修复使命里"按类分诊"已经覆盖的一类。归到等人的话,MR 卡在这里
-  // 永远没人动,任务干等到监控预算耗尽(逮住时它正是 false)。
-  // 与 ci_state_passed 同一路(同一个修复会话一次修完),排在其后:
-  // 流水线红通常连带质量红,先看流水线原文更全。
-  codequality_passed: { kind: "ci", priority: 25 },
+/** 平台上能由当前开发任务处理的技术问题。人工审批和检视意见另行展示。 */
+const REPAIRABLE_GATES: Record<string, "ci" | "conflict"> = {
+  conflict_passed: "conflict",
+  ci_state_passed: "ci",
+  codequality_passed: "ci",
 };
 
 /** 等人门禁的人话。名字缺席不影响判定(认不出=等人),只影响文案:
  * 界面上"等 approval_reviewers_required_passed"没人看得懂,而这些
- * 名字来自内网真实 MR(2026-08-18 selftest 实测的 19 项)。 */
+ * 名字来自私有网络真实 MR(2026-08-18 selftest 实测的 19 项)。 */
 export const HUMAN_GATE_TEXT: Record<string, string> = {
   resolve_discussion_passed: "等责任人处理 MR 检视意见",
   approvers_passed: "等审批",
@@ -66,13 +54,11 @@ export const HUMAN_GATE_TEXT: Record<string, string> = {
 };
 
 export interface GateRepair {
-  kind: RepairKind;
+  kind: "ci" | "conflict";
   gate: GateItem;
-  priority: number;
 }
 
-/** 失败分类:可修的按优先级排序(全部返回——高优先级不可派时要能
- * 落到下一路,如"检视已回复等确认"时 CI 还得修);等人的翻成人话。 */
+/** 保留平台同时报告的失败；修复顺序由处理它们的 Agent 判断。 */
 export function classifyGates(gates: GateItem[]): {
   repairs: GateRepair[];
   waiting: string[];
@@ -82,11 +68,14 @@ export function classifyGates(gates: GateItem[]): {
   for (const gate of gates) {
     if (gate.passed) continue;
     const known = REPAIRABLE_GATES[gate.name];
-    if (known) repairs.push({ ...known, gate });
-    else waiting.push(HUMAN_GATE_TEXT[gate.name] ?? `等 ${gate.name}`);
+    if (Object.hasOwn(REPAIRABLE_GATES, gate.name)) repairs.push({ kind: known, gate });
+    else waiting.push(Object.hasOwn(HUMAN_GATE_TEXT, gate.name) ? HUMAN_GATE_TEXT[gate.name] : `等 ${gate.name}`);
   }
-  repairs.sort((a, b) => a.priority - b.priority);
   return { repairs, waiting };
+}
+
+export function gateRepairFacts(repairs: GateRepair[]): string {
+  return repairs.map(({ gate }) => `${gate.name} 未通过${gate.detail ? `：${gate.detail}` : ""}`).join("\n");
 }
 
 /** MFC-038:平台报告的源提交与本任务验证过的 SHA 不一致就是漂移——
@@ -117,26 +106,27 @@ export type WatchStep =
   | { kind: "settle_merged"; sourceSha?: string }
   | { kind: "settle_closed" }
   | { kind: "stall_drift"; reason: string }
-  | { kind: "repair_conflict" }
+  | { kind: "observe_repairs" }
   | { kind: "inspect_gates" };
 
 export function nextWatchStep(input: {
   view: GateView;
   status: string;
   verifiedSha: string | undefined;
+  pipeline?: string;
 }): WatchStep {
   const { view } = input;
   if (view.mrState === "merged") {
     return { kind: "settle_merged", sourceSha: view.sourceSha };
   }
   if (view.mrState === "closed") return { kind: "settle_closed" };
-  // 冲突可能阻止平台创建流水线，不能等待流水线结果或 await_merge。
-  // 活跃会话由调用方补充指令，不能在监听器里并发修改工作区。
+  // 正在开发的任务接收同版诊断；还在等流水线时，只有冲突可能阻止运行创建。
   if (["running", "queued", "verifying"].includes(input.status)
-      && view.mrState === "opened"
       && !sourceShaDrift(input.verifiedSha, view.sourceSha).drifted
-      && view.gates.some(gate => gate.name === "conflict_passed" && !gate.passed)) {
-    return { kind: "repair_conflict" };
+      && view.gates.some(gate => !gate.passed && (gate.name === "conflict_passed"
+        || (input.status !== "verifying" && (gate.name === "codequality_passed"
+          || (gate.name === "ci_state_passed" && input.pipeline?.startsWith("failed"))))))) {
+    return { kind: "observe_repairs" };
   }
   if (input.status !== "await_merge") return { kind: "wait" };
   const drift = sourceShaDrift(input.verifiedSha, view.sourceSha);
@@ -196,8 +186,7 @@ export function mergedPendingAttestationWrite(reason: string): {
 /** 关闭的是"自动修",不是"持续观察":红项如实交给人,环不退。 */
 export function autoRepairDisabledText(repairs: readonly GateRepair[]): string {
   const names = repairs.map((candidate) =>
-    candidate.kind === "review" ? "检视意见"
-      : candidate.kind === "conflict" ? "代码冲突" : "流水线红灯");
+    candidate.kind === "conflict" ? "代码冲突" : candidate.gate.name === "codequality_passed" ? "代码质量门禁" : "流水线红灯");
   return `自动修复已关闭，请人工处理${[...new Set(names)].join("、")}`;
 }
 
@@ -212,7 +201,7 @@ export function waitingWrite(waiting: readonly string[], mrUrl: string | undefin
   return {
     waiting_on: waitingText || undefined,
     detail: waitingText
-      ? `门禁与流水线已过,MR 在${waitingText}` : "门禁全绿,等待合入",
+      ? `MR 尚有待处理事项：${waitingText}` : "门禁全绿,等待合入",
     ...(waitingText ? { notice: {
       status: `waiting:${[...waiting].sort().join("+")}`,
       summary: `MR 在${waitingText},需要相关人处理`

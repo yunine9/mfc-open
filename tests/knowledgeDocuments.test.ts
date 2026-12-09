@@ -50,6 +50,7 @@ test('索引排队、进行、失败、重试、就绪均来自实际索引作�
   assert.equal(search.documentStatus(asset).state,'indexing');resolveNext=false;done(false);await pending;
   assert.equal(search.documentStatus(asset).state,'failed');
   const b=saveKnowledgeDocument(dir,{title:'b.md',content:'# 无关\n其他'},'member');
+  assert.equal(await search.retryDocument(a.id),true);
   assert.equal((await search.search(context,'规则')).hits[0].id,a.id);
   assert.equal(search.documentStatus(asset).state,'ready');
   assert.equal(search.documentStatus(collectSearchableKnowledge(dir,context).assets.find(x=>x.id===b.id)!).state,'ready');

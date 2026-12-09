@@ -59,7 +59,7 @@ export async function runDeploymentCheck(input: {
         : { key: "notify", label: "消息通知", status: "ok",
             detail: "通知服务通知通道已就绪" });
 
-    // 通知链接地址:2026-08-19 内网实锤——没配 --public-url,发起人又
+    // 通知链接地址:2026-08-19 私有网络实锤——没配 --public-url,发起人又
     // 只从回环地址(本机/SSH 隧道)访问,通知里的链接别人打不开。回环
     // 已不入账,所以这里能如实分三种:显式配置 > 已自学 > 还没着落。
     const linkBase = input.linkBase;
@@ -68,13 +68,13 @@ export async function runDeploymentCheck(input: {
           detail: `固定为 ${input.options.linkBase}(--public-url)` }
       : linkBase
         ? { key: "link", label: "通知链接地址", status: "ok",
-            detail: `已从内网访问自学:${linkBase}`,
+            detail: `已从私有网络访问自学:${linkBase}`,
             suggestion: "建议启动时加 --public-url 固定,不依赖谁先登录" }
         : { key: "link", label: "通知链接地址", status: "warning",
-            detail: "尚无可用地址:未配 --public-url,也还没有人从内网地址"
+            detail: "尚无可用地址:未配 --public-url,也还没有人从私有网络地址"
               + "访问过(回环地址不算——发给别人打不开)",
-            suggestion: "启动加 --public-url http://<内网IP>:<端口>,"
-              + "或先用内网地址打开一次本页面" });
+            suggestion: "启动加 --public-url http://<私有网络IP>:<端口>,"
+              + "或先用私有网络地址打开一次本页面" });
 
     // 三项互不依赖，数据库故障不能挡住平台及容器自检。
     const platform = input.platform;

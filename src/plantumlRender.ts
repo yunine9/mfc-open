@@ -75,6 +75,22 @@ export function plantUmlCacheKey(source: string): string {
   return createHash("sha256").update(`${PLANTUML_JAR}\0${source}`).digest("hex");
 }
 
+export function plantUmlDiagnostic(source: string, svg: string): { message: string; line?: number } {
+  // 错误 SVG 包含源码及错误行；只给模型末尾的可读诊断，不复制 SVG 或整篇正文。
+  const lines = [...svg.matchAll(/<text\b[^>]*>([\s\S]*?)<\/text>/g)].map(match => match[1]!
+    .replace(/<[^>]*>/g, "").replace(/&#(x[\da-f]+|\d+);/gi, (_all, value: string) => {
+      const code = value.startsWith("x") || value.startsWith("X") ? parseInt(value.slice(1), 16) : Number(value);
+      return code <= 0x10ffff ? String.fromCodePoint(code) : "?";
+    }).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&"));
+  const message = lines.slice(-8).join("\n").slice(-1600) || "PlantUML 判定语法错误，请检查该图的声明、连线和块结束符";
+  const reported = lines.map(line => /^\[From string \(line (\d+)\)\s*\]$/.exec(line)).find(Boolean);
+  const body = source.split("\n");
+  // -pipe 从起始标记开始计行。省略标记时，宿主在正文前补了一行。
+  const start = body.findIndex(line => /^\s*@start\w+\b/.test(line));
+  const line = reported ? Number(reported[1]) + start : 0;
+  return { message, ...(line > 0 && line <= body.length ? { line } : {}) };
+}
+
 export async function renderPlantUml(
   source: string,
   options: { cacheDir?: string; jar?: string; timeoutMs?: number; signal?: AbortSignal; sandbox?: boolean } = {},

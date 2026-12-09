@@ -8,13 +8,14 @@ import type { GateView } from "./mergeWatch.ts";
 import { projectPushReceipt } from "./pipelineHandoff.ts";
 import { scopePipelineArtifacts } from "./pipelineArtifactScope.ts";
 import { classifyDeliveryFailure } from "./deliveryFailure.ts";
-import type { StallClass } from "./stallPolicy.ts";
+import { AMBIGUOUS_TASK_MR, type StallClass } from "./stallPolicy.ts";
 
 export interface RemoteMr { id: string | number; url: string; source_branch: string; target_branch: string }
 export interface RemoteReconcileResult { message: string; candidates?: RemoteMr[]; proceed: boolean }
 export interface RemoteReconcileHost {
   summary: TaskSummary; cwd?: string; repo: string; platformUrl?: string; headers: Record<string, string>;
   readTimeoutMs?: number;
+  gateTimeoutMs?: number;
   current(): boolean; persist(): void;
   observe(branch: string): Promise<{ head: string; sha?: string; url: string }>;
   gates(mr?: RemoteMr, signal?: AbortSignal): Promise<GateView | undefined>;
@@ -27,26 +28,27 @@ export interface RemoteReconcileHost {
  * 该函数不推送、不创建 MR，也不以本地 HEAD 猜测远端版本。 */
 const inFlight = new WeakMap<TaskSummary, Promise<RemoteReconcileResult>>();
 export async function reconcileRemoteDelivery(host: RemoteReconcileHost, selected?: string): Promise<RemoteReconcileResult> {
-  while (inFlight.has(host.summary)) { await withRemoteReadTimeout(() => inFlight.get(host.summary)!, host.readTimeoutMs); if (!host.current()) return { message: "任务已发生变化", proceed: false }; }
+  while (inFlight.has(host.summary)) { await withRemoteReadTimeout(() => inFlight.get(host.summary)!, host.gateTimeoutMs ?? host.readTimeoutMs); if (!host.current()) return { message: "任务已发生变化", proceed: false }; }
   const work = reconcile(host, selected); inFlight.set(host.summary, work);
   try { return await work; } finally { if (inFlight.get(host.summary) === work) inFlight.delete(host.summary); }
 }
 
 /** 查询失败沿用既有恢复预算。先分类原始错误，避免展示前缀破坏契约判据。 */
 export async function remoteDeliveryAllowsProceed(host: RemoteReconcileHost, recovery: {
-  retry(message: string): void;
+  retry(message: string, gateFailure?: boolean): void;
   stall(message: string, kind: StallClass): void;
 }): Promise<boolean> {
   if (!host.current()) return false;
   try {
     const result = await reconcileRemoteDelivery(host);
-    if (result.candidates?.length) recovery.stall(result.message + "，请点击刷新 MR 状态选择", "contract");
+    if (result.candidates?.length) recovery.stall(result.message, "contract");
     return result.proceed;
   } catch (error) {
     if (host.current()) {
       const cause = String(error).replace(/^(Error:\s*)+/, "");
       const verdict = classifyDeliveryFailure(cause);
-      if (verdict.disposition === "retry") recovery.retry(`远端交付核验未完成：${cause}；系统正在自动重试`);
+      if (verdict.disposition === "retry") recovery.retry(
+        `远端交付核验未完成：${cause}；系统正在自动重试`, error instanceof GateReadError);
       else recovery.stall(`无法确认已有 MR：${cause}；已停止续推`, verdict.stall_class);
     }
     return false;
@@ -60,6 +62,13 @@ export function needsRemoteRecovery(summary: TaskSummary, cwd?: string, mission?
     && JSON.parse(readFileSync(join(cwd ?? "", ".mae-flow.json"), "utf8")).current === "delivery_watch"; }
   catch { return false; }
 }
+class GateReadError extends Error {}
+
+async function readGates(host: RemoteReconcileHost, mr?: RemoteMr): Promise<GateView | undefined> {
+  try { return await withRemoteReadTimeout(signal => host.gates(mr, signal), host.gateTimeoutMs ?? host.readTimeoutMs); }
+  catch (error) { throw new GateReadError(error instanceof Error ? error.message : String(error), { cause: error }); }
+}
+
 async function reconcile(host: RemoteReconcileHost, selected?: string): Promise<RemoteReconcileResult> {
   const { summary } = host;
   const done = (message: string, proceed = true): RemoteReconcileResult => ({ message, proceed });
@@ -87,7 +96,7 @@ async function reconcile(host: RemoteReconcileHost, selected?: string): Promise<
       const candidates: RemoteMr[] = [];
       const published = summary.delivery?.git_push?.sha;
       for (const mr of matching) {
-        const view = await withRemoteReadTimeout(signal => host.gates(mr, signal), host.readTimeoutMs);
+        const view = await readGates(host, mr);
         if (!host.current()) return done("任务已发生变化，本次查询未应用", false);
         if (!view) throw new Error("候选 MR 状态核验失败");
         if (view.mrState === "opened") candidates.push(mr);
@@ -99,7 +108,7 @@ async function reconcile(host: RemoteReconcileHost, selected?: string): Promise<
       }
       const chosen = selected ? candidates.find(mr => String(mr.id) === selected) : candidates.length === 1 ? candidates[0] : undefined;
       if (selected && !chosen) throw new Error("所选 MR 已不匹配当前任务，请重新查询");
-      if (!chosen && candidates.length > 1) return { message: "找到多个同分支 MR，请选择本任务对应的 MR", candidates, proceed: false };
+      if (!chosen && candidates.length > 1) return { message: AMBIGUOUS_TASK_MR, candidates, proceed: false };
       if (chosen) {
         summary.delivery = { ...summary.delivery, mr_id: chosen.id, mr_url: chosen.url, source_branch: source, target_branch: target };
         host.persist();
@@ -107,7 +116,7 @@ async function reconcile(host: RemoteReconcileHost, selected?: string): Promise<
     }
   }
   if (hasMr()) {
-    const view = await withRemoteReadTimeout(signal => host.gates(undefined, signal), host.readTimeoutMs);
+    const view = await readGates(host);
     if (!host.current()) return done("任务已发生变化，本次查询未应用", false);
     if (!view) throw new Error("MR 状态核验失败，请检查平台连接及凭据后重试");
     if (view.mrState !== "opened") {

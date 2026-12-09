@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readJson } from "../src/jsonBody.ts";
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -131,12 +131,11 @@ test("个人配置:退出重登与账号库重载后仍在,且不同用户严格
       git_email: "alice@example.com",
       luban_token_hint: "••••cret",
       moonlight: true,
-      // push 前清单过目:真人缺省即开(2026-08-26 拍板)。
-      push_confirmation: true,
       // 按流剥离(2026-09-09):问题处理介入档位独立,缺省二档。
       issue_intervention_tier: "2",
       // 自动接单(ADR-0061 修订):本人当前态,缺省关闭。
       issue_auto_claim: false,
+      thinking_level: "medium",
       // 个人模型网关(ADR-0068):没配只剩"未配置"事实,不带任何密钥影子。
       personal_models: { configured: false },
     });
@@ -164,9 +163,9 @@ test("个人配置:退出重登与账号库重载后仍在,且不同用户严格
       git_email: "bob@example.com",
       luban_token_hint: "••••cret",
       moonlight: false,
-      push_confirmation: true,
       issue_intervention_tier: "2",
       issue_auto_claim: false,
+      thinking_level: "medium",
       personal_models: { configured: false },
     });
     assert.equal(bobView.git_email, "bob@example.com");
@@ -178,6 +177,28 @@ test("个人配置:退出重登与账号库重载后仍在,且不同用户严格
     assert.equal(me.status, 200);
     assert.deepEqual(await me.json(), aliceView,
       "登录响应与 /auth/me 不得再出现字段漂移");
+
+    const updateThinkingLevel = (cookie: string | undefined, thinking_level: string) =>
+      fetch(`${base}/auth/me/thinking-level`, {
+        method: "PUT", headers: cookie ? { cookie } : undefined,
+        body: JSON.stringify({ thinking_level, username: "bob" }),
+      });
+    const savedLevel = await updateThinkingLevel(aliceAgain.cookie, "low");
+    assert.equal(savedLevel.status, 200);
+    assert.equal((await readJson(savedLevel)).thinking_level, "low");
+    assert.equal((await updateThinkingLevel(aliceAgain.cookie, "max")).status, 400);
+    assert.equal((await updateThinkingLevel(undefined, "high")).status, 401);
+    const restoredAuth = new LocalAuth(auth.file);
+    assert.equal(restoredAuth.thinkingLevel("alice"), "low");
+    assert.equal(restoredAuth.thinkingLevel("bob"), "medium");
+    assert.equal(restoredAuth.thinkingLevel(), "medium");
+    assert.equal((await updateThinkingLevel(aliceAgain.cookie, "medium")).status, 200);
+    assert.equal(new LocalAuth(auth.file).thinkingLevel("alice"), "medium");
+    mkdirSync(`${auth.file}.tmp`);
+    try {
+      assert.throws(() => auth.setThinkingLevel("alice", "high"));
+      assert.equal(auth.thinkingLevel("alice"), "medium", "保存失败不影响任务下一轮使用的档位");
+    } finally { rmdirSync(`${auth.file}.tmp`); }
 
     const users = await fetch(`${base}/auth/users`, {
       headers: { cookie: bob.cookie },
@@ -271,11 +292,9 @@ test("介入档位:问题处理缺省二档,存取稀疏落盘,需求侧轴不�
   assert.equal(
     raw.users.find((user) => user.username === "alice")!
       .issue_intervention_tier, undefined);
-  // 需求侧月光/过目与档位互不带动。
+  // 需求侧月光与档位互不带动。
   auth.setMoonlight("alice", true);
-  auth.setPushConfirmation("alice", false);
   assert.equal(auth.moonlightEnabled("alice"), true);
-  assert.equal(auth.pushConfirmationEnabled("alice"), false);
   assert.equal(auth.issueInterventionTier("alice"), "2");
   // 非法档位拒绝。
   assert.throws(() => auth.setIssueInterventionTier("alice", "4" as "1"));
@@ -305,7 +324,6 @@ test("介入档位:v1 账号文件升级不继承——问题处理全员从二�
   // 升级不继承:问题处理档位全员缺省二档(ADR-0019 拍板),需求侧原值不动。
   assert.equal(auth.issueInterventionTier("alice"), "2");
   assert.equal(auth.moonlightEnabled("alice"), true);
-  assert.equal(auth.pushConfirmationEnabled("alice"), false);
   // 升级即落盘 v2。
   const raw = JSON.parse(readFileSync(file, "utf-8")) as { version: number };
   assert.equal(raw.version, 2);
@@ -340,7 +358,6 @@ test("介入档位:issue 路由写档位,需求侧轴不动", async () => {
     const view = await put.json() as Record<string, unknown>;
     assert.equal(view.issue_intervention_tier, "1");
     assert.equal(view.moonlight, false, "档位不得带动需求侧月光");
-    assert.equal(view.push_confirmation, true, "档位不得带动需求侧过目");
 
     const bad = await fetch(`${base}/auth/me/issue-intervention`, {
       method: "PUT", headers: { cookie }, body: JSON.stringify({ tier: "9" }),
@@ -356,7 +373,7 @@ test("介入档位:issue 路由写档位,需求侧轴不动", async () => {
   }
 });
 
-test("个人设置可用已保存 Token 真实测试通知服务连通性", async () => {
+test("个人设置可用已保存 Token 真实测试小协作平台连通性", async () => {
   const dir = mkdtempSync(join(tmpdir(), "mfc-auth-luban-test-"));
   const auth = new LocalAuth(join(dir, "auth.json"));
   auth.bootstrapAdmin("admin", "administrator-pass");
@@ -397,7 +414,7 @@ test("个人设置可用已保存 Token 真实测试通知服务连通性", asyn
       method: "POST", headers: { cookie: bob },
     });
     assert.equal(missing.status, 409);
-    assert.match(await missing.text(), /请先保存通知服务 Token/);
+    assert.match(await missing.text(), /请先保存小协作平台 Token/);
 
     const alice = await login("alice", "alice-password-1");
     const tested = await fetch(`${base}/auth/me/luban-test`, {
@@ -406,7 +423,7 @@ test("个人设置可用已保存 Token 真实测试通知服务连通性", asyn
     assert.equal(tested.status, 200);
     assert.deepEqual(await tested.json(), {
       ok: true,
-      message: "测试消息已发送，请在通知服务中确认是否收到。",
+      message: "测试消息已发送，请在小协作平台中确认是否收到。",
     });
     assert.equal(luban.messages.length, 1);
     assert.equal(luban.messages[0].account, "alice");
@@ -771,7 +788,7 @@ test("Committer 检视:管理员只配名单,仅任务责任人主动邀请后�
       `${base}/tasks/${created.id}/review-request`, {
         method: "POST", headers: {
           cookie: alice,
-          // 后端 Host 即使是回环地址，也必须以浏览器实际访问的内网
+          // 后端 Host 即使是回环地址，也必须以浏览器实际访问的私有网络
           // Origin 为准；部署无需把某台机器 IP 硬编码进代码或启动项。
           origin: "http://mae-flow.intra:8787",
           "x-forwarded-host": "127.0.0.1:8787",
@@ -796,11 +813,11 @@ test("Committer 检视:管理员只配名单,仅任务责任人主动邀请后�
       + "未激活时，直接回复本消息不会进入 Mae-Flow。");
     assert.equal(reviewMessage.link,
       `http://mae-flow.intra:8787/work/${created.id}/review/${review.id}`,
-      "未配置 public-url 时按浏览器实际访问的内网 Origin 生成链接");
+      "未配置 public-url 时按浏览器实际访问的私有网络 Origin 生成链接");
 
     // 回环地址不许污染学到的入口:管理员在服务器本机(或 SSH 隧道,
     // Host 就是 127.0.0.1)登录一次,不能把之后所有人的通知链接带沟里
-    // ——内网实锤过"邀请检视发的是 127.0.0.1,别人点不开"。
+    // ——私有网络实锤过"邀请检视发的是 127.0.0.1,别人点不开"。
     await fetch(`${base}/tasks`, {
       headers: { cookie: admin, origin: "http://127.0.0.1:8787" },
     });
@@ -814,7 +831,7 @@ test("Committer 检视:管理员只配名单,仅任务责任人主动邀请后�
       message.account === "bob").at(-1)!;
     assert.match(String(latestReviewMessage.link),
       /^http:\/\/mae-flow\.intra:8787\//,
-      "回环访问之后,通知链接仍是此前学到的内网地址");
+      "回环访问之后,通知链接仍是此前学到的私有网络地址");
 
     const inbox = await fetch(`${base}/reviews/mine`, {
       headers: { cookie: bob },

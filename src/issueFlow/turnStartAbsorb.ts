@@ -133,6 +133,7 @@ export async function absorbExternalAtTurnStart(
         ticket: state.ticket ?? `MR !${state.imported_mr?.iid ?? "?"}`,
         receiptSha: lastReceiptSha,
         credential: ctx.gitCredential?.(),
+        repairOwnership: ctx.repairOwnership,
       });
       const notice = await absorbTurnOutcome(ctx, repo.dir, repo.url, branch,
         lastReceiptSha, absorb);
@@ -166,7 +167,7 @@ async function absorbTurnOutcome(
   if (absorb.kind === "unavailable") {
     // 探针/取回失败 fail-open(ADR-0074):网络抖动不该停工,只留日志,
     // 不递通知词(远端状态不可判定时不给 Agent 猜的材料)。
-    ctx.log?.(`回合开始外部提交吸收跳过(远端探针/取回失败,照常开工): `
+    ctx.log?.(`回合开始外部提交检查跳过(照常开工): `
       + `${repoUrl} ${absorb.reason}`);
     return "";
   }
@@ -192,9 +193,6 @@ async function absorbTurnOutcome(
         + "——交由会话内解决,外部提交是用户手改不许回滚",
     });
     ctx.persist();
-    // merge 尝试写过工作区文件(冲突标记)再 abort 还原,被重写的文件
-    // 可能已是宿主属主;交回容器前修属主(与基线同步冲突路径同一纪律)。
-    ctx.repairOwnership?.(repoDir);
     // 连续冲突计数与升级提示(#589,基线同步 ADR-0071 同款形态),
     // 追加在通知词后。
     const escalate = absorbConflictEscalation(ctx, "开工");

@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics, DATA_INTEGRITY_NOTICE } from "../src/dataIntegrity.ts";
 import assert from "node:assert/strict";
 import { componentGuideEvidence, componentGuideOverview, componentGuideSection } from "./fixtures/componentGuide.ts";
 import { seedTechnologyStacks } from "./fixtures/technologyStacks.ts";
@@ -25,7 +26,11 @@ function componentRecord(): ResearchRecord {
   return { id: `cr-${randomUUID()}`, component: { id: "orders", name: "订单", repository: repository.repository, branch: "main", path: "", languages: ["java"], enabled: true, description: "" }, language: "java", topic: "正常组件研究", operator: "alice", key: "fixture", status: "done", created_at: "2026-10-02T00:00:00Z", stage: "等待审查", evidence: [] };
 }
 function write(dir: string, relative: string, content: string) { const path = join(dir, relative); mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, content); return path; }
-function assertWarnings(warnings: string[], paths: string[]) { for (const path of paths) assert.ok(warnings.some(warning => warning.includes(path)), `告警应点名 ${path}`); }
+function assertWarnings(dir: string, warnings: string[], paths: string[]) {
+  assert.deepEqual(warnings, [DATA_INTEGRITY_NOTICE]);
+  const records = dataIntegrityDiagnostics(dir);
+  for (const path of paths) assert.ok(records.some(record => record.path === path), `诊断缺少 ${path}`);
+}
 
 function legacyComponentGuide(status: "done" | "failed" = "done"): ResearchRecord {
   const record = componentRecord(); record.status = status; record.format = "joint-document";
@@ -100,9 +105,10 @@ test("组件旧稿兼容：新增字段已有错误类型仍隔离，正文、�
   }
   const service = new ComponentResearch(dir, async () => "不能执行损坏记录");
   try {
-    assert.equal(service.list().length, 0); assert.equal(service.warnings().length, records.length);
+    assert.equal(service.list().length, 0); assert.deepEqual(service.warnings(), [DATA_INTEGRITY_NOTICE]);
+    assert.equal(dataIntegrityDiagnostics(dir).length, records.length);
     for (const record of records) {
-      assert.ok(service.warnings().some(warning => warning.includes(record.id)));
+      assert.ok(dataIntegrityDiagnostics(dir).some(item => item.task_id === record.id));
       assert.equal(readFileSync(record.path, "utf8"), record.bytes);
     }
   } finally { await service.shutdown(); rmSync(dir, { recursive: true, force: true }); }
@@ -240,10 +246,11 @@ test("#450：组件记录格式告警指出具体字段，JSON 错误不泄漏�
     write(dir, `component-research/${invalid.id}/record.json`, JSON.stringify({ ...invalid, document: { overview: "正文", sections: [{ id: "invalid", title: "无效能力" }] } }));
     write(dir, `component-research/${malformed.id}/record.json`, '{"private_note":"DO_NOT_EXPOSE_450",');
     service = new ComponentResearch(dir, async () => "unused");
-    const warnings = service.warnings();
-    assert.match(warnings.find(w => w.includes(invalid.id))!, /document\.sections\[0\]\.content/);
-    assert.match(warnings.find(w => w.includes(malformed.id))!, /JSON/);
-    assert.ok(warnings.every(w => !w.includes("DO_NOT_EXPOSE_450")));
+    assert.deepEqual(service.warnings(), [DATA_INTEGRITY_NOTICE]);
+    const records = dataIntegrityDiagnostics(dir);
+    assert.match(records.find(record => record.task_id === invalid.id)!.reason, /document\.sections\[0\]\.content/);
+    assert.match(records.find(record => record.task_id === malformed.id)!.reason, /JSON/);
+    assert.ok(records.every(record => !record.reason.includes("DO_NOT_EXPOSE_450")));
   } finally { await service?.shutdown(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -263,8 +270,10 @@ test("#450：启动恢复写盘失败不把有效组件记录误报损坏或从�
     assert.equal(service.list().length, 1, "读取有效的任务必须保留可见");
     assert.equal(service.get(record.id).status, "failed", "写盘失败不能自动继续执行");
     assert.equal(executions, 0);
-    assert.match(service.warnings().join("\n"), /恢复.*保存失败.*EIO/);
-    assert.doesNotMatch(service.warnings().join("\n"), /记录损坏/);
+    assert.deepEqual(service.warnings(), [DATA_INTEGRITY_NOTICE]);
+    const diagnostic = dataIntegrityDiagnostics(dir).find(entry => entry.task_id === record.id);
+    assert.match(diagnostic?.operation ?? "", /保存恢复后的组件研究记录/);
+    assert.match(diagnostic?.reason ?? "", /EIO/);
     assert.equal(readFileSync(path, "utf8"), original);
     writes.mock.restore(); syncBuiltinESMExports();
     service.retry(record.id, "alice");
@@ -297,8 +306,8 @@ test("生产线验收3：领域与组件隔离语法坏及合法 JSON 坏形状�
     assert.deepEqual(domain.list().map(record => record.id), [goodDomain.id]);
     assert.deepEqual(component.list().map(record => record.id), [goodComponent.id]);
     assert.equal(domain.get(goodDomain.id).title, goodDomain.title); assert.equal(component.get(goodComponent.id).topic, goodComponent.topic);
-    assertWarnings(domain.warnings(), bad.slice(0, 2).map(item => item.relative));
-    assertWarnings(component.warnings(), bad.slice(2).map(item => item.relative));
+    assertWarnings(dir, domain.warnings(), bad.slice(0, 2).map(item => item.relative));
+    assertWarnings(dir, component.warnings(), bad.slice(2).map(item => item.relative));
     for (const item of bad) assert.equal(readFileSync(join(dir, item.relative), "utf8"), item.content, "不自动移动、改写或删除坏文件");
   } finally { await domain?.shutdown(); await component?.shutdown(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -315,7 +324,7 @@ test("生产线验收3：正式库隔离坏 JSON 与坏形状文档，列表和�
     for (const item of bad) write(dir, item.relative, item.content);
     const warnings: string[] = [];
     assert.deepEqual(listKnowledgeDocuments(dir, warnings).map(document => document.id), [good.id]);
-    assertWarnings(warnings, bad.map(item => item.relative));
+    assertWarnings(dir, warnings, bad.map(item => item.relative));
     const next = saveKnowledgeDocument(dir, { title: "新发布", content: "新正文" }, "alice");
     assert.deepEqual(new Set(listKnowledgeDocuments(dir).map(document => document.id)), new Set([good.id, next.id]));
     for (const item of bad) assert.equal(readFileSync(join(dir, item.relative), "utf8"), item.content);
@@ -334,7 +343,7 @@ test("领域、组件和正式库坏记录保留后台诊断，不增加知识�
     domain = new DomainKnowledgeExtraction(dir, async () => "unused"); component = new ComponentResearch(dir, async () => "unused");
     const center = listKnowledgeTasks({ dataDir: dir, domain, component, skillExtractionJob: () => undefined });
     assert.deepEqual(new Set(center.tasks.map(task => task.id)), new Set([goodDomain.id, goodComponent.id]));
-    assertWarnings(center.warnings, bad);
+    assertWarnings(dir, center.warnings, bad);
     assert.equal(center.summary.attention, center.tasks.filter(task => task.group === "attention").length, "后台诊断不计入待处理任务");
     for (const path of bad) assert.equal(readFileSync(join(dir, path), "utf8"), "{");
   } finally { await domain?.shutdown(); await component?.shutdown(); rmSync(dir, { recursive: true, force: true }); }
@@ -411,7 +420,7 @@ test("生产线验收3（F5）：活动组件讨论缺少文稿或对应章节�
     assert.deepEqual(research.list().map(record => record.id), [good.id]);
     assert.equal(research.get(good.id).topic, good.topic);
     assert.equal(executions, 0);
-    assertWarnings(research.warnings(), bad.map(entry => entry.path));
+    assertWarnings(dir, research.warnings(), bad.map(entry => entry.path));
     for (const entry of bad) assert.equal(readFileSync(join(dir, entry.path), "utf8"), entry.bytes);
   } finally {
     await research?.shutdown();

@@ -68,6 +68,6 @@ export default function TaskDemoDeliveryPreview() {
       <Button variant="outline" disabled={returning} onClick={returnToDemo}><ArrowLeft />{returning ? "正在返回…" : "返回任务演示"}</Button>
       <div className="flex items-center gap-3 text-sm text-muted-foreground"><strong className="rounded-full bg-attention-soft px-3 py-1 text-attention">演示数据</strong><span>比例与用量均为样例，不代表实际交付效果</span></div>
     </header>
-    {ready ? <DeliveryAnalytics onOpenTask={id => location.assign(taskDemoUrl(id))} /> : <p>正在准备交付分析演示…</p>}
+    {ready ? <DeliveryAnalytics /> : <p>正在准备交付分析演示…</p>}
   </main>;
 }

@@ -15,9 +15,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import {
+  accessSync,
   closeSync,
   constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -29,6 +31,7 @@ import {
   createBashToolDefinition,
   type BashOperations,
 } from "@earendil-works/pi-coding-agent";
+import { workspaceFileRevision } from "./workspaceFileRevision.ts";
 
 const LOG_ROOT = [".mae-flow-work", "bash-logs"] as const;
 const HEAD_MAX_BYTES = 8 * 1024;
@@ -37,6 +40,8 @@ const TAIL_MAX_BYTES = 32 * 1024;
 const TAIL_MAX_LINES = 800;
 const LIVE_MAX_CHARS = 4 * 1024;
 const LIVE_FLUSH_MS = 1_000;
+const RECENT_BASH_OUTPUT_REFERENCE = "[最近的 Bash 输出已折叠，命令退出码 0]";
+const ARCHIVE_REVISION_MIN_BYTES = 4096;
 
 export interface WorkspaceBashOutputChunk {
   command: string;
@@ -205,15 +210,15 @@ function openOutputLog(options: WorkspaceBashLogOptions): OutputLog {
   return { fd, relativePath };
 }
 
-function hint(relativePath: string): Buffer {
+function hint(relativePath: string, revision?: string): Buffer {
   return Buffer.from(
-    `\n\n[完整命令输出：${relativePath}（可用 Read 打开）]\n`,
+    `\n\n${revision ? `[日志归档版本：${revision}]\n` : ""}[完整命令输出：${relativePath}（可用 Read 打开）]\n`,
     "utf-8",
   );
 }
 
-function hintText(relativePath: string): string {
-  return hint(relativePath).toString("utf-8").trim();
+function hintText(relativePath: string, revision?: string): string {
+  return hint(relativePath, revision).toString("utf-8").trim();
 }
 
 /** Pi 会原样重抛非 abort/timeout 的 operations 异常并丢掉 accumulator。
@@ -237,6 +242,43 @@ function moveHintToEnd(message: string): string {
   return latest ? `${body}\n\n${latest}` : message;
 }
 
+/** 只有仍能从当前会话工作区读取的镜像才可替代历史预览。 */
+export function shortenWorkspaceBashOutput(
+  output: string,
+  options: Pick<WorkspaceBashLogOptions, "workspace" | "taskId" | "sessionId">,
+  recent = false,
+): string | undefined {
+  const match = /\[完整命令输出：([^\n]+)（可用 Read 打开）\]$/.exec(output.trimEnd());
+  if (!match) return;
+  const logPath = match[1];
+  const prefix = [...LOG_ROOT, safeSegment(options.taskId), safeSegment(options.sessionId)].join("/") + "/";
+  if (!logPath.startsWith(prefix)
+      || !/^\d{8}T\d{6}Z-[A-Za-z0-9_-]{1,32}\.log$/.test(logPath.slice(prefix.length))) return;
+  const body = output.slice(0, match.index).trim();
+  const archived = /(?:^|\n)\[日志归档版本：([a-f0-9]{24})\]$/.exec(body);
+  if (recent && !archived) return;
+  try {
+    const path = join(realpathSync(options.workspace), logPath);
+    if (realpathSync(path) !== path) return;
+    const stat = lstatSync(path, { bigint: true });
+    if (!stat.isFile()) return;
+    if (archived) {
+      if (workspaceFileRevision(stat) !== archived[1]) return;
+      accessSync(path, constants.R_OK);
+    }
+  } catch {
+    return;
+  }
+  if (recent && isRecentWorkspaceBashOutputReference(output)) return output;
+  const preview = archived ? body.slice(0, archived.index).trimEnd() : body;
+  const heading = recent ? RECENT_BASH_OUTPUT_REFERENCE : "[较早的 Bash 输出已折叠，命令退出码 0]";
+  return `${heading}\n${preview.slice(0, 256)}\n…\n${preview.slice(-256)}\n\n${hintText(logPath, recent ? archived?.[1] : undefined)}`;
+}
+
+export function isRecentWorkspaceBashOutputReference(text: string): boolean {
+  return text.startsWith(`${RECENT_BASH_OUTPUT_REFERENCE}\n`);
+}
+
 /**
  * 为容器 Bash 增加工作区全文镜像与有界预览。
  *
@@ -255,6 +297,7 @@ export function withWorkspaceBashLogs(
       const tail = new RollingTail();
       let headBytes = 0;
       let headLines = 0;
+      let archivedBytes = 0;
       let overflow = false;
       let writeFailure: unknown;
       let previewFailure: unknown;
@@ -319,6 +362,7 @@ export function withWorkspaceBashLogs(
         if (!writeFailure) {
           try {
             writeAll(outputLog.fd, data);
+            archivedBytes += data.length;
           } catch (error) {
             writeFailure = error;
           }
@@ -363,6 +407,15 @@ export function withWorkspaceBashLogs(
       queueLiveText(liveDecoder.end());
       flushLive();
 
+      let archiveRevision: string | undefined;
+      if (result?.exitCode === 0 && !writeFailure && archivedBytes >= ARCHIVE_REVISION_MIN_BYTES) {
+        // 从写入句柄取版本，避免把路径上已被替换的文件当作当时的归档。
+        try {
+          const stat = fstatSync(outputLog.fd, { bigint: true });
+          if (stat.size === BigInt(archivedBytes)) archiveRevision = workspaceFileRevision(stat);
+        }
+        catch { /* 无版本的输出仍可保留原预览和日志路径。 */ }
+      }
       try {
         closeSync(outputLog.fd);
       } catch (error) {
@@ -374,7 +427,7 @@ export function withWorkspaceBashLogs(
       }
       // 必须最后发送：Pi 的失败/Abort 路径会在 operations reject 后立即
       // finish accumulator，放到 finally 之外就可能丢掉唯一可达的路径。
-      forward(hint(outputLog.relativePath));
+      forward(hint(outputLog.relativePath, archiveRevision));
 
       if (writeFailure || previewFailure) {
         const failure = writeFailure ?? previewFailure;
@@ -413,6 +466,7 @@ export function createWorkspaceBashToolDefinition(
   cwd: string,
   operations: BashOperations,
   options: WorkspaceBashLogOptions,
+  guidance?: string,
 ) {
   const definition = createBashToolDefinition(cwd, {
     operations: withWorkspaceBashLogs(operations, options),
@@ -422,7 +476,8 @@ export function createWorkspaceBashToolDefinition(
     ...definition,
     description:
       "Execute a bash command in the task container. Returns a bounded head/tail "
-      + "preview and always saves the complete output under .mae-flow-work/bash-logs.",
+      + "preview and always saves the complete output under .mae-flow-work/bash-logs."
+      + (guidance ? ` ${guidance}` : ""),
     execute: async (...args: any[]) => {
       try {
         const result = await execute(...args);

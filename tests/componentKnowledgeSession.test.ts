@@ -27,7 +27,8 @@ test("真实 Pi 主/子会话只用 knowledge 查询组件，写文件和 Bash �
     { tool: { name: "knowledge", input: { action: "read", id: doc.id, revision: doc.revision, start_line: p.start_line, end_line: p.end_line } } },
     { text: "已核对 Pool.submit 和等待约束，按正式知识实施。" },
     { tool: { name: "write", input: { path: "new.cpp", content: "void f() { std::thread created; }\n" } } },
-    { tool: { name: "bash", input: { command: "printf 'void f() { std::thread shell_created; }\\n' > shell.cpp" } } },
+    ...Array.from({ length: 5 }, () => ({ tool: { name: "bash", input: { command: "cat existing.cpp" } } })),
+    { tool: { name: "bash", input: { command: "cat existing.cpp > shell.cpp" } } },
     { text: "收到组件使用提示，核对适用条件。" },
     { tool: { name: "knowledge", input: { action: "search", query: "后台" } } },
     { text: "正式文档已停用，不再沿用。" },
@@ -45,7 +46,8 @@ test("真实 Pi 主/子会话只用 knowledge 查询组件，写文件和 Bash �
     assert.doesNotMatch(JSON.stringify(model.requests[1]), /本任务可查阅的已采纳组件范式|"name":"component_knowledge"/);
     assert.match(JSON.stringify(model.requests[3]), /退出前等待任务完成/);
     assert.match(JSON.stringify(model.requests[5]), /new.cpp:1/);
-    assert.match(JSON.stringify(model.requests[6]), /shell.cpp:1/);
+    assert.match(JSON.stringify(model.requests[11]), /shell.cpp:1/);
+    assert.equal(reports.length, 2, "5 次纯读取不应重复扫描现有改动，重定向产生新文件仍需检查");
     assert.ok(reports.some(r => r.findings.some((finding: any) => finding.path === "shell.cpp")));
     saveKnowledgeDocument(f.data, { active: false }, "expert", doc.id);
     await session.continueWith("重新核对已停用的知识");

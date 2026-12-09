@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """全新仓的第一条命令从哪来——先有鸡还是先有蛋。
 
-内网实战第一个问题:会话启动没把转发壳铺到工作目录,而 SKILL 让模型
+私有网络实战第一个问题:会话启动没把转发壳铺到工作目录,而 SKILL 让模型
 用转发壳去跑 init。全新仓里那三条路当时全断:
 
 - 转发壳:只给"已经有流程状态"的仓铺(对的,否则每个项目一发消息就多出个
@@ -29,7 +29,7 @@ if SCRIPTS not in sys.path:
 class BootstrapTests(unittest.TestCase):
     def test_skill_never_asks_the_model_to_handle_plugin_paths(self):
         """铺桥是机器的活:模型从头到尾只知道短路径。第一版修法让 Hook 打印
-        插件绝对路径给 Agent 抄——内网实测它把 Windows 长路径抄错了两处。"""
+        插件绝对路径给 Agent 抄——私有网络实测它把 Windows 长路径抄错了两处。"""
         with io.open(os.path.join(ROOT, "skills", "mae-flow", "SKILL.md"),
                      encoding="utf-8") as stream:
             skill = stream.read()
@@ -70,7 +70,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("这不该经常出现", block)
 
     def test_the_bridge_explains_itself_when_the_entry_is_gone(self):
-        """内网反馈"明显报错了,不知道从哪来的"——原来只甩一句
+        """私有网络反馈"明显报错了,不知道从哪来的"——原来只甩一句
         python: can't open file,既不说这是谁铺的,也不说怎么修。"""
         import shutil
         import subprocess
@@ -103,7 +103,7 @@ class BootstrapTests(unittest.TestCase):
 class RealHookEntryTests(unittest.TestCase):
     """打真实入口:全新仓 + userprompt 事件 → 桥必须出现。
 
-    内网首战没生效,根因是两处都错而单测都没照出来:
+    私有网络首战没生效,根因是两处都错而单测都没照出来:
     ① 铺桥调用误挂在 corrupt(状态损坏)分支,而全新仓走的是 inject;
     ② 判据复用了 _explicit_flow_start_prompt——那是给"终态重入"设计的,
        只认裸 /mae-flow;真实输入 "/mae-flow\n交付 REQ…" 里 action 取到

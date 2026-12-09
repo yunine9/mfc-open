@@ -23,7 +23,7 @@ import { IssueFlowService } from "../src/issueFlow/service.ts";
 function row(overrides: Partial<IssueRegistrationSessionRow> = {}):
     IssueRegistrationSessionRow {
   return {
-    id: "issue-x", title: "t", module: "网管", reporter: "王芳",
+    id: "issue-x", title: "t", module: "服务", reporter: "王芳",
     account: "dev", concluded_at: "2026-09-20T00:00:00Z",
     conclusion: "issue", report_version_count: 1, localization_pass: true,
     ...overrides,

@@ -1,11 +1,16 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { correctTaskTicket, cancelTaskTicketCorrection } from "./api";
 import { TaskMergeRequests } from "./TaskMergeRequests";
-import { PersonName } from "./People";
+import { TaskContinueDelivery } from "./TaskContinueDelivery";
+import { KnowledgeFootprint } from "./KnowledgeFootprint";
+import { visibleMemoryUsage } from "./memoryUsageView";
+import { listTaskMemoryUsage, type MemoryUsageRow, type MemoryRecord } from "./api";
+import { startVisibleRequestPolling } from "./visiblePolling";
+import { TaskOwner } from "./TaskOwner";
 import { statusText, type TaskSummary } from "./api";
 import { formatLocalDateTime } from "./time";
-import { ExecutionPanel, TaskTimeline } from "./TaskCard";
+import { TaskTimeline } from "./TaskCard";
 import { TokenUsage } from "./TokenUsage";
 import { WorkflowProfileCard } from "./WorkflowProfileCard";
 import { XIcon } from "lucide-react";
@@ -14,24 +19,40 @@ import { Dialog, DialogClose, DialogContent, DialogHeader, DialogTitle } from "@
 import { cn } from "cn";
 import { MrParticipantsNotice } from "./MrParticipantsNotice";
 
-export type TaskInspectorKind = "details" | "usage" | "workflow" | "logs" | "timing";
+export type TaskInspectorKind = "details" | "usage" | "workflow" | "timing" | "knowledge";
 const titles: Record<TaskInspectorKind, string> = {
   details: "任务详情",
   usage: "模型用量", workflow: "执行方案",
-  logs: "执行日志", timing: "耗时分析",
+  timing: "耗时分析", knowledge: "知识记录",
 };
 
 /** 任务详情及其子页共用居中 Dialog，保留焦点管理与 Esc 关闭。 */
-export function TaskInspector({ task, kind, onClose, onInspect, onOpenProcess, canOperate, onChanged }: {
-  canOperate?: boolean; onChanged?: () => void;
+export function TaskInspector({ task, kind, onClose, onInspect, canOperate, canContinue, onChanged, experiences = [], canSyncSkills }: {
+  experiences?: MemoryRecord[]; canSyncSkills?: boolean;
+  canOperate?: boolean; canContinue?: boolean; onChanged?: () => void;
   task: TaskSummary; kind: TaskInspectorKind; onClose: () => void;
-  onInspect: (kind: TaskInspectorKind) => void; onOpenProcess: () => void;
+  onInspect: (kind: TaskInspectorKind) => void;
 }) {
   const [editingTicket, setEditingTicket] = useState(false);
   const [ticket, setTicket] = useState("");
   const [title, setTitle] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const inspectKnowledge = kind === "details" || kind === "knowledge";
+  const [usageSnapshot, setUsageSnapshot] = useState<{ taskId: string; rows: MemoryUsageRow[] }>();
+  useEffect(() => {
+    if (!inspectKnowledge) return;
+    const polling = startVisibleRequestPolling(async signal => {
+      const rows = await listTaskMemoryUsage(task.id, signal);
+      if (!signal.aborted) setUsageSnapshot({ taskId: task.id, rows: visibleMemoryUsage(rows) });
+    }, 15_000, document);
+    return polling.stop;
+  }, [task.id, inspectKnowledge]);
+  const usageRows = usageSnapshot?.taskId === task.id ? usageSnapshot.rows : [];
+  const usage = task.knowledge_usage;
+  const hasKnowledge = experiences.length > 0 || usageRows.length > 0
+    || usage?.events.some(event => event.action !== "available")
+    || usage?.resources.some(item => item.loaded_count > 0 || item.read_count > 0 || (item.search_count ?? 0) > 0);
   const correction = task.ticket_correction;
   const submit = async (nextTicket = ticket, nextTitle = title) => {
     setSaving(true); setError("");
@@ -45,7 +66,7 @@ export function TaskInspector({ task, kind, onClose, onInspect, onOpenProcess, c
       className={`task-inspector inspector-${kind} tw-root flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[800px]`}>
       <DialogHeader className="flex flex-row items-start justify-between gap-4 border-b border-line p-5">
         <div className="min-w-0">
-          {(kind === "usage" || kind === "workflow") && <Button type="button"
+          {(kind === "usage" || kind === "workflow" || kind === "knowledge") && <Button type="button"
             variant="outline" size="sm"
             className="mb-3 w-fit"
             onClick={() => onInspect("details")}>← 返回任务详情</Button>}
@@ -59,8 +80,8 @@ export function TaskInspector({ task, kind, onClose, onInspect, onOpenProcess, c
       <div className="min-h-0 flex-1 overflow-y-auto p-6">
         {kind === "details" && <div>
           <h3 className="m-0 mb-5 text-lg leading-[1.6] [overflow-wrap:anywhere]">{task.title ?? task.requirement}</h3>
+          <TaskOwner key={task.id} task={task} onChanged={onChanged} />
           <dl className="m-0 mb-5 grid grid-cols-3 gap-x-6 gap-y-4">
-            <div><dt className={dtc}>负责人</dt><dd className="mt-1 text-base leading-[1.7] [overflow-wrap:anywhere]"><PersonName account={task.luban_account} /></dd></div>
             <div><dt className={dtc}>任务状态</dt><dd className="mt-1 text-base leading-[1.7] [overflow-wrap:anywhere]">{statusText(task)}</dd></div>
             <div><dt className={dtc}>任务编号</dt><dd className="mt-1 text-base leading-[1.7] [overflow-wrap:anywhere]"><code>{task.id}</code></dd></div>
             <div><dt className={dtc}>创建时间</dt><dd className="mt-1 text-base leading-[1.7] [overflow-wrap:anywhere]">{formatLocalDateTime(task.created_at, { year: true })}</dd></div>
@@ -87,7 +108,11 @@ export function TaskInspector({ task, kind, onClose, onInspect, onOpenProcess, c
             </div>}
             {error && <p className="mt-3 text-sm text-red-600" role="alert">{error}</p>}
           </section>
-          <section className="border-t border-line py-4"><h3 className="m-0 mb-3 text-sm">进度与交付</h3>
+          <section className="border-t border-line py-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="m-0 text-sm">进度与交付</h3>
+              <TaskContinueDelivery key={task.id} task={task} canOperate={!!canContinue} onChanged={onChanged} />
+            </div>
             <dl className="m-0 grid gap-3.5">
               <div className="grid grid-cols-[100px_minmax(0,1fr)] gap-x-[18px]"><dt className={cn(dtc, "pt-[3px]")}>当前步骤</dt><dd className="m-0 text-base leading-[1.7] [overflow-wrap:anywhere]">{task.progress?.step || task.detail || "暂无步骤记录"}</dd></div>
               {task.progress?.milestone && <div className="grid grid-cols-[100px_minmax(0,1fr)] gap-x-[18px]"><dt className={cn(dtc, "pt-[3px]")}>子任务里程碑</dt><dd className="m-0 text-base leading-[1.7] [overflow-wrap:anywhere]">{task.progress.milestone.title} · {task.progress.milestone.event}
@@ -101,8 +126,6 @@ export function TaskInspector({ task, kind, onClose, onInspect, onOpenProcess, c
               {task.workspace_reclaimed_at && <div className="grid grid-cols-[100px_minmax(0,1fr)] gap-x-[18px]"><dt className={cn(dtc, "pt-[3px]")}>现场回收</dt><dd className="m-0 text-base leading-[1.7] [overflow-wrap:anywhere]">{formatLocalDateTime(task.workspace_reclaimed_at, { year: true })}
                 <p className="mt-1 text-xs text-muted-foreground">需求与交付文档、过程记录和批注仍可查看。工作区中的代码文件已回收。</p></dd></div>}
             </dl>
-            <Button type="button" variant="outline" size="sm"
-              className="mt-4 w-fit" onClick={onOpenProcess}>查看工作过程 →</Button>
           </section>
           <nav className="grid gap-3 border-t border-line pt-4 sm:grid-cols-2" aria-label="任务执行信息">
             <Button type="button" variant="outline"
@@ -111,9 +134,12 @@ export function TaskInspector({ task, kind, onClose, onInspect, onOpenProcess, c
             <Button type="button" variant="outline"
               className="h-auto w-full justify-between gap-4 whitespace-normal px-4 py-3 text-left"
               onClick={() => onInspect("workflow")}>执行方案<i className="not-italic text-ink" aria-hidden>→</i></Button>
+            {hasKnowledge && <Button type="button" variant="outline" className="justify-between"
+              onClick={() => onInspect("knowledge")}>知识记录 <span aria-hidden>→</span></Button>}
           </nav>
         </div>}
-        {kind === "logs" && <ExecutionPanel task={task} defaultOpen />}
+        {kind === "knowledge" && <KnowledgeFootprint key={task.id} usage={usage} memories={experiences} shownUsage={usageRows}
+          utMethod={task.ut_generation_method} taskId={task.id} taskStatus={task.status} canSyncSkills={canSyncSkills} onChanged={onChanged} />}
         {kind === "timing" && <><p className="m-0 mb-5 text-sm leading-[1.7] text-muted-foreground">按已记录的事件估算历史耗时；任务当前状态以工作台为准。</p><TaskTimeline taskId={task.id} defaultOpen /></>}
         {kind === "usage" && (task.token_usage ? <TokenUsage usage={task.token_usage} placement="detail" />
           : <p className="m-0 mb-5 text-sm leading-[1.7] text-muted-foreground">模型提供方暂未返回用量，不能据此认为消耗为零。</p>)}

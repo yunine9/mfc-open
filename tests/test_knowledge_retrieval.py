@@ -64,33 +64,73 @@ class RetrievalTests(unittest.IsolatedAsyncioTestCase):
 
 
 class IndexReplacementTests(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_batch_error_is_preserved_and_retry_does_not_lose_chunks(self):
+        import tempfile
+        if importlib.util.find_spec('memsearch') is None:
+            self.skipTest('requires memsearch environment')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'guide.md'
+            path.write_text('# Manual\n' + ''.join(f'\n## Rule {index}\nKeep rule {index}.\n' for index in range(70)))
+            stored, writes, deleted = {'legacy': {}}, [], []
+            fail = True
+            async def embed(texts): return [[1, 0] for _ in texts]
+            def upsert(records):
+                writes.append(len(records))
+                if fail and len(writes) == 2:
+                    stored.update({row['chunk_hash']: row for row in records[:5]})
+                    raise RuntimeError('original database allocation error')
+                stored.update({row['chunk_hash']: row for row in records})
+                return len(records)
+            def delete(keys):
+                deleted.extend(keys)
+                for key in keys:
+                    stored.pop(key)
+            store = SimpleNamespace(hashes_by_source=lambda _: set(stored), upsert=upsert, delete_by_hashes=delete)
+            ms = SimpleNamespace(_embedder=SimpleNamespace(model_name='test', embed=embed), _store=store)
+            with self.assertRaisesRegex(RuntimeError, '^original database allocation error$'):
+                await m.index_document(ms, path)
+            self.assertEqual(len(stored), 38)
+            self.assertEqual(deleted, [])
+            fail = False
+            self.assertEqual(await m.index_document(ms, path), 33)
+            self.assertEqual(writes, [32, 32, 32, 1])
+            self.assertEqual(deleted, ['legacy'])
+            self.assertEqual(len(stored), 70)
+            self.assertEqual({row['heading'] for row in stored.values()}, {f'Manual > Rule {index}' for index in range(70)})
+
     async def test_interrupted_long_index_reuses_completed_chunks_and_keeps_old_until_done(self):
         import tempfile
         if importlib.util.find_spec('memsearch') is None:
             self.skipTest('requires memsearch environment')
-        from memsearch.chunker import compute_chunk_id
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'guide.md'
-            path.write_text('# 规则\n```cpp\n' + ''.join(f'int value_{i} = {i};\n' for i in range(300)) + '```\n尾部例外必须保留。')
+            path.write_text('# 规则\n```cpp\n' + ''.join(f'int value_{i} = {i};\n' for i in range(4000)) + '```\n尾部例外必须保留。')
             stored, calls, deleted = {'legacy'}, [], []
             interrupted = True
-            async def embed(chunks):
-                if interrupted and calls:
+            embedded = []
+            async def embed(texts):
+                if interrupted and len(embedded) == 40:
                     raise TimeoutError('本次预算用完')
-                for chunk in chunks:
-                    key = compute_chunk_id(chunk.source, chunk.start_line, chunk.end_line, chunk.content_hash, 'test')
-                    calls.append(key)
-                    stored.add(key)
-                return len(chunks)
-            store = SimpleNamespace(hashes_by_source=lambda _: set(stored), delete_by_hashes=lambda keys: deleted.extend(keys))
-            ms = SimpleNamespace(_embedder=SimpleNamespace(model_name='test'), _store=store, _embed_and_store=embed)
+                embedded.extend(texts)
+                return [[1, 0] for _ in texts]
+            def upsert(records):
+                self.assertLessEqual(len(records), 32)
+                for row in records:
+                    calls.append(row['chunk_hash'])
+                    stored.add(row['chunk_hash'])
+                return len(records)
+            store = SimpleNamespace(hashes_by_source=lambda _: set(stored), upsert=upsert,
+                                    delete_by_hashes=lambda keys: deleted.extend(keys))
+            ms = SimpleNamespace(_embedder=SimpleNamespace(model_name='test', embed=embed), _store=store)
             with self.assertRaises(TimeoutError):
                 await m.index_document(ms, path)
             self.assertEqual(deleted, [])
             completed = calls[0]
+            self.assertEqual(len(calls), 32, '只保留已提交批次，未提交向量可重新推理')
             interrupted = False
             await m.index_document(ms, path)
             self.assertEqual(calls.count(completed), 1, '完成的片段不重复推理')
+            self.assertEqual(embedded.count(embedded[0]), 1)
             self.assertGreater(len(calls), 1)
             self.assertEqual(deleted, ['legacy'])
 
@@ -102,19 +142,20 @@ class IndexReplacementTests(unittest.IsolatedAsyncioTestCase):
             path=Path(directory)/'guide.md'
             path.write_text('# 手册\n\n## 规则\n必须关闭自有句柄。\n\n## 例外\n借用句柄不能关闭。')
             embedded=[];deleted=[]
-            async def embed(chunks):
-                embedded.extend(chunks)
-                return len(chunks)
-            store=SimpleNamespace(hashes_by_source=lambda _: {'old-title','old-body'},delete_by_hashes=lambda hashes:deleted.extend(hashes))
-            ms=SimpleNamespace(_embedder=SimpleNamespace(model_name='test'),_store=store,_embed_and_store=embed)
+            async def embed(texts): return [[1, 0] for _ in texts]
+            def upsert(records):
+                embedded.extend(records)
+                return len(records)
+            store=SimpleNamespace(hashes_by_source=lambda _: {'old-title','old-body'},upsert=upsert,delete_by_hashes=lambda hashes:deleted.extend(hashes))
+            ms=SimpleNamespace(_embedder=SimpleNamespace(model_name='test',embed=embed),_store=store)
             await m.index_document(ms,path)
             self.assertEqual(set(deleted),{'old-title','old-body'})
             self.assertEqual(len(embedded),2)
-            self.assertTrue(all(c.heading.startswith('手册 > ') for c in embedded))
-            self.assertEqual(embedded[0].content.split('\n',2)[2], '\n'.join(path.read_text().splitlines()[embedded[0].start_line-1:embedded[0].end_line]))
+            self.assertTrue(all(c['heading'].startswith('手册 > ') for c in embedded))
+            self.assertEqual(embedded[0]['content'].split('\n',2)[2], '\n'.join(path.read_text().splitlines()[embedded[0]['start_line']-1:embedded[0]['end_line']]))
             deleted.clear()
             async def fail(_):raise RuntimeError('embedding unavailable')
-            ms._embed_and_store=fail
+            ms._embedder.embed=fail
             with self.assertRaises(RuntimeError):await m.index_document(ms,path)
             self.assertEqual(deleted,[])
 

@@ -39,9 +39,9 @@ test("知识仓配置:未配置返回 undefined,不谎报", () => {
 test("知识仓配置:保存后读回,HTTPS 与本地路径都收", () => {
   const dataDir = mfcTemp("mfc-knowledge-repo-roundtrip-");
   const saved = saveKnowledgeRepoConfig(dataDir,
-    "https://codehub.example.com/team/domain-knowledge.git");
+    "https://git.example.test/team/domain-knowledge.git");
   assert.equal(saved.url,
-    "https://codehub.example.com/team/domain-knowledge.git");
+    "https://git.example.test/team/domain-knowledge.git");
   assert.equal(readKnowledgeRepoConfig(dataDir)?.url, saved.url);
 
   const local = saveKnowledgeRepoConfig(dataDir, join(dataDir, "bare.git"));
@@ -54,7 +54,7 @@ test("知识仓配置:无效地址打回且不留脏文件", () => {
   assert.throws(() => saveKnowledgeRepoConfig(dataDir, "  "),
     KnowledgeRepoConfigError);
   assert.throws(() => saveKnowledgeRepoConfig(dataDir,
-    "git@codehub.example.com:team/domain-knowledge.git"),
+    "git@git.example.test:team/domain-knowledge.git"),
     KnowledgeRepoConfigError, "ssh 形态与拉仓同尺拒绝");
   assert.equal(readKnowledgeRepoConfig(dataDir), undefined,
     "打回的保存不许留下半截配置");
@@ -485,7 +485,7 @@ test("路由:知识仓配置仅管理员——developer 403,admin 读写清三�
     assert.equal(response.status, 200);
     return response.headers.get("set-cookie")!.split(";")[0];
   }
-  const knowledgeUrl = "https://codehub.example.com/team/domain-knowledge.git";
+  const knowledgeUrl = "https://git.example.test/team/domain-knowledge.git";
   try {
     const devCookie = await login("dev", "dev-password-1");
     const denied = await fetch(`${base}/knowledge-repo`, {

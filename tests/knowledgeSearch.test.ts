@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBusinessModule, updateBusinessModule, publishBusinessKnowledgeAsset } from "../src/businessModuleLibrary.ts";
@@ -163,6 +163,217 @@ test("索引缓慢有时间上限且不重复排队；完成后下一次查询�
     assert.equal((await service.search(context, "超时配置")).available, true);
     assert.equal(calls, 2, "两个有效资产各索引一次，重复查询复用在途作业");
   } finally { finish?.(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("同一版本索引失败后冷却，100 次触发不重发，到期退避封顶且成功清除失败", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "knowledge-index-backoff-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const minute = 60_000;
+  let now = Date.parse("2026-11-12T00:00:00Z"), calls = 0, recovered = false;
+  t.mock.method(Date, "now", () => now);
+  const sidecar = { ingest: async () => { calls++; return recovered; }, health: async () => true,
+    search: async () => [] } as unknown as MemorySidecar;
+  const doc = saveKnowledgeDocument(dir, { title: "缓存策略", content: "# 缓存策略\n退避和失效" }, "owner");
+  const search = new KnowledgeSearch(dir, sidecar);
+  const asset = search.read(context, doc.id)!;
+  const first = now;
+  await assert.rejects(search.prepare(), /1 份资料未完成索引/);
+  assert.equal(await sidecar.health(), true, "普通健康探测成功不能替代入库成功");
+  for (let attempt = 0; attempt < 100; attempt++) await search.search(context, "缓存策略");
+  assert.equal(calls, 1);
+  await search.prepare(); // 仍在冷却时没有新的失败可报告。
+  for (const [attempt, delay] of [10, 20, 40, 60, 60].entries()) {
+    const deadline = now + delay * minute;
+    assert.equal(search.documentStatus(asset).state, "failed");
+    assert.equal(search.documentStatus(asset).failed_at, new Date(now).toISOString());
+    assert.equal(search.documentStatus(asset).next_retry_at, new Date(deadline).toISOString());
+    assert.equal(search.indexHealth().oldest_failure_at, new Date(first).toISOString());
+    assert.equal(search.indexHealth().failed_sources, 1);
+    now = deadline - 1;
+    await search.prepare();
+    assert.equal(calls, attempt + 1);
+    now = deadline;
+    recovered = attempt === 4;
+    await search.search(context, "缓存策略");
+    assert.equal(calls, attempt + 2);
+  }
+  assert.equal(search.documentStatus(asset).state, "ready");
+  assert.equal(search.documentStatus(asset).next_retry_at, undefined);
+  assert.equal(search.indexHealth().failed_sources, 0);
+  assert.equal(search.indexHealth().oldest_failure_at, undefined);
+  assert.equal(search.indexHealth().last_success_at, new Date(now).toISOString());
+  await search.prepare();
+  assert.equal(calls, 6, "成功后继续复用当前版本索引");
+});
+
+test("文档新版本可以立即入库，人工重试只放行所选文档且合并在途请求", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "knowledge-index-retry-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let now = Date.parse("2026-11-12T00:00:00Z"), allowUpdated = false;
+  t.mock.method(Date, "now", () => now);
+  const a = saveKnowledgeDocument(dir, { title: "文档甲", content: "原始内容甲" }, "owner");
+  const b = saveKnowledgeDocument(dir, { title: "文档乙", content: "原始内容乙" }, "owner");
+  const calls: string[] = [];
+  const fake = { ingest: async (path: string) => {
+    const content = readFileSync(path, "utf8");
+    const name = ["原始内容甲", "更新内容甲", "原始内容乙"].find(text => content.includes(text))!;
+    calls.push(name);
+    if (name === "更新内容甲" && !allowUpdated) throw new Error("暂时不可用");
+    return name === "更新内容甲";
+  } } as unknown as MemorySidecar;
+  const search = new KnowledgeSearch(dir, fake);
+  await assert.rejects(search.prepare(), /2 份资料未完成索引/);
+  now += 1000;
+  saveKnowledgeDocument(dir, { content: "更新内容甲" }, "owner", a.id, { expectedRevision: a.revision });
+  await assert.rejects(search.prepare(), /1 份资料未完成索引/);
+  assert.equal(search.documentStatus(search.read(context, a.id)!).next_retry_at, new Date(now + 10 * 60_000).toISOString());
+  allowUpdated = true;
+  assert.deepEqual(await Promise.all([search.retryDocument(a.id), search.retryDocument(a.id)]), [true, true]);
+  assert.equal(search.documentStatus(search.read(context, a.id)!).state, "ready");
+  assert.equal(search.documentStatus(search.read(context, b.id)!).state, "failed");
+  await search.prepare();
+  assert.deepEqual(calls.sort(), ["原始内容乙", "原始内容甲", "更新内容甲", "更新内容甲"].sort());
+});
+
+test("索引途中发布新版本，旧作业的失败不覆盖新版本状态", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "knowledge-index-revision-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const doc = saveKnowledgeDocument(dir, { title: "索引版本", content: "旧版本正文" }, "owner");
+  let finishOld!: (ok: boolean) => void, enteredOld!: () => void;
+  const oldIngest = new Promise<boolean>(resolve => { finishOld = resolve; });
+  const started = new Promise<void>(resolve => { enteredOld = resolve; });
+  t.after(() => finishOld(false));
+  const calls: string[] = [];
+  const fake = { ingest: async (path: string) => {
+    const text = readFileSync(path, "utf8");
+    if (text.includes("旧版本正文")) {
+      calls.push("old"); enteredOld(); return oldIngest;
+    }
+    assert.match(text, /新版本正文/);
+    calls.push("new"); return true;
+  } } as unknown as MemorySidecar;
+  const search = new KnowledgeSearch(dir, fake);
+  const old = search.prepare();
+  await started;
+  saveKnowledgeDocument(dir, { content: "新版本正文" }, "owner", doc.id, { expectedRevision: doc.revision });
+  const current = search.prepare();
+  await new Promise(resolve => setImmediate(resolve));
+  const asset = search.read(context, doc.id)!;
+  assert.equal(search.documentStatus(asset).state, "queued");
+  finishOld(false);
+  await Promise.all([old, current]);
+  assert.equal(search.documentStatus(asset).state, "ready");
+  assert.equal(search.indexHealth().failed_sources, 0);
+  assert.deepEqual(calls, ["old", "new"]);
+});
+
+test("旁路退出时保留未尝试的资料，冷却后分批接续并保留已失败版本的退避", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "knowledge-index-recovery-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let now = Date.parse("2026-11-13T00:00:00Z"), available = true, probes = 0;
+  let nextRecoveryAt: number | undefined;
+  t.mock.method(Date, "now", () => now);
+  for (let i = 0; i < 72; i++) saveKnowledgeDocument(dir, { title: `资料 ${i}`, content: `正文 ${i}` }, "owner");
+  const calls: string[] = [];
+  let recoveryBatchYielded = false, recoveryBatches = 0;
+  const fake = {
+    recoveryStatus: () => ({ available, degraded: !available, restart_failures: available ? 0 : 5,
+      next_recovery_at: nextRecoveryAt === undefined ? undefined : new Date(nextRecoveryAt).toISOString() }),
+    start: async () => {
+      probes++;
+      assert.ok(nextRecoveryAt !== undefined && now >= nextRecoveryAt);
+      available = true; nextRecoveryAt = undefined;
+      return true;
+    },
+    ingest: async (path: string) => {
+      calls.push(path);
+      assert.equal(available, true, "只有旁路可用才尝试入库");
+      if (calls.length > 1) {
+        if (calls.length === 2 || calls.length === 34 || calls.length === 66) {
+          assert.equal(recoveryBatchYielded, calls.length !== 2, "每次继续下一批前让出事件循环");
+          recoveryBatchYielded = false;
+          recoveryBatches++;
+          setImmediate(() => { recoveryBatchYielded = true; });
+        }
+        return true;
+      }
+      available = false; nextRecoveryAt = now + 60_000;
+      return false;
+    },
+  } as unknown as MemorySidecar;
+  const search = new KnowledgeSearch(dir, fake);
+  await assert.rejects(search.prepare(), /1 份资料未完成索引/);
+  assert.equal(calls.length, 1);
+  assert.equal(search.indexHealth().failed_sources, 1);
+  assert.equal(search.indexHealth().queued_sources, 71);
+  await search.recoverIndex();
+  assert.equal(probes, 0, "进程冷却期间不探测");
+  now += 60_000;
+  await Promise.all([search.recoverIndex(), search.recoverIndex()]);
+  assert.equal(probes, 1, "两个调度同时到达仍只启动一次");
+  assert.equal(calls.length, 72, "一次后台接续可排完多批，批间无需等下一次定时调度");
+  assert.equal(recoveryBatches, 3);
+  assert.equal(search.indexHealth().queued_sources, 0);
+  assert.equal(search.indexHealth().failed_sources, 1, "进程恢复不能重置先前入库失败的版本冷却");
+  now += 9 * 60_000;
+  await search.recoverIndex();
+  assert.equal(calls.length, 73);
+  assert.equal(calls.at(-1), calls[0], "到期只重试仍失败的源");
+  assert.equal(search.indexHealth().failed_sources, 0);
+});
+
+test("入库过程中源文件改变，最新内容保留待处理并由后台接续", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "knowledge-index-recovery-source-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const doc = saveKnowledgeDocument(dir, { title: "资料", content: "原文" }, "owner");
+  const calls: string[] = [];
+  const fake = { ingest: async (path: string) => {
+    calls.push(readFileSync(path, "utf8"));
+    if (calls.length === 1) {
+      writeFileSync(path, calls[0].replace("原文", "新版"));
+      throw new Error("旧版本入库失败");
+    }
+    return true;
+  } } as unknown as MemorySidecar;
+  const search = new KnowledgeSearch(dir, fake);
+  await search.prepare();
+  assert.ok(search.read(context, doc.id));
+  assert.equal(search.indexHealth().queued_sources, 1);
+  assert.equal(search.indexHealth().failed_sources, 0);
+  await search.recoverIndex();
+  assert.deepEqual(calls.map(text => text.split("\n").at(-1)), ["原文", "新版"]);
+  assert.equal(search.indexHealth().queued_sources, 0);
+});
+
+test("文档在索引进程冷却期间停用，后台恢复跳过旧镜像", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "knowledge-index-recovery-disabled-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let cooling = true, ingests = 0;
+  const fake = { recoveryStatus: () => ({ available: !cooling,
+    next_recovery_at: cooling ? new Date(Date.now() + 60_000).toISOString() : undefined }),
+    ingest: async () => { ingests++; return true; } } as unknown as MemorySidecar;
+  const doc = saveKnowledgeDocument(dir, { title: "资料", content: "正式正文" }, "owner");
+  const search = new KnowledgeSearch(dir, fake);
+  await search.prepare();
+  assert.equal(search.indexHealth().queued_sources, 1);
+  saveKnowledgeDocument(dir, { active: false }, "owner", doc.id, { expectedRevision: doc.revision });
+  cooling = false;
+  await search.recoverIndex();
+  assert.equal(ingests, 0);
+  assert.equal(search.indexHealth().queued_sources, 0);
+});
+
+test("停机中止的入库保留待处理状态，不算文件索引失败", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "knowledge-index-recovery-stopped-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let stopped = false;
+  const fake = { recoveryStatus: () => ({ available: !stopped, stopped }),
+    ingest: async () => { stopped = true; return false; } } as unknown as MemorySidecar;
+  saveKnowledgeDocument(dir, { title: "资料", content: "正式正文" }, "owner");
+  const search = new KnowledgeSearch(dir, fake);
+  await search.prepare();
+  assert.equal(search.indexHealth().queued_sources, 1);
+  assert.equal(search.indexHealth().failed_sources, 0);
 });
 
 test("检索指引进入实际 PI 系统提示词，提供统一工具名及简短行动示例", async () => {

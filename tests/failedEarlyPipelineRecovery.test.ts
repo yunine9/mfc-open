@@ -122,9 +122,8 @@ const excluded: Array<[string, (f: ReturnType<typeof fixture>) => void]> = [
   ["已明确停摆", f => { f.task.summary.delivery.stalled = "等待人工处理权限问题"; }],
   ["内核已进入其他步骤", f => { writeFileSync(f.statePath, JSON.stringify({ current: "domain_archive" })); }],
   ["内核现场缺失", f => { rmSync(f.statePath); }],
-  ["尚有人工问题", f => { f.task.humanGate.createWaiting({ taskId: f.task.summary.id, step: "build", callId: "unanswered",
-    questionInput: { questions: [{ question: "处理范围仍有歧义", options: ["方案一", "方案二"] }] } }); }],
   ["开发助手接管中", f => { writeDeveloperAssistant(f.task.summary.workspace, { state: "working", messages: [] }); }],
+  ["开发助手已中断且尚未交回", f => { writeDeveloperAssistant(f.task.summary.workspace, { state: "interrupted", messages: [] }); }],
   ["宿主操作尚未执行", f => { new TaskHostLedger(f.task.summary).update({ id: "pending", state: "queued",
     input: { action: "create_mr", reason: "明确发布请求" }, at: new Date().toISOString() }); }],
 ];
@@ -134,6 +133,19 @@ for (const [label, change] of excluded) test(`升级恢复不接管其他场景�
   const restored = f.recover();
   assert.equal(restored.result.requeued, 0);
   assert.equal(restored.task.summary.status, originalStatus);
+  assert.deepEqual(restored.service.queue, []);
+  assert.equal(restored.deliveries(), 0);
+});
+
+test("失败任务仍有人工问题时恢复原卡，等待作答且不重新调度", t => {
+  const f = fixture(t);
+  const waiting = f.task.humanGate.createWaiting({ taskId: f.task.summary.id, step: "build", callId: "unanswered",
+    questionInput: { questions: [{ question: "处理范围仍有歧义", options: ["方案一", "方案二"] }] } });
+  f.save();
+  const restored = f.recover();
+  assert.equal(restored.task.summary.status, "waiting_for_human");
+  assert.equal(restored.task.summary.waiting?.waiting_id, waiting.waiting_id);
+  assert.equal(restored.result.requeued, 0);
   assert.deepEqual(restored.service.queue, []);
   assert.equal(restored.deliveries(), 0);
 });

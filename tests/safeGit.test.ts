@@ -91,6 +91,11 @@ test("安全 Git 代理不读取 clean/smudge 配置，也拒绝外部 objects a
   writeFileSync(join(info, "alternates"), `${outside}\n`);
   assert.throws(() => runSafeWorktreeGit(cwd, ["rev-parse", "HEAD"]),
     /alternates 不允许/);
+  const inside = join(cwd, ".git", "objects", "inside");
+  mkdirSync(inside);
+  writeFileSync(join(info, "alternates"), `${inside}\n`);
+  assert.throws(() => runSafeWorktreeGit(cwd, ["rev-parse", "HEAD"]),
+    /alternates 不允许使用/);
 });
 
 test("异步安全 Git 等待子进程时不阻塞事件循环", async () => {

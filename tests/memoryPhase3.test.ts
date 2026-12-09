@@ -22,10 +22,7 @@ import { MemorySidecar } from "../src/memorySidecar.ts";
 import { TaskService } from "../src/taskService.ts";
 import { buildTimeline } from "../src/timeline.ts";
 
-const STUB = resolve(process.cwd(), "tests/fixtures/memsearch-sidecar-stub.mjs");
-const REAL_PYTHON = process.env.MFC_MEMSEARCH_PYTHON
-  ?? resolve(process.cwd(), "..", "..", "..", ".local", "memsearch-venv", "bin", "python");
-const REAL_SCRIPT = resolve(process.cwd(), "harness", "memsearch-sidecar.py");
+import { REAL_PYTHON, REAL_SCRIPT, STUB } from "./fixtures/memsearchRuntime.ts";
 const DAY = 86_400_000;
 
 const base = {
@@ -202,7 +199,7 @@ test("台账保留同文件意见的关联事实，不据此降低经验权重;�
   }
 });
 
-test("沉底:一年没人用的、失锚半年的挪进 _archive;不删、还能读、不再推;有 sidecar 就重建索引", async () => {
+test("沉底:一年没人用的、失锚半年的挪进 _archive;不删、还能读、不再推;有 sidecar 就核对索引", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "mfc-memory3-"));
   const logs: string[] = [];
   const svc = new TaskService({
@@ -237,7 +234,7 @@ test("沉底:一年没人用的、失锚半年的挪进 _archive;不删、还能
     // 重建是旁路(sweepMemoryArchive 只 fire-and-forget),日志要到旁路
     // 子进程拉起+握手+应答之后才落;全量并发跑时冷拉起可远超 300ms,
     // 固定小睡是赌时序。改为带截止的轮询等日志,契约本身不变。
-    const rebuildDone = () => logs.some((line) => line.includes("沉底后索引重建完成"));
+    const rebuildDone = () => logs.some((line) => line.includes("沉底后索引已核对"));
     for (let waited = 0; !rebuildDone() && waited < 15_000; waited += 50) {
       await new Promise((tick) => setTimeout(tick, 50));
     }
@@ -249,16 +246,16 @@ test("沉底:一年没人用的、失锚半年的挪进 _archive;不删、还能
 });
 
 test("经验审查集中于团队资产，任务页只提供导航，不散落审批入口", () => {
-  const board = readFileSync(resolve(process.cwd(), "web/src/MemoryBoard.tsx"), "utf8");
+  const board = readFileSync(resolve(import.meta.dirname, "../web/src/MemoryBoard.tsx"), "utf8");
   assert.match(board, /MemoryReviewEditor/);
-  const footprint = readFileSync(resolve(process.cwd(), "web/src/KnowledgeFootprint.tsx"), "utf8");
+  const footprint = readFileSync(resolve(import.meta.dirname, "../web/src/KnowledgeFootprint.tsx"), "utf8");
   assert.match(footprint, /kbPage=experience/);
   assert.doesNotMatch(footprint, /MemoryReviewEditor|reviewTaskMemory/);
 });
 
 test("真 memsearch:起草改标题后再入库能按新说法搜到;归档并重建索引后搜不到(venv 缺席则 skip)", async (t) => {
   if (!existsSync(REAL_PYTHON)) {
-    t.skip(`找不到 memsearch venv 的 python(${REAL_PYTHON});设 MFC_MEMSEARCH_PYTHON 后重跑`);
+    t.skip(`找不到 memsearch venv 的 python(${REAL_PYTHON});安装仓库本地 venv 或设置 MFC_MEMSEARCH_PYTHON 后重跑`);
     return;
   }
   const dataDir = mkdtempSync(join(tmpdir(), "mfc-memory3-real-"));

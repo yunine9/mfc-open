@@ -1,5 +1,5 @@
 /**
- * MR 闭环 part 5/6:门禁分类与失败详情:等人门禁、真实冲突、内网门禁集、失败维度点名、链接详情、假平台 E2E 两轮合入。
+ * MR 闭环 part 5/6:门禁分类与失败详情:等人门禁、真实冲突、私有网络门禁集、失败维度点名、链接详情、假平台 E2E 两轮合入。
  * 共享夹具在 tests/mrLoop.helpers.ts(拆分背景见其头注);
  * 断言与测试行为零变化。
  */
@@ -57,7 +57,7 @@ test("等人门禁:挂起等待不派 agent,说清卡在哪;人批完合入收�
   }
 });
 
-test("冲突门禁:宿主 merge 造真实冲突标记,会话在真冲突上解,推送后收口", async () => {
+for (const platformOnly of [false, true]) test(`真实冲突会话只处理允许自动修复的门禁，推送后收口（质量告警必须在平台处理 ${platformOnly}）`, async () => {
   const platform = new FakeGitPlatform();
   const source = makeSourceRepo();
   platform.initBare(source, mkdtempSync(join(tmpdir(), "mfc-p-")));
@@ -103,12 +103,26 @@ test("冲突门禁:宿主 merge 造真实冲突标记,会话在真冲突上解,�
     git(clone, "add", ".");
     git(clone, "commit", "--quiet", "-m", "master 侧改动");
     git(clone, "push", "--quiet", "origin", "master");
+    if (platformOnly) {
+      const internal = service as any;
+      internal.options.delivery.unfixableTools = ["SuperChecker"];
+      const current = internal.tasks.get(id).summary.delivery;
+      current.checks = [{ dimension: "CODECHECK", status: "failed", tool: "SuperChecker" }];
+      current.loop = { ...current.loop, round: 1, max: 3, state: "monitoring" };
+    }
     platform.conflictGate = true;
+    platform.humanGates.codequality_passed = false;
     // 监控发现冲突 → 派冲突修复(不扣 CI 重试)
     await until(() =>
       (service.get(id)!.delivery?.loop?.kind ?? "") === "conflict",
       "冲突修复派单");
-    assert.equal(service.get(id)!.delivery?.loop?.round, 0);
+    assert.equal(service.get(id)!.delivery?.loop?.round, platformOnly ? 1 : 0);
+    platform.humanGates.codequality_passed = true;
+    const conflictRequest = () => model.requests.find(request => /宿主已准备与 origin/.test(JSON.stringify(request.messages)));
+    await until(() => Boolean(conflictRequest()), "Agent 收到真实冲突");
+    assert.equal(/codequality_passed 未通过/.test(JSON.stringify(conflictRequest()!.messages)), !platformOnly);
+
+
     // 会话解完推送(剧本里 grep 证明标记真实在场)→ 新流水线绿
     await until(() => service.get(id)!.status === "await_merge"
       && service.get(id)!.delivery?.sha !== preConflictSha,
@@ -140,8 +154,8 @@ test("冲突门禁:宿主 merge 造真实冲突标记,会话在真冲突上解,�
   }
 });
 
-test("内网真实门禁集(19 项):质量红要派发修复,受保护分支挂人话等待", async () => {
-  // 2026-08-18 内网 selftest 第一次拿到真门禁集,比契约里的九项多十项。
+test("私有网络真实门禁集(19 项):质量红要派发修复,受保护分支挂人话等待", async () => {
+  // 2026-08-18 私有网络 selftest 第一次拿到真门禁集,比契约里的九项多十项。
   // 两件事必须钉死:
   // ①`codequality_passed` 是**改代码能解决的**(CodeCheck/CodeCC 那类),
   //   归到等人就会让 MR 卡着没人动、任务干等到预算耗尽——必须派发修复;
@@ -149,7 +163,7 @@ test("内网真实门禁集(19 项):质量红要派发修复,受保护分支挂�
   //   看得懂,而它的真实含义是"目标分支受保护,得让有权限的人点合入"。
   const platform = new FakeGitPlatform();
   platform.initBare(makeSourceRepo(), mkdtempSync(join(tmpdir(), "mfc-p-")));
-  // 首跑流水线绿(ci_state_passed 过),但质量门禁红——这正是内网
+  // 首跑流水线绿(ci_state_passed 过),但质量门禁红——这正是私有网络
   // 那条 MR 的形状:流水线与质量是两个门禁,别互相冒充。
   Object.assign(platform.humanGates, {
     codequality_passed: false,
@@ -195,7 +209,7 @@ test("内网真实门禁集(19 项):质量红要派发修复,受保护分支挂�
 });
 
 test("日志只详细到一维时:失败维度逐项点名,不许修完细的那维就交差", async () => {
-  // 2026-08-21 内网真实数据:log 里 CODECHECK 给到了文件+行号+规则
+  // 2026-08-21 私有网络真实数据:log 里 CODECHECK 给到了文件+行号+规则
   // (1181 字),COMPILE 只有一句"构建失败=1"(build log 拿不到)。
   // 只喂 log,模型会照着详细那一维修完就提交,编译照旧红,又白烧一轮。
   // checks 是结构化的平台事实,失败维度必须点名进使命。
@@ -205,10 +219,10 @@ test("日志只详细到一维时:失败维度逐项点名,不许修完细的那
   platform.nextPipelineChecks = [
     { dimension: "COMPILE", status: "failed", job: "CloudBuild2.0" },
     { dimension: "UT", status: "success", job: "unit-test" },
-    { dimension: "CODECHECK", status: "failed", job: "CodeCheck2.0" },
+    { dimension: "CODECHECK", status: "failed", job: "CodeCCP2.0" },
   ];
   platform.nextPipelineLog = [
-    "FAILED stage=CodeCheck2.0",
+    "FAILED stage=CodeCCP2.0",
     "【CODECHECK 告警明细】",
     "  NRANROpMgr.cpp:115 | function 'processAdviceStatus' exceeds size",
     "    规则: G.FUN.01-CPP 函数功能要单一",
@@ -224,49 +238,42 @@ test("日志只详细到一维时:失败维度逐项点名,不许修完细的那
   await model.start();
   const service = buildService(platform, dataDir, model.modelsJson());
   try {
-    const id = service.create("交付 REQ9:逐项维度").id;
-    await until(() =>
-      (service.get(id)!.delivery?.loop?.state ?? "") === "halted",
-      "无新提交应如实停下");
+    service.create("交付 REQ9:逐项维度");
+    await until(() => model.requests.some(request => JSON.stringify(request).includes("COMPILE(CloudBuild2.0)")),
+      "修复会话收到本次流水线的失败维度");
     const seen = model.requests
       .flatMap((request) => (request as any).messages ?? [])
       .map((message: any) => JSON.stringify(message.content ?? ""))
       .join("\n");
     assert.match(seen, /本轮失败的维度/, "失败维度要单独点名");
     assert.match(seen, /COMPILE\(CloudBuild2\.0\)/, "点名要带 job 便于定位");
-    assert.match(seen, /CODECHECK\(CodeCheck2\.0\)/);
+    assert.match(seen, /CODECHECK\(CodeCCP2\.0\)/);
     assert.ok(!seen.includes("UT(unit-test)"), "过了的维度不许混进来");
     assert.match(seen, /尚未暂缓的每一维都要有明确处理结果/,
       "未暂缓的维度不能因为日志较少而漏掉，也不能重启责任人已暂缓的修复");
     // 日志本身有真内容,不该被"无证据"判据误伤
     assert.match(seen, /失败详情\(平台原文\)/);
-    // 使命不许指挥内核没有的动作(2026-08-21 内网实锤,2026-08-25 瘦身
-    // 后语义更新):交付主流程已不再签发 COMPILE/UT/CODECHECK 任务卡,
-    // 原文让它"派专职子 agent",模型照做就在"要卡拿不到→生成被拒→
-    // current 说在等流水线"之间空转。
-    assert.match(seen, /不要找内核要 COMPILE\/UT\/CODECHECK 任务卡或派专职质量子 agent/,
-      "得明说本轮没有质量任务卡可拿、不许派专职质量 agent");
-    assert.ok(!/能派专职子 agent 的派专职去修/.test(seen),
-      "旧话术会把模型支去撞内核的拦截");
+    assert.match(seen, /交付流程不签发 COMPILE\/UT\/CODECHECK 专项任务卡/);
   } finally {
+    await service.shutdown();
     await model.stop();
     await platform.stop();
   }
 });
 
 test("失败详情只是个链接:不派 Agent、不扣修复轮次并明确等人", async () => {
-  // 内网实锤:适配层把 log 填成流水线页面链接(会话没有登录态打不开),
+  // 私有网络实锤:适配层把 log 填成流水线页面链接(会话没有登录态打不开),
   // 使命却包装成"失败详情(平台原文)"——会话以为自己有输入,硬着头皮
   // 定位→修改→提交,看着专业实为猜改。证据缺席必须明说,会话的正确
   // 行为才成立:能自证的修,不能自证的写诊断停下喊人。
   const platform = new FakeGitPlatform();
   platform.initBare(makeSourceRepo(), mkdtempSync(join(tmpdir(), "mfc-p-")));
   platform.statusQueue.push("failed");
-  // 内网真实形态:标签 + 链接。第一版判据只认裸链接,正好漏掉它
+  // 私有网络真实形态:标签 + 链接。第一版判据只认裸链接,正好漏掉它
   // (2026-08-21 读进场报告逮住)——用真实形态当裁判,别用理想形态。
   platform.nextPipelineLog =
-    "FAILED stage=CodeCheck2.0 job=CodeCheck2.0  detail: "
-    + "https://codecc.example.com/tasks/44944736";
+    "FAILED stage=CodeCCP2.0 job=CodeCCP2.0  detail: "
+    + "https://ci.example.test/tasks/44944736";
   await platform.start();
   const dataDir = mkdtempSync(join(tmpdir(), "mfc-mrl-blind-"));
   const model = mrModel([
@@ -316,7 +323,7 @@ test("假平台 E2E：同一 MR 经工作台意见与流水线反馈两轮后合
     await until(() => service.get(id)!.status === "await_merge", "首轮绿灯");
     const originalMr = service.get(id)!.delivery!.mr_url;
     const note = service.addAnnotation(id, {
-      author: "developer", artifact: "未提交改动", file: "a.txt", line: 1,
+      author: "demo-owner", artifact: "未提交改动", file: "a.txt", line: 1,
       anchor: "change", note: "空值分支要返回明确错误", kind: "code",
     });
     await service.sendAnnotations(id, [note.id]);

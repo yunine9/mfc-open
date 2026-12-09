@@ -4,7 +4,7 @@ import { resolvedAnnotationRange, annotationLocationRow } from "../annotateTarge
 /**
  * 材料域:会话材料内容(DTS 单据 / 过程文档 / 工作区变更;
  * 拉取日志视图已随 #267 退役,ADR-0026——日志的人读面收敛为元信息
- * 页签网管环境区的「下载日志」整包 zip,AI 读日志不经页面)。
+ * 页签服务环境区的「下载日志」整包 zip,AI 读日志不经页面)。
  *
  * 从 IssueBoard.tsx 原文搬移(spec #2 按域拆分,纯搬移零行为变化):
  * diff 用任务侧同一把 GitDiff 渲染。合并视图直接渲染聚合 diff(服务端
@@ -274,7 +274,7 @@ function IssueAnalysisReport({ detail, canOperate }: {
   // 未终态、无转正继承段(转正继承的报告不可检视)；运行中仍可追加意见
   // (#98 单路径化:不再按模式判定,一切会话都是固定流程)。后端仍逐项
   // 把门,这里只管把按钮放对位置。
-  const reviewEnabled = !["archived", "canceled", "failed"].includes(detail.status)
+  const reviewEnabled = !["archived", "canceled", "failed", "waiting_dts_continuation"].includes(detail.status)
     && !detail.stage_states?.some((state) => state === "inherited");
 
   // 版本页签的选中态(#262):""=最新版。最新版是干净纸面——已提交

@@ -24,7 +24,7 @@ test("内容页签与阅读检视工具是独立区域，检视仍随时可开�
   assert.doesNotMatch(tabs, /ws-review-launch|materials-fullscreen-toggle|material-search-toggle/);
   const tools = workspace.slice(toolsStart, workspace.indexOf('<div className="ws-material-stage"'));
   assert.match(tools, /aria-label="检视意见" aria-expanded=\{reviewPanelOpen\}/);
-  assert.match(tools, /setReviewPanelOpen\(\(open\) => !open\)/);
+  assert.match(tools, /onClick=\{toggleReviewPanel\}/);
   assert.match(tools, /materials-fullscreen-toggle/);
 });
 
@@ -121,13 +121,10 @@ test("人员下拉保持紧凑并悬浮展开，宽度跟随触发器", () => {
     "Committer 选择框不应横向吞满整个邀请弹层");
 });
 
-test("检视意见使用整幅宽画布，人的意见与 Agent 回应横向对应", () => {
-  assert.match(workspace, /className="workspace-review-notes"/);
-  assert.match(workspace, /className="workspace-review-opinions"/);
-  assert.match(css, /\.workspace-review-notes\s*\{[^}]*width:\s*min\(1220px, 100%\)/s);
-  const annotate = readFileSync(join(process.cwd(), "web/src/tailwind.css"), "utf8");
-  assert.match(annotate,
-    /\.workspace-review-notes \.annot-item:has\(\.annot-response\)[^{]*\{[^}]*grid-template-columns:/s);
+test("检视列表和详情在窄栏上下分区，宽栏左右分栏", () => {
+  const styles = readFileSync(join(process.cwd(), "web/src/ReviewBoard.css"), "utf8");
+  assert.match(styles, /\.review-inbox-grid\s*\{[^}]*grid-template-rows:\s*fit-content\(38%\) minmax\(0, 1fr\)/);
+  assert.match(styles, /@container review-board \(min-width: 510px\)\s*\{\s*\.review-inbox-grid\s*\{[^}]*grid-template-columns:/);
 });
 
 test("chain 架构图贴边豁免(#253):flush 态去 padding 交出滚动,滚动归 ws-doc", () => {
@@ -197,4 +194,9 @@ test("交付失败长文本在右侧行动栏内换行，不横向冲出工作�
   assert.match(workspace, /交付验证进行中/);
   assert.match(workspace, /<p className="min-w-0 max-w-full whitespace-pre-wrap \[overflow-wrap:anywhere\] break-words text-sm text-text">/,
     "远端 Hook 正则、commit SHA 和英文错误都必须在卡片内断行");
+});
+
+test("输入区长文本不会压掉发送按钮", () => {
+  assert.match(css, /\.ws-composer-left\s*\{[^}]*flex:\s*1 1 auto/s);
+  assert.match(css, /\.ws-composer-row > button,[\s\S]*?\.assistant-buttons\s*\{[^}]*flex:\s*0 0 auto/s);
 });

@@ -31,7 +31,7 @@ def build(state=STATE, changes=CHANGES):
 
 class PanelPageTests(unittest.TestCase):
     def test_page_is_self_contained(self):
-        """内网零依赖:不许有任何外部请求,否则内网直接白屏。"""
+        """私有网络零依赖:不许有任何外部请求,否则私有网络直接白屏。"""
         html = build()
         for pattern in (r'src="https?://', r'href="https?://[^"]*\.css',
                         r"@import", r"fetch\(", r"XMLHttpRequest"):

@@ -1,5 +1,5 @@
 import {
-  listProductVersions, matchProductVersion, type ProductVersion,
+  matchProductVersion, type ProductVersion,
 } from "../configurationCenter.ts";
 import {
   isIssueInterventionTier, type IssueInterventionTier,
@@ -20,6 +20,7 @@ import {
  *   POST /issues                      → 登记(201 摘要)
  *   GET  /issues/dts                  → DTS 名下问题单(拉单)
  *   GET  /issues/dts/:ticket          → 单张问题单详情(拉单页签展开用)
+ *   GET  /issues/dts/:ticket/registration-candidates → 可接续的登记
  *   PUT    /issues/dts-auto-claim-exclusions/:ticket → 标记这张单不自动
  *                                      接单(ADR-0070;登录闸后,不在
  *                                      免登录允许清单)
@@ -63,7 +64,7 @@ import {
  *   POST /issues/:id/repos            → 调整会话仓清单(#241;只校验+
  *                                      留痕+发送通知,清单由 Agent 经
  *                                      pull_repo/remove_repo 执行后变化)
- *   POST /issues/:id/environment      → 网管环境配置(env_needed 闸的
+ *   POST /issues/:id/environment      → 服务环境配置(env_needed 闸的
  *                                      作答口;decline:true=拒绝,票 93;
  *                                      environment_id=台账快照,#150)
  *   POST /issues/:id/interrupt        → 补充(运行中送达 AI)
@@ -71,13 +72,15 @@ import {
  *   POST /issues/:id/takeover/note    → 接管期人工操作记录(只记账不投喂)
  *   POST /issues/:id/takeover/resume  → 交还(AI 带着人工记录继续)
  *   POST /issues/:id/ticket           → 绑定单号
+ *   POST /issues/:id/end-registration-wait → 结束等待 DTS 接续并归档
  *   POST /issues/:id/control          → 归档/取消
  */
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { IssueFlowService } from "./service.ts";
+import { Readable } from "node:stream";
+import type { IssueCreateInput, IssueFlowService } from "./service.ts";
 import { normalizeRepairMrUrl } from "../mrImport.ts";
 import {
   DtsGatewayUnconfiguredError,
@@ -97,10 +100,11 @@ import {
   setDtsAutoClaimExclusion,
 } from "../dtsAutoClaimExclusions.ts";
 import {
-  bundleSessionLogs,
-  IssueLogsArchiveTooLargeError,
+  LOG_ARCHIVE_MAX_TOTAL_BYTES,
   listMaterials,
+  prepareLogArchive,
   recentEvents,
+  sessionLogZipChunks,
   sessionWorkspaceDiffAll,
   sessionWorkspaceFileDiff,
   sessionWorkspaceRepoDiff,
@@ -120,7 +124,7 @@ import { DTS_FILE_ORIGIN } from "./gateways.ts";
 import {
   ISSUE_CANCEL_REASON_UNKNOWN_ERROR,
   ISSUE_CANCEL_REASONS,
-  isTerminal,
+  isIssueWorkStopped,
   type IssueCancelReason,
   type IssueEnvType,
 } from "./state.ts";
@@ -131,7 +135,10 @@ import {
 } from "./issueImages.ts";
 import { stageIssueAttachmentStream } from "./issueAttachments.ts";
 import { readWorkspaceImage } from "./workspaceImages.ts";
-import { listBusinessModules } from "../businessModuleLibrary.ts";
+import {
+  configuredVersionRows, dtsFeatureModuleIndex, matchDtsModule,
+  resolveDtsContinuationMatch, type DtsLaunchTicketFacts,
+} from "./dtsLaunchMapping.ts";
 
 export interface IssueViewer {
   username: string;
@@ -258,7 +265,7 @@ function streamIssueJsonl(
       }
     }
     const issue = issueFlow.get(id);
-    if (issue && isTerminal(issue.status)) {
+    if (issue && isIssueWorkStopped(issue.status)) {
       response.end();
       return;
     }
@@ -277,17 +284,6 @@ function requireDts(dts: DtsGateway | undefined): DtsGateway {
   return dts;
 }
 
-/** 分支匹配的配置读取(ADR-0038):配置文件损坏时按"零配置"处理——
- * 列表分支列全体按未配置呈现,发起全部拒绝,不为坏配置炸掉拉单页。
- * 自动接单扫描(ADR-0061)同款消费。 */
-export function configuredVersionRows(dataDir: string) {
-  try {
-    return listProductVersions(dataDir);
-  } catch {
-    return [];
-  }
-}
-
 /** 给单据补分支(列表与详情同源):按分支匹配口径(单据版本包含配置
  * 版本,多命中取最长)解析;未命中不加字段,前端按「未配置分支」呈现。 */
 function withDtsBranch<T extends { version?: string }>(
@@ -295,37 +291,6 @@ function withDtsBranch<T extends { version?: string }>(
 ): T {
   const row = matchProductVersion(rows, ticket.version);
   return row ? { ...ticket, branch: row.branch } : ticket;
-}
-
-/** DTS 模块强匹配的模块库索引(ADR-0056):在架业务模块按「名称
- * trim 后」建 name→ids 映射;重名收敛到同键多 id,查询端多命中即
- * 未匹配。每次请求建一次,列表与详情共用。自动接单扫描(ADR-0061)
- * 每拍建一次,同款消费。 */
-export function dtsFeatureModuleIndex(dataDir: string): Map<string, string[]> {
-  const index = new Map<string, string[]>();
-  try {
-    for (const mod of listBusinessModules(dataDir).modules) {
-      if (mod.status !== "active") continue;
-      const name = mod.name.trim();
-      if (!name) continue;
-      index.set(name, [...(index.get(name) ?? []), mod.id]);
-    }
-  } catch {
-    // 模块库不可读按零配置处理(与分支配置同一姿态):全体未匹配,
-    // 发起走必填,不为坏数据炸拉单页。
-  }
-  return index;
-}
-
-/** 特性名→模块 ID 的强匹配单点(ADR-0056):完全相等且唯一命中才
- * 返回,未命中/多命中 undefined。列表带出与自动接单(ADR-0061)
- * 共用这一个判定,永不漂移。 */
-export function matchDtsModule(
-  index: Map<string, string[]>, featureName: string | undefined,
-): string | undefined {
-  const feature = featureName?.trim();
-  const hits = feature ? index.get(feature) : undefined;
-  return hits?.length === 1 ? hits[0] : undefined;
 }
 
 /** 给单据补模块(列表与详情同源,ADR-0056):特性名 trim 后与模块
@@ -400,12 +365,13 @@ export async function handleIssueRoutes(
       // 「我的问题」单一列表(ADR-0031,2026-09-16 修订):归属**或**
       // 登记人是自己,登记给他人要跟踪的与名下要推进的同列。读没有闸:
       // 查看模式(spec: issue-session-view-mode)对登录用户全开放。
-      const scopeAll = new URL(request.url ?? "", "http://x")
-        .searchParams.get("scope") === "all";
-      const mine = issueFlow.list(
-        viewer && viewer.role !== "admin" && !scopeAll
-          ? viewer.username : undefined);
-      return done(200, { issues: mine });
+      const query = new URL(request.url ?? "", "http://x").searchParams;
+      const account = viewer && viewer.role !== "admin" ? viewer.username : undefined;
+      const listAccount = query.get("scope") === "all" ? undefined : account;
+      const view = query.get("view");
+      if (view === "counts" && !repairTool) return done(200, { counts: issueFlow.listCounts(account) });
+      const issues = view === "cards" ? issueFlow.listCards(listAccount) : issueFlow.list(listAccount);
+      return done(200, { issues });
     }
 
     if (method === "POST" && parts.length === 1 && repairTool) {
@@ -425,6 +391,9 @@ export async function handleIssueRoutes(
       }
       const body = await readBody(request);
       const source = body.source === "dts" ? "dts" as const : "manual" as const;
+      if (body.cleancode !== undefined && typeof body.cleancode !== "boolean") {
+        return done(400, { error: "cleancode 必须是布尔值" });
+      }
       // 登记页指派(ADR-0031):手工登记必填责任人——登记完成即移交,
       // 没有责任人就没有人接;DTS 页签发起不带(自助流程原样,归属=
       // 发起人)。登录用户恒以登录态为登记人,客户端改写不收。
@@ -436,7 +405,25 @@ export async function handleIssueRoutes(
         });
       }
       const ticket = body.ticket ? String(body.ticket) : undefined;
+      const registrationSource = String(body.registration_source_id ?? "").trim();
+      let moduleId = body.module_id ? String(body.module_id) : undefined;
       let productVersion = String(body.product_version ?? "").trim();
+      let continuationTicket: DtsLaunchTicketFacts | undefined;
+      if (registrationSource) {
+        if (source !== "dts" || !ticket || assignee) {
+          return done(400, { error: "只有手动发起 DTS 单时可以接续登记" });
+        }
+        const ticketNumber = ticket.trim();
+        continuationTicket = await requireDts(routeOptions.dts).detail(ticketNumber);
+        const match = resolveDtsContinuationMatch(issueFlow.dataDir, ticketNumber, continuationTicket);
+        if (!match.version || !match.moduleId || (moduleId && moduleId !== match.moduleId)) {
+          return done(409, {
+            error: "该 DTS 单的所属模块或基线分支已变更，请刷新列表后重新选择登记或清空选择",
+          });
+        }
+        moduleId = match.moduleId;
+        productVersion = match.version.version;
+      }
       // 版本必填(2026-09-18):手工登记必须指明问题发生的版本——版本是
       // 复现与修复的基线。与上方手工必填责任人同位同尺;DTS 来源不带,
       // 版本由单据按配置中心映射推导(下方自动补)。
@@ -448,7 +435,7 @@ export async function handleIssueRoutes(
       }
       // 模块发起闸(ADR-0056):DTS 来源必带模块——列上带出或人工
       // 改选,发起前已定局,服务端不再补猜;都不在即拒,与分支闸同款。
-      if (source === "dts" && !body.module_id) {
+      if (source === "dts" && !moduleId) {
         return done(400, {
           error: "单据未匹配到业务模块:请到 DTS 列表「所属模块」列"
             + "选择模块后再发起",
@@ -526,7 +513,7 @@ export async function handleIssueRoutes(
           };
         }
       }
-      const created = issueFlow.create({
+      const input: IssueCreateInput = {
         // 归属=责任人(ADR-0031);登录在场时登记人恒取登录态,
         // body.account 只留给无登录态的测试世界。
         account: String(viewer?.username ?? body.account ?? ""),
@@ -539,6 +526,7 @@ export async function handleIssueRoutes(
         // 登记元信息,开场词要求 AI 优先读;没填不带,不造空串。
         ...(body.remark ? { remark: String(body.remark) } : {}),
         source,
+        ...(body.cleancode === true ? { cleancode: true } : {}),
         ...(ticket ? { ticket } : {}),
         ...(body.repo_url ? { repoUrl: String(body.repo_url) } : {}),
         ...(Array.isArray(body.repo_urls)
@@ -548,12 +536,29 @@ export async function handleIssueRoutes(
         ...(body.module ? { module: String(body.module) } : {}),
         // 模块发起前已定局(ADR-0056):DTS 恒带,登记页/无单必选;
         // create 校验在架与仓绑定,通过即开场可用。
-        ...(body.module_id ? { moduleId: String(body.module_id) } : {}),
+        ...(moduleId ? { moduleId } : {}),
         // 会话级介入档位(ADR-0057):发起前选了才带,缺席=跟随全局。
         ...(interventionTier ? { interventionTier } : {}),
         ...(environmentInput ? { environment: environmentInput } : {}),
-      });
+      };
+      const created = continuationTicket
+        ? await issueFlow.continueRegistration(input, registrationSource, continuationTicket)
+        : issueFlow.create(input);
       return done(201, created);
+    }
+
+    if (method === "GET" && parts[1] === "dts" && parts.length === 4
+        && parts[3] === "registration-candidates") {
+      if (viewer?.role === "admin") return done(403, { error: "管理员不处理问题单" });
+      const account = viewer?.username ?? new URL(request.url ?? "", "http://x")
+        .searchParams.get("account")?.trim();
+      if (!account) return done(400, { error: "缺少发起人账号" });
+      const ticket = decodeURIComponent(parts[2]).trim();
+      const detail = await requireDts(routeOptions.dts).detail(ticket);
+      const { version, moduleId } = resolveDtsContinuationMatch(issueFlow.dataDir, ticket, detail);
+      return done(200, { registrations: version && moduleId
+        ? issueFlow.registrationCandidates(account, moduleId, version.branch)
+        : [] });
     }
 
     if (method === "GET" && parts[1] === "dts" && parts.length === 2) {
@@ -623,7 +628,7 @@ export async function handleIssueRoutes(
         ? null : String(body.module_id).trim();
       // 操作人(ADR-0069):登录态在场恒取登录身份,客户端改写不收
       // (与 POST /issues 登记人同哲学);匿名改选由请求体 account
-      // 自报工号(内网信任调用方),缺席打回。
+      // 自报工号(私有网络信任调用方),缺席打回。
       const updatedBy = viewer?.username
         ?? String(body.account ?? "").trim();
       if (!updatedBy) {
@@ -697,7 +702,7 @@ export async function handleIssueRoutes(
         return done(400, { error: "缺少合法 path 参数(须为站内绝对路径)" });
       }
       // 直连 DTS 网关代理回取(收窄票 #7)。失败不再本地包 502(#9):
-      // 网关查询失败 502、未配置 409,与拉单/详情/关联转正同走尾部
+      // 网关查询失败 502、未配置 409，与拉单和详情共用错误处理。
       // toHttpError 单点出码。
       const file = await requireDts(routeOptions.dts).proxyFile(path);
       response.writeHead(200, {
@@ -883,7 +888,10 @@ export async function handleIssueRoutes(
       const query = new URL(request.url ?? "", "http://x").searchParams;
       const days = Number(query.get("days") ?? "");
       return done(200, issueFlow.onceGeneratedStats(
-        Number.isFinite(days) && days > 0 ? days : undefined, { from: query.get("completed_from") ?? undefined, before: query.get("completed_before") ?? undefined }));
+        Number.isFinite(days) && days > 0 ? days : undefined, {
+          from: query.get("from") ?? query.get("completed_from") ?? undefined,
+          before: query.get("before") ?? query.get("completed_before") ?? undefined,
+        }));
     }
 
     // 登记问题统计(ADR-0048):无单会话的结论漏斗与研究质量,只数
@@ -908,6 +916,23 @@ export async function handleIssueRoutes(
         : done(404, {
           error: "该会话暂无首次生成统计(未归档、未算完或早于起算日期)",
         });
+    }
+
+    // 未一次解决问题单初步分析报告与证据收据：登录即可查看和手动重跑。
+    if (parts[1] && parts[2] === "improvement") {
+      const issueId = decodeURIComponent(parts[1]);
+      response.setHeader("cache-control", "no-store");
+      if (parts.length === 4 && parts[3] === "evidence" && method === "GET") {
+        const ref = new URL(request.url ?? "/", "http://x").searchParams.get("ref") ?? "";
+        try {
+          return done(200, issueFlow.issueImprovementEvidence(issueId, ref));
+        } catch (error) {
+          return done(404, { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      if (parts.length === 3 && (method === "GET" || method === "POST")) {
+        return done(method === "POST" ? 202 : 200, issueFlow.issueImprovement(issueId, method === "POST"));
+      }
     }
 
     const id = parts[1];
@@ -964,33 +989,35 @@ export async function handleIssueRoutes(
     // 拉取日志整包下载(ADR-0026):日志的人读面收敛为 zip,在线树/
     // 查看器/解压随页签退役。读操作(查看模式可下),无终态闸——与
     // 导出现场记录/文档打包同口径;空/缺 404(按钮本就不渲染,防
-    // API 直调拿到空包),超限 413 带人话。
+    // API 直调拿到空包)。流式打包:边读文件边发字节块,内存与总量
+    // 无关;超 4 GiB 是 ZIP 格式硬边界,预检 413 带人话。
     if (method === "GET" && parts[2] === "materials"
         && parts[3] === "logs" && parts[4] === "archive"
         && parts.length === 5) {
       const session = issueFlow.session(id);
-      let archive;
-      try {
-        archive = bundleSessionLogs(session.root);
-      } catch (reason) {
-        if (reason instanceof IssueLogsArchiveTooLargeError) {
-          return done(413, { error: reason.message });
-        }
-        throw reason;
+      const prepared = prepareLogArchive(session.root);
+      if (!prepared) return done(404, { error: "还没有拉取过日志" });
+      if (prepared.totalBytes > LOG_ARCHIVE_MAX_TOTAL_BYTES) {
+        return done(413, {
+          error: "拉取日志合计超过 4 GiB 上限,ZIP 格式不支持再大,无法打包下载",
+        });
       }
-      if (!archive) return done(404, { error: "还没有拉取过日志" });
       const day = new Date().toISOString().slice(0, 10).replaceAll("-", "");
       const safeId = id.replace(/[^A-Za-z0-9._-]/g, "_");
       const filename = `${id}-拉取日志-${day}.zip`;
       const filenameAscii = `${safeId}-fetched-logs-${day}.zip`;
+      // 总量未知,不写 content-length,分块发送。
       response.writeHead(200, {
         "content-type": "application/zip",
-        "content-length": String(archive.data.length),
         "content-disposition": `attachment; filename="${filenameAscii}"`
           + `; filename*=UTF-8''${encodeURIComponent(filename)}`,
         "cache-control": "no-store",
       });
-      response.end(archive.data);
+      const stream = Readable.from(sessionLogZipChunks(session.root, prepared.files));
+      // 打包中途出错或客户端断开,两边都掐,不留半开的读流。
+      stream.on("error", () => response.destroy());
+      response.on("close", () => stream.destroy());
+      stream.pipe(response);
       return true;
     }
     // 耗时与卡点(只读):消息账 + 转移账归纳成"时间去哪了、卡在谁身上"。
@@ -1102,7 +1129,7 @@ export async function handleIssueRoutes(
     // (#260 删 GET /issues/:id/dialogue:复盘问答投影随「过程问答」
     // 页签退役,现场直播与协作流继续由 conversation 承担。)
     if (method === "GET" && parts[2] === "conversation" && parts.length === 3) {
-      return done(200, issueFlow.conversation(id));
+      return done(200, await issueFlow.conversation(id));
     }
 
     // 检视(ADR-0007):意见账本 + 提交重跑。读:登录即可(查看模式);
@@ -1255,20 +1282,20 @@ export async function handleIssueRoutes(
       return done(200, issueFlow.requestLogFetch(id));
     }
 
-    // 网管环境配置(env_needed 闸的作答口):登记时没配环境,拉日志/
-    // 换库现场举闸后在这里补地址与网管后台密码。密码只经此进 vault(与
+    // 服务环境配置(env_needed 闸的作答口):登记时没配环境,拉日志/
+    // 换库现场举闸后在这里补地址与服务后台密码。密码只经此进 vault(与
     // 登记同一条存储路径),状态/事件里永远只有引用——成功即清闸并开
     // 平台回合让 Agent 重试。闸只收地址+后台密码:页面凭据是登记侧的
-    // 四件套,现场补配的流程(抓日志/换库)碰不到网管页面。
+    // 四件套,现场补配的流程(抓日志/换库)碰不到服务页面。
     // 快照语义(#150,ADR-0020):environment_id 在场即从环境台账快照,
     // 服务端解密取值(前端零密码),与手填同一条 storeEnvironment 路径;
     // 与 decline 互斥、与手填字段互斥,同给一律 400。
     // decline 分支(票 93)是同一提交口上的拒绝路:归属人认定这一动作
-    // 不需要网管环境,硬拒绝+可解锢(配置成功自动解除);闸不在场由
+    // 不需要服务环境,硬拒绝+可解锢(配置成功自动解除);闸不在场由
     // 服务层如实打回。手填路另带可选 root 密码与「存入环境管理」沉淀。
     if (method === "POST" && parts[2] === "environment" && parts.length === 3) {
       if (viewer?.role === "admin" || !brief || !own(brief.account)) {
-        return done(403, { error: "只有归属人能作答网管环境卡(填写或拒绝)" });
+        return done(403, { error: "只有归属人能作答服务环境卡(填写或拒绝)" });
       }
       const body = await readBody(request);
       if (body.environment_id !== undefined
@@ -1358,7 +1385,7 @@ export async function handleIssueRoutes(
       return done(200, issueFlow.bindTicket(id, String(body.ticket ?? "")));
     }
 
-    // 提单模板(ADR-0048):确认是问题闭环的会话在场。登记人(只读/
+    // 提单模板(ADR-0048/0075):确认是问题后可用。登记人(只读/
     // 查看模式)也要能拿到模板去提单——读路由登录即可,不设归属人门。
     if (method === "GET" && parts[2] === "ticket-template" && parts.length === 3) {
       const text = issueFlow.ticketTemplate(id);
@@ -1370,12 +1397,18 @@ export async function handleIssueRoutes(
       return true;
     }
 
-    // 关联转正已退役(ADR-0048):无单会话确认是问题即闭环归档并产出
-    // 提单模板;手动归档也已退役(ADR-0057)。显式 410 给旧前端一个
-    // 明确指引,不留裸报错。
+    if (method === "POST" && parts[2] === "end-registration-wait" && parts.length === 3) {
+      if (viewer?.role === "admin" || !brief || !own(brief.account)) {
+        return done(403, { error: "只有责任人能结束等待" });
+      }
+      return done(200, await issueFlow.endRegistrationWait(id));
+    }
+
+    // 旧端点继续返回 410，指向当前的 DTS 发起方式。
     if (method === "POST" && parts[2] === "associate" && parts.length === 3) {
       return done(410, {
-        error: "关联转正已退役:无单会话确认是问题即闭环归档(提单模板已出)",
+        error: "请用登记会话的提单模板提单，再从 DTS 列表发起。"
+          + "如需带入登记现场，可在发起时选择「接续登记」。",
       });
     }
 

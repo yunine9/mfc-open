@@ -124,7 +124,7 @@ test("返工第二轮进 mr_green:推送分支即带上合入状态循环,合入
     { tool: { name: "bash",
       input: { command: commit(`[${TICKET}][fix] 修复登录超时`) } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage",
       input: { note: "MR 已申报", mrs: [origin] } } },
     { tool: { name: "raise_gate", input: { kind: "env_verify" } } },
@@ -289,11 +289,17 @@ test("循环已在跑时再挂流水线监看:不出现第二条并行循环", a
     "git", ["-C", clone, "rev-parse", "HEAD"],
     { encoding: "utf-8" }).trim();
   const sha1 = revparse();
+  execFileSync("git", ["-C", clone, "push", "-q", "origin", branch]);
+  const response = await fetch(`${platform.baseUrl}/mr`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ repo: origin, source_branch: branch, target_branch: "master" }),
+  });
+  assert.equal(response.status, 201);
+  const mr = await response.json() as { url: string };
   commitAt("second");
   const sha2 = revparse();
   // 种现场:「提交MR·跑绿」进行中、MR 台账在、第一提交的流水线监看
-  // 已按终态处理(watching=false)。恢复路径启动合入状态循环;假平台
-  // 不登记这个 MR,/mr/gates 查询失败,循环照常每秒一拍地轮询。
+  // 已按终态处理(watching=false)。平台能正常查询此 MR，循环按配置每秒查询。
   const root = join(dataDir, "issues", "issue-1");
   mkdirSync(root, { recursive: true });
   const now = new Date().toISOString();
@@ -309,7 +315,7 @@ test("循环已在跑时再挂流水线监看:不出现第二条并行循环", a
     pushes: [{ repo: origin, branch, sha: sha1, at: now }],
     mrs: [{ repo: origin, branch,
       title: `[${ticket}] 合入循环单例`,
-      url: "http://loop.test/mr/1", at: now }],
+      url: mr.url, at: now }],
     pipelines: {
       [origin]: {
         sha: sha1, status: "success", watching: false,

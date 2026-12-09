@@ -10,7 +10,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync,
+  existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -53,7 +53,7 @@ function fullWorkspace(): { workspace: string; dataDir: string } {
   writeFileSync(join(workspace, "task.json"), JSON.stringify({
     summary: {
       id: "task-1", status: "completed",
-      delivery: { mr_url: "https://内网/mr/42", pipeline: "全绿", sha: "abc123" },
+      delivery: { mr_url: "https://私有网络/mr/42", pipeline: "全绿", sha: "abc123" },
     },
   }));
   writeFileSync(join(workspace, "events.jsonl"), '{"kind":"tool_finished"}\n');
@@ -162,7 +162,7 @@ test("交付历史一个字节都不动——用户点名要求,逐项验", () =
   // 1. 交付账本原样:MR 地址、流水线结论、绑定 SHA 全在。
   const after = readFileSync(join(workspace, "task.json"), "utf-8");
   assert.equal(after, before, "task.json 里就是交付账本,回收不许碰它");
-  assert.match(after, /内网\/mr\/42/);
+  assert.match(after, /私有网络\/mr\/42/);
 
   // 2. 过程与证据。
   for (const path of [
@@ -275,12 +275,91 @@ test("多仓回收先保存分析文档和各仓文稿，同名单号的文稿�
     const root = join(cwd, repo, ".mae-flow-work", "REQ1");
     mkdirSync(root, { recursive: true });
     writeFileSync(join(root, "spec.md"), repo || "总体设计");
+    writeFileSync(join(cwd, repo, ".mae-flow-chain.md"), repo || "总体工作稿");
   }
   const result = reclaimWorkspace(workspace, { cwd, dataDir });
   assert.equal(result.refused, undefined); assert.equal(existsSync(cwd), false);
   const archive = join(workspace, ARCHIVED_DOCUMENTS_DIR);
   assert.equal(readFileSync(join(archive, ".mae-flow-work", "REQ1", "spec.md"), "utf8"), "总体设计");
-  for (const repo of ["1-core", "2-api"]) assert.equal(readFileSync(join(archive, "source-materials", "repositories", repo, ".mae-flow-work", "REQ1", "spec.md"), "utf8"), repo);
+  assert.equal(readFileSync(join(archive, ".mae-flow-chain.md"), "utf8"), "总体工作稿");
+  for (const repo of ["1-core", "2-api"]) {
+    const saved = join(archive, "source-materials", "repositories", repo);
+    assert.equal(readFileSync(join(saved, ".mae-flow-work", "REQ1", "spec.md"), "utf8"), repo);
+    assert.equal(readFileSync(join(saved, ".mae-flow-chain.md"), "utf8"), repo);
+  }
+});
+
+test("仅有固定工作稿也能回收，再次打开原文档仍是 Agent 的最终稿", () => {
+  const { workspace, dataDir } = fullWorkspace();
+  const cwd = join(workspace, "notify-service");
+  unlinkSync(join(cwd, ".mae-flow.json"));
+  writeFileSync(join(cwd, ".mae-flow-chain.md"), "修订后的 Story");
+  writeFileSync(join(cwd, ".mae-flow-unit.md"), "修订后的任务书");
+  const result = reclaimWorkspace(workspace, { dataDir });
+  assert.equal(result.refused, undefined);
+  assert.ok(!existsSync(cwd));
+  const archive = join(workspace, ARCHIVED_DOCUMENTS_DIR);
+  assert.equal(resolveArtifactRoot(workspace, cwd), archive);
+  const sources = { taskMaterialRoot: workspace };
+  assert.equal(readArtifact(archive, "task-materials/chain-plan.md", sources)?.content, "修订后的 Story");
+  assert.equal(readArtifact(archive, "task-materials/unit-brief.md", sources)?.content, "修订后的任务书");
+});
+
+test("工作稿是符号链接、硬链接、断链或非普通文件时，保留代码现场和其他文稿", () => {
+  const { workspace, dataDir } = fullWorkspace();
+  const cwd = join(workspace, "notify-service"), doc = join(cwd, ".mae-flow-chain.md");
+  writeFileSync(join(cwd, ".mae-flow-unit.md"), "需要保留的最终稿");
+  const otherFile = join(dataDir, "其他文件");
+  writeFileSync(otherFile, "其他文件正文");
+  for (const target of [otherFile, join(dataDir, "不存在")]) {
+    symlinkSync(target, doc);
+    const result = reclaimWorkspace(workspace, { cwd, dataDir });
+    assert.match(result.refused!, /文档保存失败/);
+    assert.deepEqual(result.removed, []);
+    unlinkSync(doc);
+  }
+  linkSync(otherFile, doc);
+  assert.match(reclaimWorkspace(workspace, { cwd, dataDir }).refused!, /文档保存失败/);
+  unlinkSync(doc);
+  mkdirSync(doc);
+  assert.match(reclaimWorkspace(workspace, { cwd, dataDir }).refused!, /文档保存失败/);
+  assert.equal(readFileSync(join(cwd, ".mae-flow-unit.md"), "utf8"), "需要保留的最终稿");
+});
+
+test("再次回收时，已删工作稿不会从上次归档或派发原稿中重新出现", () => {
+  const { workspace, dataDir } = fullWorkspace();
+  const cwd = join(workspace, "notify-service"), archive = join(workspace, ARCHIVED_DOCUMENTS_DIR);
+  const files = [".mae-flow-chain.md", ".mae-flow-unit.md"];
+  for (const file of files) writeFileSync(join(cwd, file), "上次最终稿");
+  assert.equal(reclaimWorkspace(workspace, { cwd, dataDir }).refused, undefined);
+  for (const file of files) assert.ok(existsSync(join(archive, file)));
+
+  mkdirSync(join(cwd, ".git"), { recursive: true });
+  writeFileSync(join(cwd, ".mae-flow-order.json"), JSON.stringify({
+    需求文档: ".mae-flow-unit.md", 工号: "owner", execution_contract: { host_authority: "private" },
+  }));
+  assert.equal(reclaimWorkspace(workspace, { dataDir }).refused, undefined);
+  assert.ok(!existsSync(cwd));
+  for (const file of files) assert.ok(!existsSync(join(archive, file)));
+  assert.deepEqual(JSON.parse(readFileSync(join(archive, ".mae-flow-order.json"), "utf8")), { 需求文档: ".mae-flow-unit.md" });
+  const root = resolveArtifactRoot(workspace, cwd);
+  assert.equal(root, archive);
+  for (const name of ["chain-plan.md", "unit-brief.md"]) {
+    assert.equal(readArtifact(root, `task-materials/${name}`, { taskMaterialRoot: workspace }), undefined);
+  }
+});
+
+test("旧单只派发了方案，再次回收时保留尚未下发的任务书归档", () => {
+  const { workspace, dataDir } = fullWorkspace(), cwd = join(workspace, "notify-service");
+  const archive = join(workspace, ARCHIVED_DOCUMENTS_DIR);
+  mkdirSync(archive);
+  writeFileSync(join(archive, ".mae-flow-chain.md"), "上次方案");
+  writeFileSync(join(archive, ".mae-flow-unit.md"), "上次任务书的最终稿");
+  writeFileSync(join(cwd, ".mae-flow-order.json"), JSON.stringify({ 需求文档: ".mae-flow-chain.md" }));
+  assert.equal(reclaimWorkspace(workspace, { cwd, dataDir }).refused, undefined);
+  assert.ok(!existsSync(join(archive, ".mae-flow-chain.md")));
+  assert.equal(readArtifact(archive, "task-materials/unit-brief.md", { taskMaterialRoot: workspace })?.content,
+    "上次任务书的最终稿");
 });
 
 test("文档无法安全保存时不删除代码，未知目录和错误 cwd 也不能成为清理目标", () => {

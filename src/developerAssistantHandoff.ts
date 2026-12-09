@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { runSafeWorktreeGit } from "./safeGit.ts";
+import type { TaskDeliverySummary } from "./taskDeliverySummary.ts";
 import {
   AGENT_PLATFORM_PATHSPECS,
   AGENT_PLATFORM_ROOTS,
@@ -76,6 +77,30 @@ export interface DeveloperAssistantHandoff {
   paths_truncated?: boolean;
   derived_only?: boolean;
   message: string;
+  /** 交回时已观察到的远端事实，供回看，不能据此批准当前工作区。 */
+  previous_publication?: Pick<TaskDeliverySummary,
+    "mr_url" | "mr_id" | "source_branch" | "target_branch" | "git_push" | "sha" | "pipeline" | "pipeline_trigger" | "pipeline_run_id" | "checks" | "attested">;
+}
+
+export function publicationAtHandoff(delivery?: TaskDeliverySummary): DeveloperAssistantHandoff["previous_publication"] {
+  if (!delivery?.git_push && !delivery?.sha) return undefined;
+  const { mr_url, mr_id, source_branch, target_branch, git_push, sha, pipeline, pipeline_trigger, pipeline_run_id, checks, attested } = delivery;
+  return { mr_url, mr_id, source_branch, target_branch, git_push, sha, pipeline, pipeline_trigger, pipeline_run_id, checks, attested };
+}
+
+/** 接手修改的是工作区。远端 MR 身份、分支上其他人的提交与增量比较起点仍然有效。 */
+export function deliveryAfterWorkspaceChange(delivery: TaskDeliverySummary): TaskDeliverySummary {
+  const { initial_mr, final_mr, mr_url, mr_id, mr_participants, source_branch, target_branch, mr_state,
+    merged_sha, takeover_remote_end, foreign_commits, last_reviewed_head, loop } = delivery;
+  const review = loop?.workspace_review_recheck_required ? {
+    kind: "review" as const, review_source: "workspace" as const, state: "repairing" as const,
+    round: loop.round, max: loop.max, review_ids: loop.review_ids,
+    workspace_review_pending: loop.workspace_review_pending, workspace_review_recheck_required: true,
+    workspace_review_annotation_ids: loop.workspace_review_annotation_ids,
+  } : undefined;
+  return { initial_mr, final_mr, mr_url, mr_id, mr_participants, source_branch, target_branch, mr_state,
+    merged_sha, takeover_remote_end, foreign_commits, last_reviewed_head, loop: review,
+    last_push_base_sha: delivery.git_push?.sha ?? delivery.last_push_base_sha };
 }
 
 export interface DeveloperAssistantChangedPathSummary {
@@ -126,7 +151,7 @@ export function summarizeDeveloperAssistantChangedPaths(
   return {
     paths,
     total: unique.length,
-    truncated: useful.length > paths.length,
+    truncated: useful.length > paths.length || useful.some((path) => path.length > 500),
     derivedOnly: unique.length > 0 && useful.length === 0,
   };
 }
@@ -307,7 +332,7 @@ export function captureDeveloperAssistantWorktree(
   const pathFingerprints = Object.fromEntries(paths.map((path) =>
     [path, fingerprintPath(root, path, readBudget)]));
   const fingerprint = createHash("sha256")
-    .update(sha).update("\0").update(JSON.stringify(candidates))
+    .update(sha).update("\0").update(JSON.stringify(candidates.filter(path => !knownGenerated(path))))
     .update("\0").update(JSON.stringify(pathFingerprints)).digest("hex");
   return {
     sha,
@@ -328,13 +353,15 @@ export function beginDeveloperAssistantHandoff(
   if (previous && previous.state !== "returned") {
     return {
       ...previous,
-      id: previous.id ?? randomUUID(),
+      // 已冻结的交回可能已经送达内核。用户又开始写时必须区分新的改动。
+      id: previous.finished_at ? randomUUID() : previous.id ?? randomUUID(),
       state: "running",
       current: undefined,
       finished_at: undefined,
       changed_paths: undefined,
       paths_truncated: undefined,
       derived_only: undefined,
+      previous_publication: undefined,
       message: "开发助手正在处理，主任务继续保持暂停",
     };
   }
@@ -378,7 +405,7 @@ export function finishDeveloperAssistantHandoff(
     finished_at: at,
     changed_paths: changedPaths,
     paths_truncated: pathsTruncated,
-    derived_only: changed && changedPaths.length === 0
+    derived_only: changed && changedPaths.length === 0 && !pathsTruncated && handoff.initial.sha === current.sha
       && Boolean(handoff.initial.derived_only || current.derived_only),
     message: changed
       ? handoff.initial.sha !== current.sha

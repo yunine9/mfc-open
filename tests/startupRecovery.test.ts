@@ -109,5 +109,9 @@ test("正式启动入口先监听后恢复，回收不抢在监听之前", () =>
   const source = readFileSync(join(process.cwd(), "src/executionRuntime.ts"), "utf8");
   assert.ok(source.indexOf("server.listen(port") < source.indexOf("startup.run(restoreTasks"));
   assert.match(source, /const recovered = await trace\.phase\("task_recovery", async \(\) => service\.recover\(\)\)/);
-  assert.ok(source.indexOf("startup.run(restoreTasks") < source.indexOf("setImmediate(() => void sweepStorage())"));
+  const ready = source.indexOf("if (await startup.run(restoreTasks, console.error) && !terminating)");
+  assert.ok(ready >= 0);
+  for (const cleanup of ["setTimeout(issueDiskSweep", "setInterval(issueDiskSweep", "setImmediate(() => void sweepStorage())"]) {
+    assert.ok(source.indexOf(cleanup) > ready, cleanup);
+  }
 });

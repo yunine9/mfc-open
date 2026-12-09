@@ -719,7 +719,7 @@ test("完整计划扫描排除说明中的秘密，拒绝后保留原计划", ()
     f.work.saveDocument({ id: "plan", title: "规划", content: "# 规划\n规则与例外。" });
     f.work.setPlan({ document_ids: ["guide", "exceptions"], work_document_id: "plan" });
     const previous = readFileSync(f.file, "utf8");
-    assert.throws(() => f.work.setPlan({ document_ids: ["guide"], work_document_id: "plan", exclusions: [{ document_id: "exceptions", reason: "api_key: sk_live_fixture1234" }] }), /密钥/);
+    assert.throws(() => f.work.setPlan({ document_ids: ["guide"], work_document_id: "plan", exclusions: [{ document_id: "exceptions", reason: "api_key: " + ["sk", "test", "SyntheticFixtureOnly12345"].join("_") }] }), /密钥/);
     assert.equal(readFileSync(f.file, "utf8"), previous);
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });

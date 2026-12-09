@@ -14,7 +14,7 @@ interface EvidenceReference { version: 1; file: string }
 /** 主文件保存任务状态，研究记录独立追加，避免每条记录重写所有文稿。 */
 export class DomainKnowledgeStore {
   private evidence = new Map<string, EvidenceState>();
-  constructor(private log?: (message: string) => void) {}
+  constructor(private log?: (message: string, path: string) => void) {}
 
   read(path: string): unknown {
     const stored = JSON.parse(readFileSync(path, "utf8"));
@@ -24,7 +24,7 @@ export class DomainKnowledgeStore {
       if (reference?.version !== 1 || typeof reference.file !== "string" || !/^evidence-[a-f0-9-]{36}\.jsonl$/.test(reference.file)) throw new Error("研究记录文件引用不正确");
       const file = join(dirname(path), reference.file);
       if (!existsSync(file)) throw new Error("研究记录文件缺失");
-      const rows = readAppendOnlyJsonl<Record<string, unknown>>(file, { middleCorrupt: "throw", log: this.log });
+      const rows = readAppendOnlyJsonl<Record<string, unknown>>(file, { middleCorrupt: "throw", log: this.log && (message => this.log?.(message, file)) });
       if (rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) throw new Error("研究记录格式不正确");
       job.evidence = rows;
       this.evidence.set(path, { file: reference.file, snapshot: structuredClone(rows) });

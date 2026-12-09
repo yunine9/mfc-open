@@ -1,5 +1,5 @@
 /**
- * 环境管理(ADR-0020;票 #149 前端半边):全局网管环境台账的页签。
+ * 环境管理(ADR-0020;票 #149 前端半边):全局服务环境台账的页签。
  *
  * Tailwind/shadcn 第一页,#146 触碰即迁约束的第一个适用对象:样式全走
  * 工具类 + components/ui 的 shadcn 组件皮,根元素挂 .tw-root 做 scoped
@@ -291,7 +291,7 @@ export function EnvironmentRegistry() {
             className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-line px-6 py-12 text-center">
           <p className="text-base font-medium">还没有环境</p>
           <p className="max-w-md text-sm text-muted-foreground">
-            点「新增环境」录入第一台网管环境(主 IP、形态、端口、后台密码),
+            点「新增环境」录入第一台服务环境(主 IP、形态、端口、后台密码),
             之后登记问题、处理问题需要环境时直接选,不用重复手填。
           </p>
           <Button size="sm" onClick={() => setEditor({})}>新增环境</Button>

@@ -24,7 +24,7 @@ import { useMemo, useRef, useState } from "react";
 import {
   ISSUE_STATUS_TEXT,
   type IssueStatus,
-  type IssueSummary,
+  type IssueListRow,
 } from "./api";
 import { TeamIssueCard } from "./issues/TeamIssueCard";
 import { Empty, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/Empty";
@@ -43,7 +43,7 @@ type IssueScope = "all" | "action" | "stale" | "wip" | "waiting" | "verify";
 
 const SCOPE_STALE_AFTER_MS = STALE_AFTER_MS;
 
-function inScope(issue: IssueSummary, scope: IssueScope, now: number): boolean {
+function inScope(issue: IssueListRow, scope: IssueScope, now: number): boolean {
   if (scope === "action") {
     return ["waiting_user", "idle", "failed"].includes(issue.status);
   }
@@ -160,7 +160,7 @@ function FeatureLedger({ rows, stats, cell, onSelectCell }: {
 }
 
 export function TeamIssueWorld({ issues }: {
-  issues: IssueSummary[];
+  issues: IssueListRow[];
 }) {
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<IssueScope>("all");
@@ -347,7 +347,7 @@ export function TeamIssueWorld({ issues }: {
  * ADR-0045 撤出本域)经 onOpenDeliveryAnalytics 页内直切交付分析
  * 「DTS」页签——团队页签没有独立 URL,不做 href 深链。 */
 export function TeamIssueArchive({ issues, onOpenDeliveryAnalytics }: {
-  issues: IssueSummary[];
+  issues: IssueListRow[];
   /** 交付统计跳转(App 层注入:切 deliveryAnalysis 视图并落「DTS」
    * 页签);缺席不渲染入口。 */
   onOpenDeliveryAnalytics?: () => void;

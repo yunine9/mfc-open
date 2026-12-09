@@ -1,3 +1,4 @@
+import { addDataIntegrityNotice, reportDataIntegrity } from "./dataIntegrity.ts";
 /**
  * 团队 Skill 资产库(可写管理面):货架的写半边。
  *
@@ -368,7 +369,7 @@ function scanSecretText(path: string, text: string): void {
 }
 
 /** 上传即归一权限:普通文件 0644，程序与目录 0755。显式 chmod 而不是信 umask,
- * 内网容器 uid 与服务账号对不上是已知事实,只有权限位救得了它。 */
+ * 私有网络容器 uid 与服务账号对不上是已知事实,只有权限位救得了它。 */
 function normalizePermissions(root: string): void {
   chmodSync(root, 0o755);
   for (const entry of readdirSync(root, { withFileTypes: true })) {
@@ -893,7 +894,7 @@ export function submitHostSkill(
   });
 }
 
-/** 逐条读取台账；坏件保留原字节，并通过现有告警渠道点名。 */
+/** 逐条读取台账，保留无法读取的原记录，并记入服务端诊断。 */
 export function listSkillSubmissions(
   dataDir: string,
   warnings?: string[],
@@ -906,7 +907,8 @@ export function listSkillSubmissions(
     let entries: Dirent[];
     try { entries = readdirSync(join(root, dir.name), { withFileTypes: true }); }
     catch (error) {
-      warnings?.push(`记录损坏：${SUBMISSIONS_DIR}/${dir.name}，无法读取提交目录；${recordReadReason(error)}`);
+      reportDataIntegrity(dataDir, join(root, dir.name), error, { area: "skill-submissions", operation: "读取提交目录" });
+      addDataIntegrityNotice(warnings);
       continue;
     }
     for (const entry of entries) {
@@ -914,8 +916,10 @@ export function listSkillSubmissions(
       try {
         records.push(readSubmission(dataDir, dir.name, entry.name));
       } catch (error) {
-        warnings?.push(error instanceof SkillLibraryError ? error.message
-          : `记录损坏：${SUBMISSIONS_DIR}/${dir.name}/${entry.name}/submission.json；${recordReadReason(error)}`);
+        if (!(error instanceof SkillLibraryError && error.cause)) {
+          reportDataIntegrity(dataDir, join(root, dir.name, entry.name, "submission.json"), error, { area: "skill-submissions", task_id: entry.name });
+        }
+        addDataIntegrityNotice(warnings);
       }
     }
   }
@@ -968,7 +972,8 @@ function readSubmission(
     if (!validSubmission(record, directory, id)) throw new Error("审核记录形状不完整或基线缺失");
     return record;
   } catch (error) {
-    throw new SkillLibraryError(`记录损坏：${SUBMISSIONS_DIR}/${directory}/${id}/submission.json；${recordReadReason(error)}`);
+    reportDataIntegrity(dataDir, path, recordReadReason(error), { area: "skill-submissions", operation: "读取提交记录", task_id: id });
+    throw new SkillLibraryError("Skill 提交记录暂时无法读取", { cause: error });
   }
 }
 
@@ -1058,7 +1063,7 @@ export function approveSkillSubmission(
   });
 }
 
-/** 服务启动只接续已审批的意图；单条失败保留原记录并点名，不能阻挡邻居。 */
+/** 服务启动只接续已审批的意图，单条失败保留原记录，其余审批继续。 */
 export function recoverSkillSubmissions(dataDir: string, warnings: string[] = []): Promise<void> {
   return approvalWithinBudget(checkBudget => {
     const records = listSkillSubmissions(dataDir, warnings);
@@ -1071,7 +1076,8 @@ export function recoverSkillSubmissions(dataDir: string, warnings: string[] = []
         try { finishApproval(dataDir, record, prepared, checkBudget); }
         finally { rmSync(prepared.stagingRoot, { recursive: true, force: true }); }
       } catch (error) {
-        warnings.push(`审核通过尚未完成：${path}；${error instanceof Error ? error.message : String(error)}`);
+        reportDataIntegrity(dataDir, path, error, { area: "skill-submissions", operation: "恢复审批记录", task_id: record.id });
+        addDataIntegrityNotice(warnings);
       }
     }
   });

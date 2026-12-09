@@ -85,7 +85,7 @@ class HookEventAdapter:
 
         acd904b 的铁律"不往没开工的仓写文件"防的是随便一条消息就写脏任意仓;
         但用户点名要交付时顾虑不成立:他就是要在这个仓开工。第一版修法是打印
-        插件绝对路径让 Agent 抄——内网实测 Agent 把 Windows 长路径抄错了两处
+        插件绝对路径让 Agent 抄——私有网络实测 Agent 把 Windows 长路径抄错了两处
         (mae-flow\\.py、丢反斜杠)。路径接力本身就是错的:铺桥是机器的活,
         Agent 从头到尾只该知道 .mae-flow-work/bin/mae-flow.py 这一个短路径。
         只有铺不动(权限/只读)才降级递路径——那是宿主故障,本就不该常见。
@@ -98,7 +98,7 @@ class HookEventAdapter:
         # 覆盖),而判严的代价是用户开不了工。原来复用了 _explicit_flow_start_prompt
         # ——那是给"终态重入"设计的,只认裸 /mae-flow 命令;真实输入
         # "/mae-flow\n交付 REQ…" 里 action 取到"交付",不在白名单,于是一律不铺。
-        # 内网首战就是栽在这:判据永远 False,模型只好自己去找 python 和插件路径。
+        # 私有网络首战就是栽在这:判据永远 False,模型只好自己去找 python 和插件路径。
         from .project_launcher import wants_delivery
         if not wants_delivery(payload.get("prompt") or ""):
             return
@@ -173,7 +173,7 @@ class HookEventAdapter:
     def inject(self, payload, session_start):
         # 全新仓(INACTIVE)的 userprompt/sessionstart 也落在这里——首次铺桥必须
         # 挂在这条路上。之前误挂进 corrupt 分支(只在状态文件损坏时走),
-        # 于是内网首战完全没生效:模型照旧自己去找 python 和插件路径。
+        # 于是私有网络首战完全没生效:模型照旧自己去找 python 和插件路径。
         # 教训:验证要打真实入口,不能只测自己新写的那段函数。
         self._offer_first_entry(
             "sessionstart" if session_start else "userprompt", payload)

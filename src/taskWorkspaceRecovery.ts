@@ -1,6 +1,8 @@
 import { existsSync, realpathSync, readdirSync } from "node:fs";
 import { basename, join, resolve, sep as pathSep } from "node:path";
-import type { TaskSummary } from "./taskService.ts";
+import { resolveArtifactRoot } from "./artifacts.ts";
+import { analysisRepositories } from "./taskRepositories.ts";
+import type { TaskSummary } from "./taskSummary.ts";
 
 /**
  * 从单号目录恢复真实代码现场。task.json 里的 cwd 是加速索引，不是真相：
@@ -35,7 +37,8 @@ export function recoverTaskCwd(
       return { actual, presented: resolve(candidate) };
     } catch { return undefined; }
   };
-  const analysis = ((summary.repositories?.length ?? 0) > 1
+  const repositories = analysisRepositories(summary);
+  const analysis = (repositories.length > 1
       || summary.requirement_analysis_requested === true)
     && !summary.parent_task_id;
   const valid = (candidate: string, mustBeInside = true): string | undefined => {
@@ -62,7 +65,7 @@ export function recoverTaskCwd(
   if (analysis) return valid(join(root, "repositories"));
 
   const repo = summary.repo_url
-    ?? (summary.repositories?.length === 1 ? summary.repositories[0] : undefined);
+    ?? (repositories.length === 1 ? repositories[0] : undefined);
   if (repo) {
     const expected = valid(join(root,
       basename(repo).replace(/\.git$/, "") || "repo"));
@@ -77,3 +80,25 @@ export function recoverTaskCwd(
   } catch { return undefined; }
 }
 
+/** 检视产物的根:与 /artifacts 路由同一口径——批注重锚定回头读的
+ * 必须是人当初圈的那份材料,两处口径分家就会出现"页面上有、重锚定
+ * 说没有"。 */
+export function resolveTaskArtifactRoot(
+  summary: TaskSummary,
+  taskCwd: string | undefined,
+  isRequirementAnalysis: () => boolean,
+): string | undefined {
+  // 某些演练/旧任务把 taskCwd 指向任务目录，而该目录也可能因团队
+  // 知识投影含 `.mae-flow-work`；它不是 Git 代码现场，不能抢在真正
+  // 的 `<workspace>/<repo>` 前面。全局分析现场是 repositories 容器目录，
+  // 自身没有 .git；转拆分后必须优先它，不能又读到留下来的旧编码仓。
+  const cwd = taskCwd && (
+    existsSync(join(taskCwd, ".git"))
+    || existsSync(join(taskCwd, ".mae-flow.json"))
+    || (isRequirementAnalysis()
+      && resolve(taskCwd) === resolve(summary.workspace, "repositories")))
+    ? taskCwd : undefined;
+  if (cwd && existsSync(join(cwd, ".git"))) return cwd;
+  return recoverTaskCwd(summary, summary.workspace, taskCwd)
+    ?? resolveArtifactRoot(summary.workspace, cwd);
+}

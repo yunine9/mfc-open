@@ -32,7 +32,7 @@ async function platform(handler: (request: Request) => { status?: number; body: 
       seen.push(entry);
       const reply = handler(entry);
       response.writeHead(reply.status ?? 200, { "content-type": "application/json" });
-      response.end(JSON.stringify(reply.body));
+      response.end(JSON.stringify({ ...(reply.body as object), description: { status: "sent" } }));
     });
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -70,7 +70,7 @@ function fixture(platformUrl: string, repos = REPOS) {
   const tool = tools.find(item => item.name === "create_mr")!;
   return {
     dir, state, watches,
-    run: (repo = repos[0]) => tool.execute("test", { repo }),
+    run: (repo = repos[0]) => tool.execute("test", { repo, description: "说明问题和实际修复" }),
     saved: () => JSON.parse(readFileSync(join(dir, "issue.json"), "utf-8")) as IssueSessionState,
   };
 }

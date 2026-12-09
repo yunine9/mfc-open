@@ -12,6 +12,9 @@ import type { PrePushExecutionAttestation } from "./prePushVerification.ts";
 import { describeAgentPlatformRoots } from "./agentPlatformPaths.ts";
 import { DEFAULT_COMMIT_CONVENTION } from "./commitPolicy.ts";
 import { withoutShellRedirections } from "./shellRedirections.ts";
+import { WARMUP_NOTES_PATH } from "./warmupAgent.ts";
+import { TASK_LOCAL_TEST_GUIDANCE } from "./taskTestGuidance.ts";
+import { PRESERVE_PIPELINE_REPAIR_BEHAVIOR } from "./pipelineRepairGuidance.ts";
 
 export type PrePushFailureKind = "code_failure" | "infrastructure_failure";
 
@@ -321,7 +324,7 @@ export function prePushSecurityDecision(
   }
 
   // clean 生命周期交给真实构建工具；Agent 不需要原始递归强删能力。
-  // 例外(内网实锤:playbook 教它删陈旧 CMake 生成目录,门禁却一刀切
+  // 例外(私有网络实锤:playbook 教它删陈旧 CMake 生成目录,门禁却一刀切
   // 拦所有 rm -rf,自相矛盾):目标**全部**是公认构建产物路径时放行。
   // 判不了的(变量/反引号/绝对路径/..)一律按拒处理,fail-closed。
   // 同时拦住 find -delete，防止工作区被不可恢复地批量清空。
@@ -440,7 +443,7 @@ export function isPlatformWorkPath(path: string): boolean {
  *
  * 2026-09-03 用户拍板去掉"必须发生在最后一次代码修改之后"的硬约束:那条
  * 防的是"改完没重跑拿旧绿灯"的走神,本仓记录里一例没发生过,记录在案的
- * 全是反过来——模型真跑了真绿了被冤枉(2026-08-21 整链试跑;内网 task-31
+ * 全是反过来——模型真跑了真绿了被冤枉(2026-08-21 整链试跑;私有网络 task-31
  * 写了一笔构建笔记就被判失效,两轮后 code_failure)。这道闸不是最终裁判,
  * 真裁判是绑 SHA 的流水线,旧绿灯漏过去的代价有界且自动修复;误判的代价
  * 是当场多跑一轮重型编译再把人叫来。顺序事实降级为"展示":见
@@ -458,7 +461,7 @@ export function verifyPrePushEvidence(
   if (!unmatchedReportedCommands(successful, report).length) return "";
   // 2026-09-04 用户拍板再降一级:上报命令与实跑对不上,但本会话确实成功
   // 跑过重型构建命令的,放行,把"对不上"写进收据让人在推送确认时自己判。
-  // 内网 task-38 实锤:模型真改真跑真绿,只因实跑带了 `> /dev/null 2>&1`、
+  // 私有网络 task-38 实锤:模型真改真跑真绿,只因实跑带了 `> /dev/null 2>&1`、
   // 变量加了引号、上报把三条 UT 合成一条加了中文说明,就被判"没跑过"。
   // 使命本来就允许简写(不必带 cd 前缀),等于明示可以整理——一整理就挂,
   // 是设计与使命自相矛盾,不是模型走神。这道闸真正要防的只有"凭空报
@@ -632,15 +635,19 @@ export function prePushMission(
     `任务：${request.taskId}；待验证 HEAD：${request.sha}；目标分支：${request.branch}`,
     `需求背景：${request.requirement}`,
     "",
-    "你的唯一目标：在当前仓库找到真实构建方式，完成编译与单元测试；遇到代码或测试问题就直接修复，",
-    "然后重新执行编译和 UT，直至两项都通过。可以自由检查源码、测试、pom/build/CMake/package 配置，",
-    "但不要顺手重构无关代码。代码修改使用 Edit/Write 工具，不要用 shell 文本替换伪装修改。",
+    `开工先读已有的 ${WARMUP_NOTES_PATH}，优先沿用其中记录的执行目录和构建入口。`,
+    "笔记缺失或与当前仓库配置不符时再查找入口。在当前 HEAD 实际执行编译和 UT。",
+    TASK_LOCAL_TEST_GUIDANCE,
+    "C++/native 确实找不到定向入口时可运行全量单测，并在 summary 说明原因。",
+    "按失败证据修复编译或单元测试问题，再重新执行编译和 UT。可以检查源码、测试和构建配置。",
+    PRESERVE_PIPELINE_REPAIR_BEHAVIOR,
+    "需求意图不明确时，以 code_failure 报告冲突。避免改动无关代码。代码修改使用 Edit/Write 工具，不要用 shell 文本替换。",
     "如有修改，按下面的明确规范提交到本地 HEAD；禁止 push、改 remote、读取或写入任何凭据：",
     `- ${request.commitConvention?.trim() || DEFAULT_COMMIT_CONVENTION}`,
     "- 提交前用 git log -1 --format=%s 自检标题；不要使用 fix: / feat: / chore: 这类 Conventional Commits 简写。",
     `如果此前误带了文件，可以用 git restore --source=${request.baseline} -- <具体文件>`
       + "、git checkout <提交> -- <具体文件> 或 git reset --soft 重新整理本地 commit；"
-      + "精确文件回退允许，全树/通配回退和 reset --hard 仍禁止。",
+      + "仅用于清理误带内容。不得用这些命令回退已有业务行为。全树/通配回退和 reset --hard 仍禁止。",
     // 这句话必须与 prePushSecurityDecision 的 rm 白名单同一口径:之前
     // 写成一刀切"禁止递归强删",与 playbook"删掉陈旧 CMake 生成目录"
     // 正面打架,听话的模型永远修不好陈旧 configure。同时定调:删产物
@@ -672,12 +679,6 @@ export function prePushMission(
     "同一份代码内容不要原样重复执行同一条重型编译/测试命令：首次失败后先读日志、"
       + "修代码或运行更小范围的定向检查；只有代码改变或确认属于短暂环境抖动时才重试。"
       + "Cloud 会复用同一代码内容上已经成功的相同命令，并在连续失败且代码未变化时阻止第三次空跑。",
-    "Build-Fix 不跑全仓 UT：一次全量可能耗时一小时，不应在每轮修复里重复执行。"
-      + "只跑本次改动或当前失败直接影响的模块、测试类、suite/case；全量回归由远端权威流水线负责。"
-      + "Java/JS/Go/Rust/Python 这类有标准定向入口的，平台会直接拦下无过滤的全量命令，"
-      + "换成显式选择器即可。C++/native 平台只提示不拦：先老实找仓库支持的定向方式"
-      + "（DT include、ctest -R、runner 的 suite/case 过滤），确实找不到就照常跑全量，"
-      + "并在 summary 里写清为什么没能定向——不要因此停下不跑 UT。",
     "",
     // 原文要求"与实际 Bash 调用完全一致",但模型实际发的是带 cd 前缀和
     // 退出码后缀的长命令,做不到逐字节回抄——这条契约把闸卡死过(实测)。
@@ -699,13 +700,8 @@ export function prePushMission(
     // test 字样的仓),所以这里必须说到明面上——这条靠的是嘱咐,不是闸。
     // 措辞不许夸大宿主的核对能力:它核的是"你上报的命令确实成功跑过",
     // 核不出那条命令跑的是编译还是测试。
-    "unit_test 必须填**真跑过的定向测试**命令（Java 编译栏可用"
-      + " `mvn package -DskipTests`，UT 栏使用带 `-pl` / `-Dtest` 的测试命令；"
-      + "C++ 使用仓库 DT include、runner suite/case 或 `ctest -R` 过滤；JS 使用测试文件/用例过滤），"
-      + "**不能把编译命令填进 UT 栏顶账**：只编译不跑 UT 等于这一关没做，"
-      + "代价是把没测过的代码推上去烧流水线。"
-      + "C++/native 仓确实找不到可用的定向入口时，可以跑全量 UT 并在 summary 写清原因；"
-      + "其他生态没有定向入口时如实报 code_failure 并写清楚。任何情况下都不要以编译代替 UT。",
+    "unit_test 填实际执行的测试命令，编译命令填 compile。"
+      + "找不到定向入口且未执行单测时，报告 code_failure 并说明原因。",
   ].join("\n");
 }
 

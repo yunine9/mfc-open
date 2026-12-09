@@ -21,16 +21,42 @@ function startServer(webRoot?: string) {
     dataDir, provider: "p", model: "m", modelsJson: {},
   });
   const server = createTaskServer(service, { webRoot });
-  return new Promise<{ base: string; close: () => void }>((ready) => {
+  return new Promise<{ base: string; close: () => void; service: TaskService }>((ready) => {
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address() as AddressInfo;
       ready({
         base: `http://127.0.0.1:${port}`,
         close: () => server.close(),
+        service,
       });
     });
   });
 }
+
+test("轻量需求列表省略正文，但正文搜索和单任务读取可用", async () => {
+  const { base, service, close } = await startServer();
+  const requirement = "未出现在任务标题中的条件\n" + "详细需求正文".repeat(5000);
+  try {
+    const task = service.create(requirement, { title: "用户可见的任务标题", deferQueue: true });
+    const [original, compact, search, workspace] = await Promise.all([
+      fetch(base + "/tasks"),
+      fetch(base + "/tasks?view=cards"),
+      fetch(base + "/tasks?view=search&q=" + encodeURIComponent("未出现在任务标题中的条件")),
+      fetch(base + `/tasks/${task.id}?view=workspace`),
+    ]);
+    const fullText = await original.text();
+    const cardText = await compact.text();
+    assert.ok(Buffer.byteLength(cardText) < Buffer.byteLength(fullText) / 10);
+    assert.equal(JSON.parse(cardText)[0].title, task.title);
+    assert.equal(JSON.parse(cardText)[0].status, task.status);
+    assert.deepEqual(await search.json(), { task_ids: [task.id] });
+    assert.equal((await workspace.json() as { requirement: string }).requirement, requirement);
+    assert.equal((await fetch(base + "/tasks/missing?view=workspace")).status, 404);
+  } finally {
+    close();
+    await service.shutdown();
+  }
+});
 
 /** 不走 fetch 的原始 HTTP GET:路径原样上线,不被客户端规范化。 */
 function rawGet(base: string, path: string): Promise<string> {
@@ -119,7 +145,7 @@ test("配 webRoot:index 与资产按类型出文件,API 与穿越各归各位", 
     assert.equal(apiDetail.status, 404);
     assert.match(apiDetail.headers.get("content-type") ?? "", /application\/json/);
 
-    // 问题会话工作台深链(通知服务通知的落点):GET /issues/:id 既是详情
+    // 问题会话工作台深链(小协作平台通知的落点):GET /issues/:id 既是详情
     // API 又是前端路由——判别式与 /tasks/:id 相同,浏览器导航(Accept
     // 要 text/html)拿 SPA 入口,程序 fetch(默认 Accept: */*)照旧拿
     // 问题流 API 的 JSON,契约零变化。

@@ -1,6 +1,6 @@
 import { StateConflictError } from "./humanGate.ts";
-import { bindArchifyArtifact, storyArchitecture } from "./storyArchitecture.ts";
-import { renderArchify } from "./archifyRender.ts";
+import { bindArchifyArtifact } from "./storyArchitecture.ts";
+import { readArchitectureInput, validateStoryArchitecture, type ArchitectureInput } from "./storyArchitectureValidation.ts";
 import { compileSemanticArchitecture } from "./semanticArchitecture.ts";
 import { readArchitectureStory } from "./storyArchitectureSource.ts";
 import { requirementDiff } from "./documentDiff.ts";
@@ -9,18 +9,24 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { AnnotationStore, type Annotation } from "./annotations.ts";
-import { listArtifactDocuments, readArtifact } from "./artifacts.ts";
+import { collectStoryInput, restoreAnalysisStoryInput, type StoryInput } from "./overallStoryInput.ts";
 import { auxiliarySessionEpoch } from "./auxiliarySessions.ts";
 import { TaskControlError, NotFoundError } from "./errors.ts";
 import { reanchorRequirementAnnotations } from "./requirementDocument.ts";
-import { parseDocumentReviewReceipts } from "./documentReviewReceipts.ts";
+import { readDocumentReviewDraft } from "./documentReviewReceipts.ts";
 import type { TaskSummary } from "./taskService.ts";
-import { OVERALL_STORY_ARTIFACT, readStoryState, readCurrentStory, storyHash,
-  storyPath, storyRevisionPath, writeStoryState, type StorySnapshot, type StoryState } from "./overallStoryStore.ts";
+import { OVERALL_STORY_ARTIFACT, readStoryState, readCurrentStory, readCurrentStoryArchitecture, storyHash,
+  storyPath, storyRevisionPath, writeStoryState, storySourceChanges,
+  type StorySourceChange, type StorySnapshot, type StoryState } from "./overallStoryStore.ts";
 
-export interface StoryInput extends StorySnapshot { files: Record<string, string> }
+export { collectStoryInput } from "./overallStoryInput.ts";
+export type { StoryInput } from "./overallStoryInput.ts";
 export interface StoryRun {
+  sourceChanges?: StorySourceChange[];
   architectureOnly?: boolean;
+  architectureError?: string;
+  assertCurrent?(): void;
+  validateDraft?(): Promise<void>;
   onProgress?(message: string): void;
   root: string; id: string; before: string; input: StoryInput; annotations: Annotation[]; signal: AbortSignal;
 }
@@ -30,44 +36,16 @@ export interface StoryStatus extends StoryState {
 }
 interface Owner { summary: TaskSummary }
 interface Options<T extends Owner> {
-  /** 分析未提供架构产物时自动补图；测试和固定剧本可关闭，默认开启。 */
+  /** 图源缺失或无效时自动调用 Agent；测试和固定剧本可关闭，默认开启。 */
   autoArchitecture?: boolean;
   task(id: string): T | undefined;
+  annotations?(task: T): AnnotationStore;
   artifactRoot(id: string): string | undefined;
   run(task: T, job: StoryRun): Promise<void>;
   ready(): void;
+  beforePublishReviews?(task: T, items: Annotation[]): void;
   published?(task: T, content: string, revision: string): void;
   log?(message: string): void;
-}
-
-/** 只汇总已拆分主任务，来源用真实文件摘要识别，不依赖频繁刷新的任务时间。 */
-export function collectStoryInput<T extends Owner>(task: T, options: Pick<Options<T>, "task" | "artifactRoot">): StoryInput {
-  const graph = task.summary.requirement_graph;
-  const files: Record<string, string> = { "requirement.md": task.summary.requirement };
-  files["decomposition.json"] = JSON.stringify({ repositories: graph?.repositories.map((r) => ({
-    id: r.id, name: r.name, task_id: r.task_id, scope: r.scope,
-    // 旧汇总稿保持原输入摘要形态，升级本身不能把历史设计标成过期。
-    ...(graph.source_document === "story.md" ? { responsibility: r.responsibility } : {}),
-  })), dependencies: graph?.dependencies }, null, 2);
-  const sources: StorySnapshot["sources"] = (graph?.repositories ?? []).map((r, index) => {
-    const source: StorySnapshot["sources"][number] = { id: r.id, name: r.name, task_id: r.task_id };
-    const child = r.task_id ? options.task(r.task_id) : undefined;
-    const root = child ? options.artifactRoot(child.summary.id) : undefined;
-    if (!child || !root) return { ...source, missing: "子任务 Story 尚不可读" };
-    try {
-      const docs = listArtifactDocuments(root).filter((d) => /(?:^|\/)story\.md$/i.test(d.name));
-      const ticket = child.summary.ticket ?? r.ticket;
-      const exact = ticket ? docs.filter((d) => d.name === `${ticket}/story.md`) : [];
-      const doc = ticket ? exact[0] : docs.length === 1 ? docs[0] : undefined;
-      if (!doc) return { ...source, missing: docs.length ? "存在多份 Story，无法确定当前版本" : "尚未产出 Story" };
-      const content = readArtifact(root, doc.name);
-      if (!content || content.truncated || !content.content.trim()) return { ...source, missing: "Story 为空、过大或不可读" };
-      files[`children/${index + 1}.md`] = content.content;
-      return { ...source, artifact: doc.name, sha256: storyHash(content.content), input_file: `children/${index + 1}.md` };
-    } catch { return { ...source, missing: "Story 读取失败" }; }
-  });
-  files["sources.json"] = JSON.stringify(sources, null, 2);
-  return { files, sources, fingerprint: storyHash(JSON.stringify(files)) };
 }
 
 export class OverallStoryCoordinator<T extends Owner> {
@@ -79,7 +57,12 @@ export class OverallStoryCoordinator<T extends Owner> {
     if (!task) throw new NotFoundError(`任务 ${id} 不存在`);
     return task;
   }
-  private store(task: T) { return new AnnotationStore(join(task.summary.workspace, "annotations.jsonl")); }
+  private store(task: T) {
+    return this.options.annotations?.(task) ?? new AnnotationStore(join(task.summary.workspace, "annotations.jsonl"));
+  }
+  private queued(task: T) {
+    return this.store(task).list().filter(item => item.status === "sent" && item.sent_via === "overall_story_queue");
+  }
   private eligible(task: T) { return !task.summary.parent_task_id
     && task.summary.requirement_graph?.stage === "confirmed"
     && (task.summary.requirement_graph.source_document === "story.md"
@@ -88,24 +71,18 @@ export class OverallStoryCoordinator<T extends Owner> {
   adoptAnalysis(id: string, content: string, by: string, architecture?: string,
     semanticArchitecture?: string): void {
     const task = this.owner(id);
-    if (this.active.has(id)) throw new TaskControlError("整体 Story 正在更新，请稍后重试");
     const state = this.recover(task);
+    if (this.active.has(id) && state.job?.kind !== "architecture") throw new TaskControlError("整体 Story 正在更新，请稍后重试");
     if (state.current) {
       const published = readCurrentStory(task.summary.workspace);
       if (published) this.options.published?.(task, published, state.current);
       return; // 重试不覆盖已发布版本，但补齐派生材料和通知。
     }
-    const input = collectStoryInput(task, this.options);
     const revision = randomUUID(), path = storyRevisionPath(task.summary.workspace, revision);
+    const input = collectStoryInput(task, this.options, { revision, content });
     const diff = requirementDiff("", content);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, content, { mode: 0o600 });
-    if (architecture?.trim()) {
-      try {
-        writeFileSync(storyRevisionPath(task.summary.workspace, revision, "architecture.json"),
-          bindArchifyArtifact(content, architecture), { mode: 0o600 });
-      } catch (error) { this.options.log?.(`分析 Story 的平台架构产物未采用：${String(error)}`); }
-    }
     writeFileSync(join(dirname(path), "inputs.json"), JSON.stringify(input), { mode: 0o600 });
     writeFileSync(join(dirname(path), "receipts.json"), "[]", { mode: 0o600 });
     writeFileSync(storyRevisionPath(task.summary.workspace, revision, "diff.patch"), diff.text, { mode: 0o600 });
@@ -116,44 +93,10 @@ export class OverallStoryCoordinator<T extends Owner> {
     state.confirmed = { revision, by, at: new Date().toISOString() };
     writeStoryState(task.summary.workspace, state);
     this.options.published?.(task, content, revision);
-    if (!architecture?.trim() && semanticArchitecture?.trim()) {
-      const controller = new AbortController();
-      const promise = Promise.resolve().then(async () => {
-        const artifact = await compileSemanticArchitecture(content, semanticArchitecture);
-        const projection = storyArchitecture(content, artifact);
-        const errors = projection.warnings.filter((message) => message.startsWith("平台架构产物"));
-        for (const diagram of projection.diagrams) {
-          const rendered = await renderArchify(diagram.source);
-          if (!rendered.html || rendered.error) errors.push(rendered.error || "架构图渲染失败");
-        }
-        if (!projection.diagrams.length || errors.length) throw new Error(errors.join("；") || "未生成可展示的架构图");
-        if (controller.signal.aborted || this.stopped || this.options.task(id) !== task) return;
-        const current = readStoryState(task.summary.workspace);
-        if (current.current !== revision) return;
-        writeFileSync(storyRevisionPath(task.summary.workspace, revision, "architecture.json"),
-          artifact, { mode: 0o600 });
-        current.job = undefined; current.error = undefined; current.error_kind = undefined;
-        writeStoryState(task.summary.workspace, current);
-      }).catch((error) => {
-        if (this.options.task(id) !== task || !existsSync(task.summary.workspace)) return;
-        const current = readStoryState(task.summary.workspace);
-        if (current.current !== revision) return;
-        current.job = undefined; current.error_kind = "architecture";
-        current.error = `架构语义编译失败：${error instanceof Error ? error.message : String(error)}`;
-        writeStoryState(task.summary.workspace, current);
-      }).finally(() => { this.active.delete(id); });
-      const current = readStoryState(task.summary.workspace);
-      current.job = { id: revision, by, started_at: new Date().toISOString(),
-        kind: "architecture", progress: "正在程序化布局模块协作图" };
-      writeStoryState(task.summary.workspace, current);
-      this.active.set(id, { promise, controller });
-    } else if (!architecture?.trim() && this.options.autoArchitecture !== false
-      && !this.stopped && task.summary.status !== "canceled" && !task.summary.parent_task_id
-      && !this.active.has(id)) {
-      // 已发布修订由上方早退去重；沿用手动补图的异步任务，不等待模型或重试。
-      try { this.generateArchitecture(id, "系统"); }
-      catch (error) { this.options.log?.(`分析 Story 自动补充架构图未启动 ${id}：${String(error)}`); }
-    }
+    this.startPublishedArchitecture(task, revision, content, {
+      legacy: architecture?.trim() ? architecture : undefined,
+      semantic: semanticArchitecture?.trim() ? semanticArchitecture : undefined,
+    });
   }
   private mutable(task: T) {
     if (task.summary.parent_task_id) throw new TaskControlError("请在主任务中生成、更新或确认整体 Story");
@@ -200,13 +143,23 @@ export class OverallStoryCoordinator<T extends Owner> {
     const task = this.owner(id), state = this.recover(task);
     const input = collectStoryInput(task, this.options);
     const current = state.revisions.find((r) => r.id === state.current);
-    const stale = Boolean(current && current.fingerprint !== input.fingerprint);
+    let previousFingerprint = current?.fingerprint;
+    if (current?.sources.some(source => source.task_id === id && source.missing)
+        && task.summary.requirement_graph?.source_document === "story.md") {
+      try {
+        const frozen: StoryInput = JSON.parse(readFileSync(storyPath(task.summary.workspace,
+          `revisions/${current.id}/inputs.json`), "utf8"));
+        previousFingerprint = restoreAnalysisStoryInput(task, frozen, true).fingerprint;
+      } catch { /* 旧来源不可恢复时仍显示待同步，不修改已发布记录。 */ }
+    }
+    const stale = Boolean(current && previousFingerprint !== input.fingerprint);
     const pending = this.store(task).list().filter((a) => a.artifact === OVERALL_STORY_ARTIFACT
       && ["draft", "sent"].includes(a.status)).length;
     const complete = task.summary.requirement_graph?.source_document === "story.md"
       || (input.sources.length > 0 && input.sources.every((s) => !s.missing));
     return { ...state, eligible: this.eligible(task), sources: input.sources, stale, pending_reviews: pending,
-      can_confirm: Boolean(this.eligible(task) && current && complete && !stale && !this.active.has(id) && !state.job && !pending && task.summary.status !== "canceled"),
+      can_confirm: Boolean(this.eligible(task) && current && complete && !stale
+        && (!this.active.has(id) || state.job?.kind === "architecture") && !pending && task.summary.status !== "canceled"),
       label: this.active.has(id) || state.job ? state.job?.kind === "architecture" ? "Agent 正在更新架构图" : "Agent 正在整理整体 Story" : !current ? "尚未生成整体 Story"
         : stale ? "子任务或需求已变化 · 待同步" : !complete ? "部分 Story 尚未产出"
           : pending ? "有检视意见待闭环" : state.confirmed?.revision === current.id ? "责任人已确认" : "待检视与确认" };
@@ -225,58 +178,155 @@ export class OverallStoryCoordinator<T extends Owner> {
     this.recover(task);
     if (this.active.has(id)) throw new TaskControlError("Story 或架构图正在更新，请稍后重试");
     const load = () => readArchitectureStory(task.summary, this.options.artifactRoot(id));
-    const document = load(), state = readStoryState(task.summary.workspace);
+    const document = load();
     if (!document?.content.trim()) throw new TaskControlError(task.summary.parent_task_id
       ? "尚未找到可读取的模块 Story，请先完成当前模块设计" : "尚未找到可读取的 Story，请先完成主任务分析");
     if (document.truncated) throw new TaskControlError("Story 超过读取上限，无法完整生成架构图");
-    const before = document.content;
-    this.options.ready();
-    const revision = state.current, jobId = randomUUID(), controller = new AbortController();
+    this.startArchitecture(task, by, document.content, () => load()?.content,
+      storyPath(task.summary.workspace, "architecture.json"));
+    return this.status(id);
+  }
+
+  /** 旧任务打开架构页时也能补图；轮询只观察同一份 Story 已经启动的生成工作。 */
+  ensureArchitecture(id: string, story: string): string {
+    const task = this.options.task(id);
+    if (!task || this.stopped || task.summary.status === "canceled" || task.summary.workspace_reclaimed_at)
+      return "当前任务已停止或工作区已回收";
+    if (!story.trim()) return "当前 Story 还没有设计内容";
+    const state = readStoryState(task.summary.workspace);
+    if (this.active.has(id)) return state.job?.progress ?? "正在等待当前 Story 更新完成";
+    if (this.options.autoArchitecture === false) return "当前环境未开启自动绘图";
+    if (state.architecture_error_story_sha256 === storyHash(story) && state.error) return state.error;
+    const load = () => readArchitectureStory(task.summary, this.options.artifactRoot(id));
+    try {
+      this.startArchitecture(task, "系统", story, () => {
+        const document = load();
+        return document?.truncated ? undefined : document?.content;
+      }, storyPath(task.summary.workspace, "architecture.json"));
+      return "正在根据当前 Story 自动生成架构图";
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  prepareAnalysisArchitecture(id: string, input: ArchitectureInput): void {
+    const task = this.owner(id);
+    const load = () => {
+      const published = readCurrentStory(task.summary.workspace);
+      if (published) return published;
+      const draft = readArchitectureStory(task.summary, this.options.artifactRoot(id));
+      return draft?.truncated ? undefined : draft?.content;
+    };
+    try {
+      const story = load();
+      if (story) this.startAutomaticArchitecture(task, story, load, storyPath(task.summary.workspace, "architecture.json"), input);
+    } catch (error) { this.options.log?.(`分析 Story 架构图预览未启动 ${id}：${String(error)}`); }
+  }
+
+  private startPublishedArchitecture(task: T, revision: string, story: string, input: ArchitectureInput) {
+    this.startAutomaticArchitecture(task, story, () => readCurrentStory(task.summary.workspace),
+      storyRevisionPath(task.summary.workspace, revision, "architecture.json"), input);
+  }
+
+  private startAutomaticArchitecture(task: T, story: string, load: () => string | undefined,
+    destination: string, input: ArchitectureInput) {
+    const id = task.summary.id;
+    if (this.stopped || task.summary.status === "canceled" || task.summary.parent_task_id || !story.trim()
+        || (!input.legacy?.trim() && !input.semantic?.trim() && this.options.autoArchitecture === false)) return;
+    try {
+      const published = readCurrentStoryArchitecture(task.summary.workspace, story);
+      if (published) {
+        if (!existsSync(destination)) writeFileSync(destination, published, { mode: 0o600 });
+        return;
+      }
+      if (readStoryState(task.summary.workspace).architecture_error_story_sha256 === storyHash(story)) return;
+      const active = this.active.get(id);
+      if (active) {
+        const epoch = auxiliarySessionEpoch(task);
+        void active.promise.then(() => {
+          if (!active.controller.signal.aborted && auxiliarySessionEpoch(task) === epoch && this.options.task(id) === task && load() === story) {
+            this.startAutomaticArchitecture(task, story, load, destination, input);
+          }
+        }).catch(error => this.options.log?.(`架构图后续任务未启动 ${id}：${String(error)}`));
+        return;
+      }
+      this.startArchitecture(task, "系统", story, load, destination, input);
+    } catch (error) { this.options.log?.(`分析 Story 自动补充架构图未启动 ${id}：${String(error)}`); }
+  }
+
+  private startArchitecture(task: T, by: string, before: string, load: () => string | undefined,
+    destination: string, input: ArchitectureInput = {}) {
+    const id = task.summary.id, state = readStoryState(task.summary.workspace);
+    const supplied = input.semantic || input.legacy;
+    if (!supplied) this.options.ready();
+    const jobId = randomUUID(), controller = new AbortController();
     const epoch = auxiliarySessionEpoch(task), root = storyPath(task.summary.workspace, `jobs/${jobId}`);
     state.job = { id: jobId, by, started_at: new Date().toISOString(), kind: "architecture", progress: "正在准备 Story 与绘图资料" };
-    state.error = undefined; state.error_kind = undefined; writeStoryState(task.summary.workspace, state);
+    state.error = undefined; state.error_kind = undefined; state.architecture_error_story_sha256 = undefined;
+    writeStoryState(task.summary.workspace, state);
     const progress = (message: string) => {
       if (controller.signal.aborted || this.options.task(id) !== task || !existsSync(task.summary.workspace)) return;
       const current = readStoryState(task.summary.workspace);
       if (current.job?.id !== jobId) return;
       current.job.progress = message; writeStoryState(task.summary.workspace, current);
     };
-    const promise = Promise.resolve().then(async () => {
-      mkdirSync(root, { recursive: true });
-      const previous = storyPath(task.summary.workspace, "architecture.json");
-      const reference = existsSync(previous) ? previous : revision ? storyRevisionPath(task.summary.workspace, revision, "architecture.json") : undefined;
-      if (reference && existsSync(reference)) writeFileSync(join(root, "architecture.json"), readFileSync(reference));
-      await this.options.run(task, { id: jobId, root, before, input: collectStoryInput(task, this.options),
-        annotations: [], signal: controller.signal, architectureOnly: true, onProgress: progress });
-      progress("图源已生成，正在检查格式");
-      const artifact = bindArchifyArtifact(before, readStoryOutput(join(root, "architecture.json"), 2 * 1024 * 1024));
-      const projection = storyArchitecture(before, artifact);
-      const errors = projection.warnings.filter((message) => message.startsWith("平台架构产物"));
-      if (!projection.diagrams.length || errors.length) throw new Error(errors.join("；") || "未生成可展示的架构图，原图已保留");
-      for (const [index, diagram] of projection.diagrams.entries()) {
-        progress(`正在校验渲染 ${index + 1}/${projection.diagrams.length}：${diagram.title}`);
-        const result = await renderArchify(diagram.source);
-        if (!result.html || result.error) throw new Error(result.error || "架构图渲染失败，原图已保留");
-      }
-      if (controller.signal.aborted || this.stopped || auxiliarySessionEpoch(task) !== epoch
+    const checkCurrent = () => {
+      if (controller.signal.aborted || this.stopped || task.summary.status === "canceled" || auxiliarySessionEpoch(task) !== epoch
         || this.options.task(id) !== task) throw new Error("架构图生成已停止");
       const current = readStoryState(task.summary.workspace);
-      if (current.current !== revision || load()?.content !== before) throw new Error("Story 已更新，请重新补充架构图");
-      const temporary = `${previous}.${jobId}.tmp`;
-      progress(`已通过 ${projection.diagrams.length} 张图的渲染校验，正在发布`);
-      writeFileSync(temporary, artifact, { mode: 0o600 }); renameSync(temporary, previous);
+      if (current.job?.id !== jobId || load() !== before) throw new Error("Story 已更新，请重新补充架构图");
+      return current;
+    };
+    const promise = Promise.resolve().then(async () => {
+      checkCurrent();
+      let artifact: string | undefined, architectureError: string | undefined;
+      if (supplied) {
+        try {
+          progress("正在布局并校验已有图源");
+          const candidate = input.semantic ? await compileSemanticArchitecture(before, input.semantic)
+            : bindArchifyArtifact(before, supplied);
+          await validateStoryArchitecture(before, candidate, controller.signal);
+          artifact = candidate;
+        } catch (error) {
+          checkCurrent();
+          if (this.options.autoArchitecture === false) throw error;
+          architectureError = error instanceof Error ? error.message : String(error);
+          this.options.ready();
+        }
+      }
+      if (!artifact) {
+        mkdirSync(root, { recursive: true });
+        if (input.semantic) writeFileSync(join(root, "architecture.semantic.json"), input.semantic, { mode: 0o600 });
+        await this.options.run(task, { id: jobId, root, before, input: collectStoryInput(task, this.options),
+          annotations: [], signal: controller.signal, architectureOnly: true, architectureError,
+          assertCurrent: checkCurrent, onProgress: progress });
+        checkCurrent();
+        artifact = bindArchifyArtifact(before, readStoryOutput(join(root, "architecture.json"), 2 * 1024 * 1024));
+        await validateStoryArchitecture(before, artifact, controller.signal);
+      }
+      const current = checkCurrent();
+      progress("架构图已通过渲染校验，正在发布");
+      const temporary = `${destination}.${jobId}.tmp`;
+      writeFileSync(temporary, artifact, { mode: 0o600 }); renameSync(temporary, destination);
       current.job = undefined; current.error = undefined; current.error_kind = undefined;
       writeStoryState(task.summary.workspace, current);
     }).catch((error) => {
       if (this.options.task(id) !== task || !existsSync(task.summary.workspace)) return;
       const current = readStoryState(task.summary.workspace);
+      if (current.job?.id !== jobId) return;
       current.job = undefined;
       current.error = error instanceof Error ? error.message : String(error);
       current.error_kind = "architecture";
+      current.architecture_error_story_sha256 = storyHash(before);
       writeStoryState(task.summary.workspace, current);
-    }).finally(() => { this.active.delete(id); });
+    }).finally(() => {
+      this.active.delete(id);
+      if (!controller.signal.aborted && !this.stopped && auxiliarySessionEpoch(task) === epoch
+          && this.options.task(id) === task && task.summary.status !== "canceled" && this.queued(task).length) {
+        this.launch(task, by, false);
+      }
+    });
     this.active.set(id, { promise, controller });
-    return this.status(id);
   }
   submit(id: string, picked: Annotation[], by?: string) {
     const task = this.owner(id); this.mutable(task); this.recover(task); this.options.ready();
@@ -297,11 +347,12 @@ export class OverallStoryCoordinator<T extends Owner> {
     starting.job = { id: randomUUID(), by, started_at: new Date().toISOString() };
     starting.error = undefined; starting.error_kind = undefined;
     writeStoryState(task.summary.workspace, starting);
+    let followup: { revision: string; story: string; input: ArchitectureInput } | undefined;
     // 在异步创建会话前占住写者位置，重复请求只返回已有工作。
     const promise = Promise.resolve().then(async () => {
       let initial = generate;
       while (true) {
-        const batch = this.store(task).list().filter((a) => a.status === "sent" && a.sent_via === "overall_story_queue");
+        const batch = this.queued(task);
         if (!initial && !batch.length) return;
         const refreshSources = initial;
         initial = false;
@@ -310,8 +361,12 @@ export class OverallStoryCoordinator<T extends Owner> {
         const state = readStoryState(task.summary.workspace), jobId = state.job?.id ?? randomUUID();
         // 批注只修当前文档；只有责任人“更新”才引入新的子任务来源。
         const input: StoryInput = !refreshSources && state.current
-          ? JSON.parse(readFileSync(storyPath(task.summary.workspace, `revisions/${state.current}/inputs.json`), "utf8"))
+          ? restoreAnalysisStoryInput(task, JSON.parse(readFileSync(storyPath(task.summary.workspace,
+            `revisions/${state.current}/inputs.json`), "utf8")))
           : collectStoryInput(task, this.options);
+        const previous = state.revisions.find(revision => revision.id === state.current);
+        const sourceChanges = previous ? storySourceChanges(
+          restoreAnalysisStoryInput(task, { ...previous, files: {} }, true), input) : [];
         const before = readCurrentStory(task.summary.workspace);
         const root = storyPath(task.summary.workspace, `jobs/${jobId}`);
         state.job = { id: jobId, by, started_at: new Date().toISOString() };
@@ -319,33 +374,37 @@ export class OverallStoryCoordinator<T extends Owner> {
         writeStoryState(task.summary.workspace, state);
         const store = this.store(task);
         store.markSent(batch.map((a) => a.id), "overall_story_processing");
-        await this.options.run(task, { id: jobId, root, before, input,
+        const assertCurrent = () => {
+          controller.signal.throwIfAborted();
+          if (auxiliarySessionEpoch(task) !== epoch || this.stopped || this.options.task(id) !== task) {
+            throw new Error("任务已停止，本轮文档未发布");
+          }
+          this.mutable(task);
+        };
+        const readDraft = () => readDocumentReviewDraft({ directory: root, document: "story.md", annotations: batch,
+          documentLimit: 512 * 1024, receiptLimit: 256 * 1024, signal: controller.signal });
+        let validatedDraft: Awaited<ReturnType<typeof readDraft>> | undefined;
+        const validateDraft = async () => { validatedDraft = await readDraft(); };
+        await this.options.run(task, { id: jobId, root, before, input, sourceChanges, assertCurrent, validateDraft,
           annotations: reanchorRequirementAnnotations(before, batch), signal: controller.signal });
-        if (controller.signal.aborted || auxiliarySessionEpoch(task) !== epoch || this.stopped) throw new Error("任务已停止，本轮文档未发布");
-        this.mutable(task);
-        const after = readStoryOutput(join(root, "story.md"));
-        if (!after.trim()) throw new Error("Agent 未产出整体 Story，旧版保留");
-        const receipts = batch.length ? parseDocumentReviewReceipts(readStoryOutput(join(root, "receipts.json"), 256 * 1024), batch) : [];
+        assertCurrent();
+        const { after, receipts } = validatedDraft ?? await readDraft();
+        assertCurrent();
         const diff = requirementDiff(before, after);
         const path = storyRevisionPath(task.summary.workspace, jobId);
         mkdirSync(dirname(path), { recursive: true });
         writeFileSync(path, after, { mode: 0o600 });
-        const architecturePath = join(root, "architecture.json");
-        if (existsSync(architecturePath)) {
-          try {
-            writeFileSync(storyRevisionPath(task.summary.workspace, jobId, "architecture.json"),
-              bindArchifyArtifact(after, readStoryOutput(architecturePath, 2 * 1024 * 1024)), { mode: 0o600 });
-          } catch (error) { this.options.log?.(`整体 Story 的平台架构产物未采用：${String(error)}`); }
-        }
         writeFileSync(join(dirname(path), "inputs.json"), JSON.stringify(input), { mode: 0o600 });
         writeFileSync(storyRevisionPath(task.summary.workspace, jobId, "diff.patch"), diff.text, { mode: 0o600 });
         writeFileSync(join(dirname(path), "receipts.json"), JSON.stringify(receipts), { mode: 0o600 });
         const current = readStoryState(task.summary.workspace);
         current.revisions.push({ id: jobId, at: new Date().toISOString(), by,
           fingerprint: input.fingerprint, sources: input.sources,
+          ...(sourceChanges.length ? { source_changes: sourceChanges } : {}),
           annotation_ids: batch.map((a) => a.id), additions: diff.additions, deletions: diff.deletions });
+        if (batch.length) this.options.beforePublishReviews?.(task, batch);
         current.current = jobId; current.job = undefined; current.confirmed = undefined;
-        current.error = undefined; current.error_kind = undefined;
+        current.error = undefined; current.error_kind = undefined; current.architecture_error_story_sha256 = undefined;
         writeStoryState(task.summary.workspace, current);
         const applied = new Set(store.markSentFor(batch, "overall_story"));
         for (const receipt of receipts) {
@@ -354,6 +413,7 @@ export class OverallStoryCoordinator<T extends Owner> {
         }
         // 子任务同步是发布后的副作用；失败可重试，但不能抹掉已经发布的处理回执。
         this.options.published?.(task, after, jobId);
+        followup = { revision: jobId, story: after, input: readArchitectureInput(root) };
       }
     }).catch((error) => {
       // 清空重跑/删除可能已替换任务，不允许旧回调重新创建工作区或污染新任务。
@@ -373,7 +433,13 @@ export class OverallStoryCoordinator<T extends Owner> {
       } catch (storageError) {
         this.options.log?.(`整体 Story ${id} 失败状态未落盘：${String(storageError)}`);
       }
-    }).finally(() => { this.active.delete(id); });
+    }).finally(() => {
+      this.active.delete(id);
+      if (followup && !controller.signal.aborted && auxiliarySessionEpoch(task) === epoch && this.options.task(id) === task
+          && readStoryState(task.summary.workspace).current === followup.revision) {
+        this.startPublishedArchitecture(task, followup.revision, followup.story, followup.input);
+      }
+    });
     this.active.set(id, { promise, controller });
   }
   async stop(id: string) {
@@ -386,7 +452,9 @@ export class OverallStoryCoordinator<T extends Owner> {
     for (const job of this.active.values()) job.controller.abort();
     await Promise.all([...this.active.values()].map((job) => job.promise));
   }
-  async settled(id: string) { await this.active.get(id)?.promise; }
+  async settled(id: string) {
+    while (this.active.has(id)) await this.active.get(id)?.promise;
+  }
   confirm(id: string, revision: string, by: string): StoryStatus {
     const task = this.owner(id); this.mutable(task);
     const status = this.status(id);
@@ -398,8 +466,10 @@ export class OverallStoryCoordinator<T extends Owner> {
   }
   revision(id: string, revision: string) {
     const task = this.owner(id), state = readStoryState(task.summary.workspace);
-    if (!state.revisions.some((r) => r.id === revision)) throw new NotFoundError("整体 Story 修订不存在");
+    const entry = state.revisions.find((r) => r.id === revision);
+    if (!entry) throw new NotFoundError("整体 Story 修订不存在");
     return { diff: readFileSync(storyRevisionPath(task.summary.workspace, revision, "diff.patch"), "utf8"),
-      content: readFileSync(storyRevisionPath(task.summary.workspace, revision), "utf8") };
+      content: readFileSync(storyRevisionPath(task.summary.workspace, revision), "utf8"),
+      sources: entry.sources, source_changes: entry.source_changes ?? [] };
   }
 }

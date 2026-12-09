@@ -1,4 +1,5 @@
 import { OVERALL_STORY_ARTIFACT } from "./overallStoryStore.ts";
+import { permitsOwnerReviewClosure } from "./mrReviewFeedback.ts";
 import { pendingReviewAnnotation } from "./annotationPending.ts";
 /**
  * 反馈闭环的纯领域规则。
@@ -35,8 +36,7 @@ export function submittedAnnotations(items: Annotation[]): Annotation[] {
 /* ------------------------------------------------------------------ *
  * Agent 的"处理完成"与提出人的"验收"是两件事(用户 2026-09-05 拍板):
  * - 已提交给 Agent 的意见,在最终"是否通过 / 确认推送"卡出现之前必须
- *   全部处理完成;"收到了""回了一句"都不算——只有**当前版本**的 fixed
- *   回执算。缺回执、旧版本回执、not_fixed、needs_clarification 都拦。
+ *   逐条给出当前版本的修复依据或未修改理由。责任人决定是否接受说明。
  * - 确实缺信息时 Agent 可以单独追问(澄清卡),人答了就继续处理;
  *   追问有次数上限,不许来回问。
  * - 处理完成 ≠ 验收:提出人仍在最终卡上逐条确认,Agent 不能替人点通过。
@@ -57,11 +57,11 @@ export function agentReviewAnnotations(items: Annotation[]): Annotation[] {
       || (item.route === "owner_decision" && item.sent_via !== "owner_pending")));
 }
 
-/** 还没处理完成的:没有当前版本的 fixed 回执。 */
+/** 仍需要 Agent 工作的意见。已有本版处理结论的，轮到责任人核对。 */
 export function pendingReviewProcessing(items: Annotation[]): Annotation[] {
   return agentReviewAnnotations(items).filter((item) =>
     item.response?.revision !== (item.rework ?? 0)
-    || item.response.outcome !== "fixed");
+    || item.response.outcome === "needs_clarification");
 }
 
 /** 同一版正文最多追问几次。人答过两次还问,就是把工作退回给人——之后
@@ -103,11 +103,7 @@ export function describeReviewProcessingGap(item: Annotation): string {
   if (!current) {
     return `${item.id}:缺当前版本(revision ${revision})的回执${answeredNote}`;
   }
-  if (current.outcome === "not_fixed") {
-    return `${item.id}:回执是 not_fixed(${current.summary}),不算处理完成`
-      + "——要么按意见修改,要么先追问提出人拿到明确答复后再按答复处理"
-      + answeredNote;
-  }
+  if (current.outcome !== "needs_clarification") return `${item.id}:已有处理结论，等待责任人核对`;
   return `${item.id}:回执是 needs_clarification(${current.summary}),`
     + (clarificationRoundsLeft(item) > 0
       ? "尚未向人追问——用 AskUserQuestion(purpose=clarification)问清楚,答复后继续"
@@ -243,32 +239,17 @@ export function unansweredAnnotations(
     && item.response?.revision !== (item.rework ?? 0));
 }
 
-export function workspaceReviewReceiptInstructions(items: Annotation[], receiptPath: string): string {
+export function workspaceReviewReceiptInstructions(items: Annotation[]): string {
   if (!items.length) return "";
-  const revisions = items.map((item) =>
-    `- ${item.id}: revision ${item.rework ?? 0}`).join("\n");
+  const revisions = items.map(item => `${item.id}=${item.rework ?? 0}`).join("、");
   return [
-    `逐条处理后必须把机器可核对的回执写到这个唯一绝对路径：${JSON.stringify(receiptPath)}。`,
-    "回执路径以本次给出的绝对路径为准，覆盖旧提示中的相对路径；即使 Bash 切换了目录，也原样使用该地址。",
-    "若改动已经完成但回执写到了别处，只核对并补写回执，不要因此重复修改文档或代码。",
-    "该目录在代码仓外，不会进入提交；可直接使用文件工具或 Bash 写入。",
-    "文件格式必须是 JSON 对象，不要写 Markdown 围栏：",
-    '{"receipts":[{"annotation_id":"an-...","revision":0,'
-      + '"outcome":"fixed|not_fixed|needs_clarification",'
-      + '"summary":"改了什么，或为什么不改","evidence":["path:line"]}]}',
-    "每个 annotation_id 恰好一条；缺失、重复或旧 revision 都不会进入 push。",
-    "summary 是给提意见的人看的:一句话说清改了什么或为什么不改,不能只写"
-      + "「已处理」这类结论词;outcome=fixed 必须带 evidence(path:line),"
-      + "指出改在哪里——没有位置的回执会被退回重写。",
-    "在你举起任何确认卡、或结束本轮之前，所有已提交意见都必须有当前 revision 的"
-      + " fixed 回执。not_fixed 和 needs_clarification 都不算处理完成，只是中间状态。",
-    "确实缺少信息时：先把这条写成 needs_clarification 并写明具体疑问，再单独调用"
-      + " AskUserQuestion，purpose=clarification、annotation_ids=[对应意见 ID]，"
-      + "只问缺少的信息，不夹带整体通过、验收或推送确认。人答复后按答复继续处理，"
-      + "把这条改写成 fixed（summary 写明依据）。同一条意见最多追问"
-      + ` ${MAX_CLARIFICATION_ROUNDS} 次；仍不清楚就按最合理理解处理并在 summary 写明假设。`,
-    "本轮清单：",
-    revisions,
+    "需要单独展示某批检视改动时，可在动手前调用 task_context(view=work, review={id: 意见编号, revision: 其版本}) 标出起点。",
+    "PlantUML 出图问题用 task_diagram_check 检查对应文档，按返回行号修改，再用同一份文档验证。",
+    "有一条意见已能独立核对，就用 task_feedback_reply 报这条的结果。相关意见可以一起修改、一起验证，结果就绪后分别登记。",
+    "验证较久时，简短说明正在核对什么、还在等什么。登记结果后，接着做原任务未完成的事。",
+    "用原始 annotation_id 和当前 revision。fixed 说清实际改动，evidence 填路径和行号。维持原状用 not_fixed，说明依据。验收由任务责任人决定。",
+    "缺少关键信息时，直接用 AskUserQuestion（purpose=clarification，annotation_revisions 填相关意见及其版本）询问。若仍可继续其他工作，也可以用 task_feedback_reply 的 needs_clarification 给意见作者留言。收到答复后更新处理结果。",
+    `每条最多追问 ${MAX_CLARIFICATION_ROUNDS} 次，仍不清楚则在 summary 说明采用的假设。本批 ID=revision：${revisions}。`,
   ].join("\n");
 }
 
@@ -325,6 +306,7 @@ export interface AnnotationClosure {
   can_verify: boolean;
   owner_controlled?: boolean;
   can_resolve?: boolean;
+  can_mark_closed?: boolean;
   can_delete?: boolean;
   can_edit?: boolean;
   can_reopen?: boolean;
@@ -456,10 +438,11 @@ function deliveryTextOf(
   if (item.sent_via === "overall_story") return "整体 Story 已有处理回执，请检视改动";
   if (item.sent_via === "decision") return "通过审批提交";
   if (item.sent_via === "pipeline_evidence") return "作为流水线证据提交";
-  if (item.sent_via === "review_repair") return "已交给当前 MR 的修复 Agent";
+  if (item.sent_via === "review_repair") return "已提交为当前 MR 的修改意见";
   if (item.sent_via === "requirement_review") return "Agent 正在处理这条需求意见";
   if (item.sent_via === "requirement_queue") return "已排队，当前需求修订完成后自动处理";
-  if (item.sent_via === "queued_decision") return "已排队，随决定送达";
+  if (item.sent_via === "queued_decision") return ["paused", "pausing"].includes(facts.task_status)
+    ? "已排队，恢复后送达" : "已排队，随决定送达";
   return "执行中发送";
 }
 
@@ -544,7 +527,7 @@ function progressOf(
         : "任务已回到人工检视，请核对最新材料后确认或退回。" };
   }
   // 等决定期间提交的意见只是登记成团队事实,正文还没送到 Agent——原来
-  // 也显示"已提交",人以为送到了,其实要等责任人在卡上选返工(内网实锤)。
+  // 也显示"已提交",人以为送到了,其实要等责任人在卡上选返工(私有网络实锤)。
   if (route === "agent" && item.sent_via === "queued_decision") {
     return { tone: "waiting", text: "已排队·等决定",
       hint: "还没送到 Agent:任务正等一张决定卡,责任人在卡上选「需要调整」提交后才随决定送达。" };
@@ -565,7 +548,7 @@ function progressOf(
   }
   // 还没到裁决点:回执在 Agent 本轮结束后才登记,MR 修复轮的意见更要等到
   // 最终推送确认卡。这之前原来写成"已提交/已被改动·请你确认",人以为
-  // 送到了、以为能确认(内网实锤:9 条意见、Agent 说全闭环、按钮却不在)。
+  // 送到了、以为能确认(私有网络实锤:9 条意见、Agent 说全闭环、按钮却不在)。
   if (!ready && item.sent_via !== "pipeline_evidence") {
     const viaRepair = item.sent_via === "review_repair";
     // 原文消失只能证明"这处有改动",不能证明意见已经修好;但完全藏掉
@@ -620,25 +603,40 @@ export function annotationClosure(
     const queuedDecision = item.status === "sent" && item.sent_via === "queued_decision" && !response;
     const handingOff = item.status === "draft" && !!item.agent_assigned;
     const waitingForAgent = handingOff || (item.status === "sent" && item.sent_via !== "owner_pending" && !response);
+    const interrupted = waitingForAgent && facts.task_status === "failed"
+      && item.artifact !== OVERALL_STORY_ARTIFACT;
     const answered = !handingOff && (!!response || (!!item.owner_reply && item.sent_via === "owner_pending"));
-    const canResolve = pending && canManage && answered;
-    const labels = { fixed: "责任人确认已修复", not_adopted: "责任人不采纳", deferred: "责任人决定延期", accepted_risk: "责任人接受风险继续" };
+    const canResolve = pending && mine && facts.task_status !== "canceled" && answered;
+    const archivedRework = facts.archival && item.status === "draft" && (item.returned ?? 0) > 0;
+    const canMarkClosed = pending && mine && facts.task_status !== "canceled" && !answered && permitsOwnerReviewClosure(item);
+    const labels = { owner_confirmed: "已核对并闭环", fixed: "确认已修复", answered: "已接受说明", not_adopted: "不采纳", deferred: "延期处理", accepted_risk: "接受风险" };
     const resolution = item.resolution;
     // 没有新处置事件的旧闭环保留原操作者和原含义。
     if (pending || resolution || item.status === "verified") return {
-      id: item.id, tone: resolution ? "done" : "review",
-      text: item.status === "verified" ? "已闭环" : handingOff ? "正在发送给 Agent" : queuedDecision ? ["paused", "pausing"].includes(facts.task_status ?? "") ? "已排队，等任务恢复" : "已排队，等当前决定" : waitingForAgent ? "等待 Agent 答复" : answered ? "待责任人确认闭环" : "待处理",
-      hint: resolution ? `${personName(resolution.by)}：${resolution.reason || response?.summary || item.owner_reply?.text || "已核对处理结果"}`
+      id: item.id, tone: item.status === "verified" ? "done" : waitingForAgent ? "waiting" : "review",
+      text: item.status === "verified" ? "已闭环" : interrupted ? "任务失败，处理已中断" : handingOff ? "正在发送给 Agent"
+        : queuedDecision ? ["paused", "pausing"].includes(facts.task_status ?? "") ? "已排队，等任务恢复" : "已排队，等当前决定"
+        : waitingForAgent && item.sent_via === "requirement_queue" ? "已排队，等需求修订"
+        : waitingForAgent && item.sent_via === "overall_story_queue" ? "已排队，等 Story 修订"
+        : waitingForAgent && item.sent_via === "requirement_review" ? "正在修订需求"
+        : waitingForAgent && item.sent_via === "overall_story_processing" ? "正在修订 Story"
+        : waitingForAgent ? "等待 Agent 答复" : response?.outcome === "needs_clarification" ? "需要补充信息"
+        : answered ? "待核对答复" : archivedRework ? "待返工" : "待责任人处理",
+      hint: resolution ? `${personName(resolution.by)} · ${labels[resolution.outcome]}${resolution.reason ? " · " + resolution.reason : ""}`
+        : interrupted ? "请在任务工作台重跑，再核对这条意见的答复。"
         : queuedDecision ? ["paused", "pausing"].includes(facts.task_status ?? "")
           ? "意见已提交，恢复任务后处理。" : "尚未送到 Agent；答复当前问题后，意见会一起送达。"
+        : waitingForAgent ? "收到逐条答复后可核对结果。"
         : item.withdrawal_requested ? "提出人申请撤回表达，仍需责任人逐条处置。"
         : `由任务责任人 ${personName(owner)} 核对回执及最新材料后逐条决定。`,
-      bucket: item.status === "verified" ? "closed" : mine && (!waitingForAgent || queuedDecision) ? "mine" : "agent",
+      bucket: item.status === "verified" ? "closed" : mine && (!waitingForAgent || queuedDecision || interrupted) ? "mine" : "agent",
       delivery_text: resolution ? `由责任人 ${personName(resolution.by)} 处置` : handingOff ? "正在发送，尚未取得送达回执" : item.status === "draft" ? "已记下，等待责任人处理" : deliveryTextOf(item, facts, personName),
-      verdict_ready: answered, actionable: pending && canManage && (!waitingForAgent || queuedDecision), can_resolve: canResolve, owner_controlled: true,
+      can_mark_closed: canMarkClosed,
+      verdict_ready: answered, actionable: canResolve || (pending && canManage && (!waitingForAgent || queuedDecision)), can_resolve: canResolve, owner_controlled: true,
       can_delete: canManage && pendingReviewAnnotation(item) && !item.agent_assigned,
       can_edit: canManage && pendingReviewAnnotation(item) && !item.agent_assigned,
-      can_reopen: canManage && (item.status === "verified" || (item.status === "sent" && answered)),
+      can_reopen: (canResolve && item.status === "sent")
+        || (mine && facts.task_status === "completed" && archivedRework),
       can_verify: canResolve && (response?.outcome === "fixed" || (item.route === "owner_reply" && !!item.owner_reply)),
       can_override_verify: false, can_override_drop: false, can_route: canManage && pendingReviewAnnotation(item) && !handingOff,
       needs_clarification: response?.outcome === "needs_clarification", receipt_missing: waitingForAgent && !handingOff && !queuedDecision && mine,

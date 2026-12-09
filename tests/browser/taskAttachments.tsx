@@ -19,9 +19,9 @@ window.fetch = async (input, init) => {
   return new Response(JSON.stringify({ state: "idle", messages: [], tools: [], availability: { available: false, reason: "未接管" } }));
 };
 const base: any = { id: "task-attachment", title: "订单验证", requirement: "订单超时修复", status: "running", luban_account: "owner", created_at: "2026-10-23", updated_at: "2026-10-23" };
-function App() {
+function App({ status = "running" }: { status?: string }) {
   return <main style={{ display: "grid", gridTemplateColumns: "520px 520px", gap: 32, padding: 40, justifyContent: "center" }}>
-    <section id="ordinary" className="task-workspace-v2 workspace-studio" style={{ position: "relative", inset: "auto", height: "auto", minHeight: 0, display: "block" }}><h2>普通对话 · 补充环境日志</h2><Composer task={base} isOwner dockRef={() => {}} /></section>
+    <section id="ordinary" className="task-workspace-v2 workspace-studio" style={{ position: "relative", inset: "auto", height: "auto", minHeight: 0, display: "block" }}><h2>普通对话 · 补充环境日志</h2><Composer task={{ ...base, status }} isOwner dockRef={() => {}} /></section>
 
     <section style={{ gridColumn: "1 / -1" }}><h2>对话中的附件</h2><TaskAttachmentMessage text={'参考这个日志\n\n[用户上传的日志附件]\n\n- [环境验证日志.zip](/tasks/task-attachment/attachments?path=abc) (40960 bytes)，Agent 工作区路径：`private-path`\n\n先读取附件'} /></section>
   </main>;
@@ -61,6 +61,16 @@ async function run() {
   const field = ordinary.querySelector("textarea")!.getBoundingClientRect();
   const icon = ordinary.querySelector('[aria-label="日志附件"] button')!.getBoundingClientRect();
   if (icon.left < field.left || icon.right > field.right || icon.top < field.top || icon.bottom > field.bottom) throw Error(`附件图标不在输入框内 ${JSON.stringify({ field: field.toJSON(), icon: icon.toJSON() })}`);
+  root.render(<App key="queued" status="queued" />); await pause();
+  const queued = document.querySelector("#ordinary")!;
+  if (!queued.textContent?.includes("给排队中的 Agent 留言") || queued.querySelector("textarea")!.disabled) throw Error("排队时缺少可用的留言入口");
+  if (queued.querySelector('.ws-composer input[type="checkbox"]')) throw Error("普通消息应直接发送");
+  setValue(queued.querySelector("textarea")!, "改用方案 B，兼容旧订单"); await pause();
+  button(queued, "发送").click(); await pause();
+  if (!queued.textContent?.includes("留言已保存")) throw Error("排队期间未显示保存结果");
+  const body = submissions.at(-1)?.body;
+  if (body?.text !== "改用方案 B，兼容旧订单" || Object.keys(body).some(key => key !== "text" && key !== "attachments")
+      || body.attachments?.length) throw Error("排队任务应只发送原话和附件");
   return { passed: true, width: innerWidth };
 }
 run().then(value => { document.getElementById("result")!.textContent = JSON.stringify(value); })

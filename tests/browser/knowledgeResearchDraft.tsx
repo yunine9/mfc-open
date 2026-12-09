@@ -28,7 +28,7 @@ const componentSkills = {
 window.fetch = async (url, options) => {
   const path = String(url), input = options?.body ? JSON.parse(String(options.body)) : undefined;
   calls.push({ path, input }); let result: unknown;
-  if (path === "/business-modules") result = { modules: [{ id: "trade", name: "交易业务", repositories: ["https://example.test/trade.git"], status: "active", assets: [] }], warnings: [], operations: [] };
+  if (path === "/business-modules") result = { modules: [{ id: "trade", name: "交易业务", knowledge_location: { repository: "https://example.test/knowledge.git", branch: "main", docs_path: "docs/trade" }, repositories: ["https://example.test/trade.git"], status: "active", assets: [] }], warnings: [], operations: [] };
   else if (path === "/knowledge-tasks") result = { tasks: [], summary: { running: 0, attention: 0, total: 0 }, warnings: [] };
   else if (path === "/memory-insights") result = { memories: [], repos: [] };
   else if (path === "/technology-stacks") result = { stacks: componentScenario ? [{ id: "cpp", name: "C++", enabled: true }, { id: "java", name: "Java", enabled: true }] : [] };
@@ -37,9 +37,9 @@ window.fetch = async (url, options) => {
     check(Object.keys(input).length === 1 && input.language === "cpp", "按技术栈启动一次完整能力研究，不传仓当组件的ID");
     result = componentRecord;
   } else if (path === "/component-research") result = { records: [componentRecord] };
-  else if (path === "/component-research/cr-functional") result = componentRecord;
-  else if (path === "/knowledge-documents") result = { documents: [] };
-  else if (path === "/skills") result = { skills: [], operations: [], warnings: [] };
+  else if (path === "/component-research/cr-functional/reader") result = componentRecord;
+  else if (path === "/knowledge-documents?view=directory") result = { documents: [] };
+  else if (path === "/skills?view=directory") result = { skills: [], operations: [], warnings: [] };
   else if (path === "/knowledge-extraction/skills/domain") {
     if (input) Object.assign(skill, { files: input.files, digest: "b".repeat(64) });
     result = skill;

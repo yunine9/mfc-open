@@ -22,6 +22,7 @@ export interface ReviewReplyPayload {
   body: string;
   repo: string;
   mr?: string | number;
+  mr_url?: string;
   resolve: boolean;
   /** 回复所依据、且必须已经推到远端的最终提交。 */
   expected_sha: string;
@@ -31,10 +32,12 @@ export interface DeliveryOutboxItem {
   id: string;
   kind: "review_reply";
   payload: ReviewReplyPayload;
-  state: "pending" | "delivered";
+  state: "pending" | "delivered" | "manual";
   attempts: number;
   created_at: string;
   delivered_at?: string;
+  resolved?: boolean;
+  replied?: true;
   last_error?: string;
 }
 
@@ -42,7 +45,9 @@ type Operation =
   | { op: "enqueue"; item: DeliveryOutboxItem }
   | { op: "attempt"; id: string; at: string }
   | { op: "failed"; id: string; at: string; error: string }
-  | { op: "delivered"; id: string; at: string };
+  | { op: "manual"; id: string; at: string; error: string; replied?: true }
+  | { op: "delivered"; id: string; at: string; resolved?: boolean }
+  | { op: "resolved"; id: string; at: string };
 
 export interface ParsedReviewReplies {
   replies: Array<{ id: string; body: string }>;
@@ -103,6 +108,7 @@ function replyId(payload: ReviewReplyPayload): string {
     body: payload.body,
     repo: payload.repo,
     mr: payload.mr,
+    mr_url: payload.mr_url,
     resolve: payload.resolve,
     expected_sha: payload.expected_sha,
   })).digest("hex");
@@ -134,6 +140,7 @@ function storedItem(
   const expectedSha = typeof payload?.expected_sha === "string"
     ? payload.expected_sha.trim() : "";
   const mr = payload?.mr;
+  const mrUrl = payload?.mr_url;
   const sourceRevision = payload?.source_revision;
   const validRevision = sourceRevision === undefined
     || (Number.isSafeInteger(sourceRevision) && Number(sourceRevision) >= 0);
@@ -143,10 +150,11 @@ function storedItem(
       || typeof item.id !== "string" || !item.id
       || item.state !== "pending" || item.attempts !== 0
       || !timestamp(item.created_at)
-      || item.delivered_at !== undefined || item.last_error !== undefined
+      || item.delivered_at !== undefined || item.last_error !== undefined || item.resolved !== undefined || item.replied !== undefined
       || !payload || !discussionId || !body || !repo.trim() || !expectedSha
       || payload.discussion_id !== discussionId || payload.body !== body
       || payload.expected_sha !== expectedSha
+      || (mrUrl !== undefined && (typeof mrUrl !== "string" || !mrUrl.trim()))
       || typeof payload.resolve !== "boolean" || !validMr || !validRevision) {
     throw new Error(`delivery outbox 第 ${line} 行入队项无效`);
   }
@@ -157,6 +165,7 @@ function storedItem(
     body,
     repo,
     ...(mr !== undefined ? { mr: mr as string | number } : {}),
+    ...(mrUrl !== undefined ? { mr_url: mrUrl } : {}),
     resolve: payload.resolve,
     expected_sha: expectedSha,
   };
@@ -176,7 +185,7 @@ function storedItem(
 function storedOperation(value: unknown, line: number): Operation {
   const operation = record(value);
   const op = operation?.op;
-  if (!operation || !["enqueue", "attempt", "failed", "delivered"]
+  if (!operation || !["enqueue", "attempt", "failed", "delivered", "manual", "resolved"]
     .includes(String(op ?? ""))) {
     throw new Error(`delivery outbox 第 ${line} 行操作无效`);
   }
@@ -187,17 +196,21 @@ function storedOperation(value: unknown, line: number): Operation {
       || !timestamp(operation.at)) {
     throw new Error(`delivery outbox 第 ${line} 行 ${String(op)} 操作无效`);
   }
-  if (op === "failed") {
-    if (typeof operation.error !== "string" || operation.error.length > 1000) {
-      throw new Error(`delivery outbox 第 ${line} 行 failed 操作无效`);
+  if (op === "failed" || op === "manual") {
+    if (typeof operation.error !== "string" || operation.error.length > 1000
+      || (operation.replied !== undefined && (op !== "manual" || operation.replied !== true))) {
+      throw new Error(`delivery outbox 第 ${line} 行 ${op} 操作无效`);
     }
-    return { op, id: operation.id, at: operation.at, error: operation.error };
+    return { op, id: operation.id, at: operation.at, error: operation.error,
+      ...(operation.replied === true ? { replied: true as const } : {}) };
   }
-  return {
-    op: op as "attempt" | "delivered",
-    id: operation.id,
-    at: operation.at,
-  };
+  if (op === "delivered") {
+    if (operation.resolved !== undefined && typeof operation.resolved !== "boolean") {
+      throw new Error(`delivery outbox 第 ${line} 行解决状态无效`);
+    }
+    return { op, id: operation.id, at: operation.at, resolved: operation.resolved };
+  }
+  return { op: op === "resolved" ? "resolved" : "attempt", id: operation.id, at: operation.at };
 }
 
 export class DeliveryOutbox {
@@ -240,18 +253,28 @@ export class DeliveryOutbox {
         throw new Error(
           `delivery outbox 第 ${index + 1} 行引用未知项: ${operation.id}`);
       }
-      if (item.state !== "pending") {
+      if (operation.op === "resolved" && (item.state === "delivered" || item.replied)) {
+        item.resolved = true;
+        item.last_error = undefined;
+        continue;
+      }
+      if (operation.op === "resolved" || item.state !== "pending") {
         throw new Error(
-          `delivery outbox 第 ${index + 1} 行对已发送项重复 ${operation.op}`);
+          `delivery outbox 第 ${index + 1} 行对已处理项重复 ${operation.op}`);
       }
       if (operation.op === "attempt") {
         item.attempts += 1;
         item.last_error = undefined;
       } else if (operation.op === "failed") {
         item.last_error = operation.error;
+      } else if (operation.op === "manual") {
+        item.state = "manual";
+        item.last_error = operation.error;
+        if (operation.replied) item.replied = true;
       } else if (operation.op === "delivered") {
         item.state = "delivered";
         item.delivered_at = operation.at;
+        if (operation.resolved !== undefined) item.resolved = operation.resolved;
         item.last_error = undefined;
       }
     }
@@ -305,15 +328,26 @@ export class DeliveryOutbox {
     this.append({ op: "failed", id, at, error: String(error).slice(0, 1000) });
   }
 
-  markDelivered(id: string, at = new Date().toISOString()): void {
+  markManual(id: string, reason: string, replied?: true): void {
     this.requirePending(id);
-    this.append({ op: "delivered", id, at });
+    this.append({ op: "manual", id, at: new Date().toISOString(), error: reason.slice(0, 1000), replied });
+  }
+
+  markDelivered(id: string, at = new Date().toISOString(), resolved?: boolean): void {
+    this.requirePending(id);
+    this.append({ op: "delivered", id, at, resolved });
+  }
+
+  markResolved(id: string): void {
+    const item = this.list().find(entry => entry.id === id);
+    if (!item || (item.state !== "delivered" && !item.replied)) throw new Error("MR 回复尚未发布");
+    if (!item.resolved) this.append({ op: "resolved", id, at: new Date().toISOString() });
   }
 
   private requirePending(id: string): void {
     const item = this.list().find((one) => one.id === id);
     if (!item) throw new Error(`outbox 项不存在: ${id}`);
-    if (item.state === "delivered") throw new Error(`outbox 项已发送: ${id}`);
+    if (item.state !== "pending") throw new Error(`outbox 项已处理: ${id}`);
   }
 
   private append(operation: Operation): void {
@@ -341,6 +375,6 @@ export class DeliveryOutbox {
       }
     }
     appendFileSync(this.path,
-      separator + JSON.stringify(operation) + "\n", "utf-8");
+      separator + JSON.stringify(operation) + "\n", { encoding: "utf-8", flush: true });
   }
 }

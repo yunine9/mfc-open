@@ -340,7 +340,7 @@ AI 会先查代码和规格，再逐条给出结论：需要修、可以有依�
 正常情况下，安装 Mae-Flow 插件就代表插件功能已经可用：
 
 - 需求与规格管理、设计方法、编码纪律、代码精简和流程脚本都随插件固定版本提供；
-- build-fix、AutoUT 和 java-autout 是内网插件自带 Skill，安装后直接调用；
+- build-fix、AutoUT 和 java-autout 是私有网络插件自带 Skill，安装后直接调用；
 - 不要求在每个项目运行 setup；
 - 不创建 `.cac/skills` 或 `.claude/skills`，不迁移个人目录；
 - 不要求执行 reload，也不调用全局 `comet init`；
@@ -358,7 +358,7 @@ Git Bash（v4 起规格引擎纯 Python 内化，Node.js 降为可选件，仅�
 项目编译工具、测试框架和访问依赖仓库的权限仍由具体项目提供。这些不是 Mae-Flow 重复安装的东西：即使不用
 AI，开发者本来也需要它们；它们会在真正编译和测试时按项目已确认的配置验证，不会重新引入耗时的 setup。
 
-CodeCheck 是唯一例外。它来自公司内网 npm 仓库，第一次真正执行规范检查时，Mae-Flow 会先查找
+CodeCheck 是唯一例外。它来自公司私有网络 npm 仓库，第一次真正执行规范检查时，Mae-Flow 会先查找
 `codecheck`/`codecheck.cmd`；找不到才尝试一次：
 
 ```text

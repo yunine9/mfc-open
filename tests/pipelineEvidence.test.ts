@@ -119,7 +119,7 @@ test("CodeCheck 状态明细必须带文件行号；只有页面 URL 仍算缺�
   assert.deepEqual(urlOnly.missingDimensions, ["CODECHECK"]);
 });
 
-test("识别内网 CodeCheck 真实 fileName/lineNum/indicatorName 字段", () => {
+test("识别私有网络 CodeCheck 真实 fileName/lineNum/indicatorName 字段", () => {
   const result = assessPipelineRepairEvidence({
     checks: [{
       dimension: "CODECHECK", status: "failed", tool: "codecheck",

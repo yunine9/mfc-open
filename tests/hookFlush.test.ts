@@ -53,7 +53,7 @@ test("回合收口先 flush Hook，证据登记失败只让当前任务失败", 
 test("posttooluse 纠偏话送回模型,回合照常收口而不是整单判死", async () => {
   // 防御的故障:内核退 2 让模型补模板章节,原实现把它记进 kernelFailures
   // → "内核授权或证据登记未可靠落盘" → 会话 failed → 宿主 push/MR 全部
-  // 不发生(交付链只在会话干净收口后启动)。内网实测一单就是这么死的。
+  // 不发生(交付链只在会话干净收口后启动)。私有网络实测一单就是这么死的。
   const model = new ScriptedModelServer([{
     text: "写实施附录。",
     tool: { name: "bash", input: { command: "echo write-doc" } },

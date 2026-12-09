@@ -59,6 +59,7 @@ def _story_context(state, role, document="", axis=""):
     ]
     if role == "story-generate":
         paths.extend((
+            package.story, package.implementation,
             os.path.join(".mae-flow-work", "plugin-resources", "assets",
                          "STORY-TEMPLATE.md"),
             os.path.join(".mae-flow-work", "plugin-resources", "assets",

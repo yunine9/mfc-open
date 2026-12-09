@@ -67,7 +67,9 @@ function readPresentationProgress(service: SnapshotSource, task: TaskSummary,
       };
     } catch { problems.push("来源进度记录暂时无法读取，未重新生成或改写原记录"); }
   }
-  const currentIndex = vocabulary.names.indexOf(current?.current_phase ?? "");
+  const aliases = new Map([["Spec定义", "定规格"], ["需求分析", "启动"]]);
+  const phase = current?.current_phase ?? "";
+  const currentIndex = vocabulary.names.indexOf(aliases.get(phase) ?? phase);
   if (currentIndex < 0) problems.push("来源任务的当前阶段尚无可用记录；演示可按进度条查看各阶段");
   return { ...current, phases: [...vocabulary.names], current_index: currentIndex,
     current_phase: currentIndex >= 0 ? vocabulary.names[currentIndex] : "" };

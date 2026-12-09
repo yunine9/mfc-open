@@ -242,10 +242,12 @@ test("排队:引用并入使命并当场记账;任务启动后回执翻成已读
     await until(() => model.requests.length >= 1, "首单开跑");
     const id = service.create("给手机号打码").id;
     assert.equal(service.get(id)?.status, "queued", "第二单必须还在排队");
+    await service.interrupt(id, "保留旧手机号格式", "alice");
     await service.interrupt(id, "开工前先读这份", "alice",
       [{ kind: "skill", directory: "mask-rules" }]);
     const rows = service.listInterrupts(id);
-    assert.equal(rows.length, 1, "排队期引用发出即记账,没有会话也不例外");
+    assert.equal(rows.length, 2, "排队时文字和知识引用使用同一送达渠道");
+    assert.equal(rows[1].delivered, false);
     assert.equal(rows[0].deferred, "mission");
     assert.equal(rows[0].delivered, false, "还没启动就不许报已读取");
     await until(() => service.get(first)?.status === "completed", "首单收口");
@@ -253,7 +255,7 @@ test("排队:引用并入使命并当场记账;任务启动后回执翻成已读
       30_000);
     assert.equal(service.listInterrupts(id)[0]?.delivered, true,
       "使命进了首条 prompt 才算送达");
-    assert.match(userTexts(model), /掩码必须保留后四位——这是铁律/,
+    assert.match(userTexts(model), /保留旧手机号格式[\s\S]*掩码必须保留后四位——这是铁律/,
       "引用正文随使命进了模型");
   } finally {
     await service.shutdown();

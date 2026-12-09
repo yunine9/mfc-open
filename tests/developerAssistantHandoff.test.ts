@@ -176,6 +176,7 @@ test("多轮助手不因 revision 变化吞掉第一轮修改", () => {
     inspectDeveloperAssistantAvailability(repo, kernel),
     captureDeveloperAssistantWorktree(repo));
   assert.equal(second.initial.fingerprint, first.initial.fingerprint);
+  assert.notEqual(second.id, finished.id, "重新编辑不能命中此前已经冻结并可能送达的旧交回记录");
   assert.equal(finishDeveloperAssistantHandoff(
     second, captureDeveloperAssistantWorktree(repo)).state, "changed");
 });
@@ -217,6 +218,8 @@ test("交还路径摘要优先源码并过滤构建洪水", () => {
 test("Git HEAD 变化会刷新现场但不会阻止交还", () => {
   const { repo, kernel } = fixture();
   const availability = inspectDeveloperAssistantAvailability(repo, kernel);
+  mkdirSync(join(repo, "target"), { recursive: true });
+  writeFileSync(join(repo, "target", "output.class"), "build output");
   const handoff = beginDeveloperAssistantHandoff(
     undefined, availability, captureDeveloperAssistantWorktree(repo));
   writeFileSync(join(repo, "source.ts"), "export const value = 99;\n");
@@ -226,5 +229,16 @@ test("Git HEAD 变化会刷新现场但不会阻止交还", () => {
   const finished = finishDeveloperAssistantHandoff(
     handoff, captureDeveloperAssistantWorktree(repo));
   assert.equal(finished.state, "changed");
+  assert.equal(finished.derived_only, false, "已有构建产物不能掩盖 HEAD 实际切换");
   assert.match(finished.message, /不会阻塞任务/);
+});
+
+test("接手前已有业务改动，仅新增构建产物可原样交回", () => {
+  const { repo, kernel } = fixture();
+  writeFileSync(join(repo, "source.ts"), "已有开发中的改动");
+  const handoff = beginDeveloperAssistantHandoff(undefined, inspectDeveloperAssistantAvailability(repo, kernel),
+    captureDeveloperAssistantWorktree(repo));
+  mkdirSync(join(repo, "target"));
+  writeFileSync(join(repo, "target", "output.class"), "build output");
+  assert.equal(finishDeveloperAssistantHandoff(handoff, captureDeveloperAssistantWorktree(repo)).state, "unchanged");
 });

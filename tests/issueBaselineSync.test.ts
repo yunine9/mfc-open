@@ -18,6 +18,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { buildCodeOriginSnapshot } from "../src/issueFlow/codeOrigin.ts";
 import type { IssuePushRecord, IssueSessionState } from "../src/issueFlow/state.ts";
 import { createIssueTools, type IssueToolContext } from "../src/issueFlow/tools.ts";
 import { mfcTemp } from "./mfcTmp.ts";
@@ -93,7 +94,10 @@ function issueState(origin: string, overrides?: Partial<IssueSessionState>):
   };
 }
 
-function pushTool(state: IssueSessionState, workspace: string): {
+function pushTool(state: IssueSessionState, workspace: string, hooks?: {
+  repairOwnership?: (dir: string) => void;
+  beforePush?: (repo: { dir: string; url: string }) => Promise<string>;
+}): {
   execute: (id: string, params: any) => Promise<unknown>;
 } {
   const ctx: IssueToolContext = {
@@ -101,6 +105,8 @@ function pushTool(state: IssueSessionState, workspace: string): {
     workspace,
     dataRoot: workspace,
     persist: () => undefined,
+    repairOwnership: hooks?.repairOwnership,
+    beforePush: hooks?.beforePush,
     pullRepo: async (url) => ({
       dir: `repo/${url.split("/").at(-1)?.replace(/\.git$/, "")}`,
       cloned: true, head: "a".repeat(40),
@@ -147,7 +153,14 @@ test("基线无新提交:push_branch 照常推送,不产生同步账", async () 
   const { origin, clone } = seedIssueRepo(root);
   commitFix(clone);
   const state = issueState(origin);
-  const push = pushTool(state, root);
+  const repaired: string[] = [];
+  const push = pushTool(state, root, {
+    repairOwnership: dir => repaired.push(dir),
+    beforePush: async () => {
+      assert.deepEqual(repaired, [join(clone, ".git")]);
+      return "";
+    },
+  });
   const outcome = await pushText(push, { branch: BRANCH });
   assert.equal(outcome.error, false, outcome.text);
   assert.equal(state.pushes?.length, 1);
@@ -184,16 +197,23 @@ test("基线前移无冲突:自动合并进修复分支再推,回执与账留痕
 });
 
 test("基线前移撞冲突:推送拒绝、冲突现场落盘、解决后重推成功并清零计数", async () => {
-  const root = mfcTemp("mfc-issue-baselinesync-conflict-");
+  const root = join(mfcTemp("mfc-issue-baselinesync-conflict-"), "issues", "issue-1");
   const { origin, clone } = seedIssueRepo(root);
+  const originalMaster = remoteBranchSha(origin, "master");
+  const baselineWork = advanceOriginMaster(root, origin, "baseline.ts", "export const base = 1;\n");
   commitFix(clone); // fix.txt
+  writeFileSync(join(clone, "fix.ts"), "export const fix = 1;\n");
+  execFileSync("git", ["-C", clone, "add", "fix.ts"], { env: GIT_ENV });
+  execFileSync("git", ["-C", clone, "commit", "-qm", "修复代码"], { env: GIT_ENV });
   advanceOriginMaster(root, origin, "fix.txt", "基线也改了 fix.txt\n");
   const state = issueState(origin);
-  const push = pushTool(state, root);
+  const repaired: string[] = [];
+  const push = pushTool(state, root, { repairOwnership: dir => repaired.push(dir) });
   const first = await pushText(push, { branch: BRANCH });
   assert.equal(first.error, true, "冲突推送应被拒绝");
   assert.match(first.text, /同步基线|冲突/);
   assert.match(first.text, /fix\.txt/, "回执应列冲突文件");
+  assert.deepEqual(repaired, [clone], "合并写入工作区后应在返回前交还属主");
   // 先快照再断言:assert.equal 的断言签名会把 state.pushes 收窄成
   // undefined,污染后面重推成功的成员访问。
   const pushesAfterFirst: IssuePushRecord[] | undefined = state.pushes;
@@ -205,7 +225,9 @@ test("基线前移撞冲突:推送拒绝、冲突现场落盘、解决后重推�
   writeFileSync(join(clone, "fix.txt"), "双方都保留\n");
   execFileSync("git", ["-C", clone, "add", "-A"], { env: GIT_ENV });
   execFileSync("git", ["-C", clone, "commit", "-q"], { env: GIT_ENV });
-  // 重推:基线已在祖先里,不再合并,直接推送成功。
+  // 手动完成合并后、重推前，目标分支回退。重推只能看到旧的目标分支头。
+  execFileSync("git", ["-C", clone, "push", "-q", "--force", "origin",
+    `${originalMaster}:refs/heads/master`], { env: GIT_ENV });
   const second = await pushText(push, { branch: BRANCH });
   assert.equal(second.error, false, second.text);
   assert.equal(state.pushes?.length, 1);
@@ -213,6 +235,13 @@ test("基线前移撞冲突:推送拒绝、冲突现场落盘、解决后重推�
   assert.equal(state.baseline_sync_conflicts, 0, "推送成功即清零计数");
   assert.equal(state.baseline_syncs, undefined,
     "重推时基线无新提交,不产生同步账");
+
+  // 已回退的提交仍属于此前确认过的目标分支历史。
+  const snapshot = await buildCodeOriginSnapshot(root, state);
+  const repo = snapshot.by_repo[0]!;
+  assert.ok(!("unavailable" in repo));
+  assert.deepEqual(repo.lines, { first: 1, rework: 0, external: 0 });
+  assert.ok(!repo.commits.some((commit) => commit.sha === baselineWork));
 });
 
 test("连续 3 次同步撞冲突:回执升级提示人工确认时机,不硬停", async () => {

@@ -116,7 +116,7 @@ test("同提交刹车:修了没出新提交再红灯→停机带 AI 诊断+通�
   // 发言=诊断。
   const model = new ScriptedModelServer([
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { text: "对比了报错,这个编译告警改不动,需要平台侧处理。" },
   ], "scripted-v1", { linear: true });
   await model.start();
@@ -308,8 +308,7 @@ test("环境预热:拉仓收口进 analyze 时后台启动,收据落台账不上
     service.answer(created.id, {
       state_version: gate.gate!.state_version, code: "issue",
     });
-    assert.equal(service.get(created.id).status, "archived",
-      "确认结论按 ADR-0048 直接归档，预热结果不改变终态");
+    assert.equal(service.get(created.id).status, "waiting_dts_continuation");
     assert.equal(warmupWorkspaces.length, 1, "收过收据不重跑");
   } finally {
     await service.shutdown().catch(() => undefined);
@@ -365,8 +364,8 @@ test("环境预热 fail-open:执行器异常落基建收据,主流程照走", as
     service.answer(created.id, {
       state_version: gate.gate!.state_version, code: "issue",
     });
-    assert.equal(service.get(created.id).status, "archived",
-      "预热失败不阻止确认结论后直接归档");
+    assert.equal(service.get(created.id).status, "waiting_dts_continuation",
+      "预热失败不阻止确认结论后等待 DTS 接续");
   } finally {
     await service.shutdown().catch(() => undefined);
     await model.stop();
@@ -499,7 +498,7 @@ test("催办延续握住回合互斥:催办进行中归档被 409,平台通知 s
     assert.equal(model.requests.length, 7,
       "通知要在催办回合内送达,不得另开回合");
     const delivered = JSON.stringify(model.requests[4]);
-    assert.match(delivered, /网管环境已配置/, "steer 的通知要进模型上下文");
+    assert.match(delivered, /服务环境已配置/, "steer 的通知要进模型上下文");
   } finally {
     await service.shutdown().catch(() => undefined);
     await model.stop();

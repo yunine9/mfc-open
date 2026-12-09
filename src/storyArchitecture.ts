@@ -1,7 +1,6 @@
+import { recordReadReason } from "./knowledgeRecordValidation.ts";
 import { architectureNodes, type ArchitectureNode } from './architectureDetails.ts';
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { STORY_VIEWS, storyViewCoverage, type StoryViewCoverage, type StoryViewId } from "./storyViewCoverage.ts";
 
 export const ARCHIFY_TYPES = ["architecture", "workflow", "sequence", "dataflow", "lifecycle"] as const;
@@ -75,7 +74,7 @@ function appendArchifyArtifact(result: StoryArchitecture, story: string, text: s
       }
     }
   } catch (error) {
-    result.warnings.push(`平台架构产物：${error instanceof Error ? error.message : String(error)}`);
+    result.warnings.push(`平台架构产物：${error instanceof SyntaxError ? recordReadReason(error) : error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -83,15 +82,11 @@ function appendArchifyArtifact(result: StoryArchitecture, story: string, text: s
 export function bindArchifyArtifact(story: string, artifact: string): string {
   const value = JSON.parse(artifact) as { schema_version?: unknown; diagrams?: unknown; story_sha256?: unknown };
   if (value.schema_version !== 1 || !Array.isArray(value.diagrams)) throw new Error("平台架构产物缺少 schema_version=1 或 diagrams 数组");
-  value.story_sha256 = createHash("sha256").update(story).digest("hex");
+  const digest = createHash("sha256").update(story).digest("hex");
+  if (typeof value.story_sha256 === "string" && /^[a-f0-9]{64}$/i.test(value.story_sha256)
+      && value.story_sha256.toLowerCase() !== digest) throw new Error("图源对应的 Story 版本已经变化");
+  value.story_sha256 = digest;
   return JSON.stringify(value, null, 2);
-}
-
-/** 读取分析阶段独立生成的平台架构产物；缺失时不影响 Story 采用。 */
-export function readAnalysisArchitecture(cwd: string | undefined, ticket: string): string | undefined {
-  if (!cwd) return undefined;
-  const path = join(cwd, ".mae-flow-work", ticket, "architecture.json");
-  return existsSync(path) ? readFileSync(path, "utf8") : undefined;
 }
 
 /** 此入口只读 JSON，图源不能启动远程品牌捕获、仓库取证或网络读取。 */

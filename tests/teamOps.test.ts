@@ -11,6 +11,7 @@ import {
   needsAction,
   responsibleOf,
   teamDeliveryBreakdown,
+  teamDeliveryTaskStatusGroup,
   type TeamTask,
 } from "../web/src/teamOps.ts";
 
@@ -28,6 +29,22 @@ test("团队行动口径:任务只有一个责任人,人工节点和机器停机
   assert.equal(responsibleOf(task({ luban_account: "alice" })), "alice");
   assert.equal(needsAction(task({ status: "waiting_for_human" })), true);
   assert.equal(isBlocked(task({ status: "failed" })), true);
+});
+
+test("Agent 修改需求时归入推进中，完成后恢复等待决定", () => {
+  const revising = task({ status: "waiting_for_human",
+    waiting: { step: "cloud_requirement_analysis_confirm" },
+    requirement_revision: { state: "running" } });
+  assert.equal(needsAction(revising), false);
+  assert.equal(matchesTeamScope(revising, "waiting"), false);
+  assert.equal(teamDeliveryTaskStatusGroup(revising), "progressing");
+  const stats = teamDeliveryBreakdown([revising]);
+  assert.equal(stats.statuses.find(row => row.key === "progressing")?.count, 1);
+  assert.equal(stats.statuses.find(row => row.key === "action_required")?.count, 0);
+  const finished = { ...revising, requirement_revision: undefined };
+  assert.equal(needsAction(finished), true);
+  assert.equal(matchesTeamScope(finished, "waiting"), true);
+  assert.equal(teamDeliveryTaskStatusGroup(finished), "action_required");
 });
 
 test("停滞只认有效进展时间,完成任务不误报", () => {

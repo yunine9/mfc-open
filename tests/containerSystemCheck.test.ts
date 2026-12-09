@@ -37,6 +37,7 @@ test("部署自检真实走统一容器并验证三类工具链，结束后销�
       containerFactory: (created) => {
         input = created;
         return {
+          diagnostics: { phase: "running", crossRepoSearch: "ec 跨仓检索不可用（未找到命令）" },
           start: async () => { calls.push("start"); },
           exec: async (command, _cwd, options) => {
             calls.push("exec");
@@ -100,6 +101,7 @@ test("部署自检真实走统一容器并验证三类工具链，结束后销�
   const prepush = checked.items.find((item) => item.key === "prepush");
   assert.equal(container?.status, "ok");
   assert.match(container?.detail ?? "", /真实启动/);
+  assert.match(container?.detail ?? "", /ec 跨仓检索不可用/);
   assert.match(container?.detail ?? "", /托管任务 init\/current/);
   assert.equal(prepush?.status, "ok");
   assert.match(prepush?.detail ?? "", /构建槽位 2/);
@@ -159,14 +161,14 @@ test("启动退出时没有 metadata 也能将真实 ID 和子阶段返回自检
   const service = new TaskService({ dataDir, provider: "fixture", model: "fixture", modelsJson: {},
     isolation: { image: "standard/builder", containerFactory: () => ({
       diagnostics: { containerId: "a".repeat(64), phase: "startup-inspect" },
-      start: async () => { throw new Error("退出码 73；build environment is not writable: /home/builder/.m2"); },
+      start: async () => { throw new Error("退出码 73；build environment is not writable: /home/platform/.m2"); },
       exec: async () => { throw new Error("不能执行"); }, stop: async () => undefined,
     }) },
   });
   const result = await service.systemCheck();
   const message = result.items.find((item) => item.key === "container")?.suggestion ?? "";
   assert.match(message, /phase=startup-inspect.*id=aaaaaaaaaaaa/);
-  assert.match(message, /退出码 73.*\/home\/builder/);
+  assert.match(message, /退出码 73.*\/home\/platform/);
   assert.doesNotMatch(message, /id=unknown/);
 });
 

@@ -1,3 +1,4 @@
+import type { TsAttestationTrust } from "./tsDeliveryProof.ts";
 /**
  * Cloud 对“任务已经结束”的本地只读核对。
  *
@@ -9,6 +10,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { requiredTsPipelineDimensions } from "./requirementFlowEngine.ts";
 import { runSafeWorktreeGit } from "./safeGit.ts";
 import {
   KernelUnavailableError,
@@ -64,31 +66,34 @@ function declaredTerminal(kernelRoot: string | undefined, current: string): bool
   return current === "end";
 }
 
-/** 只用于提示未完成步骤；反馈结果需由调用方先登记，不能据此跳过处理。 */
-export function stalledKernelStep(cwd: string): string | undefined {
-  try {
-    const path = join(cwd, ".mae-flow.json");
-    if (!existsSync(path)) return "init(尚未初始化)";
-    const current = String(JSON.parse(readFileSync(path, "utf-8"))?.current ?? "");
-    return current && !["external_verify", "delivery_watch", "end"].includes(current) ? current : undefined;
-  } catch { return undefined; }
-}
-
 /** 只识别执行位置，不查询 Git 或收据；此结果不能证明交付就绪/完成。 */
 export function inspectKernelPosition(
   cwd: string | undefined, kernelRoot: string | undefined,
-): { kind: KernelAttestationKind; reason: string } {
+): {
+  kind: KernelAttestationKind;
+  reason: string;
+  current?: string;
+  configReviewPrepared?: true;
+  uninitialized?: true;
+} {
   if (!cwd) return { kind: "invalid", reason: "任务没有内核工作区，不能证明流程已结束" };
   const path = join(cwd, ".mae-flow.json");
-  if (!existsSync(path)) return { kind: "invalid", reason: "内核状态文件不存在，流程尚未初始化" };
+  if (!existsSync(path)) return {
+    kind: "invalid", uninitialized: true, reason: "内核状态文件不存在，流程尚未初始化",
+  };
   const state = readJson(path);
   if (!state || typeof state !== "object" || Array.isArray(state)) {
     return { kind: "invalid", reason: "内核状态文件不可解析，不能推断终态" };
   }
   const current = typeof state.current === "string" ? state.current : "";
   const kind = kernelPositionKind(current, declaredTerminal(kernelRoot, current));
+  const configReview = state.config_review;
   return {
     kind,
+    ...(current ? { current } : {}),
+    ...(current === "config_confirm" && configReview?.step === current
+        && configReview.config && typeof configReview.config === "object"
+        && Object.keys(configReview.config).length ? { configReviewPrepared: true } : {}),
     reason: kind === "terminal" ? `内核当前步骤是 ${current}，已到流程终态`
       : kind === "external_verify" || kind === "delivery_watch" ? `内核当前步骤是 ${current}，已进入宿主验证等待点`
       : current ? `内核当前步骤是 ${current}，尚未进入宿主验证等待点（external_verify 或 delivery_watch）`
@@ -129,7 +134,7 @@ function inspectKernelState(
   kernelRoot: string | undefined,
   pipelineByDefault = true,
   expected: "terminal" | "delivery_watch" = "terminal",
-  trust?: { workspace: string; taskId: string; python?: string },
+  trust?: Partial<TsAttestationTrust>,
 ): KernelCompletionAttestation {
   if (!cwd) {
     return {
@@ -167,10 +172,11 @@ function inspectKernelState(
   const terminal = declaredTerminal(kernelRoot, current);
   // trust 只由 Cloud 的宿主外 capability binding 传入。持续检视任务的
   // 三项流水线义务同样不能被 Agent 从 execution_contract 里删掉。
-  const continuousReview = Boolean(trust)
+  const continuousReview = Boolean(trust?.workspace && trust?.taskId)
+    || (trust?.flowEngine === "python" && state?.engine === "ts")
     || state?.execution_contract?.continuous_review === true;
-  const required = continuousReview && trust
-    ? Object.values(PIPELINE_DIMENSIONS)
+  const required = continuousReview && trust?.taskId ? Object.values(PIPELINE_DIMENSIONS)
+    : trust?.flowEngine !== "python" && state?.engine === "ts" ? requiredTsPipelineDimensions(state.execution_contract)
     : requiredDimensions(state, pipelineByDefault);
   const externalRequired = required.length > 0;
   const head = gitHead(cwd);
@@ -197,6 +203,7 @@ function inspectKernelState(
         host: { kernelRoot, python: trust.python },
         cwd,
         actions: [authorityAction],
+        trust,
         state,
       });
     } catch (error) {
@@ -256,6 +263,10 @@ function inspectKernelState(
       : `内核已${expected === "terminal" ? "终态" : "进入持续检视"}，`
         + "无外部质量义务";
   }
+  if (expected === "delivery_watch" && !externalPassed && head
+      && typeof record?.sha === "string" && record.sha && record.sha !== head) {
+    reason = `当前提交 ${head.slice(0, 12)} 的新一轮流水线尚未产出核验记录（旧记录属于 ${record.sha.slice(0, 12)}）`;
+  }
   return {
     kind,
     ...(current ? { current } : {}),
@@ -275,7 +286,7 @@ export function inspectKernelDeliveryReady(
   cwd: string | undefined,
   kernelRoot: string | undefined,
   pipelineByDefault = true,
-  trust?: { workspace: string; taskId: string; python?: string },
+  trust?: Partial<TsAttestationTrust>,
 ): KernelCompletionAttestation {
   return inspectKernelState(
     cwd, kernelRoot, pipelineByDefault, "delivery_watch", trust);
@@ -286,7 +297,7 @@ export function inspectKernelTaskCompletion(
   cwd: string | undefined,
   kernelRoot: string | undefined,
   pipelineByDefault = true,
-  trust?: { workspace: string; taskId: string; python?: string },
+  trust?: Partial<TsAttestationTrust>,
 ): KernelCompletionAttestation {
   return inspectKernelState(cwd, kernelRoot, pipelineByDefault, "terminal", trust);
 }

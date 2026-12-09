@@ -14,8 +14,14 @@ export function humanFeedbackReason(items: Pick<KernelFeedbackItem, "id" | "sour
 }
 
 /** 作者已闭环或撤回的旧意见，不再要求 Agent 为同一条补答复。 */
-export function resolvedWorkspaceFeedback(item: { id: string; source_revision?: number }, annotation?: Annotation): KernelFeedbackResultItem | undefined {
+export function resolvedWorkspaceFeedback(item: { id: string; source?: string; source_revision?: number }, annotation?: Annotation): KernelFeedbackResultItem | undefined {
   if (!annotation) return undefined;
+  if (item.source === "mr_discussion") {
+    const reason = annotation.status === "verified"
+      ? `${annotation.resolution?.by ?? annotation.verified_by ?? "责任人"}已确认`
+      : annotation.status === "dropped" ? "意见已撤回" : undefined;
+    return reason ? { id: item.id, status: "explained", summary: `已在工作台闭环：${reason}` } : undefined;
+  }
   const reason = annotation.status === "verified"
     ? annotation.resolution ? `责任人逐条处置：${annotation.resolution.outcome}；${annotation.resolution.reason}` : "批注作者已确认通过"
     : annotation.status === "dropped" ? "批注作者已撤回"

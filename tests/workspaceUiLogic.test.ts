@@ -9,6 +9,7 @@ import type { Annotation } from "../src/annotations.ts";
 import { after, test } from "node:test";
 import React from "../web/node_modules/react/index.js";
 import { renderToStaticMarkup } from "../web/node_modules/react-dom/server.js";
+import { archivedFilePatch, fileKind } from "../web/src/gitDiffTree.ts";
 import { createServer } from "../web/node_modules/vite/dist/node/index.js";
 
 // Vite 的 SSR loader 负责消费前端的 TSX/CSS import；这样验证的是实际导出
@@ -141,7 +142,7 @@ function review(id: string, taskId: string) {
   };
 }
 
-test("个人通知服务已配置时显示连通测试，未配置时只引导配置", () => {
+test("个人小协作平台已配置时显示连通测试，未配置时只引导配置", () => {
   const ready = renderToStaticMarkup(React.createElement(
     lubanTokenCard.LubanTokenCard,
     { session: {
@@ -156,7 +157,7 @@ test("个人通知服务已配置时显示连通测试，未配置时只引导�
     { session: { username: "bob", role: "developer" } },
   ));
   assert.doesNotMatch(missing, /测试连通性/);
-  assert.match(missing, />配置通知服务<\/button>/);
+  assert.match(missing, />配置小协作平台<\/button>/);
 });
 
 function annotation(overrides: Record<string, unknown> = {}) {
@@ -208,12 +209,6 @@ test("圈注权与发送权拆开，需求原文批注能回到原文视图", ()
   assert.equal(workspace.materialViewForAnnotation("changes.diff", [
     { name: "changes.diff", label: "代码差异", kind: "diff", bytes: 1 },
   ]), "diff");
-  assert.deepEqual(workspace.decisionAnnotationIds([
-    annotation({ id: "mine", status: "draft", author: "alice" }),
-    annotation({ id: "visitor", status: "draft", author: "visitor" }),
-    annotation({ id: "sent", status: "sent", author: "alice" }),
-  ], "alice"), ["mine"],
-  "决定只能携带当前操作者自己的未送达草稿");
 });
 
 test("材料搜索只匹配当前正文行，兼容中文和英文大小写", () => {
@@ -270,12 +265,12 @@ test("流水线证据缺口直接打开补证材料，用户切走后不被轮�
 
 test("拆分子任务默认先打开自己的任务书，整体方案与原始需求只作参考", () => {
   const plan = {
-    name: "task-materials/chain-plan.md", label: "整体拆分方案",
+    name: "task-materials/chain-plan.md", label: "需求设计",
     kind: "doc", purpose: "delivery_plan", bytes: 200,
     modified_at: "2026-09-04T00:01:00.000Z",
   };
   const brief = {
-    name: "task-materials/unit-brief.md", label: "当前单元任务书",
+    name: "task-materials/unit-brief.md", label: "开发任务说明",
     kind: "doc", purpose: "delivery_unit_brief", bytes: 100,
     modified_at: "2026-09-04T00:00:00.000Z",
   };
@@ -317,7 +312,7 @@ test("批注卡显示当前完整范围，原文消失后明确标历史行而�
   assert.doesNotMatch(moved, /:13–7/);
   const gone = renderToStaticMarkup(React.createElement(Panel,
     { ...props, checks: [{ id: "annotation-1", state: "gone" }] }));
-  assert.match(gone, /打开材料，核对原文位置/);
+  assert.match(gone, /title="查看当前材料"/);
   assert.match(gone, /原 3/);
 });
 
@@ -358,14 +353,20 @@ test("个人行动清单能关联别人归属的 Committer 检视，且缺详情
   }
 });
 
-test("空任务目录完成加载后能判定 /work 深链失效，加载中不抢跑", () => {
-  assert.deepEqual(app.resolveWorkspaceTarget("gone", "", [], false),
-    { kind: "pending" });
-  assert.deepEqual(app.resolveWorkspaceTarget("gone", "", [], true),
-    { kind: "missing" });
-  const present = task("present");
-  assert.deepEqual(app.resolveWorkspaceTarget("present", "", [present], true),
-    { kind: "ready", task: present });
+test("读取指定任务保留 404 与临时错误的区别", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async input => {
+      if (input === "/tasks/present?view=workspace") return Response.json(task("present"));
+      if (input === "/tasks/gone?view=workspace") return Response.json({ error: "任务不存在" }, { status: 404 });
+      return Response.json({ error: "服务暂不可用" }, { status: 503 });
+    };
+    assert.equal((await api.getTask("present", { workspace: true })).id, "present");
+    await assert.rejects(api.getTask("gone", { workspace: true }), { status: 404 });
+    await assert.rejects(api.getTask("pending", { workspace: true }), { status: 503 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("任务已完成或取消时旧邀请不再进入行动清单，关闭状态也不冒充待检视", () => {
@@ -389,24 +390,6 @@ test("await_merge 的右栏明确给出合入行动，关闭 MR 给出异常行�
     ...task("closed", "await_merge"),
     delivery: { mr_state: "已关闭" },
   }, false).title, "MR 已关闭，需要处理");
-});
-
-test("过期 push diff 不进入 GitDiff 内容", () => {
-  const stale = workspace.normalizePushReviewDiffResult({
-    unavailable: "这张检视卡对应的代码已经变化，请刷新查看最新版本",
-    status: 404,
-  });
-  assert.equal(stale.content, "");
-  assert.deepEqual(stale.state, {
-    kind: "error",
-    message: "这张检视卡对应的代码已经变化，请刷新查看最新版本",
-    expired: true,
-  });
-  const fresh = workspace.normalizePushReviewDiffResult({
-    content: "diff --git a/src/a.ts b/src/a.ts\n",
-    branch: "feature/a",
-  });
-  assert.equal(fresh.state.kind, "ready");
 });
 
 test("push diff API 保留 404 状态，供工作台识别版本失效", async () => {
@@ -533,11 +516,10 @@ test("最终交付决定卡不要求勾选文件，人工意见仍可提交", ()
   const html = renderToStaticMarkup(React.createElement(taskCard.WaitingCard, {
     task: deliveryTask,
     onDecided: () => undefined,
-    unresolvedAnnotationCount: 3,
   }));
   assert.doesNotMatch(html, /这次推送哪些文件|文件去留|选文件|重新编译后提交|不再编译，直接提交|全部纳入|全部仅留本地/);
-  assert.match(html, /当前有 3 条检视意见未闭环/);
-  assert.match(html, /建议选择“按清单返工”/);
+  assert.doesNotMatch(html, /检视意见未闭环/);
+  assert.doesNotMatch(html, /建议选择“按清单返工”/);
   assert.doesNotMatch(html, /当前卡片缺少调整选项/);
   assert.match(html, /本次推送清单/);
   assert.match(html, /delivery\.ts/);
@@ -672,7 +654,7 @@ test("普通流程批注在 Agent 再次举卡后可由作者闭环，不依赖 
   "MR 修复缺逐条回执时不能误开放通过");
 });
 
-test("待处理意见由检视卡统一送达，责任人仍可自行答复或删除，闭环后可重开", () => {
+test("待处理意见由检视卡统一送达，责任人仍可自行答复或删除，闭环后只读", () => {
   const item = annotation({ status: "draft", response: undefined, route: "owner_reply", author: "reviewer", assignee: "owner" });
   const common = { taskId: "task", taskOwner: "owner", ownerControlled: true, items: [item], checks: [], taskStatus: "running", onChanged() {} };
   const html = renderToStaticMarkup(React.createElement(Panel, { ...common, viewerUsername: "owner" }));
@@ -683,7 +665,7 @@ test("待处理意见由检视卡统一送达，责任人仍可自行答复或�
     assert.doesNotMatch(readonly, />删除<\/button>|>交给 Agent<\/button>|>自行答复<\/button>/);
   }
   const closed = renderToStaticMarkup(React.createElement(Panel, { ...common, viewerUsername: "owner", items: [annotation({ ...item, status: "verified" })] }));
-  assert.match(closed, />重新处理<\/button>/);
+  assert.doesNotMatch(closed, />重新处理<\/button>/);
 });
 
 test("MR 复检把真正可操作的意见置顶成待确认卡，缺回执时不说已有按钮", () => {
@@ -738,7 +720,9 @@ test("MR 复检把真正可操作的意见置顶成待确认卡，缺回执时�
   assert.match(html, />仍需调整<\/button>/);
   assert.match(html, />确认已修复<\/button>/);
   assert.match(html, />回答这个问题<\/button>/, "追问的回答入口按动作命名");
-  assert.ok(html.indexOf("src/actionable.ts") < html.indexOf("src/history.ts"),
+  const actionableAt = html.indexOf('data-annotation-id="review-actionable"');
+  const historyAt = html.indexOf('data-annotation-id="review-history"');
+  assert.ok(actionableAt >= 0 && historyAt > actionableAt,
     "待确认卡必须排在历史记录前面");
 });
 
@@ -820,6 +804,29 @@ test("检视状态只报告有证据的进度，不再把所有未闭环项写�
     "历史账号没有姓名时仍可读");
 });
 
+test("轮次阅读器直接呈现短文档全文，长代码默认折叠并提供展开入口", () => {
+  for (const [path, length] of [["spec.md", 26], ["src/main.ts", 140]] as const) {
+    const after = Array.from({ length }, (_, i) => "第 " + (i + 1) + " 行");
+    const before = after.slice();
+    before.splice(19, 4);
+    const patch = archivedFilePatch(path, before.join("\n"), after.join("\n"));
+    assert.ok(patch);
+    const file = { ...patch, path, key: path, kind: fileKind(path), stage: "snapshot" };
+    const html = renderToStaticMarkup(React.createElement(gitDiff.GitDiff, {
+      text: "", embeddedBrowser: true, archivedFiles: [file],
+    }));
+    assert.match(html, /data-l="20"/);
+    if (length === 26) {
+      assert.equal((html.match(/data-l="/g) ?? []).length, 26);
+      assert.doesNotMatch(html, /class="diff-fold"/);
+    } else {
+      assert.match(html, /class="diff-fold"/);
+      assert.match(html, /展开全文/);
+      assert.doesNotMatch(html, /data-l="75"/);
+    }
+  }
+});
+
 test("代码意见定位直接选目标文件，折叠的上下文行仍渲染，快照对应变更后代码", () => {
   const text = [
     "diff --git a/first.ts b/first.ts", "--- a/first.ts", "+++ b/first.ts",
@@ -864,7 +871,7 @@ test("责任人核对 Agent 修复后直接确认通过，不再自动展开处�
       checks: [], taskStatus: "waiting_for_human", onChanged: () => undefined,
     }));
     assert.match(html, />确认闭环<\/button>/);
-    assert.doesNotMatch(html, />退回待处理<\/button>/);
+    assert.match(html, />退回返工<\/button>/);
     assert.doesNotMatch(html, /role="combobox"|<textarea/);
     assert.match(html, /annot-response outcome-fixed/);
     assert.doesNotMatch(html, /class="annot-response fixed"/);
@@ -882,8 +889,8 @@ for (const status of ["running", "waiting_for_human", "await_merge", "paused"]) 
       annotation({ id: "answered", author: "reviewer", status: "draft", response: undefined,
         owner_reply: { author: "owner", text: "无需修改", replied_at: "2026-09-12" } })],
   }));
-  assert.match(html, /提交修改意见/);
-  assert.match(html, /1<!-- --> 条待提交|1 条待提交/);
+  assert.match(html, /交办所选 0 条/);
+  assert.match(html, /全选可交办的 1 条/);
   assert.doesNotMatch(html, /交给 Agent|先逐条加入待发送清单/);
 });
 
@@ -893,5 +900,5 @@ test("检视人只能记下，不能替责任人提交修改意见", () => {
     canOperate: true, taskStatus: "await_merge", mergeRequestOpen: true, checks: [], onChanged() {},
     items: [annotation({ author: "reviewer", status: "draft", response: undefined })],
   }));
-  assert.doesNotMatch(html, /提交修改意见/);
+  assert.doesNotMatch(html, /交办所选/);
 });

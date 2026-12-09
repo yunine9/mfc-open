@@ -10,9 +10,12 @@ import { calculateDeliveryCode } from "../src/deliveryAnalyticsGit.ts";
 import { collectDeliveryCode, buildDeliveryAnalysis, hasFinalMrSample, readFinalMrComparison, observeDeliveryCode, awaitDeliveryAnalytics, repairOrigin, recordDeliveryPublication } from "../src/deliveryAnalytics.ts";
 import { DeliveryImprovements } from "../src/deliveryImprovement.ts";
 import { aggregateDelivery, aggregateDeliveryModules } from "../src/deliveryAnalyticsSummary.ts";
+import type { DeliveryAnalysisReport, PlRequirementReport } from "../src/deliveryAnalyticsTypes.ts";
 import { TaskService, type TaskSummary } from "../src/taskService.ts";
 import { createTaskServer } from "../src/server.ts";
 import { LocalAuth } from "../src/auth.ts";
+import { createBusinessModule } from "../src/businessModuleLibrary.ts";
+import { savePlGroup } from "../src/teamConfiguration.ts";
 
 function fixture(t: { after(fn: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), "delivery-analysis-")), cwd = join(dir, "repo"), workspace = join(dir, "task-1");
@@ -171,18 +174,32 @@ test("父任务和问题单不重复纳入；缺失证据不参与平均；汇�
 test("API 需登录，普通团队成员可读，响应与程序化统计一致", async t => {
   const f = fixture(t), auth = new LocalAuth(join(f.dir, "auth.json"));
   auth.bootstrapAdmin("admin", "analytics-test-pass"); auth.createUser("developer", "analytics-test-pass", "developer");
-  const expected = buildDeliveryAnalysis([f.summary]);
+  const group = savePlGroup(f.dir, undefined, { name: "接入业务 PL 组", members: ["developer"] }, auth.listUsers(), "admin");
+  const module = createBusinessModule(f.dir, { id: "access", name: "网元接入", owner: "developer", description: "样本",
+    repositories: ["https://code.example/team/access.git"] }, "admin");
+  const parent = { ...f.summary, id: "task-parent", luban_account: "developer", business_module: { id: module.id, name: module.name } };
+  const child = { ...f.summary, parent_task_id: parent.id, luban_account: "developer" };
+  const expected = buildDeliveryAnalysis([parent, child, { ...child, id: "task-issue", origin: "issue" }]);
   const service = new TaskService({ dataDir: f.dir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
   service.deliveryAnalysis = () => expected;
   const server = createTaskServer(service, { auth });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.close(); server.closeAllConnections(); });
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const requirements = `${url}/delivery-analytics/pl-groups/requirements`;
   assert.equal((await fetch(`${url}/delivery-analytics`)).status, 401);
+  assert.equal((await fetch(requirements)).status, 401);
   const response = await fetch(`${url}/auth/login`, { method: "POST", body: JSON.stringify({ username: "developer", password: "analytics-test-pass" }) });
   const cookie = response.headers.get("set-cookie")!.split(";")[0];
   const result = await fetch(`${url}/delivery-analytics`, { headers: { cookie } });
-  assert.equal(result.status, 200); assert.deepEqual(await result.json(), JSON.parse(JSON.stringify(expected)));
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), JSON.parse(JSON.stringify(expected)));
+  const ranged = await fetch(`${url}/delivery-analytics?from=${encodeURIComponent(f.summary.created_at)}`, { headers: { cookie } });
+  assert.deepEqual((await ranged.json() as DeliveryAnalysisReport).rows, []);
+  const report = await (await fetch(`${requirements}?group_id=${group.id}`, { headers: { cookie } })).json() as PlRequirementReport;
+  assert.deepEqual(report.members, [{ account: "developer", name: "developer", tasks: 1, ongoing: 1, task_list: report.tasks }]);
+  assert.deepEqual(report.modules, [{ id: module.id, name: module.name, tasks: 1, ongoing: 1, task_list: report.tasks }]);
+  assert.equal((await fetch(`${requirements}?from=yesterday`, { headers: { cookie } })).status, 400);
 });
 
 test("漏采推送仍按修复起点归因，不把更早的未知提交归入本轮", async t => {

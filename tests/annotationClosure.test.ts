@@ -312,3 +312,22 @@ test("批量口径与单条一致,锚点消失按 id 对上", () => {
   assert.equal(closures[0].can_verify, true);
   assert.equal(closures[1].text, "已被改动·等作者确认");
 });
+
+test("任务失败时未收到答复的意见提示重跑，已有答复仍可核对", () => {
+  const facts = { ...FACTS, task_status: "failed", owner_controlled: true, task_owner: "alice" };
+  const item = note({ sent_via: "interrupt" });
+  const interrupted = annotationClosure(item, facts, ALICE);
+  assert.equal(interrupted.text, "任务失败，处理已中断");
+  assert.equal(interrupted.bucket, "mine");
+  assert.equal(interrupted.can_resolve, false);
+  assert.match(interrupted.hint ?? "", /重跑/);
+  assert.equal(annotationClosure({ ...item, response: { revision: 0, outcome: "not_fixed",
+    summary: "已有该规则", evidence: [], responded_at: "2026-11-19T00:00:00Z" } }, facts, ALICE).text, "待核对答复");
+});
+
+test("暂停时排队的意见在两处状态都提示恢复任务", () => {
+  const queued = annotationClosure(note({ sent_via: "queued_decision" }),
+    { ...FACTS, task_status: "paused", owner_controlled: true, task_owner: "alice" }, ALICE);
+  assert.match(queued.text, /等任务恢复/);
+  assert.match(queued.delivery_text, /恢复后送达/);
+});

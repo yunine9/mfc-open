@@ -10,6 +10,9 @@
 import { pipelineHeaders } from "../pipelineClient.ts";
 import { auditPlatformCall, newRequestId } from "./audit.ts";
 
+/** 会话根目录中的检视回复发送结果，归档后仍用于排障核对。 */
+export const MR_REPLY_OUTBOX_FILE = "mr-review-outbox.json";
+
 export interface MrDiscussionItem {
   id: string;
   revision?: number;

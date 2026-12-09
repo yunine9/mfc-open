@@ -190,8 +190,8 @@ export function IssueDecisionCard({ waiting, busy, footerTarget, onAnswer, onEnv
 }) {
   if (waiting.gate_kind === "env_needed") {
     // foot-docked:提交区已(将)搬进输入区 dock,卡体底部补回垫底留白。
-    return <DecisionShell docked={Boolean(footerTarget)} label="配置网管环境">
-      <DecisionHead kicker="配置网管环境"
+    return <DecisionShell docked={Boolean(footerTarget)} label="配置服务环境">
+      <DecisionHead kicker="配置服务环境"
         count={`${ENV_SCOPE_TEXT[waiting.gate_scope ?? ""] ?? "拉日志/换库"}需要`} />
       {waiting.context && <DecisionContext label="决策背景">
         <Markdown text={waiting.context} />
@@ -223,7 +223,7 @@ export function IssueDecisionCard({ waiting, busy, footerTarget, onAnswer, onEnv
     footerTarget={footerTarget} onAnswer={onAnswer} />;
 }
 
-/** 网管环境表单(2026-09-10 走查重铸,「只选不手填」):
+/** 服务环境表单(2026-09-10 走查重铸,「只选不手填」):
  * - 唯一作答面:EnvironmentPicker 可搜索下拉列台账条目(IP/标签/形态),
  *   选中提交 environment_id——服务端从台账解密快照进会话 vault
  *   (ADR-0020 选入即快照),前端永远没有密码,凭据区一个都不填;

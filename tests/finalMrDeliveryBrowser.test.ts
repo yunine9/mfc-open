@@ -19,7 +19,7 @@ test("桌面任务关联最终 MR 并在交付分析中查看初版之后的代�
     writeFileSync(page, '<!doctype html><html data-theme="light"><meta charset="utf-8"><style>' + layers + css + '</style><div id="app"></div><pre id="result" hidden></pre><script>' + built.outputFiles[0].text.replaceAll("</script", "<\\/script") + "</script></html>");
     const preview = process.env.MFC_FINAL_MR_PREVIEW;
     if (preview) mkdirSync(preview, { recursive: true });
-    for (const scenario of ["task", "no-initial-link", "no-initial-merged", "tracking", "closed", "verifying", "completed", "different-target", "unknown-target", "analysis", "final-only-analysis", "platform-push", "local-snapshot", "origin-team", "origin-detail", "origin-count-only"]) {
+    for (const scenario of ["corrected-ticket", "task", "no-initial-link", "no-initial-merged", "tracking", "closed", "verifying", "completed", "different-target", "unknown-target", "analysis", "final-only-analysis", "platform-push", "local-snapshot", "origin-team", "origin-detail", "origin-count-only"]) {
       const query = new URLSearchParams({ scenario });
       if (["analysis", "final-only-analysis", "platform-push", "local-snapshot"].includes(scenario)) query.set("deliveryTask", "task-orders");
       if (scenario === "origin-detail") query.set("deliveryTask", "task-money");
@@ -29,7 +29,7 @@ test("桌面任务关联最终 MR 并在交付分析中查看初版之后的代�
         "--dump-dom", `file://${page}?${query}`], join(dir, scenario + ".html"));
       const raw = dom.match(/<pre[^>]*id="result"[^>]*>([^<]+)<\/pre>/)?.[1];
       assert.ok(raw, scenario + " 浏览器没有完成验证");
-      const result = JSON.parse(raw); assert.equal(result.error, undefined, result.error); assert.equal(result.passed, true); assert.equal(result.width, 1920);
+      const result = JSON.parse(raw); assert.equal(result.error, undefined, scenario + " · " + result.error); assert.equal(result.passed, true); assert.equal(result.width, 1920);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

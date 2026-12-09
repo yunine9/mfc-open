@@ -15,18 +15,22 @@ function stored(path: string) {
 }
 
 /** 老任务只用首次发布时留下的证据，后续推送不能代表初版。 */
-export function originalMr(summary: Pick<TaskSummary, "delivery" | "workspace">): InitialDeliveryMr | undefined {
+type OriginalMrTask = Pick<TaskSummary, "delivery" | "workspace" | "ticket_correction">;
+
+export function originalMr(summary: OriginalMrTask): InitialDeliveryMr | undefined {
   const d = summary.delivery;
-  if (d?.initial_mr) return d.initial_mr;
+  const closed = summary.ticket_correction?.closed_mr_url;
+  if (d?.initial_mr) return d.initial_mr.url === closed ? undefined : d.initial_mr;
   if (!d?.mr_url) return undefined;
   const first = stored(join(summary.workspace, "delivery-experience", "first.json"));
   const report = stored(join(summary.workspace, "delivery-summary", "state.json"));
   const head = first?.head ?? report?.first_head;
   // 旧报告的 base 来自任务工作区当时的远端跟踪分支，可能落后于 MR 平台。
-  return { url: first?.mr || d.mr_url, head: validSha(head) ? head : undefined };
+  const url = first?.mr || d.mr_url;
+  return url === closed ? undefined : { url, head: validSha(head) ? head : undefined };
 }
 
-export function captureOriginalMr(summary: Pick<TaskSummary, "delivery" | "workspace">,
+export function captureOriginalMr(summary: OriginalMrTask,
   url: string, head: string): InitialDeliveryMr {
   return originalMr(summary) ?? { url, head };
 }

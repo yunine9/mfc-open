@@ -118,6 +118,46 @@ async function serviceWithWatchingTask(label: string) {
   return { service, internal, id, cwd, head, killer, useHost, stop };
 }
 
+test("#691 重启时先恢复内核回执登记，损坏回执交回原任务补正", async () => {
+  const { service, internal, id, cwd, head, killer, useHost, stop } =
+    await serviceWithWatchingTask("receipt-restart");
+  let resumed: TaskService | undefined;
+  try {
+    useHost("python3");
+    const batchId = "fb-restart-691";
+    openKernelFeedback({
+      host: { kernelRoot: KERNEL_ROOT }, cwd, workspace: internal.summary.workspace,
+      batch: {
+        schema: "mae-flow-feedback-batch/1", batch_id: batchId, task_id: id, base_sha: head,
+        opened_at: new Date().toISOString(),
+        items: [{ id: "build:691-restart", source: "build_fix", source_id: "build-1", source_revision: 0,
+          kind: "quality_failure", summary: "检查构建失败", verification: "pipeline" }],
+      },
+    });
+    const api = service as any;
+    api.syncFeedbackStoreFromKernel(internal);
+    writeFileSync(api.feedbackResultPath(internal, batchId), "{");
+    internal.summary.status = "verifying";
+    internal.summary.delivery = { waiting_on: `${KERNEL_UNAVAILABLE}：回执登记待重试` };
+    api.persist(internal);
+    await service.shutdown();
+
+    resumed = new TaskService({ ...api.options, maxConcurrent: 0,
+      host: { ...api.options.host, python: killer.path }, delivery: { pollIntervalMs: 50 } });
+    assert.equal(resumed.recover().restored, 1);
+    const restarted = (resumed as any).tasks.get(id);
+    assert.equal(restarted.summary.delivery.stalled, undefined);
+    assert.equal(restarted.deliveryRecoveryActive, true);
+    (resumed as any).options.host.python = "python3";
+    await until(() => resumed?.get(id)?.status === "queued", "回执交回原任务");
+    assert.match(restarted.mission, /不是完整的 JSON[\s\S]*task_feedback_result[\s\S]*build:691-restart/);
+    assert.equal(readState(cwd).delivery_loop.active_batch_id, batchId);
+  } finally {
+    await resumed?.shutdown();
+    await stop();
+  }
+});
+
 test("流水线登记成功但收据核对时内核不可用:挂起带预算重试,不是索引损坏停摆", async () => {
   const { service, internal, head, killer, useHost, stop } =
     await serviceWithWatchingTask("verdict");
@@ -139,7 +179,7 @@ test("流水线登记成功但收据核对时内核不可用:挂起带预算重�
     assert.doesNotMatch(waiting, /索引损坏/,
       "内核根本没答不是索引损坏——未修复时这里正是「持续检视索引损坏，需要你介入」");
     assert.equal(internal.summary.delivery?.stalled, undefined, "不许停摆叫人");
-    assert.equal(internal.evidenceRetryActive, true, "要带预算重试");
+    assert.ok(internal.evidenceRetryActive, "要带预算重试");
   } finally {
     await stop();
   }

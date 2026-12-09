@@ -28,7 +28,7 @@ import { newRequestId, processAudit } from "./audit.ts";
 import type { DtsGateway } from "./gateways.ts";
 import type { IssueCreateInput, IssueSummary } from "./service.ts";
 import { configuredVersionRows, dtsFeatureModuleIndex,
-  matchDtsModule } from "./routes.ts";
+  matchDtsModule } from "./dtsLaunchMapping.ts";
 
 /** 人工拉单与自动接单共同的可发起状态名(DTS 状态名,与页面同尺;
  *  交付流转走后单子不再是它,天然不会被重复接单)。 */

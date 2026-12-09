@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ScriptedModelServer } from "../src/scriptedModel.ts";
+import { DeliverySummaries } from "../src/deliverySummary.ts";
 import { TaskControlError, TaskService } from "../src/taskService.ts";
 import { deliveryChangeSnapshot, readArtifact, DIFF_NAME } from "../src/artifacts.ts";
 import { removeLegacyDeliveryExcludes } from "../src/agentPlatformPaths.ts";
@@ -112,16 +113,20 @@ async function waitingService(repo: ReturnType<typeof repository>) {
   writeFileSync(join(repo.cwd, ".mae-flow-work", "panel.html"),
     '<span class="phase-node current">交付</span>');
   (service.options as any).host = { kernelRoot: kernel(), repoPath: "/unused" };
-  return { service, model, id, internal };
+  const reports = new DeliverySummaries<typeof internal>(() => ({ model: { json: {} } }),
+    async () => ({ status: "completed", body: "本次代码检视的报告。" }));
+  const publishReport = () => reports.prepareForReview(internal, internal.summary.waiting.waiting_id, () => true);
+  return { service, model, id, internal, publishReport };
 }
 
 test("普通内核检视卡不消费交付勾选；真正 push 前再生成当前清单", async () => {
   const repo = repository();
-  const { service, model, id, internal } = await waitingService(repo);
+  const { service, model, id, internal, publishReport } = await waitingService(repo);
   try {
     const waiting = service.get(id)!.waiting!;
     assert.equal(waiting.recommended_view, "diff");
     assert.equal(service.get(id)!.progress?.step_id, "inspect");
+    await publishReport();
     await service.decide(id, {
       state_version: waiting.state_version,
       selected_options: { "这轮代码通过吗？": "代码无需调整，继续提交" },
@@ -133,15 +138,11 @@ test("普通内核检视卡不消费交付勾选；真正 push 前再生成当�
     writeFileSync(join(repo.cwd, "src", "extra.ts"), "export const extra = 1;\n");
     repo.git("add", "src/extra.ts");
     repo.git("commit", "--quiet", "-m", "late unreviewed file");
-    assert.equal(await (service as any).pushConfirmationSatisfied(
-      internal, "master_bot_REQ1", true), false);
-    assert.equal(service.get(id)?.status, "waiting_for_human",
-      "确认后现场变化应回到最新检视卡，不能掉进 failed 死胡同");
-    assert.equal(service.get(id)?.waiting?.step, "cloud_push_confirm");
-    assert.match(service.get(id)?.detail ?? "", /等待确认推送/);
-    assert.match(String(service.get(id)?.waiting?.context ?? ""), /extra\.ts.*\[新增\]/);
-    assert.ok((service.get(id)?.waiting?.question as any)?.delivery_files
-      .some((file: any) => file.path === "src/extra.ts" && file.label === "新增"));
+    const head = repo.git("rev-parse", "HEAD");
+    const manifest = await (service as any).readPushFileList(internal, "master_bot_REQ1", head);
+    assert.equal(manifest.head_sha, head);
+    assert.deepEqual(manifest.files.find((file: { path: string }) => file.path === "src/extra.ts"),
+      { path: "src/extra.ts", label: "新增" });
   } finally {
     await model.stop();
   }
@@ -149,7 +150,7 @@ test("普通内核检视卡不消费交付勾选；真正 push 前再生成当�
 
 test("非 push 检视卡夹带 delivery_paths 也不能机械改写现场", async () => {
   const repo = repository({ commitArtifact: true });
-  const { service, model, id, internal } = await waitingService(repo);
+  const { service, model, id, internal, publishReport } = await waitingService(repo);
   try {
     // 基线里就有的文件被改过并已提交——剔除它时最容易被"直接回退"
     // 误伤,专门验内容保留。
@@ -158,6 +159,7 @@ test("非 push 检视卡夹带 delivery_paths 也不能机械改写现场", asyn
     repo.git("commit", "--quiet", "-m", "agent touches readme");
     const before = repo.git("rev-parse", "HEAD");
     const waiting = service.get(id)!.waiting!;
+    await publishReport();
     await service.decide(id, {
       state_version: waiting.state_version,
       selected_options: { "这轮代码通过吗？": "代码无需调整，继续提交" },
@@ -358,6 +360,10 @@ test("无法清理已推送的平台目录历史时恢复原提交并报告具�
   const repo = repository();
   const { service, model, internal } = await waitingService(repo);
   try {
+    const waiting = internal.summary.waiting;
+    internal.humanGate.resolve(waiting.waiting_id, { stateVersion: waiting.state_version, decision: "代码无需调整，继续提交" });
+    internal.summary.waiting = undefined;
+    internal.summary.status = "running";
     const baseline = repo.git("rev-parse", "HEAD^");
     mkdirSync(join(repo.cwd, ".claude"));
     writeFileSync(join(repo.cwd, ".claude", "injected.md"), "already published");
@@ -431,18 +437,18 @@ for (const current of ["external_verify", "end", "rework"]) {
       service = new TaskService(options);
       assert.equal(service.recover().restored, 1);
       assert.equal((service as any).tasks.get(task.id).summary.status, "failed", "部署本身不自动推送");
-      // 只替换远端查询及无关提交文案，执行真实 retry、Git 整理及推送确认。
+      // 远端用假平台边界，从失败任务恢复到创建 MR 所需的资料。
       (service as any).absorbForeignRemoteCommits = async () => "unchanged";
       (service as any).existingMergeRequestAllowsDelivery = async () => true;
       (service as any).ensureCommitMessagePolicy = async () => "unchanged";
       let pushes = 0;
-      (service as any).pushFromHost = async () => { pushes++; throw new Error("未经确认不能推送"); };
+      (service as any).pushFromHost = async () => { pushes++; throw new Error("没有 MR 标题"); };
       service.retry(task.id, "owner");
       assert.equal(service.get(task.id)?.delivery?.skipped, undefined);
       if (current === "rework") {
         assert.equal(service.get(task.id)?.status, "queued", "可编辑阶段仍由 Agent 继续工作");
       } else {
-        await until(() => service.get(task.id)?.waiting?.step === "cloud_push_confirm" ? true : undefined, "直接回到推送确认卡");
+        await until(() => service.get(task.id)?.waiting?.step === "cloud_mr_description" ? true : undefined, "到达 MR 标题填写卡");
         assert.equal(service.get(task.id)?.delivery_selection?.status, "requested", "重跑不伪造确认");
         assert.equal(repo.git("diff", "--name-only", baseline, "HEAD"), "src/feature.ts\ntarget/classes/Feature.class");
         assert.equal(readFileSync(join(repo.cwd, "target/classes/Feature.class"), "utf8"), "bytecode");

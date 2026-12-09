@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics, DATA_INTEGRITY_NOTICE } from "../src/dataIntegrity.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -88,7 +89,8 @@ test("生产线验收3：领域活动状态缺少活动轮次或嵌套容器损�
   const manager = new DomainKnowledgeExtraction(dir, async () => { throw new Error("坏记录不能执行"); });
   try {
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(manager.list(), []); assert.equal(manager.warnings().length, paths.length);
-    for (const item of paths) { assert.equal(readFileSync(item.path, "utf8"), item.raw); assert.ok(manager.warnings().some(warning => warning.includes(item.id))); }
+    assert.deepEqual(manager.list(), []); assert.deepEqual(manager.warnings(), [DATA_INTEGRITY_NOTICE]);
+    assert.equal(dataIntegrityDiagnostics(dir).length, paths.length);
+    for (const item of paths) { assert.equal(readFileSync(item.path, "utf8"), item.raw); assert.ok(dataIntegrityDiagnostics(dir).some(record => record.task_id === item.id)); }
   } finally { await manager.shutdown(); rmSync(dir, { recursive: true, force: true }); }
 });

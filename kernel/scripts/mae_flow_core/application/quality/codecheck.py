@@ -55,7 +55,7 @@ def _event(ports, state, name, payload):
 def _capability_error(detail):
     suffix = " 诊断: " + detail if detail else ""
     return (
-        "CodeCheck CLI 当前不可用。Mae-Flow 已按公司内网源尽力自动安装，但没有成功；"
+        "CodeCheck CLI 当前不可用。Mae-Flow 已按公司私有网络源尽力自动安装，但没有成功；"
         "这不会触发重复安装或派修复 Agent。"
         + suffix
         + "。普通模式请向用户展示风险后使用错误信息给出的恢复通道；"

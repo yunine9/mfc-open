@@ -21,7 +21,7 @@ export const REQUIREMENT_REVIEW_RECEIPTS = "receipts.json";
 export const REQUIREMENT_REVIEW_SESSION_POLICY = {
   allowHumanQuestions: false,
   allowSubagents: false,
-  allowedTools: ["read", "edit", "write", "inspect_image"],
+  allowedTools: ["read", "edit", "write", "inspect_image", "task_diagram_check"],
 } as const;
 
 /** 分析开始后原文是输入基线；后续意见落实到分析产物或实现。 */
@@ -121,7 +121,7 @@ export function requirementReviewMission(input: {
   return [
     "你是需求文档编辑 Agent，只负责落实本轮人工检视意见。",
     "当前工作目录包含本轮可编辑副本、回执和只读原件、图片附件。多份资料共同构成需求，只修改当前需求中批注指向的内容，保留其他来源的约束；原件供核对，不要重新合并原件覆盖之前的修订。",
-    "本会话只提供 read、edit、write，以及已配置时的 inspect_image；没有命令终端，不需要列目录或执行脚本校验 JSON。",
+    "用 read、edit、write 编辑文档；PlantUML 用 task_diagram_check 检查 requirement.md 的出图结果，改好再登记。图片按需使用 inspect_image。",
     `需求文档：${REQUIREMENT_REVIEW_DOCUMENT}`,
     `逐条回执：${REQUIREMENT_REVIEW_RECEIPTS}`,
     "正文和意见引用的图片已由宿主按原相对路径准备；有 inspect_image 时用它查看，否则用 Read。不要修改图片或用 Bash 复制文件。图片缺失或无法识别时如实记录 needs_clarification，不得猜测图片内容。",
@@ -130,9 +130,10 @@ export function requirementReviewMission(input: {
     `1. 用 read 按意见里的行号和原文定位读取 ${REQUIREMENT_REVIEW_DOCUMENT}；文档很长时用 offset/limit 分段读，不要把全文复述到回复里。`,
     `2. 用 Edit 修改 ${REQUIREMENT_REVIEW_DOCUMENT}。围绕意见完善需求，必要时可连带调整相关表格、定义和前后文，在回执中说明原因与涉及位置；避免无关改写。禁止用 Write 重写整篇文档。`,
     "3. 意见明确就直接改；确实不同意或存在歧义时保留原文，不要猜。",
+    "先看提出人要达成的结果。若要求填入一个具体决定，而资料只列出了候选项，本条用 needs_clarification，直接问缺哪个决定。即使能把候选项写得更清楚，也不能把仍待决定的要求记为 fixed。若意见本身仅要求列出候选项，则可按实际文档修改答复。",
     `4. 最后用 Write 创建 ${REQUIREMENT_REVIEW_RECEIPTS}，内容必须是 JSON 数组，且每个意见 id 恰好一条：`,
     '[{"annotation_id":"<id>","outcome":"fixed|not_fixed|needs_clarification","summary":"改了什么或为什么没改","evidence":["requirement.md:行号"]}]',
-    "fixed 只用于已经真正落到文件里的修改；summary 必须是人能复核的一两句话（不能只写「已处理」），且必须带 evidence 指出改在哪一行。",
+    "请逐条对照该意见涉及的原文和新文。仅核实已有规则或给出解释、该规则本身没有修改时，用 not_fixed 并引用原文。其他意见改动了文件，也不能算作本条 fixed。fixed 要写明本条具体改了什么，并用 evidence 指出修改位置。",
     "写完回执就收口。最终回复只需简要说明完成情况，不要输出完整文档或回执 JSON。",
     "",
     "## 本轮人工检视意见",

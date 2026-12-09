@@ -78,21 +78,26 @@ def _secure_file(path, label, limit=32 * 1024):
     return absolute
 
 
-def _capability_root():
+def _capability_root(required=True):
     """Locate the host-only trust root without trusting task state or args.
 
-    Production repositories live at ``<data>/<task>/<repo>`` and the Cloud
-    trust root at ``<data>/.host-capabilities``.  The contract fixture runs a
-    repository directly as its workspace, so it uses the one-level fallback.
+    Cloud uses ``<data>/<task>/<repo>`` or ``<data>/<task>/repositories/<repo>``
+    and stores its trust root at ``<data>/.host-capabilities``. Contract
+    fixtures can use the repository itself as their workspace.
     If the production root exists it always wins; an Agent-created inner
     directory can therefore only cause a visible refusal, never become trust.
     """
     project = os.path.realpath(os.getcwd())
     workspace = os.path.dirname(project)
-    candidates = (
-        os.path.join(os.path.dirname(workspace), ".host-capabilities"),
-        os.path.join(workspace, ".host-capabilities"),
-    )
+    if os.path.basename(workspace) == "repositories":
+        # 多仓任务多一层容器目录；任务目录内的同名文件夹不能成为信任根。
+        workspace = os.path.dirname(workspace)
+        candidates = (os.path.join(os.path.dirname(workspace), ".host-capabilities"),)
+    else:
+        candidates = (
+            os.path.join(os.path.dirname(workspace), ".host-capabilities"),
+            os.path.join(workspace, ".host-capabilities"),
+        )
     for candidate in candidates:
         if os.path.lexists(candidate):
             root = _secure_directory(candidate, "宿主信任根")
@@ -102,11 +107,13 @@ def _capability_root():
             except ValueError:
                 _die("宿主信任根与任务工作区不在同一文件系统")
             return root
-    _die("当前任务找不到 Cloud 宿主信任根，拒绝宿主命令")
+    if required:
+        _die("当前任务找不到 Cloud 宿主信任根，拒绝宿主命令")
+    return None
 
 
-def _bound_task_id(root):
-    """Read the task identity from the host-only cwd binding."""
+def _host_binding(root):
+    """Read the host-only binding for this checkout."""
     project = os.path.realpath(os.getcwd())
     name = "binding-%s.json" % hashlib.sha256(
         project.encode("utf-8")).hexdigest()
@@ -119,38 +126,36 @@ def _bound_task_id(root):
     task_id = str(binding.get("task_id") or "").strip()
     if not task_id:
         _die("宿主任务绑定缺少任务身份")
-    return task_id
+    return binding
+
+
+def _bound_task_id(root):
+    return str(_host_binding(root)["task_id"]).strip()
 
 
 def host_managed_continuous_review():
     """Whether an external, Agent-inaccessible capability binds this task."""
     project = os.path.realpath(os.getcwd())
-    workspace = os.path.dirname(project)
-    candidates = (
-        os.path.join(os.path.dirname(workspace), ".host-capabilities"),
-        os.path.join(workspace, ".host-capabilities"),
-    )
-    for candidate in candidates:
-        if not os.path.lexists(candidate):
-            continue
-        root = _secure_directory(candidate, "宿主信任根")
-        binding_name = "binding-%s.json" % hashlib.sha256(
-            project.encode("utf-8")).hexdigest()
-        if not os.path.lexists(os.path.join(root, binding_name)):
-            return False
-        task_id = _bound_task_id(root)
-        name = hashlib.sha256(task_id.encode("utf-8")).hexdigest() + ".json"
-        path = os.path.join(root, name)
-        if not os.path.lexists(path):
-            return False
-        stored = _read_json_file(path, "宿主能力")
-        authority = stored.get("authority") if isinstance(stored, dict) else None
-        if (stored.get("schema") != "mae-flow-host-capability/1"
-                or not isinstance(authority, dict)
-                or authority.get("task_id") != task_id):
-            _die("当前任务的宿主能力绑定损坏")
-        return True
-    return False
+    root = _capability_root(required=False)
+    if root is None:
+        return False
+    binding_name = "binding-%s.json" % hashlib.sha256(
+        project.encode("utf-8")).hexdigest()
+    if not os.path.lexists(os.path.join(root, binding_name)):
+        return False
+    task_id = _bound_task_id(root)
+    name = hashlib.sha256(task_id.encode("utf-8")).hexdigest() + ".json"
+    path = os.path.join(root, name)
+    if not os.path.lexists(path):
+        return False
+    stored = _read_json_file(path, "宿主能力")
+    authority = stored.get("authority") if isinstance(stored, dict) else None
+    if (not isinstance(stored, dict)
+            or stored.get("schema") != "mae-flow-host-capability/1"
+            or not isinstance(authority, dict)
+            or authority.get("task_id") != task_id):
+        _die("当前任务的宿主能力绑定损坏")
+    return True
 
 
 def _read_json_file(path, label):

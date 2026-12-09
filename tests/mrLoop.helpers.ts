@@ -1,7 +1,7 @@
 /**
- * MR 闭环(docs/mr-loop-adaptation.md,对照内网既有框架):
- * - 失败先分类再派单:检视 > 冲突 > CI,同时多项只修最高优先级一路;
- * - 重试语义:只有 CI 修复累加 round,检视/冲突触发时清零;
+ * MR 闭环(docs/mr-loop-adaptation.md,对照私有网络既有框架):
+ * - 同版的 CI、质量门禁和冲突一并交给处理者；原始检视意见由人交办;
+ * - 重试语义:只有 CI 修复累加 round，Git 冲突不重置已用额度;
  * - 检视闭环:意见落盘→专职会话逐条回复→宿主发布并标已解决;
  * - 冲突修复:宿主 merge 造真实冲突标记,agent 在真冲突上解;
  * - 等人门禁(审批/投票/WIP):挂起等待,不派 agent 不扣重试,说清卡在哪;
@@ -28,7 +28,7 @@ import { managedFlowFixture } from "./support/managedFlowFixture.ts";
 
 export const KERNEL_ROOT = (() => {
   const found = discoverKernelRoot(process.cwd());
-  if (!found) throw new Error("找不到内核(MAE_FLOW_HOME/仓内 kernel/ 皆无)");
+  if (!found) throw new Error("找不到内核(MAE_FLOW_HOME/../mae-flow/仓内 kernel/ 皆无)");
   return found;
 })();
 
@@ -119,6 +119,7 @@ export function buildService(
 export function mrModel(script: Scene[], dataDir: string): ScriptedModelServer {
   return new ScriptedModelServer(script, "scripted-v1", {
     linear: true,
+    textOnlyReply: "已更新交付文件",
     beforeScene: managedFlowFixture(dataDir, { continuousReview: true }),
   });
 }
@@ -135,24 +136,16 @@ export async function until(
   }
 }
 
-/** 本地人工意见触发的修改统一在 push 前回到意见作者手里。测试辅助只
- * 代演真实交互：责任人逐条处置，再由任务责任人确认最终代码。 */
+/** 已有当前版本答复的意见由任务责任人逐条确认。 */
 export async function closeWorkspaceReview(
   service: TaskService,
   id: string,
   annotations: Array<{ id: string; author: string }>,
 ): Promise<void> {
-  await until(() => service.get(id)?.status === "waiting_for_human"
-    && service.get(id)?.waiting?.step === "cloud_push_confirm",
-  "人工意见修改后进入复检");
+  await until(() => annotations.every(annotation => service.listAnnotations(id).items.some(item =>
+    item.id === annotation.id && item.response?.revision === (item.rework ?? 0))),
+  "Agent 留下每条意见的当前版本答复");
   for (const annotation of annotations) {
     service.verifyAnnotation(id, annotation.id, service.get(id)?.luban_account ?? "本地用户");
   }
-  const waiting = service.get(id)!.waiting!;
-  const question = (waiting.question as any).questions[0].question;
-  await service.decide(id, {
-    waiting_id: waiting.waiting_id,
-    state_version: waiting.state_version,
-    selected_options: { [question]: "确认推送" },
-  });
 }

@@ -1,4 +1,4 @@
-import { issueApiUrl } from "./issueLink";
+import { issueApiUrl, issueSessionPath } from "./issueLink";
 import { IssueExternalReviewPanel, externalReviewDone, useIssueReviews } from "./IssueExternalReviewPanel";
 /**
  * 会话域:会话工作台全屏视图(头部 / 阶段线 / 逐仓交付 / 耗时卡点 / 双栏)。
@@ -25,8 +25,8 @@ import {
   answerIssue,
   attachIssueEnvironment,
   controlIssue,
+  endIssueRegistrationWait,
   fixedStageList,
-  getIssue,
   isIssueActive,
   issueStatusText,
   issueStageText,
@@ -41,6 +41,7 @@ import {
 } from "../api";
 import { IssueWaitingFacts } from "./IssueWaitingFacts";
 import { IssueCodeOriginPanel } from "./CodeOriginPanel";
+import { IssueTokenUsagePanel } from "./IssueTokenUsage";
 import { IssueWarmupLive } from "./IssueWarmupLive";
 import { TicketTemplateCard } from "./TicketTemplateCard";
 import { IssueDecisionCard } from "./IssueDecisionCard";
@@ -57,6 +58,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { IssueStatusBadge } from "../StatusBadge";
+import { confirmDialog } from "../ConfirmDialog";
 import { CancelSessionDialog, type CancelSessionInput } from "./CancelSessionDialog";
 import { cn } from "cn";
 
@@ -88,8 +90,9 @@ const ROUND_BADGE = "rounded-full border border-attention/40 bg-attention/10 px-
 export function IssueSessionView({
   detail,
   viewerUsername,
+  viewerIsAdmin,
   onBack,
-  onChanged,
+  onRefresh,
   onListRefresh,
   onError,
   onNavigateProfile,
@@ -99,8 +102,9 @@ export function IssueSessionView({
   /** 当前登录用户名:与会话归属人(detail.account)比对出查看模式。
    * 缺席(auth 关闭的演示形态)按可操作处理,保持既有行为。 */
   viewerUsername?: string;
+  viewerIsAdmin?: boolean;
   onBack: () => void;
-  onChanged: (detail: IssueDetail) => void;
+  onRefresh: () => Promise<void>;
   onListRefresh: () => void;
   onError: (message: string) => void;
   onNavigateProfile?: () => void;
@@ -109,6 +113,8 @@ export function IssueSessionView({
   onOpenIssue: (id: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [conversationRevision, setConversationRevision] = useState(0);
+  const [endWaitError, setEndWaitError] = useState("");
   // 卡座 dock(#125):输入区 ws-reply-dock 容器的节点。dockRef 交给右栏
   // 协作区,节转成 footerTarget 发给当前卡——卡的提交区(附言+提交/
   // 拒绝按钮)经 portal 挂进输入区;无卡/查看模式时它保持 null,提交区
@@ -157,6 +163,7 @@ export function IssueSessionView({
   // 的差异:那边管理员可操作,这边明说不写)。viewer 缺席(auth 关闭的
   // 演示形态)按可操作处理,保持既有行为。
   const canOperate = !viewerUsername || viewerUsername === detail.account;
+  const waitingForDts = detail.status === "waiting_dts_continuation";
 
   // MR 检视批注的账(5s 可见轮询)在会话层常驻:「MR 检视」页签的
   // 在场与脉冲点靠它,页签没开也要轮(ADR-0027 修订,2026-09-17)。
@@ -167,17 +174,17 @@ export function IssueSessionView({
   // 「MR 检视」签有批注才现身;正被看着时即便批注清空也留(空态自己说)。
   const showReviewsTab = reviews.items.length > 0 || tab === "reviews";
 
-  async function perform(action: () => Promise<unknown>): Promise<boolean> {
+  async function perform(action: () => Promise<unknown>, onFailure = onError): Promise<boolean> {
     if (busy) return false;
     setBusy(true);
     try {
       await action();
-      const next = await getIssue(detail.id);
-      onChanged(next);
+      setConversationRevision(current => current + 1);
       onListRefresh();
+      await onRefresh();
       return true;
     } catch (reason) {
-      onError(String(reason instanceof Error ? reason.message : reason));
+      onFailure(String(reason instanceof Error ? reason.message : reason));
       return false;
     } finally {
       setBusy(false);
@@ -243,7 +250,9 @@ export function IssueSessionView({
    * ——perform 会吞错,记录失败要让输入区当场报错保字。 */
   const takeoverNow = () => perform(() => takeoverIssue(detail.id));
   const sendTakeoverNote = (text: string) =>
-    addIssueTakeoverNote(detail.id, text).then(() => undefined);
+    addIssueTakeoverNote(detail.id, text).then(() => {
+      setConversationRevision(current => current + 1);
+    });
   const resumeTakeover = (note?: string) =>
     perform(() => resumeIssueTakeover(detail.id, note));
   // 终止会话(#541):确认框改下拉式(原因五选一必选,选「其他原因」
@@ -263,6 +272,17 @@ export function IssueSessionView({
       reason: input.reason,
       ...(input.reasonText ? { reason_text: input.reasonText } : {}),
     }));
+  }
+
+  async function endRegistrationWait() {
+    if (!await confirmDialog({
+      title: "结束等待？",
+      message: "登记会话将归档，平台会回收本地检出的代码。分析报告和历史记录仍可查看。",
+      confirmLabel: "结束等待",
+      danger: true,
+    })) return;
+    setEndWaitError("");
+    await perform(() => endIssueRegistrationWait(detail.id), setEndWaitError);
   }
 
   // 异常重跑(ADR-0055,#430):failed 会话的第二出口——原地复活续跑,
@@ -316,6 +336,12 @@ export function IssueSessionView({
               语义与人工发起完全一致,徽标只回答"这单是谁发起的"。 */}
           {detail.auto_claim
             && <Badge variant="info" title="平台定时扫描自动发起(自动接单):校验链与人工发起同尺,推进仍按责任人介入档位">自动接单</Badge>}
+          {detail.registration_source_id && (
+            <a href={issueSessionPath(detail.registration_source_id)}
+              className="text-xs text-primary underline underline-offset-2">
+              原登记 {detail.registration_source_id}
+            </a>
+          )}
           <IssueStatusBadge status={detail.status}>
             {issueStatusText(detail)}
           </IssueStatusBadge>
@@ -344,13 +370,13 @@ export function IssueSessionView({
             {detail.round && detail.round > 1 ? `(第 ${detail.round} 轮)` : ""}
             {detail.stage_note ? ` · ${detail.stage_note}` : ""}
           </span>
-          {/* 登记元信息的网管环境常驻上屏(问"问题发生在哪个网管"不用翻
+          {/* 登记元信息的服务环境常驻上屏(问"问题发生在哪个服务"不用翻
               现场;密码本体只在 vault)。 */}
           {detail.environment && <span className="text-xs text-muted-foreground"
             title={detail.environment.environment_source_ip
               ? "来自环境管理台账的选定时点快照(密码在平台加密保管,不上屏)"
-              : "登记元信息里的网管环境(密码在平台加密保管,不上屏)"}>
-            {detail.environment.environment_source_ip ? "来自环境管理" : "网管环境"}
+              : "登记元信息里的服务环境(密码在平台加密保管,不上屏)"}>
+            {detail.environment.environment_source_ip ? "来自环境管理" : "服务环境"}
             {` ${detail.environment.hosts.join("、")}`}
             {` · 端口 ${detail.environment.port}`}
           </span>}
@@ -378,6 +404,9 @@ export function IssueSessionView({
             anchor.click();
             anchor.remove();
           }}>导出现场记录</Button>
+        {waitingForDts && canOperate && !viewerIsAdmin &&
+          <Button type="button" variant="outline" size="sm" disabled={busy}
+            onClick={() => void endRegistrationWait()}>结束等待</Button>}
         {/* 终止/异常重跑(#127 自右栏侧栏栏脚迁入,与导出并列):确认弹窗
             语义(#541 起终止走下拉式 CancelSessionDialog);手动归档已退役
             (ADR-0034/0057)——交付出口是合入自动归档,无单结论在 conclude
@@ -390,9 +419,9 @@ export function IssueSessionView({
             disabled={busy}
             title="原地续跑:分析报告、检视意见、人工决定、代码现场全在,AI 接回原上下文继续推进"
             onClick={() => { setReviveNote(""); setReviveOpen(true); }}>异常重跑</Button>}
-          <Button type="button" variant="destructive" size="sm" disabled={busy
+          {!waitingForDts && <Button type="button" variant="destructive" size="sm" disabled={busy
             || ["archived", "canceled"].includes(detail.status)}
-            onClick={cancelSession}>{detail.scenario === "mr_repair" ? "停止修复" : "终止会话"}</Button>
+            onClick={cancelSession}>{detail.scenario === "mr_repair" ? "停止修复" : "终止会话"}</Button>}
         </>}
       </div>
     </header>
@@ -438,6 +467,8 @@ export function IssueSessionView({
         "ws-evidence",
         "flex min-w-0 flex-col gap-3.5 overflow-y-auto px-[22px] pb-7",
       )}>
+        <IssueTokenUsagePanel usage={detail.token_usage} />
+        {waitingForDts && endWaitError && <p role="alert" className="utility-note">{endWaitError}</p>}
         {/* 错误横幅:认证类报错带一键跳转(查看模式不渲染)。 */}
         {detail.error && <div role="alert"
           className="flex flex-wrap items-baseline gap-3 rounded-lg bg-danger-soft px-3.5 py-2.5 text-sm text-danger">
@@ -558,15 +589,17 @@ export function IssueSessionView({
             GET /issues/:id/conversation + 可见轮询)+ 输入区。当前等待卡
             由卡座钉在流末尾的 Agent 气泡内(waitingId 供流内同卡投影
             去重),提交区经 portal 挂进输入区 dock(dockRef→footerTarget);
-            查看模式渲染只读事实卡、不出 dock。确认是问题归档的会话在
+            查看模式渲染只读事实卡、不出 dock。确认是问题的登记在
             协作头之下、流之上挂提单模板卡。 */}
-        {detail.status === "archived" && detail.conclusion?.kind === "issue" &&
+        {(waitingForDts || detail.status === "archived") &&
           <div className="mb-3">
-            <TicketTemplateCard issueId={detail.id} />
+            <TicketTemplateCard issueId={detail.id}
+              expected={detail.conclusion?.kind === "issue"} />
           </div>}
         <IssueConversationStream
           key={detail.id}
           issueId={detail.id}
+          revision={conversationRevision}
           status={detail.status}
           waiting={Boolean(waiting)}
           waitingId={waiting?.waiting_id}
@@ -618,7 +651,9 @@ const FIXED_DOT_TONE: Record<IssueStageState, string> = {
   redo: "border-attention bg-attention",
 };
 
-export function IssueFixedProgress({ issue }: { issue: IssueSummary }) {
+export function IssueFixedProgress({ issue }: {
+  issue: Pick<IssueSummary, "scenario" | "stage_states" | "round">;
+}) {
   const stages = fixedStageList(issue.scenario);
   const states = issue.stage_states ?? [];
   const labels: Record<IssueStageState, string> = {

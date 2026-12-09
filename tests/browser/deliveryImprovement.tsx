@@ -37,7 +37,7 @@ async function until(predicate: () => unknown, message: string) { for (let i = 0
 function click(label: string) { const target = [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.getAttribute("aria-label") === label || button.textContent === label); check(target, `missing ${label}`); target!.click(); }
 async function run() {
   if (new URLSearchParams(location.search).has("full")) {
-    root.render(<main className="tw-root" style={{ padding: 28 }}><DeliveryAnalytics onOpenTask={() => {}} /></main>);
+    root.render(<main className="tw-root" style={{ padding: 28 }}><DeliveryAnalytics /></main>);
     await until(() => document.querySelector('[aria-label="查看交付改进报告"]'), "actual detail sheet loaded");
     check(document.querySelectorAll('[aria-label="查看交付改进报告"]').length === 1, "one report icon for this delivery");
     click("查看交付改进报告"); await until(() => document.body.textContent?.includes("三项主要原因"), "full Markdown report loaded");

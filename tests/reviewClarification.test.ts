@@ -1,5 +1,5 @@
 /**
- * 检视意见"需要补充说明"的闭环(内网实锤:同事提了两条意见,Agent 来回问了
+ * 检视意见"需要补充说明"的闭环(私有网络实锤:同事提了两条意见,Agent 来回问了
  * 几轮重复的问题,最后停在"自动补交逐条检视回执后仍未完成"的报错上)。
  *
  * 根因两处:①needs_clarification 被当成回执失败——先催 Agent"只补回执"
@@ -71,8 +71,6 @@ test("需要补充说明:是结论不是失败;作者重提前不再要它的回
     });
     store.markSent([third.id], "review_repair");
     internal.summary.delivery.loop.workspace_review_annotation_ids.push(third.id);
-    assert.equal((service as any).awaitingAgentReceipt(store.list()
-      .find((item: any) => item.id === first.id)), false);
     receipts([
       { annotation_id: first.id, revision: 0, outcome: "needs_clarification",
         summary: "空值指的是入参还是返回值？", evidence: [] },
@@ -97,8 +95,6 @@ test("需要补充说明:是结论不是失败;作者重提前不再要它的回
     assert.deepEqual(answered.clarifications?.map((row: any) => row.question),
       ["空值指的是入参还是返回值？"]);
     store.markSent([first.id], "review_repair");
-    assert.equal((service as any).awaitingAgentReceipt(store.list()
-      .find((item: any) => item.id === first.id)), true);
     const round3 = await (service as any).consumeWorkspaceReviewReceipts(internal);
     assert.equal(round3.ok, false);
     assert.match(round3.detail, new RegExp(`缺少 ${first.id}`), "重提后要它的回执");

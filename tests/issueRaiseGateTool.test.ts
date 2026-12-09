@@ -16,6 +16,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ScriptedModelServer, type Scene } from "../src/scriptedModel.ts";
@@ -122,6 +123,8 @@ async function until<T>(
 interface DirectCtx {
   state: IssueSessionState;
   pendingAgentCard?: () => boolean;
+  platformUrl?: string;
+  mrRecheck?: IssueToolContext["mrRecheck"];
 }
 
 /** 直调现场:免模型免落盘(persist 空转),工具打回只看抛错文案。 */
@@ -134,6 +137,8 @@ function directRaiseTool(input: DirectCtx): {
     workspace: dataDir,
     dataRoot: dataDir,
     persist: () => undefined,
+    ...(input.platformUrl ? { platformUrl: input.platformUrl } : {}),
+    ...(input.mrRecheck ? { mrRecheck: input.mrRecheck } : {}),
     ...(input.pendingAgentCard ? { pendingAgentCard: input.pendingAgentCard } : {}),
     pullRepo: async (url) => ({
       dir: `repo/${url.split("/").at(-1)}`, cloned: true, head: SHA,
@@ -168,8 +173,7 @@ function raiseState(overrides: Partial<IssueSessionState> = {},
 
 test("env_verify 前置:mr_green 未收口一律拒绝(文案指路申报),收口即放行依据", async () => {
   // 未收口:流水线还在跑、申报没过验绿门——拒绝文案指路 complete_stage。
-  // (前置只查收口不查监看账 status:那份账异步刷新,当场收口窗口期
-  // 它还停在 running,查它会把刚收口的合法举卡误拒。)
+  // 监看记录尚未刷新的收口窗口另有测试，确保平台已确认通过时能举卡。
   const running = raiseState({
     stage_states: ["done", "done", "done", "done", "in_progress"],
     mr_gate: { mrs: [ALPHA], at: new Date().toISOString() },
@@ -218,6 +222,114 @@ test("env_verify 放行:全绿+收口——卡面出自模板,补充说明随卡
   assert.match(state.gate!.context ?? "", /换库部署输出核对无误/,
     "AI 的事实性补充随卡");
 });
+
+for (const status of ["failed", "running"] as const) {
+  test(`#630 存量状态仍是已完成，但流水线 ${status} 时不能发起环境验证`, async () => {
+    const state = raiseState({}, {
+      [ALPHA]: { sha: SHA, status, watching: status === "running",
+        started_at: "", deadline: "", round: 1 },
+    });
+    await assert.rejects(directRaiseTool({ state }).execute("a", { kind: "env_verify" }));
+    assert.equal(state.gate, undefined);
+  });
+}
+
+test("#630 新推送已经记录但监看尚未切换时，旧提交的绿灯不能放行", async () => {
+  const newSha = "d".repeat(40);
+  const state = raiseState({}, {
+    [ALPHA]: { sha: SHA, status: "success", watching: false,
+      started_at: "2026-11-01T00:00:00.000Z", deadline: "", round: 1 },
+  });
+  state.pushes![0].sha = newSha;
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ runs: [{ status: "failed", sha: newSha }] }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const platformUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    await assert.rejects(directRaiseTool({ state, platformUrl,
+      mrRecheck: async () => ({ mrState: "opened", sourceSha: newSha, headMoved: false }),
+    }).execute("a", { kind: "env_verify" }), /流水线/);
+    assert.equal(state.gate, undefined);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test("#630 跟随的平台外提交更新时，不把更早的会话推送误当成分支头", async () => {
+  const state = raiseState({}, {
+    [ALPHA]: { sha: "d".repeat(40), status: "success", watching: false,
+      started_at: "2026-11-02T00:00:00.000Z", deadline: "", round: 1,
+      external_head: true },
+  });
+  state.pushes![0].at = "2026-11-01T00:00:00.000Z";
+  await directRaiseTool({ state }).execute("a", { kind: "env_verify" });
+  assert.equal(state.gate?.kind, "env_verify");
+});
+
+test("#630 多仓中任一仓未确认通过，都不能发起环境验证", async () => {
+  const state = raiseState({}, {
+    [ALPHA]: { sha: SHA, status: "success", watching: false,
+      started_at: "", deadline: "", round: 1 },
+    [BETA]: { sha: SHA, status: "failed", watching: false,
+      started_at: "", deadline: "", round: 1 },
+  });
+  state.mrs!.push({ repo: BETA, branch: `master_dev_${TICKET}`,
+    title: "另一个仓", at: new Date().toISOString() });
+  await assert.rejects(directRaiseTool({ state }).execute("a", { kind: "env_verify" }), /流水线/);
+  assert.equal(state.gate, undefined);
+});
+
+test("#630 监看记录尚未刷新时，平台确认当前提交已通过仍可发起验证", async () => {
+  const state = raiseState({}, {
+    [ALPHA]: { sha: SHA, status: "running", watching: true,
+      started_at: "", deadline: "", round: 1 },
+  });
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ runs: [{ status: "success", sha: SHA }] }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const platformUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    await directRaiseTool({ state, platformUrl,
+      mrRecheck: async () => ({ mrState: "opened", sourceSha: SHA, headMoved: false }),
+    }).execute("a", { kind: "env_verify" });
+    assert.equal(state.gate?.kind, "env_verify");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+for (const result of ["failed", "stale", "changed"] as const) {
+  test(`#630 查询期间出现 ${result} 时不能发起环境验证`, async () => {
+    const state = raiseState({}, {
+      [ALPHA]: { sha: SHA, status: "running", watching: true,
+        started_at: "", deadline: "", round: 1 },
+    });
+    const server = createServer((_req, res) => {
+      if (result === "changed") state.pipelines![ALPHA].status = "failed";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ runs: [{
+        status: result === "failed" ? "failed" : "success",
+        sha: result === "stale" ? "d".repeat(40) : SHA,
+      }] }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const platformUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      await assert.rejects(directRaiseTool({ state, platformUrl })
+        .execute("a", { kind: "env_verify" }), /流水线/);
+      assert.equal(state.gate, undefined);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+}
 
 test("pipeline 卡:红灯事实在案才放行(带仓与提交定位),无事实凭印象拒绝", async () => {
   const red = raiseState({
@@ -350,7 +462,7 @@ test("端到端:AI 举验证卡落卡即返回收口等待;闸在场 AskUserQues
       "打回文案指路先等闸裁决");
     assert.match(JSON.stringify(model.requests), /平台闸/,
       "互斥文案进模型上下文");
-    // 落卡即返回的另一半:等待通知发出(通知服务喊人验环境)。
+    // 落卡即返回的另一半:等待通知发出(小协作平台喊人验环境)。
     await until(() => luban.messages.length ? luban.messages : undefined,
       "等待卡通知发出");
     assert.match(JSON.stringify(luban.messages), /验证/,

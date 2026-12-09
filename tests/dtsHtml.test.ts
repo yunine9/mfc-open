@@ -1,18 +1,12 @@
-/**
- * DTS 单据 HTML 白名单消毒的契约(dtsHtml.ts)。
- *
- * 测试环境没有 DOM,而 DOMPurify 的剥离行为只在真 DOM 里发生(node 下
- * 连 sanitize 都不装配,vendor 文件提前 return)。所以这里的分工是:
- * - 策略数据(白名单标签表/属性表/URI 正则/配置装配)与字符串变换
- *   (图片代理重写、rel 注入)在 node 直测——换掉消毒器实现,这些
- *   契约仍应全绿;
- * - 真正的「剥 script/事件属性/javascript:」是 DOM 行为,只能真浏览器
- *   验证,本仓测试零外部依赖、不引 jsdom(CLAUDE.md:前端零外部依赖,
- *   内网可用),该用例显式 skip 并注明。
- */
+/** DTS 单据 HTML 在 Node 中验证白名单配置，在真实浏览器中验证消毒结果。 */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import DOMPurify from "../web/src/issues/vendor/dompurify.es.mjs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { build, stop } from "../web/node_modules/esbuild/lib/main.js";
+import { browserResultDump } from "./fixtures/browserResultDump.ts";
 import {
   DTS_ALLOWED_ATTRS,
   DTS_ALLOWED_TAGS,
@@ -25,8 +19,7 @@ import {
   sanitizeDtsHtml,
 } from "../web/src/issues/dtsHtml.ts";
 
-const HAS_DOM = typeof (globalThis as { window?: unknown }).window !== "undefined"
-  && typeof DOMPurify.sanitize === "function";
+const chrome = process.env.MFC_TEST_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
 test("白名单标签表:文本/段落/标题/列表/链接/图片都在,且能承载 DTS 常见的表格与代码块", () => {
   for (const tag of [
@@ -73,7 +66,7 @@ test("白名单属性表:事件属性/样式/绕过代理的口子一律不收",
 
 test("URI 白名单:http/https 与站内相对地址放行——内嵌图重写后的代理 URL 必须在白名单内", () => {
   for (const uri of [
-    "https://dts.example.com/v1/nfs/a.png",
+    "https://issues.example.test/v1/nfs/a.png",
     "http://a.b/c?d=1&e=2",
     "/v1/nfs/a.png",
     "/issues/dts-file?path=%2Fv1%2Fnfs%2Fa%20b.png", // 重写产物:纯相对代理 URL
@@ -114,7 +107,7 @@ test("DOMPurify 配置装配:表原样进配置,没有 ADD_* 后门,KEEP_CONTENT
 
 test("图片代理重写:DTS 绝对地址与 /v1/ 相对地址都转平台代理,路径特殊字符编码一次", () => {
   const abs = resolveDtsImages(
-    '<img src="https://dts.example.com/v1/nfs/问题单/a b.png">',
+    '<img src="https://issues.example.test/v1/nfs/问题单/a b.png">',
   );
   assert.match(abs, /^<img src="\/issues\/dts-file\?path=/);
   // 空格/中文原样拼会截断参数,必须整体编码(先例 commit 7238a06)。
@@ -128,7 +121,7 @@ test("图片代理重写:DTS 绝对地址与 /v1/ 相对地址都转平台代理
 
 test("图片代理重写产物必须在 URI 白名单内:重写 → 提取 src → 直测放行", () => {
   const rewritten = resolveDtsImages(
-    '<img src="https://dts.example.com/v1/nfs/a b&c.png">',
+    '<img src="https://issues.example.test/v1/nfs/a b&c.png">',
   );
   const src = /src="([^"]*)"/.exec(rewritten)?.[1] ?? "";
   assert.ok(src.startsWith("/issues/dts-file?path="), "应重写为代理相对 URL");
@@ -155,10 +148,10 @@ test("rel 注入:每个 <a> 都带上 rel=noopener noreferrer,输入侧 rel 被�
 test("消毒包装接线(node 无 DOM 可观察部分):入口先重写图片、rel 最后注入,空输入出空串", () => {
   assert.equal(prepareDtsHtml(undefined), "");
   assert.equal(prepareDtsHtml(""), "");
-  // node 下 DOMPurify 退化为原样返回(见下一条 skip 说明),所以这里
+  // node 下 DOMPurify 退化为原样返回,所以这里
   // 只断言首尾两道变换都发生且顺序正确;真正的剥离在 DOM 集成用例里。
   const out = prepareDtsHtml(
-    '<img src="https://dts.example.com/v1/nfs/a.png"><a href="/x">单据</a>',
+    '<img src="https://issues.example.test/v1/nfs/a.png"><a href="/x">单据</a>',
   );
   assert.ok(out.includes("/issues/dts-file?path="), "图片应已重写为代理 URL");
   assert.ok(out.includes('<a rel="noopener noreferrer" href="/x">'), "rel 应最后注入");
@@ -167,18 +160,27 @@ test("消毒包装接线(node 无 DOM 可观察部分):入口先重写图片、r
 });
 
 test("DOM 集成:script/事件属性/javascript: 被剥除,白名单内容与代理图保留", {
-  // 显式 skip 并明说:剥离行为发生在浏览器 DOM 里,node 环境下 DOMPurify
-  // 不装配 sanitize(实测 isSupported=false 且 sanitize 为 undefined);
-  // 本仓测试零外部依赖、不引 jsdom,故此用例在当前环境必 skip。
-  // 策略侧的等价审计已由上面各用例直测覆盖。
-  skip: !HAS_DOM && "node 无 DOM:DOMPurify 的剥离只能在真浏览器跑,本仓测试不引 jsdom(前端零外部依赖)",
-}, () => {
-  const out = prepareDtsHtml(
+  skip: !existsSync(chrome) && "需要 Chrome 验证真实 DOM 的消毒结果",
+}, async t => {
+  const dirty =
     '<p onclick="alert(1)">正常<script>alert(2)</script>文本</p>'
     + '<a href="javascript:alert(3)">坏链接</a><a href="https://a.b/">好链接</a>'
-    + '<img src="https://dts.example.com/v1/nfs/a b.png" onerror="alert(4)">'
-    + '<table><tr><td colspan="2">表格</td></tr></table>',
-  );
+    + '<img src="https://issues.example.test/v1/nfs/a b.png" onerror="alert(4)">'
+    + '<table><tr><td colspan="2">表格</td></tr></table>';
+  const root = mkdtempSync(join(tmpdir(), "dts-html-"));
+  t.after(() => { stop(); rmSync(root, { recursive: true, force: true }); });
+  await build({ bundle: true, outfile: join(root, "check.js"), stdin: {
+    resolveDir: process.cwd(),
+    contents: `import { prepareDtsHtml } from "./web/src/issues/dtsHtml.ts";
+      document.getElementById("result").textContent = encodeURIComponent(prepareDtsHtml(${JSON.stringify(dirty)}));`,
+  } });
+  const html = join(root, "index.html");
+  writeFileSync(html, '<!doctype html><meta charset="utf-8"><pre id="result"></pre><script src="check.js"></script>');
+  const dom = await browserResultDump(chrome, ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
+    `--user-data-dir=${join(root, "profile")}`, "--dump-dom", pathToFileURL(html).href], join(root, "result.html"));
+  const result = dom.match(/<pre id="result">([^<]+)<\/pre>/)?.[1];
+  assert.ok(result, "浏览器返回了消毒后的 HTML");
+  const out = decodeURIComponent(result);
   assert.equal(/<script/i.test(out), false, "script 标签必须剥除");
   assert.ok(!out.includes("alert(2)"), "script 内容不能泄漏");
   assert.ok(!out.includes("onclick") && !out.includes("onerror"), "事件属性必须剥除");

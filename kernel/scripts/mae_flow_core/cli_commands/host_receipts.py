@@ -15,8 +15,9 @@ import sys
 
 from .shared import STATE_PATH, os, time
 from .wiring import api
+from .feedback_control import append_owner_decision
 from .host_capability import (
-    PROOF_SCHEMA, _bound_task_id, _canonical, _capability_root, _die,
+    PROOF_SCHEMA, _bound_task_id, _host_binding, _canonical, _capability_root, _die,
     _trusted_authority, _verify_rsa_sha256)
 
 LIFECYCLE_SCHEMA = "mae-flow-host-lifecycle/2"
@@ -65,6 +66,41 @@ def _feedback_control_projection(state):
     }
 
 
+def _archived_control_digests(closed):
+    """Retire only the decisions in a host-archived, receipt-backed close."""
+    if not closed:
+        return
+    workspace = _host_binding(_capability_root()).get("workspace")
+    if not isinstance(workspace, str) or not os.path.isabs(workspace):
+        return
+    history = os.path.join(workspace, "delivery-history")
+    try:
+        names = os.listdir(history)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(history, name, ".mae-flow.json")
+        if os.path.realpath(path) != path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as stream:
+                archived = json.load(stream)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(archived, dict) or archived.get("current") != "end":
+            continue
+        loop = archived.get("delivery_loop")
+        if not isinstance(loop, dict) or _digest(loop) not in closed:
+            continue
+        # Each owner decision appends one immutable entry, replaces target,
+        # and optionally defers one item. Reconstruct the signed prefixes so
+        # an earlier, larger delivery cannot mask a rollback in a later one.
+        prefix = {}
+        for entry in loop["controls"]:
+            append_owner_decision(prefix, entry)
+            yield _digest(prefix)
+
+
 def verify_feedback_control_predecessor(state):
     """Never re-sign Agent-written owner decisions during an unrelated action.
 
@@ -73,8 +109,8 @@ def verify_feedback_control_predecessor(state):
     fields beside that batch and silently give those edits a fresh signature.
     """
     current = _feedback_control_projection(state)
-    latest_count = 0
-    latest_digests = set()
+    decisions = {}
+    closed = set()
     for authority, record in _scan_receipts(state):
         stored = record.get("projection")
         if not isinstance(stored, dict):
@@ -86,16 +122,25 @@ def verify_feedback_control_predecessor(state):
         action = str((record.get("proof") or {}).get("action") or "")
         if not _valid_stored_receipt(authority, record, action, stored):
             continue
-        if count > latest_count:
-            latest_count, latest_digests = count, {digest}
-        elif count == latest_count:
-            latest_digests.add(digest)
-    if not current and latest_count == 0:
+        when = record.get("recorded_at")
+        moment = when if isinstance(when, int) else 0
+        decisions[digest] = max(decisions.get(digest, (0, 0, "")),
+                                (count, moment, action))
+        if action == "close" and stored.get("current") == "end":
+            closed.add(stored.get("delivery_loop_digest"))
+    for digest in _archived_control_digests(closed):
+        decisions.pop(digest, None)
+    latest = max(decisions.values(), default=(0, 0, ""))
+    if not current and not decisions:
         return
-    if (current.get("feedback_control_count") == latest_count
-            and current.get("feedback_control_digest") in latest_digests):
+    if (current.get("feedback_control_count") == latest[0]
+            and current.get("feedback_control_digest") in decisions):
         return
-    _die("责任人目标或暂缓决定与最新宿主收据不一致，拒绝重新签署被改写的决定")
+    detail = ("%s，%s UTC，%d 条决定" % (
+        latest[2], time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(latest[1])), latest[0])
+        if decisions else "本轮尚无已签署决定")
+    _die("责任人目标或暂缓决定与最新宿主收据不一致（%s）。"
+         "请管理员从本轮可信备份恢复任务状态后重试，保留原收据。" % detail)
 
 
 def host_projection(state, action, payload):

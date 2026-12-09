@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { readTaskKnowledgeSource, type TaskKnowledgeResource, type TaskKnowledgeSource } from "./api";
-import { OverlayDialog } from "./WarmupPanel";
+import { Button } from "@/components/ui/button";
 import { Markdown } from "./markdown";
 import { knowledgeOrigin } from "./knowledgeOrigin";
 
@@ -19,16 +19,9 @@ export function KnowledgeSource({ taskId, resource, onClose }: {
     });
     return () => { active = false; };
   }, [taskId, resource.id]);
-  useEffect(() => {
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") { event.stopPropagation(); onClose(); }
-    };
-    document.addEventListener("keydown", escape, true);
-    return () => document.removeEventListener("keydown", escape, true);
-  }, [onClose]);
-  // #226:knowledge-source.css 整档退役,标记工具类化。
-  return <OverlayDialog ariaLabel={`知识原文：${resource.name}`} title={resource.name} onClose={onClose}>
-    <section className="max-h-[72vh] overflow-auto p-5 pb-7">
+  return <section aria-label={`知识原文：${resource.name}`}>
+      <Button type="button" variant="ghost" size="sm" onClick={onClose}>← 返回知识记录</Button>
+      <h3 className="my-3 font-semibold">{resource.name}</h3>
       <p className="mb-2 text-sm text-muted-foreground">{knowledgeOrigin(resource)}</p>
       <code className="block break-all text-sm text-muted-foreground">{resource.path}</code>
       {error ? <p role="alert" className="text-sm text-danger">{error}</p> : source ? <>
@@ -37,6 +30,5 @@ export function KnowledgeSource({ taskId, resource, onClose }: {
           : "当前可读取的原文；知识使用时间见工作台记录。"}</p>
         <Markdown showLineNumbers text={source.content} />
       </> : <p role="status" className="text-sm text-muted-foreground">正在读取原文…</p>}
-    </section>
-  </OverlayDialog>;
+    </section>;
 }

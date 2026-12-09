@@ -21,6 +21,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { installTaskAgentThinking } from "./agentThinkingRuntime.ts";
+import { preserveOpenAIStreamErrors } from "./modelStreamErrors.ts";
+import { observeModelRequest, type ModelTimingLog } from "./modelRequestTiming.ts";
 
 export const MODEL_STREAM_IDLE_TIMEOUT_MS = 600_000;
 
@@ -35,8 +38,11 @@ export function createModelFetch(idleTimeoutMs = MODEL_STREAM_IDLE_TIMEOUT_MS): 
   // 用 Node 自带的 fetch 而不是 npm undici 的 fetch:Response 留在全局 realm,
   // Anthropic SDK 那头的类型检查不会因为跨包对象而翻车。dispatcher 是 undici 7
   // 的标准选项,Node 24 内置的也是 undici 7(pi 的 CLI 多年就是这么搭的)。
-  return ((input, init) =>
-    globalThis.fetch(input, { ...(init ?? {}), dispatcher } as RequestInit)) as ModelFetch;
+  return (async (input, init) => {
+    const response = await globalThis.fetch(input, { ...(init ?? {}), dispatcher } as RequestInit);
+    const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+    return /\/chat\/completions\/?$/.test(url.pathname) ? preserveOpenAIStreamErrors(response) : response;
+  }) as ModelFetch;
 }
 
 interface StreamRuntime {
@@ -48,13 +54,28 @@ interface StreamRuntime {
 export function withModelTransport<T extends StreamRuntime>(
   runtime: T,
   fetch: ModelFetch = createModelFetch(),
+  log?: ModelTimingLog,
 ): T {
   const stream = runtime.stream.bind(runtime);
   const streamSimple = runtime.streamSimple.bind(runtime);
-  runtime.stream = (model, context, options) =>
-    stream(model, context, { ...(options ?? {}), fetch: options?.fetch ?? fetch });
-  runtime.streamSimple = (model, context, options) =>
-    streamSimple(model, context, { ...(options ?? {}), fetch: options?.fetch ?? fetch });
+  let sequence = 0;
+  function wrap(run: StreamRuntime["stream"]): StreamRuntime["stream"] {
+    return (model, context, options) => {
+      const transport = options?.fetch ?? fetch;
+      if (!log) return run(model, context, { ...options, fetch: transport });
+      const timing = observeModelRequest(++sequence, model, options ?? {}, transport, log);
+      try {
+        const result = run(model, context, timing.options);
+        timing.follow(result);
+        return result;
+      } catch (error) {
+        timing.failed();
+        throw error;
+      }
+    };
+  }
+  runtime.stream = wrap(stream);
+  runtime.streamSimple = wrap(streamSimple);
   return runtime;
 }
 
@@ -66,14 +87,17 @@ export async function draftWithModel(input: {
   system: string;
   user: string;
   timeoutMs?: number;
+  maxTokens?: number;
+  quick?: boolean;
 }): Promise<string> {
   const agentDir = mkdtempSync(join(tmpdir(), "mfc-model-reply-"));
   try {
     writeFileSync(join(agentDir, "models.json"),
-      JSON.stringify(input.modelsJson));
+      JSON.stringify(input.modelsJson), { mode: 0o600 });
     const runtime = await ModelRuntime.create({
       modelsPath: join(agentDir, "models.json"),
     });
+    if (input.quick) installTaskAgentThinking(runtime, "low", () => {});
     const model = runtime.getModel(input.provider, input.model);
     if (!model) {
       throw new Error(
@@ -83,12 +107,12 @@ export async function draftWithModel(input: {
     const timer = setTimeout(() => controller.abort(),
       input.timeoutMs ?? 180_000);
     try {
-      const reply = await runtime.completeSimple(model, {
+      const reply = await runtime.streamSimple(model, {
         systemPrompt: input.system,
         messages: [{
           role: "user", content: input.user, timestamp: Date.now(),
         }],
-      }, { signal: controller.signal } as never);
+      }, { signal: controller.signal, maxTokens: input.maxTokens, maxRetries: 0 }).result();
       const text = (reply.content ?? [])
         .filter((item): item is { type: "text"; text: string } =>
           (item as { type?: string }).type === "text")

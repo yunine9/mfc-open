@@ -73,7 +73,7 @@ def execution_contract(state=None):
 def build_runs_locally(state=None):
     """本地编译还做不做。
 
-    云端宿主没有构建链(内网巨型 Java 仓的 mcde/mvn 装在流水线那边,
+    云端宿主没有构建链(私有网络巨型 Java 仓的 mcde/mvn 装在流水线那边,
     宿主机上没有,也不想为此供养一套镜像)。本地编译在云端只有两个
     结局:命令根本不存在,或者装了也和流水线环境不一致——前者让
     COMPILE 契约永远等不到执行证据(agent 报什么都被打回,死循环),
@@ -129,7 +129,7 @@ def pipeline_adjudicates(state=None):
 def codecheck_runs_locally(state=None):
     """CodeCheck 本地扫描还做不做。
 
-    CodeCheck 是内网 npm 工具(fullcheck,内部源安装)。云端宿主装不上,
+    CodeCheck 是私有网络 npm 工具(fullcheck,内部源安装)。云端宿主装不上,
     每次扫描都要空撞一次"尽力安装"(附带 30 分钟冷却),再落一个
     TOOL_ERROR 引人去走恢复通道——纯噪声(2026-08-15 云端 task-1 实锤)。
     用户拍板:云端 CodeCheck 交由流水线核对,本地不扫;lightcheck

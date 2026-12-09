@@ -11,6 +11,10 @@ export const TOKEN_RATE_WINDOW_MS = 60_000;
 export interface ModelTokenUsageSample {
   input_tokens: number;
   output_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  missing_input?: true;
+  missing_output?: true;
   at: string;
   session_id: string;
 }
@@ -46,12 +50,12 @@ function tokens(value: unknown): number | undefined {
   return Math.floor(parsed);
 }
 
-function usageToken(usage: Record<string, unknown>, keys: string[]): number {
+function optionalUsageToken(usage: Record<string, unknown>, keys: string[]): number | undefined {
   for (const key of keys) {
+    if (usage[key] === undefined || usage[key] === null) continue;
     const value = tokens(usage[key]);
     if (value !== undefined) return value;
   }
-  return 0;
 }
 
 /** Pi 当前给 input/output；后两个别名只做网关兼容，不改变统计口径。 */
@@ -64,12 +68,21 @@ export function modelTokenUsageSample(
   const usage = (message as { usage?: unknown }).usage;
   if (!usage || typeof usage !== "object") return undefined;
   const row = usage as Record<string, unknown>;
-  const input = usageToken(row, ["input", "input_tokens", "inputTokens"]);
-  const output = usageToken(row, ["output", "output_tokens", "outputTokens"]);
-  if (input === 0 && output === 0) return undefined;
+  const inputValue = optionalUsageToken(row, ["input", "input_tokens", "inputTokens"]);
+  const outputValue = optionalUsageToken(row, ["output", "output_tokens", "outputTokens"]);
+  const input = inputValue ?? 0;
+  const output = outputValue ?? 0;
+  const cacheRead = optionalUsageToken(row, ["cacheRead", "cache_read_tokens", "cache_read_input_tokens"]);
+  const cacheWrite = optionalUsageToken(row, ["cacheWrite", "cache_write_tokens", "cache_creation_input_tokens"]);
+  if (input === 0 && output === 0 && !cacheRead && !cacheWrite) return undefined;
   return {
     input_tokens: input,
     output_tokens: output,
+    // Pi 会把未上报的缓存用量归一为 0；只保留可确认的非零值。
+    ...(cacheRead ? { cache_read_tokens: cacheRead } : {}),
+    ...(cacheWrite ? { cache_write_tokens: cacheWrite } : {}),
+    ...(inputValue === undefined ? { missing_input: true as const } : {}),
+    ...(outputValue === undefined ? { missing_output: true as const } : {}),
     at,
     session_id: sessionId,
   };

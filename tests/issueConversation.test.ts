@@ -7,10 +7,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { appendFileSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { issueConversation } from "../src/issueFlow/conversation.ts";
+import { IssueConversationReader, issueConversation } from "../src/issueFlow/conversation.ts";
 import { ScriptedModelServer } from "../src/scriptedModel.ts";
 import { IssueFlowService } from "../src/issueFlow/service.ts";
 import { mfcTemp } from "./mfcTmp.ts";
@@ -24,6 +24,41 @@ function ev(kind: string, payload: Record<string, unknown> = {}, ts?: string) {
     kind, payload,
   };
 }
+
+test("问题协作流只读新增事件，保留回执摘要和独立更新的待办卡", async () => {
+  const path = join(mfcTemp("issue-conversation-append-"), "events.jsonl");
+  const lines = [
+    ev("session_started"),
+    ev("tool_finished", { name: "dts_get_ticket", result: "工单回执\n" + "原始输出".repeat(70_000) }),
+    ev("user_message", { text: "状态有变化" }),
+  ].map(row => JSON.stringify(row) + "\n").join("");
+  const partial = JSON.stringify(ev("assistant_message", { text: "继续处理" }));
+  writeFileSync(path, lines + partial.slice(0, -1));
+  let bytes = 0;
+  const reader = new IssueConversationReader({ observeRead: count => { bytes += count; } });
+  const noCards = () => ({});
+  const first = await reader.read(path, noCards);
+  assert.equal(first.events_seen, 3);
+  assert.equal(first.items.find(item => item.kind === "receipts")?.items[0].summary, "工单回执");
+  assert.equal(bytes, Buffer.byteLength(lines + partial.slice(0, -1)));
+
+  bytes = 0;
+  assert.equal(await reader.read(path, noCards), first);
+  const card = await reader.read(path, () => ({ waitingCard: { waiting_id: "gate-1", question: "需要你确认" } }));
+  assert.ok(card.items.some(item => item.kind === "card" && item.waiting_id === "gate-1"));
+  assert.equal(bytes, 0);
+
+  appendFileSync(path, partial.slice(-1) + "\n");
+  assert.equal((await reader.read(path, noCards)).events_seen, 4);
+  assert.equal(bytes, Buffer.byteLength(partial + "\n"));
+  assert.equal(first.events_seen, 3);
+
+  writeFileSync(path + ".new", JSON.stringify(ev("session_ended")) + "\n");
+  renameSync(path + ".new", path);
+  const replaced = await reader.read(path, noCards);
+  assert.equal(replaced.events_seen, 1);
+  assert.equal(replaced.items[0].kind, "session");
+});
 
 test("会话起讫:session_started/ended 投影为 session 条目,resume 标记随行", () => {
   const items = issueConversation([
@@ -158,7 +193,7 @@ test("回执:平台工具的 tool_finished 投影为 receipts 条目(成功失�
     // request_env 举配置卡是成功收口(2026-09-08):发起请求本身完成了,
     // 不再借错误通道——回执画 ✓ 不画 ✕。
     ev("tool_finished", { call_id: "c4", name: "request_env",
-      is_error: false, result: "已向用户发起网管环境配置请求,等待填写" }),
+      is_error: false, result: "已向用户发起服务环境配置请求,等待填写" }),
     ev("tool_finished", { call_id: "c6", name: "pull_repo",
       is_error: true, result: "远端不可达:克隆失败" }),
     // bash 是过程性调用:进回合 steps,不单列回执。
@@ -252,7 +287,7 @@ test("服务级:等待中的 Agent 卡流内只有一条投影,waiting_id 是真
       service.get(created.id).status === "waiting_user", "Agent 卡举卡");
     // 用户实测症状:等待中的卡在流里出现两份(流内一份还误标已决定)。
     // 契约:卡座去重键(waiting_id)真实在卡条目上,且流内只有这一条。
-    const waiting = service.conversation(created.id);
+    const waiting = await service.conversation(created.id);
     const waitingCards = waiting.items.filter((item) => item.kind === "card");
     assert.equal(waitingCards.length, 1, "等待中的卡流内只有一条投影");
     assert.equal((waitingCards[0] as Extract<typeof waiting.items[number],
@@ -264,7 +299,7 @@ test("服务级:等待中的 Agent 卡流内只有一条投影,waiting_id 是真
     });
     await until(() =>
       service.get(created.id).status === "idle", "作答后收口");
-    const resolved = service.conversation(created.id);
+    const resolved = await service.conversation(created.id);
     const resolvedCards = resolved.items.filter((item) => item.kind === "card");
     assert.equal(resolvedCards.length, 1, "答完还是同一张卡,不重复");
     assert.equal((resolvedCards[0] as Extract<typeof resolved.items[number],
@@ -281,7 +316,7 @@ test("服务级冒烟:真实会话的协作流有回合回放,在场闸投影为
   execFileSync("git", ["init", "--bare", "-q", origin]);
   const model = new ScriptedModelServer([
     { tool: { name: "request_env", input: {} } },
-    { text: "等待网管环境配置。" },
+    { text: "等待服务环境配置。" },
   ], "scripted-v1", { linear: true });
   await model.start();
   const service = new IssueFlowService({
@@ -307,7 +342,7 @@ test("服务级冒烟:真实会话的协作流有回合回放,在场闸投影为
     await until(() =>
       service.get(created.id).status === "waiting_user", "env_needed 闸");
     // 在场闸投影为 waiting 卡。
-    const raised = service.conversation(created.id);
+    const raised = await service.conversation(created.id);
     assert.ok(raised.events_seen > 0, "事件账本已落");
     const liveCard = raised.items.find((item) =>
       item.kind === "card" && item.status === "waiting") as
@@ -316,9 +351,9 @@ test("服务级冒烟:真实会话的协作流有回合回放,在场闸投影为
     assert.equal(liveCard.purpose, "confirmation");
     // 配置环境清闸后,waiting 卡消失;历史里剩回合回放。
     service.attachEnvironment(created.id, {
-      hosts: ["192.0.2.8"], backendPassword: "env-shared-secret",
+      hosts: ["10.0.0.8"], backendPassword: "env-shared-secret",
     });
-    const cleared = service.conversation(created.id);
+    const cleared = await service.conversation(created.id);
     assert.equal(cleared.items.some((item) =>
       item.kind === "card" && item.status === "waiting"), false,
       "清闸后不再有 waiting 卡");

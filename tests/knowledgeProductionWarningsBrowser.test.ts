@@ -1,3 +1,4 @@
+import { DATA_INTEGRITY_NOTICE } from "../src/dataIntegrity.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -88,7 +89,8 @@ test("桌面任务中心不显示后台 warning，真实失败可操作，长状
       const running = domain.create({ title: "正在进行的正常研究", scope: "资源规则", issue_no: "REQ-BROWSER", repositories: [], knowledge_target: repository }, "carol");
       const populated = listKnowledgeTasks({ dataDir, domain, component, skillExtractionJob: () => undefined });
       const warningsOnly = listKnowledgeTasks({ dataDir: warningsDir, domain: emptyDomain, component: emptyComponent, skillExtractionJob: () => undefined });
-      assert.equal(populated.warnings.length, 3);
+      assert.deepEqual(populated.warnings, [DATA_INTEGRITY_NOTICE]);
+      assert.deepEqual(warningsOnly.warnings, [DATA_INTEGRITY_NOTICE]);
       assert.equal(populated.summary.running, 1);
       assert.equal(populated.summary.attention, 1);
       assert.equal(warningsOnly.tasks.length, 0);

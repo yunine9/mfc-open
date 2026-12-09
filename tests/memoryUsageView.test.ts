@@ -20,13 +20,18 @@ test("知识使用记录只展示真正取到内容或报告结果的记录", ()
     row({ moment: "edit", dir: "src" }),
     row({ moment: "component_check", status: "unavailable",
       check: { trigger: "edit", findings: 0, hints: 0, rules_digest: "d" } }),
+    row({ moment: "component_check", status: "ready",
+      check: { trigger: "edit", findings: 0, hints: 0, rules_digest: "d" } }),
+    row({ moment: "component_check", status: "ready",
+      check: { trigger: "edit", findings: 1, hints: 0, rules_digest: "d" } }),
     row({ moment: "launch", ids: ["c-3"] }),
     row({ moment: "launch" }),
     row({ moment: "phase", phase: "build", ids: ["c-4"] }),
   ];
   assert.deepEqual(visibleMemoryUsage(rows).map((item) => [item.moment, item.ids]),
     [["context", ["c-1"]], ["search", ["c-2"]], ["expand", ["doc-2"]],
-      ["edit", []], ["component_check", []], ["launch", ["c-3"]], ["phase", ["c-4"]]]);
+      ["edit", []], ["component_check", []],
+      ["launch", ["c-3"]], ["phase", ["c-4"]]]);
 });
 
 test("全部是未命中或检索不可用时，面板应为空", () => {

@@ -1,7 +1,8 @@
-import { parsePatch } from "diff";
+import type { ReviewChangeFile } from "../../src/reviewRoundChangeTypes";
+import { parsePatch, structuredPatch } from "diff";
 
 export type ChangeStage = "committed" | "committed_working" | "staged"
-  | "staged_working" | "unstaged" | "untracked";
+  | "staged_working" | "unstaged" | "untracked" | "snapshot";
 export type FileKind = "代码" | "文档" | "测试" | "配置" | "其他";
 
 export interface ChangedFile {
@@ -9,10 +10,21 @@ export interface ChangedFile {
   path: string;
   stage: ChangeStage;
   kind: FileKind;
+  sourceLabel?: string;
+  changeStatus?: ReviewChangeFile["status"];
+  tool?: ReviewChangeFile["tool"];
   lines: string[];
   additions: number;
   deletions: number;
   stats_status?: "unavailable" | "binary";
+}
+
+export function archivedFilePatch(path: string, previous: string, current: string) {
+  // 折叠由阅读器负责，保留两版全文才能在原位置展开。
+  const diff = structuredPatch(path, path, previous, current, "", "", { context: Infinity, timeout: 300 });
+  if (!diff) return;
+  const lines = diff.hunks.flatMap(h => [`@@ -${h.oldStart},${h.oldLines} +${h.newStart},${h.newLines} @@`, ...h.lines]);
+  return { lines, additions: lines.filter(l => l.startsWith("+")).length, deletions: lines.filter(l => l.startsWith("-")).length };
 }
 
 export function fileKind(path: string): FileKind {
@@ -89,16 +101,16 @@ export function parseChanges(text: string): ChangedFile[] {
   return files;
 }
 
-export interface ChangeDirectory {
+export interface ChangeDirectory<F extends { path: string } = ChangedFile> {
   name: string;
   path: string;
-  directories: ChangeDirectory[];
-  files: ChangedFile[];
+  directories: ChangeDirectory<F>[];
+  files: F[];
   count: number;
 }
 
-export function changeTree(files: ChangedFile[]): ChangeDirectory {
-  type MutableDirectory = Omit<ChangeDirectory, "directories"> & {
+export function changeTree<F extends { path: string }>(files: F[]): ChangeDirectory<F> {
+  type MutableDirectory = Omit<ChangeDirectory<F>, "directories"> & {
     children: Map<string, MutableDirectory>;
   };
   const root: MutableDirectory = {
@@ -118,7 +130,7 @@ export function changeTree(files: ChangedFile[]): ChangeDirectory {
     }
     directory.files.push(file);
   }
-  const freeze = (directory: MutableDirectory): ChangeDirectory => {
+  const freeze = (directory: MutableDirectory): ChangeDirectory<F> => {
     const directories = [...directory.children.values()]
       .sort((left, right) => left.name.localeCompare(right.name))
       .map(freeze);
@@ -148,8 +160,8 @@ export function descendantFiles(directory: ChangeDirectory): ChangedFile[] {
  * 文件时合成一行。`src/main/java/com/acme` 只占一级缩进，深目录不会
  * 把真正要看的文件名挤出侧栏；目录的真实 path 与后代集合保持不变。
  */
-export function compactDirectory(directory: ChangeDirectory): {
-  directory: ChangeDirectory;
+export function compactDirectory<F extends { path: string }>(directory: ChangeDirectory<F>): {
+  directory: ChangeDirectory<F>;
   label: string;
 } {
   const names = [directory.name];

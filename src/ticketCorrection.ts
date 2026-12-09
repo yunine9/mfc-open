@@ -1,10 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, lstatSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, writeFileSync, lstatSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createSafeGitView, runSafeWorktreeGitAsync, type SafeGitCommitIdentity } from "./safeGit.ts";
 import { preserveGitAiNotes } from "./gitAiNotes.ts";
+import type { MrParticipantsResult } from "./mrParticipants.ts";
+import { assertRegularMaterial, assertSafeTicketSegment, atomicWrite } from "./taskWorkMaterials.ts";
+import type { TaskSummary } from "./taskSummary.ts";
 
 export interface TicketCorrection {
+  closed_mr_url?: string;
   id: string; old_ticket: string; ticket: string; title: string; actor: string;
   state: "running" | "failed" | "completed"; message: string; at: string; can_cancel?: boolean; cleanup_only?: boolean;
 }
@@ -17,9 +21,15 @@ export interface TicketRewrite {
   base: string; sha_map: Record<string, string>;
 }
 
+export interface TicketCorrectionJournal {
+  before: TaskSummary; plan?: TicketRewrite; local?: boolean; remote_checked?: boolean; old_remote?: string;
+  pushed?: TaskSummary["delivery"]; mr?: { url: string; id?: string | number; participants?: MrParticipantsResult };
+  projected?: boolean; closed?: boolean; deleted?: boolean;
+}
+
 export function validateCorrectionTicket(ticket: string, title: string): void {
   // 只保护文件路径和 Git 引用；不伪装成需求系统的 AR 真伪校验。
-  if (!/^[A-Za-z][A-Za-z0-9_-]{0,119}$/.test(ticket)) throw new Error("单号只能包含字母、数字、下划线和短横线");
+  if (!/^[A-Za-z][A-Za-z0-9_-]{0,119}$/.test(assertSafeTicketSegment(ticket))) throw new Error("单号只能包含字母、数字、下划线和短横线");
   if (!title.trim() || /[\r\n\0]/.test(title) || title.length > 1000) throw new Error("请填写新 AR 的准确描述（一行文字）");
 }
 
@@ -34,6 +44,27 @@ export function writeCorrectionJson(path: string, value: unknown): void {
 export function correctionJournal(workspace: string, id: string): string {
   const key = createHash("sha256").update(workspace).digest("hex");
   return join(dirname(workspace), ".ticket-corrections", key, `${id}.json`);
+}
+
+/** 老版本换单时只更新了当前 MR。用当时的推送和关闭记录恢复初版。 */
+export function recoverCorrectedMr(summary: TaskSummary): boolean {
+  const correction = summary.ticket_correction, delivery = summary.delivery;
+  if (!correction || !delivery?.mr_url) return false;
+  const path = correctionJournal(summary.workspace, correction.id);
+  let journal: TicketCorrectionJournal;
+  try { journal = JSON.parse(readFileSync(path, "utf8")); } catch { return false; }
+  if (!journal?.projected || journal.mr?.url !== delivery.mr_url) return false;
+  let changed = false;
+  if (delivery.initial_mr?.url !== delivery.mr_url) {
+    delivery.initial_mr = { url: delivery.mr_url, head: journal.pushed?.git_push?.sha };
+    changed = true;
+  }
+  const oldUrl = journal.before?.delivery?.mr_url;
+  if (journal.closed && oldUrl && oldUrl !== delivery.mr_url && correction.closed_mr_url !== oldUrl) {
+    correction.closed_mr_url = oldUrl;
+    changed = true;
+  }
+  return changed;
 }
 
 async function git(cwd: string, args: string[], identity?: SafeGitCommitIdentity): Promise<string> {
@@ -107,16 +138,37 @@ export function mapCorrectionReferences<T>(value: T, replacements: Record<string
   return value;
 }
 
+function ticketArtifacts(cwd: string, oldTicket: string, ticket: string) {
+  const workspace = realpathSync(cwd);
+  const root = join(workspace, ".mae-flow-work");
+  const oldName = assertSafeTicketSegment(oldTicket), newName = assertSafeTicketSegment(ticket);
+  if (oldName === newName) throw new Error("新单号与当前单号相同");
+  const oldPath = join(root, oldName), newPath = join(root, newName);
+  const stat = (path: string) => lstatSync(path, { throwIfNoEntry: false });
+  const rootStat = stat(root);
+  if (rootStat && !rootStat.isDirectory()) throw new Error("任务材料目录必须是真实目录");
+  const old = stat(oldPath), next = stat(newPath);
+  if (next && !next.isDirectory()) throw new Error("新单号的过程文档目录必须是真实目录");
+  // 重试时只接受上次迁移由宿主建立的相对链接。
+  if (old && !old.isDirectory() && !(old.isSymbolicLink() && next && readlinkSync(oldPath) === newName)) {
+    throw new Error("旧单号的过程文档目录必须是真实目录");
+  }
+  if (old?.isDirectory() && next) throw new Error("新单号的过程文档目录已存在，未覆盖");
+  assertRegularMaterial(join(workspace, ".ticket-id"));
+  assertRegularMaterial(join(old?.isDirectory() ? oldPath : newPath, ".ticket-id"));
+  return { workspace, oldPath, newPath, move: old?.isDirectory(), alias: !old?.isSymbolicLink() };
+}
+
+export function validateTicketCorrectionArtifacts(cwd: string, oldTicket: string, ticket: string): void {
+  ticketArtifacts(cwd, oldTicket, ticket);
+}
+
 export function migrateTicketArtifacts(cwd: string, oldTicket: string, ticket: string): void {
-  const root = join(cwd, ".mae-flow-work");
-  const oldPath = join(root, oldTicket), newPath = join(root, ticket);
-  if (existsSync(oldPath) && !lstatSync(oldPath).isSymbolicLink()) {
-    if (existsSync(newPath)) throw new Error("新单号的过程文档目录已存在，未覆盖");
-    renameSync(oldPath, newPath);
+  const { workspace, oldPath, newPath, move, alias } = ticketArtifacts(cwd, oldTicket, ticket);
+  if (move) renameSync(oldPath, newPath);
+  for (const path of [join(workspace, ".ticket-id"), join(newPath, ".ticket-id")]) {
+    if (assertRegularMaterial(path) && readFileSync(path, "utf8").trim() === oldTicket) atomicWrite(path, ticket);
   }
-  // 保留旧批注、旧文档链接；新会话使用新目录，不复制大文件。
-  if (existsSync(newPath) && !existsSync(oldPath)) symlinkSync(ticket, oldPath, "dir");
-  for (const path of [join(cwd, ".ticket-id"), join(newPath, ".ticket-id")]) {
-    if (existsSync(path) && readFileSync(path, "utf8").trim() === oldTicket) writeFileSync(path, ticket);
-  }
+  // 保留旧批注与旧文档链接，后续会话使用新目录。
+  if (alias && existsSync(newPath)) symlinkSync(ticket, oldPath, "dir");
 }

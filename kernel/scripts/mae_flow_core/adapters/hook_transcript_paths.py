@@ -2,6 +2,39 @@
 
 import json
 import os
+import stat
+import time
+
+from mae_flow_core.adapters import hook_budget
+from mae_flow_core.quality.tool_transcript import parse_tool_calls
+
+
+# Leave room for the quality record's state lock and atomic-write retries.
+QUALITY_WRITE_RESERVE = 4.0
+
+
+class QualityBudgetExhausted(Exception):
+    pass
+
+
+def check_quality_budget():
+    if hook_budget.exhausted(reserve=QUALITY_WRITE_RESERVE):
+        raise QualityBudgetExhausted
+
+
+def _read_quality_rows(stream):
+    while True:
+        check_quality_budget()
+        line = stream.readline()
+        if not line:
+            return
+        if line.strip():
+            yield json.loads(line)
+
+
+def load_quality_calls(path):
+    with open(path, encoding="utf-8") as stream:
+        return parse_tool_calls(_read_quality_rows(stream))
 
 
 def explicit_agent_transcript_path(payload, invocation_id=""):
@@ -47,7 +80,7 @@ def explicit_agent_transcript_path(payload, invocation_id=""):
     return matches[0] if len(matches) == 1 else ""
 
 
-def _meta_bound_transcript(directory, invocation_id):
+def _meta_bound_transcript(directory, invocation_id, check_budget):
     """在 subagents 目录里按 meta.json 的 toolUseId 精确绑定 transcript。
 
     实战事故:宿主 SubagentStop payload 给的 agent transcript 路径指向
@@ -62,6 +95,7 @@ def _meta_bound_transcript(directory, invocation_id):
         return ""
     hits = []
     for name in sorted(os.listdir(directory)):
+        check_budget()
         if not name.endswith(".meta.json"):
             continue
         try:
@@ -78,7 +112,7 @@ def _meta_bound_transcript(directory, invocation_id):
     return candidate if os.path.isfile(candidate) else ""
 
 
-def _project_subagent_dirs(projects_base="", project_root=""):
+def _project_subagent_dirs(projects_base, project_root, check_budget):
     """从当前项目根反推宿主的 transcript 目录。
 
     实测(fieldtest 第三次编译):后台代理的 SubagentStop 是贫载荷——
@@ -99,6 +133,7 @@ def _project_subagent_dirs(projects_base="", project_root=""):
         return []
     out = []
     for name in sorted(os.listdir(root)):
+        check_budget()
         directory = os.path.join(root, name, "subagents")
         if os.path.isdir(directory):
             out.append(directory)
@@ -106,7 +141,7 @@ def _project_subagent_dirs(projects_base="", project_root=""):
 
 
 def resolve_agent_transcript(payload, invocation_id="", projects_base="",
-                             project_root=""):
+                             project_root="", check_budget=lambda: None):
     """显式路径优先;缺失或错位时按 meta 绑定;贫载荷时从项目根反推目录。"""
     explicit = explicit_agent_transcript_path(payload, invocation_id)
     if explicit and os.path.isfile(explicit):
@@ -119,9 +154,10 @@ def resolve_agent_transcript(payload, invocation_id="", projects_base="",
         directories.append(
             os.path.join(os.path.splitext(main)[0], "subagents"))
     directories.extend(
-        _project_subagent_dirs(projects_base, project_root))
+        _project_subagent_dirs(projects_base, project_root, check_budget))
     for directory in dict.fromkeys(directories):
-        bound = _meta_bound_transcript(directory, invocation_id)
+        check_budget()
+        bound = _meta_bound_transcript(directory, invocation_id, check_budget)
         if bound:
             return bound
     return explicit
@@ -137,19 +173,39 @@ def transcript_quality_call(payload, invocation_id, load_calls, pick_call,
     编译判成无证据。重试直到取到含最终 tool_result 的匹配调用;
     半行 JSON(还在刷盘)同样重试;等不到按原 fail-closed 语义交还调用方。
     """
-    import time as _time
-    sleep = sleep or _time.sleep
+    sleep = sleep or time.sleep
+    previous_version = None
     for attempt in range(attempts):
+        wait = delay if attempt else 0
+        if hook_budget.exhausted(reserve=QUALITY_WRITE_RESERVE + wait):
+            break
         if attempt:
-            sleep(delay)
-        path = resolve_agent_transcript(
-            payload, invocation_id, project_root=project_root)
-        if not path or not os.path.isfile(path):
-            continue
+            sleep(wait)
         try:
+            check_quality_budget()
+            path = resolve_agent_transcript(
+                payload, invocation_id, project_root=project_root,
+                check_budget=check_quality_budget)
+            if not path:
+                continue
+            info = os.stat(path)
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            version = (path, info.st_dev, info.st_ino, info.st_size,
+                       info.st_mtime_ns)
+            if version == previous_version:
+                continue
+            previous_version = version
+            check_quality_budget()
             calls = load_calls(path)
-        except Exception as exc:           # noqa: BLE001 —— 半个 JSON 行
-            log("quality transcript retry#%d: %s" % (attempt, exc))
+            check_quality_budget()
+        except QualityBudgetExhausted:
+            break
+        except OSError:
+            previous_version = None
+            continue
+        except (ValueError, TypeError, AttributeError) as exc:
+            log("quality transcript read failed: %s" % exc)
             continue
         call = pick_call(calls)
         if call is not None and getattr(call, "result_seen", False):

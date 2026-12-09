@@ -72,6 +72,10 @@ function interfaceFields(file: string, name: string, ...relatedFiles: string[]):
 /** 服务端有、镜像刻意不镜像的字段:每一条都要写清为什么前端不需要。 */
 const NOT_MIRRORED = new Set<string>([
   "ui_fixture",                       // 只在 UI 场景库冻结状态时写,正式任务永远没有
+  "agent_engine",                     // 服务端为任务保留建单时选定的会话执行方式
+  "main_agent_engine",                // 服务端以主会话实际执行方式保存检视记录
+  "flow_engine",                      // 服务端恢复任务时锁定需求流程实现，界面只消费阶段状态
+  "delivery.mr_reply_sources",        // 服务端核对答复对应的讨论版本及正文，界面无需读取
   "workspace",                        // 服务端现场绝对路径,页面不该拿到宿主路径
   "delivery_scope_exemptions",        // 主责任人放行过的越界文件,服务端复判用
   "repository_supplement_resolved",   // 仓库补充信息已解析的内部标记
@@ -94,15 +98,13 @@ const NOT_MIRRORED = new Set<string>([
   "delivery.loop.last_sha",
   "delivery.loop.review_ids",
   "delivery.loop.replied_ids",
-  "delivery.loop.workspace_review_receipt_retry_for",
   "delivery.loop.feedback_receipt_retry_for",
-  "delivery.review_processing_dispatched_for",
   "requirement_graph.review_snapshot",        // 拆分方案确认时封存的指纹(sha256/waiting_id),防篡改核对用
   "requirement_graph.reviewed_plan_revisions", // 已检视过的方案版本号,服务端判"要不要再举卡"
 ]);
 
 test("任务摘要:服务端 TaskSummary 的每个字段都在 api.ts 镜像里", () => {
-  const server = interfaceFields("src/taskService.ts", "TaskSummary", "src/taskDeliverySummary.ts", "src/requirementProjection.ts", "src/deliverySummary.ts");
+  const server = interfaceFields("src/taskSummary.ts", "TaskSummary", "src/taskDeliverySummary.ts", "src/requirementProjection.ts", "src/deliverySummary.ts");
   const mirror = interfaceFields("web/src/api.ts", "TaskSummary");
   const missing = [...server].filter((field) => !mirror.has(field) && !NOT_MIRRORED.has(field)
     // 父字段已豁免的,子字段一并豁免
@@ -143,7 +145,10 @@ const REVIEW_NOT_MIRRORED = new Set<string>([
   "images",             // 附图是需求流批注写口;问题域圈注不收图(routes 不收该参)
   "sent_by",            // 问题域提交 markSent 不带 by,投影恒缺席
   "agent_assigned",     // 需求流交接锁
+  "previous_attempt",   // 需求流退回返工时带给 Agent 的上一轮要求和结果
+  "pipeline_source",    // 仅需求任务的流水线证据批注记录来源，DTS 圈注不接收此字段
   "agent_context",      // 责任人转交补充说明
+  "fixing_turn",        // 需求意见的 iCode 改动轮次，仅由需求任务查询投影
   "response",           // 已镜像,但镜像整体复用 Annotation["response"] 引用
                         // (ADR-0035 起随回复型意见出),子字段不逐个展开,按前缀豁免
   "author_replies",     // 已整体复用 Annotation["author_replies"]，与 response 同样不展开引用

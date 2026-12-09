@@ -1,6 +1,7 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { TaskSummary } from "./taskService.ts";
+import { AnnotationStore, type AnnotationOperation } from "./annotations.ts";
+import type { TaskSummary } from "./taskSummary.ts";
 import { createSafeGitView } from "./safeGit.ts";
 import { createZipArchive } from "./zipArchive.ts";
 import { runGitProcess } from "./hostGitSandbox.ts";
@@ -14,6 +15,7 @@ export interface TaskContinuation {
   error?: string;
   branch: string;
   baseline: string;
+  review?: { id: string; request: string };
 }
 
 export interface TaskDeliveryHistory {
@@ -62,13 +64,43 @@ export function archiveContinuationRuntime(workspace: string, id: string, hostLe
   const archive = continuationArchive(workspace, id);
   for (const name of ["waiting.json", "annotations.jsonl", "reviews", "review_replies.md",
     "feedback", "kernel-delivery", "pipeline", "pipeline-facts.json", "prepush",
-    "developer-assistant.json", "pi-agent", "transcript", "transcript.jsonl",
+    "developer-assistant.json", "pi-agent", "agent", "warmup-agent", "transcript", "transcript.jsonl",
     "delivery-summary", "交付报告.md", "delivery-experience", "交付经验复盘.md"]) {
     const source = join(workspace, name), target = join(archive, name);
     if (existsSync(source) && !existsSync(target)) renameSync(source, target);
   }
   const target = join(archive, "host-operations.json");
   if (existsSync(hostLedger) && !existsSync(target)) renameSync(hostLedger, target);
+}
+
+/** 返工跨过 MR 合入时，只带回这一条意见及其历史，其他意见保留在上次交付中。 */
+export function restoreContinuationReview(workspace: string, continuation: TaskContinuation): void {
+  const review = continuation.review;
+  if (!review) return;
+  const path = join(workspace, "annotations.jsonl");
+  const archive = new AnnotationStore(join(continuationArchive(workspace, continuation.id), "annotations.jsonl"));
+  const history: AnnotationOperation[] = [];
+  for (const op of archive.history()) {
+    if (op.op === "sent") {
+      if (op.ids.includes(review.id)) history.push({ ...op, ids: [review.id] });
+    } else if (op.op === "relocate_ticket" || (op.op === "add" ? op.record.id : op.id) === review.id) {
+      history.push(op);
+    }
+  }
+  const active = new AnnotationStore(path, true);
+  if (active.list().some(item => item.id === review.id)) return;
+  const staged = new AnnotationStore(path + ".continuation.tmp", true);
+  const operations = [...history, ...active.history()];
+  writeFileSync(staged.path, operations.map(op => JSON.stringify(op) + "\n").join(""), { mode: 0o600 });
+  const prior = staged.list().find(item => item.id === review.id);
+  if (!prior) throw new Error("上次交付中找不到这条返工意见");
+  if (prior.status === "draft") {
+    staged.saveAgentContext(prior.id, continuation.actor, review.request, staged.lastReturnedAttempt(prior));
+  } else {
+    staged.reopen(prior.id, continuation.actor, { reworkRequest: review.request }, true);
+  }
+  staged.markSent([prior.id], "decision", continuation.actor);
+  renameSync(staged.path, path);
 }
 
 /** 使用权威仓地址与安全 Git 配置；不运行 clean，保留不冲突的编译缓存。 */

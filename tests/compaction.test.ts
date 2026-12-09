@@ -56,13 +56,13 @@ test("忙会话判据仅识别 Pi 拒收 prompt，不吞工具或服务忙错误
   }
 });
 
-test("超限判据:认内网/各家网关的原文,别的错误一概不认", () => {
+test("超限判据:认私有网络/各家网关的原文,别的错误一概不认", () => {
   // 判据宁可漏判也不许误判:把普通错误当超限去压缩,等于拿真错误
-  // 当噪声吞掉。内网网关的原文是这条链上唯一见过的真样本,钉死。
+  // 当噪声吞掉。私有网络网关的原文是这条链上唯一见过的真样本,钉死。
   assert.ok(looksLikeContextOverflow(
     "CREATE INFERENCE REQ FAILED: Exception('input too long, exceed max "
     + "input length, max input length is 169984, current input length is "
-    + "171308')"), "内网网关原文必须认");
+    + "171308')"), "私有网络网关原文必须认");
   assert.ok(looksLikeContextOverflow("prompt is too long: 210000 tokens"));
   assert.ok(looksLikeContextOverflow(
     "This model's maximum context length is 128000 tokens"));

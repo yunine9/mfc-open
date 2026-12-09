@@ -115,12 +115,12 @@ for (const operation of ["create"] as const) {
   });
 }
 
-test("生产线验收9：问题流与需求共享MR查询默认失败字符串仍为HTTP429", async () => {
+test("生产线验收9：问题流与需求共享MR查询保留HTTP状态和平台限流原因", async () => {
   const f = await fixture(); f.response.status = 429; f.response.reason = "限流原文";
   try {
     let reason = "";
     const result = await fetchMrGates({ platformUrl: f.platformUrl, headers: {}, repo: f.remote, requireExisting: true,
       delivery: { mr_id: 1, source_branch: "codex/fixture", target_branch: "main" }, onFailure: value => { reason = value; } });
-    assert.equal(result, undefined); assert.equal(reason, "HTTP 429");
+    assert.equal(result, undefined); assert.equal(reason, 'HTTP 429: {"error":"限流原文"}');
   } finally { await f.close(); }
 });

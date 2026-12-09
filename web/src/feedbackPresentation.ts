@@ -19,8 +19,9 @@ export function feedbackCategory(item: { status: FeedbackStatus }): "closed" | "
 
 export function feedbackStatusLabel(item: Pick<FeedbackRecord, "source" | "status">): string {
   if (item.source === "mr_discussion") {
+    if (item.status === "open") return "MR 意见待处理";
     if (item.status === "awaiting_verification") return "已回复，等检视人确认";
-    if (item.status === "closed") return "检视人已确认";
+    if (item.status === "closed") return "已闭环";
   }
   if (item.source === "workspace" && item.status === "awaiting_verification") return "等责任人逐条处置";
   return FEEDBACK_STATUS_LABEL[item.status];

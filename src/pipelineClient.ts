@@ -32,6 +32,7 @@ export interface PipelineCallBase {
   mr?: string;
   credential?: PipelineCredential;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 /** 触发一次流水线(对指定提交跑编译/UT/代码检查)。 */
@@ -48,12 +49,16 @@ export interface PipelineRun {
    * 下游按无过期结果信息处理(行为与透传前一致)。 */
   sha?: string;
   is_valid?: boolean;
+  /** 平台本次运行的编号；同一提交可以有多次运行。 */
+  pipeline_id?: string;
 }
 
 export interface PipelineStatus extends Omit<PipelineRun, "status"> {
   status: PipelineRun["status"] | "not_found";
   /** 查询命中的 run 记录(按 SHA 精确匹配,同体里的原样形状)。 */
   runs: PipelineRun[];
+  /** 当前适配层的触发端点只查询已有流水线。 */
+  observe_only?: true;
 }
 
 const CONTRACT_STATUS = new Set(["success", "failed", "running"]);
@@ -76,6 +81,7 @@ async function pipelineFetch(
   init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string },
   timeoutMs: number,
   what: string,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -86,14 +92,22 @@ async function pipelineFetch(
   let failure: string | undefined;
   let status: number | undefined;
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const response = await fetch(url, { ...init, signal: requestSignal });
     status = response.status;
     if (!response.ok) {
       const text = await response.text().catch(() => "");
       failure = `HTTP ${response.status}` + (text ? `: ${text.slice(0, 300)}` : "");
       throw new Error(`${what}失败${failure}`);
     }
-    return await response.json().catch(() => ({})) as Record<string, unknown>;
+    const body: unknown = await response.json().catch(() => {
+      requestSignal.throwIfAborted();
+      throw new Error(`${what}的响应不是有效 JSON`);
+    });
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new Error(`${what}返回了无效的响应`);
+    }
+    return body as Record<string, unknown>;
   } catch (error) {
     failure ??= String(error instanceof Error ? error.message : error);
     throw error;
@@ -142,7 +156,7 @@ export async function triggerPipeline(
       }),
     },
     call.timeoutMs ?? 30_000,
-    "流水线触发",
+    "流水线触发", call.signal,
   );
   return parsePipelineStatus(body);
 }
@@ -159,7 +173,7 @@ export async function getPipelineStatus(
     `${base}/pipeline/status?${query.toString()}`,
     { method: "GET", headers: pipelineHeaders(call.credential) },
     call.timeoutMs ?? 30_000,
-    "流水线状态查询",
+    "流水线状态查询", call.signal,
   );
   return parsePipelineStatus(body);
 }
@@ -167,47 +181,35 @@ export async function getPipelineStatus(
 /** 显式空 runs 是没有运行记录；不能用顶层 running 覆盖它。 */
 export function parsePipelineStatus(body: Record<string, unknown>): PipelineStatus {
   if (body.runs !== undefined && !Array.isArray(body.runs)) throw new Error("流水线 runs 必须是数组");
-  const runsRaw = Array.isArray(body.runs) ? body.runs : [];
-  const runs: PipelineRun[] = [];
-  for (const raw of runsRaw) {
-    if (!raw || typeof raw !== "object") continue;
+  const rawRuns = Array.isArray(body.runs) ? body.runs : [body];
+  const runs: PipelineRun[] = rawRuns.map((raw: unknown) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("流水线运行记录格式无效");
     const run = raw as Record<string, unknown>;
     const status = contractStatus(run.status, "流水线状态");
+    if (run.sha !== undefined && (typeof run.sha !== "string" || !run.sha.trim())) {
+      throw new Error("流水线记录的 SHA 无效");
+    }
+    if (run.is_valid !== undefined && typeof run.is_valid !== "boolean") {
+      throw new Error("流水线记录的 is_valid 必须是布尔值");
+    }
+    const pipelineId = typeof run.pipeline_id === "string" ? run.pipeline_id.trim()
+      : Number.isSafeInteger(run.pipeline_id) ? String(run.pipeline_id) : undefined;
+    if (run.pipeline_id !== undefined && !pipelineId) throw new Error("流水线运行编号无效");
     const checks = parsePipelineChecks(run.checks);
-    runs.push({
-      status,
-      ...(typeof run.log === "string" && run.log
-        ? { log: run.log } : {}),
-      ...(checks !== undefined ? { checks } : {}),
-      ...(typeof run.sha === "string" && run.sha
-        ? { sha: run.sha } : {}),
-      ...(typeof run.is_valid === "boolean"
-        ? { is_valid: run.is_valid } : {}),
-    });
-  }
-  // 顶层字段(单 run 形态)与 runs 数组并存时以 runs 为准;顶层只在
-  // runs 缺席时兜底,避免适配层两种回形造成语义分叉。
-  if (!Array.isArray(body.runs) && body.status !== undefined) {
-    const status = contractStatus(body.status, "流水线状态");
-    const checks = parsePipelineChecks(body.checks);
     return {
       status,
-      runs: [{
-        status,
-        ...(typeof body.log === "string" && body.log
-          ? { log: body.log } : {}),
-        ...(checks !== undefined ? { checks } : {}),
-        ...(typeof body.sha === "string" && body.sha
-          ? { sha: body.sha } : {}),
-        ...(typeof body.is_valid === "boolean"
-          ? { is_valid: body.is_valid } : {}),
-      }],
+      ...(typeof run.log === "string" && run.log ? { log: run.log } : {}),
+      ...(checks !== undefined ? { checks } : {}),
+      ...(typeof run.sha === "string" && run.sha ? { sha: run.sha } : {}),
+      ...(typeof run.is_valid === "boolean" ? { is_valid: run.is_valid } : {}),
+      ...(pipelineId ? { pipeline_id: pipelineId } : {}),
     };
-  }
+  });
   const last = runs.at(-1);
   return {
     status: last?.status ?? "not_found",
     runs,
+    ...(body.observe_only === true ? { observe_only: true } : {}),
     ...(last?.checks !== undefined ? { checks: last.checks } : {}),
   };
 }

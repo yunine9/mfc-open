@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics } from "../src/dataIntegrity.ts";
 import { componentGuideContent, componentGuideEvidence, componentGuideOverview, componentGuideSection } from "./fixtures/componentGuide.ts";
 import { KnowledgeTaskCapacity } from "../src/knowledgeTaskCapacity.ts";
 import { seedTechnologyStacks } from "./fixtures/technologyStacks.ts";
@@ -225,7 +226,7 @@ for (const action of ["stop", "shutdown"] as const) {
         research.start({ language: "cpp", repository_ids: [ids[2]]}, "carol");
         await settle(); assert.equal(started.length, 3, "预算释放后其他研究获得槽位");
       } else assert.equal(research.get(second.id).status, "failed");
-      assert.ok(research.warnings().some(warning => warning.includes(`component-research/${first.id}/record.json`) && warning.includes("EIO")));
+      assert.ok(dataIntegrityDiagnostics(dataDir).some(record => record.path === `component-research/${first.id}/record.json` && record.reason.includes("EIO")));
     } finally {
       fs.renameSync = rename; syncBuiltinESMExports();
       const shutdown = research.shutdown(); for (const release of releases) release();
@@ -272,8 +273,8 @@ for (const action of ["stop", "shutdown"] as const) {
       await settle();
       assert.equal(failures, 1);
       assert.equal(research.get(first.id).status, "failed");
-      assert.match(research.get(first.id).error ?? "", /停止超时.*EIO/);
-      assert.ok(research.warnings().some(warning => warning.includes(`component-research/${first.id}/record.json`) && warning.includes("EIO")));
+      assert.match(research.get(first.id).error ?? "", /停止超时.*状态记录保存失败/);
+      assert.ok(dataIntegrityDiagnostics(dataDir).some(record => record.path === `component-research/${first.id}/record.json` && record.reason.includes("EIO")));
       assert.equal(fs.readFileSync(path, "utf8"), before, "失败的原子提交没有损坏上一份权威记录");
       if (action === "stop") assert.ok(started.includes(queued.id), "写盘失败也释放槽位给其他人");
       else {

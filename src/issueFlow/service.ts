@@ -1,22 +1,35 @@
+import { REPAIR_CROSS_REPO_SEARCH } from "../repairCrossRepoSearch.ts";
+import { PRESERVE_PIPELINE_REPAIR_BEHAVIOR } from "../pipelineRepairGuidance.ts";
 import { migrateMrRepairRecords } from "./mrRepairStore.ts";
+import { resolveThinkingLevel, type ThinkingLevel } from "../agentThinking.ts";
 import { runCodecheckPrepush, rememberCodecheckBase, type CodecheckRunner } from "../codecheckPrepush.ts";
 import { runCodecheckSkillSession } from "../codecheckSkillSession.ts";
 import { excludeCodecheckArtifacts } from "../codecheckArtifacts.ts";
 import { resolveBusinessModuleRef } from "../businessModuleIdentity.ts";
 import { completedInRange, validateCompletionRange, type CompletionRange } from "../completionRange.ts";
+import type { DtsPlatformTicket, DtsSessionProjection } from "../dtsStatisticsTypes.ts";
 import { applyGitCommitIdentity } from "../gitCommitIdentity.ts";
 import { importExternalReviews, notifyExternalReviews } from "../externalReviewInbox.ts";
 import { postMrDiscussionReply, postMrDiscussionResolve } from "../mrDiscussionReply.ts";
 import { concurrentWorkPrompt } from "../concurrentWorkPrompt.ts";
 import { resolveProductBranch } from "../configurationCenter.ts";
+import { durableWriteFileSync } from "../durableWrite.ts";
+import {
+  copyRegistrationAnalysis, moveRegistrationWorkspace, planRegistrationTransfer,
+  registrationHasWorkspace, REGISTRATION_TRANSFERS_DIR, rollBackRegistrationWorkspace,
+  type RegistrationTransfer,
+} from "./registrationTransfer.ts";
 import { readResourceBlocks, resourceBlocked } from "../repositoryResourcePolicy.ts";
 import { auxiliarySessionEpoch, trackAuxiliarySession, untrackAuxiliarySession, abortAuxiliarySessions, interruptWarmupReceipt, hasAuxiliarySessions } from "../auxiliarySessions.ts";
 import { reclaimBuildProducts } from "./buildProducts.ts";
+import { issueTokenUsageSnapshot, newIssueTokenUsage, recordIssueTokenUsage } from "./tokenUsage.ts";
+import { calibrateTokenHistory, estimateTokenHistory, historyCalibrationSample, inspectTokenHistory,
+  recoverNativeTokenHistory, type TokenCalibrationSample, type TokenHistoryEvidence } from "./tokenUsageHistory.ts";
+import type { ModelTokenUsageSample } from "../tokenUsage.ts";
 import { CODECHECK_TOOLCHAIN_MAX_AGE_MS, codecheckToolchainStats, reclaimCodecheckToolchain } from "../codecheckToolchain.ts";
 import { backoffMs, extendDeadlineByBackoff, ConsecutiveFailureLog } from "./backoff.ts";
 import { withinDataDir, humanBytes } from "../workspaceReclaim.ts";
 import { judgeIssueReclaim, reclaimIssueWorkspace } from "../issueFlowWorkspaceReclaim.ts";
-import { prepareMaeBuildSupport, isMaeRepository, MAE_BUILD_ASSETS, MAE_BUILD_MOUNT, MAE_CONTAINER_BOOTSTRAP } from "../maeBuildSupport.ts";
 /**
  * 问题流服务:与需求任务并行的独立会话域。
  *
@@ -59,6 +72,7 @@ import { fetchMrGates } from "../mrGateClient.ts";
 import type { GateView } from "../mergeWatch.ts";
 import {
   fetchMrDiscussions,
+  MR_REPLY_OUTBOX_FILE,
   type MrDiscussionItem,
   type MrReviewReplyOutboxItem,
 } from "./mrDiscussions.ts";
@@ -86,17 +100,19 @@ import {
   taskContainerInstance,
   type TaskContainerLimits,
 } from "../containerRuntime.ts";
+import { startIssueContainer } from "./containerStart.ts";
 import { mirrorPipelineArtifacts, isBlindPipelineInput, MISSING_FAILURE_PLACEHOLDER } from "../pipelineMirror.ts";
 import { assessPipelineRepairEvidence, hasActionablePipelineSummary } from "../pipelineEvidence.ts";
 import { repairBudget, pipelineEvidenceLines, repairStatusSummary } from "./pipelineRepair.ts";
 import { collectRepoContextFiles } from "./repoContextFiles.ts";
-import { perRepoBuildCacheMounts } from "../buildCacheMounts.ts";
+import { perRepoBuildCacheMounts, type ToolMount } from "../buildCacheMounts.ts";
+import { cacheKeyFromPath } from "../buildCache.ts";
 import {
-  prepareContainerHostPaths,
   repairContainerCloneOwnership,
   repairContainerMutationOwnership,
   type ContainerOwnershipRuntime,
 } from "../containerOwnership.ts";
+import { prepareContainerHostPathsAsync } from "../containerOwnershipBackground.ts";
 import {
   resolveFixBranch,
   fixedAdvance,
@@ -106,11 +122,14 @@ import {
   MR_GREEN_ENV_VERIFY_NOTE,
   fixedStages,
   initStageStates,
+  isIssueDeliveryCompleted,
+  isIssueWorkStopped,
   isTerminal,
   ISSUE_CANCEL_REASON_UNKNOWN_ERROR,
   ISSUE_CANCEL_REASONS,
   ISSUE_CANCEL_EXCLUSION_LINK_REASONS,
-  ISSUE_NEGATIVE_CANCEL_REASONS,
+  isNegativeIssueCancellation,
+  issueReadOnlyCheckoutNames,
   issueRepoWorkspaces,
   loadState,
   normalizeIssueRepos,
@@ -128,6 +147,7 @@ import {
   type IssueEnvironmentConfig,
   type IssueGate,
   type IssueGateScope,
+  type IssueListRow,
   type IssueScenario,
   type IssueSkillChoice,
   type IssueSource,
@@ -139,6 +159,7 @@ import {
   type IssueEnvType,
 } from "./state.ts";
 import { businessKnowledgeLines } from "./businessKnowledge.ts";
+import { isIssueActive, isIssueWaiting, type IssueListCounts } from "./issueList.ts";
 import {
   readDtsAutoClaimExclusions,
   setDtsAutoClaimExclusion,
@@ -209,6 +230,7 @@ import { type ModelsSettings } from "../settings.ts";
 import { resolveModelConfig, type ModelLane } from "../modelResolution.ts";
 import { createGoOpsTools, type ContainerExec, type IssueOpsTools } from "./opsTools.ts";
 import { createContainerBashOperations } from "./containerBash.ts";
+import { CodecheckEnvironmentError, createCodecheckBashOperations, probeCodecheckRuntime } from "./codecheckContainer.ts";
 import { applyDebugIssueSkillPatch } from "./debugIssue.ts";
 import {
   issueWarmupMission,
@@ -224,6 +246,7 @@ import {
   IssueNotFoundError,
 } from "./errors.ts";
 import type { DtsGateway, DtsTicketDetail } from "./gateways.ts";
+import { resolveDtsContinuationMatch, type DtsLaunchTicketFacts } from "./dtsLaunchMapping.ts";
 import {
   ANALYSIS_REPORT_FILENAME,
   analysisSectionOf,
@@ -259,6 +282,7 @@ import {
   type IssueOnceRateFacts,
   type IssueOnceRateSummary,
 } from "./onceRates.ts";
+import { ledgerReceiptsOf } from "./ledgerFacts.ts";
 import { listAnalysisVersions } from "./analysisVersions.ts";
 import { TICKET_TEMPLATE_FILE, writeTicketTemplate } from "./ticketTemplate.ts";
 import {
@@ -284,6 +308,16 @@ import {
   writeIssueMetricsSnapshot,
   type IssueMetricsSnapshot,
 } from "./metricsSnapshot.ts";
+import {
+  IssueImprovements,
+  readIssueImprovementPolicy,
+  updateIssueImprovementPolicy,
+  type IssueImprovementRunner,
+} from "./issueImprovement.ts";
+import type {
+  IssueImprovementPolicy,
+  IssueImprovementReport,
+} from "./issueImprovementTypes.ts";
 import { promptCopy } from "./promptCopy.ts";
 import {
   AnnotationError,
@@ -304,8 +338,8 @@ import {
 } from "./reviews.ts";
 import { configureAudit, sessionAudit } from "./audit.ts";
 import {
-  issueConversation,
-  readConversationEvents,
+  IssueConversationReader,
+  readConversationEvents, readIssueExecutionStart,
   type IssueConversationView,
 } from "./conversation.ts";
 import {
@@ -442,7 +476,7 @@ export interface IssueEnvironmentInput {
    * 台账显式设置时由服务端解析带入)。缺席/空 = 不落独立 root 凭据,
    * 会话行为与现状完全一致(ADR-0020)。 */
   rootPassword?: string;
-  /** 网管后台密码(playbook 契约:operator/serviceaccount/administrator 同密码)。 */
+  /** 服务后台密码(playbook 契约:sopuser/ossuser/ossadm 同密码)。 */
   backendPassword?: string;
   /** 环境形态(虚拟化/容器化 K8s):登记页面下拉或 env_needed 卡下拉
    * 人工选定,决定日志抓取走哪套引擎;AI 只读不猜。 */
@@ -471,11 +505,11 @@ function normalizeEnvironmentInput(
 } {
   const hosts = (input.hosts ?? []).map((host) => host.trim()).filter(Boolean);
   if (!hosts.length) {
-    throw new IssueControlError("网管环境至少要有一个服务器地址");
+    throw new IssueControlError("服务环境至少要有一个服务器地址");
   }
   const backendPassword = input.backendPassword?.trim();
   if (!backendPassword) {
-    throw new IssueControlError("配置了网管环境就必须填写网管后台密码");
+    throw new IssueControlError("配置了服务环境就必须填写服务后台密码");
   }
   if (input.envType !== undefined
       && input.envType !== "virtualized" && input.envType !== "k8s") {
@@ -526,7 +560,7 @@ export function issueToolKnowledgeContext(state: IssueSessionState): KnowledgeCo
 }
 
 /** vault 行·后台凭据:playbook 契约三个系统账号同密码,按形状存三套,
- * vault 校验与工具取密(operator)都不用特判。 */
+ * vault 校验与工具取密(sopuser)都不用特判。 */
 function backendVaultRow(
   name: string,
   host: string,
@@ -538,7 +572,7 @@ function backendVaultRow(
     purpose: "both",
     host,
     port,
-    accounts: ["operator", "serviceaccount", "administrator"].map((username) =>
+    accounts: ["sopuser", "ossuser", "ossadm"].map((username) =>
       ({ username, password })),
   };
 }
@@ -583,6 +617,7 @@ export interface IssueCreateInput {
   remark?: string;
   source?: IssueSource;
   ticket?: string;
+  cleancode?: boolean;
   repoUrl?: string;
   /** 多仓登记(模块带仓是常态):与 repoUrl 合并去重;repo_url 兼容
    * 别名取首个,仓彼此平等。 */
@@ -635,6 +670,7 @@ export interface IssueContainerBuild {
   limits: TaskContainerLimits;
   options: {
     network: string;
+    runTimeoutMs: number;
     environment?: NodeJS.ProcessEnv;
     labels: Record<string, string>;
   };
@@ -658,6 +694,7 @@ export interface IssueFlowOptions {
   authRetryDelaysMs?: number[];
   settings?: {
     models(): ModelsSettings;
+    containerToolMounts?(): readonly ToolMount[] | undefined;
     /** 流水线监看的轮询节奏(与需求侧同一份运行参数);其中的
      *  issue_max_turns 是问题流回合并发额度(管理页「问题单并发数」,
      *  泵现读现判,优先于 maxConcurrentTurns 部署旗)。 */
@@ -669,7 +706,7 @@ export interface IssueFlowOptions {
       /** 红灯修复轮预算(与需求侧同一旋钮,缺省 20;0=关掉自动修复)。 */
       repair_rounds?: number;
       /** 环境验证卡守闸阈值(#248,分钟):mr_green 收口后超过该值
-       *  仍无 env_verify 卡(且会话空闲、无闸在等),守闸器向通知服务
+       *  仍无 env_verify 卡(且会话空闲、无闸在等),守闸器向小协作平台
        *  报警——纯报警不举卡,静默漏卡唯一的声器。缺省 120;0=关闭;
        *  允许小数(亚分钟窗口,测试用)。 */
       env_verify_watchdog_minutes?: number;
@@ -716,6 +753,7 @@ export interface IssueFlowOptions {
    *  按会话责任人现取其自配的模型接入,配齐则问题会话的主模型调用
    *  整体走它;缺席/未配=undefined,走平台网关。 */
   personalModels?: (account?: string) => ModelsSettings | undefined;
+  personalThinkingLevel?: (account?: string) => ThinkingLevel;
   opsTools?: IssueOpsTools;
   /** ops 二进制目录(宿主 assets/ops-tools);有 isolation 时按会话
    * 构造容器内执行的 ops 工具,比全局 opsTools 更优先。 */
@@ -724,7 +762,7 @@ export interface IssueFlowOptions {
   /** 交付平台适配层(--platform):MR 创建与需求交付共用同一端点。 */
   platformUrl?: string;
   /** 调试形态(--debug-issue):会话技能物化后把 fetch-logs 的抓日志
-   * wrapper 换成假引擎(罐头复制,不连网管)。旗标缺席时整个字段
+   * wrapper 换成假引擎(罐头复制,不连服务)。旗标缺席时整个字段
    * 不在,会话行为与现状逐字节一致。 */
   debugIssue?: { opsMockBinDir: string };
   vault?: IssueEnvironmentVault;
@@ -741,13 +779,13 @@ export interface IssueFlowOptions {
    * 组装会话时按同款逻辑变成 VisionCapabilityConfig,主会话由此获得
    * inspect_image 工具;缺席则工具不出现,行为照旧。 */
   vision?: VisionModelChoice;
-  /** 通知服务通知(公共能力,与需求侧同一实例):AI 举卡等决策时提醒
+  /** 小协作平台通知(公共能力,与需求侧同一实例):AI 举卡等决策时提醒
    * 归属用户。缺席(演示形态)不通知,流程照走——通知是旁路,不是
    * 问题流的启动依赖。 */
   notifier?: Notifier;
   /** 通知链接的对外入口(--public-url):深链落到问题会话工作台
    *  /issues/<id>,与需求侧 /work/<id> 同一地位。缺席时从已登录
-   *  用户的实际请求 Host 学到内网入口(observeLinkBase),不再
+   *  用户的实际请求 Host 学到私有网络入口(observeLinkBase),不再
    *  默认写死 127.0.0.1,也不出只剩路径后缀的死链。 */
   linkBase?: string;
   isolation?: IssueIsolation;
@@ -771,6 +809,8 @@ export interface IssueFlowOptions {
    * 构造时恢复，保持独立使用与既有测试兼容；serve 显式延后并调用
    * start()，从启动顺序上消掉“新容器被孤儿清扫误杀”的竞态。 */
   deferRecovery?: boolean;
+  /** 未一次解决问题单初步分析执行器（测试注入；缺席走单 Agent 默认实现）。 */
+  improvementRunner?: IssueImprovementRunner;
 }
 
 interface LiveIssue {
@@ -781,9 +821,16 @@ interface LiveIssue {
   /** 用户取消会递增；旧回合稍后返回时凭此识别自己已经失效，不能把
    * canceled 覆盖回 failed/idle。 */
   controlEpoch: number;
+  legacyExecutionStartedAt?: string | null;
+  registrationStop?: Promise<void>;
+  unfinishedTransfer?: true;
   driver?: CloudSession;
   container?: TaskContainer;
+  containerBuild?: IssueContainerBuild;
+  codecheckContainers?: Map<TaskContainer, Promise<void>>;
   toolContext?: IssueToolContext;
+  checkingCodecheckStartedAt?: number;
+  codecheckBlockedTurn?: { token: number; message: string };
   /** 分支传输在途互斥(ADR-0074 票 3):回合开始探针与 push_branch/
    *  sync_branch 共用一把;LiveIssue 级单例,driver 重建不断链。懒建,
    *  见 branchTransferOf。 */
@@ -899,10 +946,6 @@ function reviveResumeNotice(note?: string): string {
   });
 }
 
-/** MR 检视回复的出站信箱(宿主发送账,会话工作区根):AI 的回复经
- * respond_review 落批注账后由平台扫描装箱(ADR-0052 单通道),信箱是
- * 发送的唯一真相。 */
-const MR_REPLY_OUTBOX_FILE = "mr-review-outbox.json";
 /** 单条回复发送的等待预算：平台挂住不响应时按失败记一次重试，不让监看环无限等。 */
 const MR_REPLY_SEND_TIMEOUT_MS = 30_000;
 
@@ -1012,6 +1055,10 @@ export class IssueFlowService {
   private readonly environmentRegistry: EnvironmentRegistry;
   private readonly issuesRoot: string;
   private readonly live = new Map<string, LiveIssue>();
+  private readonly improvements?: IssueImprovements;
+  private readonly containerCacheKeys = new Map<TaskContainer, Set<string>>();
+  private readonly registrationHandoffs = new Set<string>();
+  private readonly pendingDtsLaunches = new Map<string, Promise<void>>();
   private readonly turning = new Set<string>();
   private storageSweepActive = false;
   /** 回合代币发放器:每次启动回合/接棒发新号,收口方凭号判断自己还是不是
@@ -1039,6 +1086,26 @@ export class IssueFlowService {
       ?? new EnvironmentRegistry(options.dataDir);
     this.issuesRoot = join(options.dataDir, options.purpose === "pipeline_repair" ? "pipeline-repairs" : "issues");
     mkdirSync(this.issuesRoot, { recursive: true });
+    if (options.purpose !== "pipeline_repair") {
+      this.improvements = new IssueImprovements(
+        (issueId) => {
+          const live = this.live.get(issueId);
+          const resolved = this.modelChoice();
+          return {
+            dataDir: this.options.dataDir,
+            model: {
+              choice: resolved.provider && resolved.model
+                ? { provider: resolved.provider, model: resolved.model }
+                : undefined,
+              json: resolved.json,
+            },
+            vision: live ? this.visionCapability(live.root) : undefined,
+            log: (message) => this.log(`[issue-improvement] ${message}`),
+          };
+        },
+        options.improvementRunner,
+      );
+    }
     if (!options.deferRecovery) this.start();
   }
 
@@ -1070,10 +1137,103 @@ export class IssueFlowService {
     if (this.recoveryStarted) return;
     this.recoveryStarted = true;
     this.recover();
+    void this.recoverTokenHistory().catch(error => this.log(`[issue-flow] 历史模型用量处理失败: ${String(error)}`));
     this.armEnvVerifyWatchdog();
+    setImmediate(() => this.scheduleImprovementBackfill());
+  }
+
+  private canAutoRunImprovement(): boolean {
+    if (!this.improvements) return false;
+    if (this.options.improvementRunner) return true;
+    const resolved = this.modelChoice();
+    if (!resolved.provider || !resolved.model) return false;
+    const providers = (resolved.json as { providers?: Record<string, unknown> } | undefined)?.providers;
+    return Boolean(providers && Object.hasOwn(providers, resolved.provider));
+  }
+
+  private scheduleImprovementBackfill(): void {
+    if (this.shuttingDown || !this.improvements || !this.canAutoRunImprovement()) return;
+    const candidates = [...this.live.values()].map(live => ({
+      issueRoot: live.root,
+      state: live.state,
+      facts: this.onceRateFacts(live),
+    }));
+    const count = this.improvements.scheduleBackfill(candidates, this.options.dataDir);
+    if (count > 0) {
+      this.log(`[issue-improvement] 启动补跑最近 ${readIssueImprovementPolicy(this.options.dataDir).backfill_days} 天内 ${count} 条未一次解决问题单`);
+    }
+  }
+
+  private async recoverTokenHistory(): Promise<void> {
+    // 逐个会话处理，避免历史日志扫描拖住服务启动；在途会话优先。
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const ordered = [...this.live.values()].sort((a, b) =>
+      Number(isIssueWorkStopped(a.state.status)) - Number(isIssueWorkStopped(b.state.status)));
+    const evidence = new Map<string, TokenHistoryEvidence>();
+    const samples: TokenCalibrationSample[] = [];
+    for (const live of ordered) {
+      if (this.shuttingDown) return;
+      const usage = live.state.token_usage_state;
+      if (!usage) continue;
+      const needsHistory = usage.history_status === "pending" || usage.history_status === "unavailable"
+        || Boolean(usage.estimate && !usage.estimate.comparable);
+      if (!needsHistory && !existsSync(join(live.root, "pi-agent", "sessions"))) continue;
+      try {
+        let examined = usage;
+        if (!needsHistory) {
+          let bytes: number | undefined;
+          try { bytes = statSync(join(live.root, "transcript.jsonl")).size; } catch { /* 没有对话记录 */ }
+          examined = newIssueTokenUsage(new Date(Date.now() + 1000).toISOString(), "pending", bytes);
+        }
+        const item = inspectTokenHistory(live.root, examined);
+        const sample = historyCalibrationSample(item);
+        if (sample) samples.push(sample);
+        if (needsHistory) {
+          evidence.set(live.id, item);
+          if (!usage.recovered && item.native.counts) {
+            // 先保存实报，防止归档时原生会话文件被回收。
+            live.state.token_usage_state = { ...live.state.token_usage_state!,
+              recovered: item.native.counts, recovered_sessions: item.native.sessions };
+            saveState(live.root, live.state, { preserveUpdatedAt: true });
+          }
+        }
+      } catch (error) {
+        this.log(`[issue-flow] ${live.id} 读取历史模型用量失败: ${String(error)}`);
+        if (usage.history_status === "pending") {
+          live.state.token_usage_state = { ...live.state.token_usage_state!, history_status: "unavailable" };
+        }
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    const calibrations = calibrateTokenHistory(samples);
+    for (const live of ordered) {
+      if (this.shuttingDown) return;
+      const item = evidence.get(live.id);
+      const current = live.state.token_usage_state;
+      if (!item || !current) continue;
+      try {
+        const recovered = current.recovered ?? item.native.counts;
+        const covered = current.recovered_sessions ?? item.native.sessions;
+        const estimate = estimateTokenHistory(item, calibrations, covered) ?? current.estimate;
+        const historyStatus = estimate
+          ? (estimate.comparable && !recovered ? "estimated" : "partial")
+          : recovered ? "partial" : "unavailable";
+        const next = { ...current, history_status: historyStatus as typeof current.history_status,
+          ...(recovered ? { recovered, recovered_sessions: covered } : {}),
+          ...(estimate ? { estimate } : {}) };
+        if (JSON.stringify(next) !== JSON.stringify(current)) {
+          live.state.token_usage_state = next;
+          saveState(live.root, live.state, { preserveUpdatedAt: true });
+        }
+      } catch (error) {
+        this.log(`[issue-flow] ${live.id} 保存历史模型用量失败: ${String(error)}`);
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
   }
 
   private recover(): void {
+    if (this.options.purpose !== "pipeline_repair") this.recoverRegistrationTransfers();
     let requeued = 0;
     let keptQueued = 0;
     for (const name of readdirSync(this.issuesRoot)) {
@@ -1106,6 +1266,13 @@ export class IssueFlowService {
       }
       if (!state) continue;
       if (state.scenario === "mr_repair" && this.options.purpose !== "pipeline_repair") continue;
+      if (!state.token_usage_state) {
+        let transcriptBytes: number | undefined;
+        try { transcriptBytes = statSync(join(root, "transcript.jsonl")).size; } catch { /* 没有旧对话记录 */ }
+        const hasHistory = transcriptBytes || ["events.jsonl", "pi-agent/sessions", "warmup/events.jsonl", "codecheck/events.jsonl"]
+          .some(path => existsSync(join(root, path)));
+        state.token_usage_state = newIssueTokenUsage(new Date().toISOString(), hasHistory ? "pending" : "unavailable", transcriptBytes);
+      }
       if (this.options.purpose === "pipeline_repair" && state.id !== name) { state.id = name; saveState(root, state); }
       if (interruptWarmupReceipt(state.warmup)) saveState(root, state);
       // 旧值按字符串比(interrupted 已不在词表里,类型层面不认它)。
@@ -1117,6 +1284,7 @@ export class IssueFlowService {
       const resuming = diskStatus === "running" || diskStatus === "interrupted"
         || retiredPushWait;
       if (resuming) {
+        state.execution_started_at ??= readIssueExecutionStart(join(root, "events.jsonl")) ?? state.updated_at;
         state.status = "queued";
         // 阶段语境(stage/note)原样保留:续聊提示词的「最近阶段」
         // 靠它把现场交给重建的上下文;重启事实走转移台账与开场通知。
@@ -1144,7 +1312,9 @@ export class IssueFlowService {
       this.live.set(state.id, live);
       // 在途账清理(与异常重跑共用的每单段,ADR-0055):日志前缀传
       // 空串、作废来路标「重启」——重启恢复的日志与作废备注一字不差。
-      this.rearmInFlightLedgers(live, "", "重启");
+      if (state.status !== "waiting_dts_continuation") {
+        this.rearmInFlightLedgers(live, "", "重启");
+      }
     }
     // 孤儿凭据对账(H5):崩溃/强杀可能把"vault 里还有凭据、会话已不在
     // 册或已终态"的孤儿留在盘上——按会话 id 隔离的保险箱没人再去
@@ -1157,6 +1327,8 @@ export class IssueFlowService {
     }
     for (const vaultId of this.vault.ids()) {
       if (!vaultId.startsWith(this.idPrefix) || aliveIds.has(vaultId)) continue;
+      // 未发起的 DTS 目标由移交记录负责清理，单个目标清理失败不能阻塞启动。
+      if (existsSync(join(this.registrationTransfersRoot, `${vaultId}.json`))) continue;
       this.vault.remove(vaultId);
       this.log(`[issue-flow] 重启清扫:会话 ${vaultId} 不在册或已终态,`
         + `孤儿环境凭据已删除`);
@@ -1188,9 +1360,10 @@ export class IssueFlowService {
     // 不再触发——流水线已按终态处理(watching=false)的会话,意见发现、
     // 注入与回复发送会全部停摆,凡 mr_green 且有 MR 一律续挂;
     // 外部意见只同步为待判断批注，不恢复旧版自动派发修复通知。
-    if (state.mrs?.length && !isTerminal(state.status)) {
+    if (state.mrs?.length && !isIssueWorkStopped(state.status)) {
       this.watchMergeStates(live);
       this.watchMrDiscussions(live);
+      void this.reconcileStaleMrGreen(live);
     }
     // 流水线监看续表:deadline 还是原来那张(中断不白送预算);
     // watching=false 的(终态/耗尽)不重挂。多仓各自挂各自的表。
@@ -1225,7 +1398,7 @@ export class IssueFlowService {
     // 提交走的,落后的推送账不是正确目标——补挂会跟检查目标跟随机制
     // 打架(重启即来回切)。放在续表循环之后,补挂换掉的新账不会被
     // 旧循环重复盯。
-    if (!isTerminal(state.status)) {
+    if (!isIssueWorkStopped(state.status)) {
       for (const mr of state.mrs ?? []) {
         const pushed = state.pushes
           ?.find((item) => item.repo === mr.repo)?.sha
@@ -1267,14 +1440,111 @@ export class IssueFlowService {
    * 自登记两个条件同真,只出现一次。account 缺席=不过滤(团队看板与
    * 管理员视角,scope=all 同款)。 */
   list(account?: string): IssueSummary[] {
-    const rows = [...this.live.values()].map((item) => this.project(item));
-    // 按最近更新倒序:列表顺序与卡片上显示的时间(updated_at)一致,
-    // 最近有动静的会话浮到最上面;创建时间只决定初始位置。
-    rows.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-    return account
-      ? rows.filter((row) =>
-          row.account === account || row.reporter === account)
-      : rows;
+    return this.listedSessions(account).map((item) => this.project(item));
+  }
+
+  latestRunByDtsTicket(tickets: ReadonlySet<string>): ReadonlyMap<string, DtsPlatformTicket> {
+    const latest = new Map<string, { live: LiveIssue; started: number }>();
+    for (const live of this.live.values()) {
+      const { state } = live;
+      const key = state.ticket?.trim().toUpperCase();
+      if (!key || !tickets.has(key)) continue;
+      const started = Date.parse(this.executionStartedAt(live) ?? "");
+      if (!Number.isFinite(started)) continue;
+      const previous = latest.get(key);
+      if (!previous || started > previous.started ||
+          (started === previous.started && state.id.localeCompare(previous.live.id, undefined, { numeric: true }) > 0)) {
+        latest.set(key, { live, started });
+      }
+    }
+    return new Map([...latest].map(([key, { live }]) => {
+      const { state } = live;
+      const binding = this.currentModule(state);
+      const module = binding?.name || state.module?.trim();
+      let outcome: DtsPlatformTicket["outcome"] = "ongoing";
+      if (isIssueDeliveryCompleted(state.status, state.conclusion?.kind)) {
+        const once = issueOnceOutcome(this.onceRateFacts(live));
+        outcome = once.localization_pass && once.repair_pass ? "solved" : "completed";
+      } else if (state.status === "canceled") outcome = "terminated";
+      else if (state.status === "failed") outcome = "failed";
+      else if (state.status === "archived") outcome = "archived";
+      return [key, { id: live.id, module, module_id: binding?.id, outcome,
+        ...(state.status === "canceled" && !isNegativeIssueCancellation(state.cancel_reason) ? { excluded: true as const } : {}) }];
+    }));
+  }
+
+  dtsSessionDetails(ids: ReadonlySet<string>): { rows: DtsSessionProjection<IssueOnceGeneratedSession>[]; threshold_percent: number } {
+    const stats = this.onceGeneratedStats(undefined, {}, ids);
+    const details = new Map(stats.per_session.map(row => [row.id, row]));
+    const rows: DtsSessionProjection<IssueOnceGeneratedSession>[] = [];
+    for (const id of ids) {
+      const detail = details.get(id);
+      if (detail) { rows.push(detail); continue; }
+      const live = this.live.get(id);
+      if (!live) continue;
+      const { state } = live;
+      rows.push({ id, title: state.title, module: this.currentModule(state)?.name || state.module?.trim() || "未分类",
+        state: "unsettled", reporter: state.reporter?.trim() || state.account, solved_pass: false,
+        token_usage: issueTokenUsageSnapshot(state.token_usage_state),
+        concluded_at: state.conclusion?.at ?? (state.status === "failed" || state.status === "archived" ? state.updated_at : undefined) });
+    }
+    rows.sort((a, b) => (b.concluded_at ?? "").localeCompare(a.concluded_at ?? ""));
+    return { rows, threshold_percent: stats.threshold_percent };
+  }
+
+  private executionStartedAt(live: LiveIssue): string | undefined {
+    const { state } = live;
+    if (state.execution_started_at) return state.execution_started_at;
+    // 老会话先认实际启动事件。取消状态本身无法区分排队取消与中途终止。
+    if (live.legacyExecutionStartedAt === undefined) {
+      const hasRunEvidence = state.status === "failed" || Boolean(state.conclusion || state.last_reply)
+        || isIssueDeliveryCompleted(state.status) || state.transitions?.some(transition => transition.source === "agent");
+      live.legacyExecutionStartedAt = readIssueExecutionStart(join(live.root, "events.jsonl"))
+        ?? (hasRunEvidence ? state.created_at : null);
+    }
+    return live.legacyExecutionStartedAt ?? undefined;
+  }
+
+  private listedSessions(account?: string): LiveIssue[] {
+    return [...this.live.values()]
+      .filter(({ state }) => !account || state.account === account || state.reporter === account)
+      .sort((a, b) => b.state.updated_at.localeCompare(a.state.updated_at));
+  }
+
+  listCards(account?: string): IssueListRow[] {
+    const exclusions = readDtsAutoClaimExclusions(this.options.dataDir);
+    const moduleNames = new Map<string, string>();
+    return this.listedSessions(account).map(live => {
+      const { id, account, reporter, title, source, ticket, updated_at, status, scenario, stage,
+        stage_states, round, intervention_tier, gate, conclusion, mrs, pushes, error, module_id, cleancode } = live.state;
+      let module = live.state.module;
+      if (module_id) {
+        const key = JSON.stringify([module_id, module]);
+        module = moduleNames.get(key) ?? this.currentModule(live.state)!.name;
+        moduleNames.set(key, module);
+      }
+      return {
+        id, account, reporter, title, source, ticket, updated_at, status, scenario, stage,
+        stage_states, round, intervention_tier, module, cleancode,
+        stage_note: this.codecheckStageNote(live) ?? live.state.stage_note,
+        error: error?.slice(0, 80),
+        gate: gate && { kind: gate.kind },
+        conclusion: conclusion && { kind: conclusion.kind },
+        mrs: mrs?.map(({ repo, branch, title, url, iid }) => ({ repo, branch, title, url, iid })),
+        pushes: pushes?.map(({ branch, sha }) => ({ branch, sha })),
+        ...(ticket && exclusions[ticket] ? { auto_claim_excluded: true } : {}),
+      };
+    });
+  }
+
+  listCounts(account?: string): IssueListCounts {
+    let team_waiting = 0;
+    let my_active = 0;
+    for (const { state } of this.live.values()) {
+      if (isIssueWaiting(state.status)) team_waiting++;
+      if (account && (state.account === account || state.reporter === account) && isIssueActive(state.status)) my_active++;
+    }
+    return { team_waiting, my_active };
   }
 
   /** 终态冻结快照(ADR-0042,#325):会话落终态、issue.json 落盘之后,
@@ -1389,7 +1659,7 @@ export class IssueFlowService {
    *  一次定位/验证两根过程率轴与 /issues/stats 同源(this.onceRates
    *  的既有判定),分母=范围内完成交付全集——不随伴生在缺漂移;
    *  一次解决率分母(#542)=完成交付全集+负面原因终止会话(记失败)。 */
-  onceGeneratedStats(days?: number, range: CompletionRange = {}): IssueOnceGeneratedStats {
+  onceGeneratedStats(days?: number, range: CompletionRange = {}, sessionIds?: ReadonlySet<string>): IssueOnceGeneratedStats {
     const runtime = this.options.settings?.runtime?.();
     const configured = Number(
       (runtime as Record<string, unknown> | undefined)
@@ -1402,19 +1672,18 @@ export class IssueFlowService {
     // 收集范围内全部完成交付会话与负面原因终止会话(#542,判定事实
     // + 结论时刻;取消的结论时刻=取消时刻,saveState 落盘时写 updated_at)。
     const collected: Array<{ live: LiveIssue; concludedAt: string }> = [];
-    for (const live of this.live.values()) {
+    const candidates = sessionIds ? [...sessionIds].map(id => this.live.get(id)) : this.live.values();
+    for (const live of candidates) {
+      if (!live) continue;
       const state = live.state;
       let concludedAt: string;
-      if (state.status === "archived") {
-        if (state.conclusion?.kind !== "delivered") continue;
-        if (!state.ticket?.trim()) continue;
+      if (!state.ticket?.trim()) continue;
+      if (isIssueDeliveryCompleted(state.status, state.conclusion?.kind)) {
         concludedAt = state.conclusion?.at ?? state.updated_at ?? "";
       } else if (state.status === "canceled") {
         // 负面原因终止进统计(#542);resolved 与无原因取消(历史
         // 路径)维持排除,口径裁决与纯函数 issueOnceRates 同源。
-        if (!state.ticket?.trim()) continue;
-        if (!state.cancel_reason
-          || !ISSUE_NEGATIVE_CANCEL_REASONS.includes(state.cancel_reason)) {
+        if (!isNegativeIssueCancellation(state.cancel_reason)) {
           continue;
         }
         concludedAt = state.updated_at ?? "";
@@ -1451,7 +1720,11 @@ export class IssueFlowService {
     let unsupported = 0;
     let noCode = 0;
     const repoMap = new Map<string, IssueOnceGeneratedRepoRow>();
-    for (const { live, concludedAt, ...rowFacts } of collected) {
+    for (const { live, concludedAt } of collected) {
+      const usage = issueTokenUsageSnapshot(live.state.token_usage_state);
+      const tokenField = usage ? { token_usage: usage } : {};
+      const improvementSummary = this.improvements?.summary(live.root, live.id);
+      const improvementField = improvementSummary ? { improvement: improvementSummary } : {};
       // 负面终止行(#542):工作机器事实(定位/验证/占比/检视)缺席不设
       // 键(#540 复审——false/0 假值会被第三方误读成「验证失败」),
       // 带终止原因与说明文本;不进 by_repo、不进达标分母。
@@ -1459,6 +1732,8 @@ export class IssueFlowService {
         sessions.push({
           id: live.id,
           title: live.state.title,
+          ...tokenField,
+          ...improvementField,
           module: this.currentModule(live.state)?.name || live.state.module?.trim() || "未分类",
           reporter: live.state.reporter?.trim() || live.state.account,
           concluded_at: concludedAt,
@@ -1487,6 +1762,8 @@ export class IssueFlowService {
         sessions.push({
           id: live.id,
           title: live.state.title,
+          ...tokenField,
+          ...improvementField,
           module: this.currentModule(live.state)?.name || live.state.module?.trim() || "未分类",
           reporter: live.state.reporter?.trim() || live.state.account,
           concluded_at: concludedAt,
@@ -1506,6 +1783,8 @@ export class IssueFlowService {
       sessions.push({
         id: live.id,
         title: live.state.title,
+        ...tokenField,
+        ...improvementField,
         module: this.currentModule(live.state)?.name || live.state.module?.trim() || "未分类",
         reporter: live.state.reporter?.trim() || live.state.account,
         concluded_at: concludedAt,
@@ -1587,7 +1866,49 @@ export class IssueFlowService {
     };
   }
 
-  /** 提单模板读侧(ADR-0048):确认是问题闭环的会话在场;缺席返回
+  /** 未一次解决问题单初步分析报告：读取或手动触发重跑。 */
+  issueImprovement(id: string, trigger = false): IssueImprovementReport {
+    const live = this.require(id);
+    if (!this.improvements) {
+      throw new IssueControlError("当前模式未启用问题单初步分析");
+    }
+    if (trigger) {
+      try {
+        return this.improvements.start({
+          issueRoot: live.root,
+          state: live.state,
+          facts: this.onceRateFacts(live),
+        });
+      } catch (error) {
+        throw new IssueControlError(error instanceof Error ? error.message : String(error));
+      }
+    }
+    return this.improvements.view(live.root, live.id, true);
+  }
+
+  issueImprovementEvidence(id: string, reference: string): unknown {
+    const live = this.require(id);
+    if (!this.improvements) {
+      throw new Error("当前模式未启用问题单初步分析");
+    }
+    return this.improvements.evidence(live.root, reference);
+  }
+
+  issueImprovementPolicy(update?: { enabled?: unknown; backfill_days?: unknown }): IssueImprovementPolicy {
+    if (!update) return readIssueImprovementPolicy(this.options.dataDir);
+    const previous = readIssueImprovementPolicy(this.options.dataDir);
+    const next = updateIssueImprovementPolicy(this.options.dataDir, update);
+    if (!previous.enabled && next.enabled) {
+      setImmediate(() => this.scheduleImprovementBackfill());
+    }
+    return next;
+  }
+
+  async flushImprovements(): Promise<void> {
+    await this.improvements?.flush();
+  }
+
+  /** 提单模板读侧(ADR-0048/0075):确认是问题后可用;缺席返回
    *  undefined 由路由 404(非问题/取消/早期会话自然缺席)。 */
   ticketTemplate(id: string): string | undefined {
     const live = this.live.get(id);
@@ -1598,8 +1919,8 @@ export class IssueFlowService {
 
   /** 登记问题统计读侧(ADR-0048,#362;口径 2026-10-16 由 ADR-0064
    *  收紧):无单会话的结论漏斗与研究质量,days 为时间过滤(按结论
-   *  时刻,近 N 天;缺省=全部)。人群=研究结论已出:非问题/确认是
-   *  问题归档;取消是退场、不算研究结论,不进本页任何数字——
+   *  时刻,近 N 天;缺省=全部)。统计已确认的问题和非问题，含待 DTS 接续的登记。
+   *  取消是退场、不算研究结论,不进本页任何数字——
    *  与一次定位率既有口径对齐(研究进行中、存量挂起读盘按取消退场,
    *  同不入统计,ADR-0048/0057/0064)。版本数从分析版本账现读(同账
    *  同源不漂移),登记人缺席按归属兜底(CONTEXT 口径)。 */
@@ -1610,7 +1931,7 @@ export class IssueFlowService {
     for (const live of this.live.values()) {
       const state = live.state;
       if (state.scenario !== "no_ticket") continue;
-      if (state.status !== "archived"
+      if ((state.status !== "archived" && state.status !== "waiting_dts_continuation")
         || (state.conclusion?.kind !== "issue"
           && state.conclusion?.kind !== "non_issue")) continue;
       const concludedAt = state.conclusion?.at ?? state.updated_at ?? "";
@@ -1619,9 +1940,11 @@ export class IssueFlowService {
       if (cutoff !== undefined
         && (!Number.isFinite(atMs) || atMs < cutoff)) continue;
       const versionCount = listAnalysisVersions(live.root).length;
+      const usage = issueTokenUsageSnapshot(state.token_usage_state);
       rows.push({
         id: live.id,
         title: state.title,
+        ...(usage ? { token_usage: usage } : {}),
         module: this.currentModule(state)?.name || state.module?.trim() || "未分类",
         reporter: state.reporter?.trim() || state.account,
         account: state.account,
@@ -1635,10 +1958,16 @@ export class IssueFlowService {
     return aggregateRegistrationStats(rows);
   }
 
-  /** 容器探活(供工作区回收等外部清扫方做保险判断):会话容器当前
-   *  是否在运行。终态会话容器应已停,此探活是 belt-and-suspenders。 */
+  /** 尚未确认清理的容器都阻止工作区回收，包括启动中和停止失败。 */
   hasRunningContainer(id: string): boolean {
-    return !!this.live.get(id)?.container?.isAlive;
+    const live = this.live.get(id);
+    return !!live && (!!live.container || !!live.codecheckContainers?.size
+      || this.containerStarts.has(live) || hasAuxiliarySessions(live));
+  }
+
+  /** 从容器准备启动到确认停止，保护其实际挂载的缓存目录。 */
+  activeBuildCacheKeys(): Set<string> {
+    return new Set([...this.containerCacheKeys.values()].flatMap(keys => [...keys]));
   }
 
   private require(id: string): LiveIssue {
@@ -1656,6 +1985,29 @@ export class IssueFlowService {
   private currentModule(state: IssueSessionState) {
     return state.module_id ? resolveBusinessModuleRef(this.options.dataDir, { id: state.module_id, name: state.module ?? state.module_id }) : undefined;
   }
+
+  private recordTokenUsage(live: LiveIssue, sample: ModelTokenUsageSample): void {
+    try {
+      const current = live.state.token_usage_state ?? newIssueTokenUsage(new Date().toISOString(), "pending");
+      const next = recordIssueTokenUsage(current, sample);
+      if (next === current) return;
+      live.state.token_usage_state = next;
+      // 模型用量不表示业务状态变化，不能改变列表顺序或工作区闲置时间。
+      saveState(live.root, live.state, { preserveUpdatedAt: true });
+    } catch (error) {
+      try { this.log(`[issue-flow] ${live.id} 记录模型用量失败: ${String(error)}`); } catch { /* 统计旁路不影响会话 */ }
+    }
+  }
+
+  private recordMissingTokenUsage(live: LiveIssue): void {
+    try {
+      const current = live.state.token_usage_state ?? newIssueTokenUsage(new Date().toISOString(), "pending");
+      live.state.token_usage_state = { ...current, missing_reports: (current.missing_reports ?? 0) + 1 };
+      saveState(live.root, live.state, { preserveUpdatedAt: true });
+    } catch (error) {
+      try { this.log(`[issue-flow] ${live.id} 标记模型用量失败: ${String(error)}`); } catch { /* 统计旁路不影响会话 */ }
+    }
+  }
   private summarize(state: IssueSessionState): IssueSummary {
     const module = this.currentModule(state);
     return {
@@ -1669,10 +2021,18 @@ export class IssueFlowService {
         ? { auto_claim_excluded: true } : {}),
     };
   }
+  private codecheckStageNote(live: LiveIssue): string | undefined {
+    if (live.checkingCodecheckStartedAt === undefined) return undefined;
+    const elapsedSeconds = Math.max(0, Math.floor((Date.now() - live.checkingCodecheckStartedAt) / 1000));
+    return `推送前代码检查正在执行，已耗时 ${elapsedSeconds} 秒；检视意见将在检查结束后处理。`;
+  }
+
   private project(live: LiveIssue): IssueSummary {
     const feedback = this.feedbackStore(live).list();
+    const stage_note = this.codecheckStageNote(live);
     return {
       ...this.summarize(live.state),
+      ...(stage_note ? { stage_note } : {}),
       ...(feedback.length ? { feedback } : {}),
     };
   }
@@ -1755,6 +2115,8 @@ export class IssueFlowService {
     return messages.slice(-300);
   }
 
+  private conversationReader?: IssueConversationReader;
+
   /** 协作流(ADR-0018):事件账本投影成任务侧 ConversationItem 同形状
    * 的条目数组,右栏「与 Agent 协作」对话框消费。同一条现场记录的
    * 投影(原复盘问答投影已随 #260 页签退役)——这里是流回放;在场
@@ -1762,31 +2124,36 @@ export class IssueFlowService {
    * 以 waiting.json 记录为账源(真 waiting_id/真状态,事件出卡会让等待
    * 中的卡多出误标已决的影子、重放还会成倍繁殖)。
    * 只读:坏行跳过、缺账本给空,绝不抛错拖垮页面。 */
-  conversation(id: string): IssueConversationView {
+  async conversation(id: string): Promise<IssueConversationView> {
     const live = this.require(id);
-    const events = readConversationEvents(join(live.root, "events.jsonl"));
-    const gate = live.state.gate;
-    const firstQuestion = gate?.question.questions[0];
-    return issueConversation(events, {
-      pendingSteers: [...(live.driver?.pendingSteers() ?? []), ...(live.state.parked_notices ?? [])],
-      ...(gate
-        ? { waitingCard: {
-          waiting_id: gate.id,
-          step: live.state.scenario && live.state.stage
-            ? fixedStageLabel(live.state.scenario,
-              live.state.stage as FixedStage)
-            : undefined,
-          question: firstQuestion?.question,
-          options: firstQuestion?.options.map((option) => option.label),
-        } }
-        : {}),
-      agentCards: live.humanGate.all().map((record) => ({
-        waiting_id: record.waiting_id,
-        step: record.step,
-        created_at: record.created_at,
-        question: record.question,
-        status: record.status,
-      })),
+    const reader = this.conversationReader ??= new IssueConversationReader({ log: message => this.log(message) });
+    return reader.read(join(live.root, "events.jsonl"), () => {
+      const gate = live.state.gate;
+      const firstQuestion = gate?.question.questions[0];
+      // 环境配置可以与 Agent 的其他工作并行；其他卡须等回合结束后再显示。
+      const showGate = live.state.status === "waiting_user"
+        || (gate?.kind === "env_needed"
+          && (live.state.status === "running" || live.state.status === "idle"));
+      return {
+        pendingSteers: [...(live.driver?.pendingSteers() ?? []), ...(live.state.parked_notices ?? [])],
+        ...(gate && showGate
+          ? { waitingCard: {
+            waiting_id: gate.id,
+            step: live.state.scenario && live.state.stage
+              ? fixedStageLabel(live.state.scenario, live.state.stage as FixedStage)
+              : undefined,
+            question: firstQuestion?.question,
+            options: firstQuestion?.options.map((option) => option.label),
+          } }
+          : {}),
+        agentCards: live.humanGate.all().map((record) => ({
+          waiting_id: record.waiting_id,
+          step: record.step,
+          created_at: record.created_at,
+          question: record.question,
+          status: record.status,
+        })),
+      };
     });
   }
 
@@ -1835,7 +2202,119 @@ export class IssueFlowService {
 
   // ---- 登记 ----
 
+  private get registrationTransfersRoot(): string {
+    return join(this.options.dataDir, REGISTRATION_TRANSFERS_DIR);
+  }
+
+  private recoverRegistrationTransfers(): void {
+    if (!existsSync(this.registrationTransfersRoot)) return;
+    for (const name of readdirSync(this.registrationTransfersRoot)) {
+      if (!/^issue-\d+\.json$/.test(name)) continue;
+      const targetId = basename(name, ".json");
+      const target = join(this.issuesRoot, targetId);
+      const journal = join(this.registrationTransfersRoot, name);
+      try {
+        const transfer = JSON.parse(readFileSync(journal, "utf8")) as RegistrationTransfer;
+        if (!transfer.sourceId.startsWith(this.idPrefix) || basename(transfer.sourceId) !== transfer.sourceId) {
+          throw new Error("原登记编号不可用");
+        }
+        if (transfer.ownershipRestored) {
+          if (loadState(target)) throw new Error("待清理的 DTS 目录已有会话记录");
+          this.cleanRegistrationTarget(targetId, target, journal);
+          continue;
+        }
+        this.registrationHandoffs.add(transfer.sourceId);
+        const source = join(this.issuesRoot, transfer.sourceId);
+        const state = loadState(target);
+        if (!state) {
+          this.restoreRegistrationTransferOwnership(source, target, journal, transfer);
+          this.registrationHandoffs.delete(transfer.sourceId);
+          this.cleanRegistrationTarget(targetId, target, journal);
+          continue;
+        }
+        if (state.registration_source_id !== transfer.sourceId) {
+          throw new Error("DTS 会话记录的来源与移交记录不一致");
+        }
+        let registration = loadState(source);
+        if (!registration) throw new Error("原登记记录不存在");
+        if (registration.status === "waiting_dts_continuation") {
+          registration = this.archivedRegistrationState(registration, this.registrationTransferNote(state));
+          saveState(source, registration);
+        }
+        if (registration.status !== "archived") throw new Error("原登记状态与移交记录不一致");
+        this.finishTerminalHygiene({ root: source, id: registration.id, state: registration });
+        rmSync(journal, { force: true });
+        this.registrationHandoffs.delete(transfer.sourceId);
+      } catch (error) {
+        this.log(`[issue-flow] ${name} 恢复登记移交失败: ${String(error)}`);
+      }
+    }
+  }
+
+  registrationCandidates(account: string, moduleId: string, baseline: string): Array<{
+    id: string; title: string; concluded_at: string;
+  }> {
+    return [...this.live.values()]
+      .filter(live => this.registrationMatches(live, account, moduleId, baseline)
+        && !this.registrationHandoffs.has(live.id)
+        && registrationHasWorkspace(live.root, live.state))
+      .map(({ state }) => ({ id: state.id, title: state.title, concluded_at: state.conclusion!.at }))
+      .sort((a, b) => b.concluded_at.localeCompare(a.concluded_at));
+  }
+
+  private registrationMatches(
+    { state }: LiveIssue, account: string, moduleId: string | undefined, baseline: string | undefined,
+  ): boolean {
+    return state.scenario === "no_ticket" && state.status === "waiting_dts_continuation"
+      && state.conclusion?.kind === "issue" && state.account === account
+      && !!moduleId && state.module_id === moduleId && !!baseline && state.baseline === baseline;
+  }
+
   create(input: IssueCreateInput): IssueSummary {
+    const { root, state, initializeWorkspace } = this.prepareIssue(input);
+    initializeWorkspace();
+    saveState(root, state);
+    return this.registerIssue(root, state);
+  }
+
+  async continueRegistration(
+    input: IssueCreateInput, registrationId: string, ticket: DtsLaunchTicketFacts,
+  ): Promise<IssueSummary> {
+    if (input.source !== "dts" || !input.ticket || input.autoClaim || input.assignee) {
+      throw new IssueControlError("只有手动发起 DTS 单时可以接续登记");
+    }
+    const registration = this.live.get(registrationId);
+    if (!registration || registration.state.account !== input.account) {
+      throw new IssueControlError("该登记不属于当前发起人，请重新选择登记或清空选择");
+    }
+    this.reserveRegistration(registration);
+    try {
+      await this.stopRegistrationForTransfer(registration);
+      if (this.shuttingDown) throw new IssueControlError("执行服务正在关闭，请稍后重试");
+      const prepared = this.prepareIssue(input, registration);
+      const { root, state } = prepared;
+      const key = this.dtsLaunchKey(state.account, state.ticket!);
+      const transfer = this.transferRegistration(registration, prepared, ticket);
+      this.pendingDtsLaunches.set(key, transfer);
+      try {
+        await transfer;
+        return this.registerIssue(root, state);
+      } finally {
+        this.pendingDtsLaunches.delete(key);
+      }
+    } finally {
+      // 现场归属恢复失败时保留占用，由启动恢复继续完成。
+      if (!registration.unfinishedTransfer) this.registrationHandoffs.delete(registrationId);
+    }
+  }
+
+  private dtsLaunchKey(account: string, ticket: string): string {
+    return `${account}\0${ticket}`;
+  }
+
+  private prepareIssue(input: IssueCreateInput, registration?: LiveIssue): {
+    root: string; state: IssueSessionState; initializeWorkspace: () => void;
+  } {
     const creator = input.account?.trim();
     if (!creator) throw new IssueControlError("缺少登记账号(工号)");
     const baseline = resolveProductBranch(this.options.dataDir, input.productVersion, input.baseline);
@@ -1870,6 +2349,9 @@ export class IssueFlowService {
     if (ticket && !TICKET_PATTERN.test(ticket)) {
       throw new IssueControlError("单号只能是字母数字下划线连字符(如 DTS2026082001317)");
     }
+    if (input.cleancode && (input.source !== "dts" || !ticket || input.autoClaim)) {
+      throw new IssueControlError("只有人工发起 DTS 问题单时可以选择 cleancode");
+    }
     // 会话级介入档位(ADR-0057):发起前定档,发起后不可改;路由已拦
     // 非法值,这里兜底直调方(测试/内部调用),半截登记不落盘。
     if (input.interventionTier
@@ -1888,8 +2370,14 @@ export class IssueFlowService {
     // 按 fail-open 走(空目录),不挡发起;与知识仓装载同一姿态。
     let moduleReferenceRepos: IssueSessionState["reference_repos"];
     const moduleId = input.moduleId?.trim() || undefined;
+    if (registration && !this.registrationMatches(registration, creator, moduleId, baseline)) {
+      throw new IssueControlError("该登记的状态、所属模块或基线分支已变更，请重新选择登记或清空选择");
+    }
+    if (registration && !registrationHasWorkspace(registration.root, registration.state)) {
+      throw new IssueControlError("登记的报告或代码检出已不可用，请重新选择登记或清空选择");
+    }
     // 登记门禁(无单定位的机械真相):无单号登记必须指名业务模块并带上
-    // 网管环境——仓的唯一来源是模块绑定,现场凭据发起时就要齐。
+    // 服务环境——仓的唯一来源是模块绑定,现场凭据发起时就要齐。
     // 有单号登记(DTS 页签)不拦:单据自带现场线索,
     // 环境可以在会话内经 env_needed 闸现场补。
     if (!ticket && !moduleId) {
@@ -1931,17 +2419,21 @@ export class IssueFlowService {
     }
     if (!ticket && !input.environment) {
       throw new IssueControlError(
-        "无单号登记必须配置网管环境(地址与网管后台密码)");
+        "无单号登记必须配置服务环境(地址与服务后台密码)");
     }
     // 模块带仓:只登记模块没给仓时,按模块绑定整表带出(同样过协议
     // 校验与上限)。"选模块→带仓"在服务端同样成立,不是前端专属糖。
-    const repoUrls = !explicitRepos.length && moduleRepos?.length
-      ? normalizeIssueRepos(undefined, moduleRepos)
-      : explicitRepos;
+    const newRepos = !explicitRepos.length && moduleRepos?.length ? moduleRepos : explicitRepos;
+    const repoUrls = normalizeIssueRepos(undefined, [
+      ...(registration?.state.repo_urls ?? []), ...newRepos,
+    ]);
     // 同账号+同单号至多一个进行中的固定流程会话(2026-08-28 批量发起的
     // 配套守卫):双发起 fail-loud 到具体单,而不是静默开出第二条平行
     // 工作流(分支/MR/流水线监看都会打架)。
     if (ticket) {
+      if (this.pendingDtsLaunches.has(this.dtsLaunchKey(account, ticket))) {
+        throw new IssueControlError("该单号正在发起，请稍后刷新列表");
+      }
       const clash = [...this.live.values()].find((item) =>
         item.state.account === account
         && item.state.ticket === ticket
@@ -1968,53 +2460,31 @@ export class IssueFlowService {
 
     const id = this.nextId();
     const root = join(this.issuesRoot, id);
-    mkdirSync(root, { recursive: true });
-    // 现象描述内嵌截图:把 staging 里的图片复制到会话工作区 issue-images/,
-    // description 里的相对路径引用原样保留——AI 侧 inspect_image 直接可用。
-    // 同步在状态落盘前:失败只跳过(fail-open),不阻断登记。
     const descriptionText = input.description?.trim() ?? "";
     const remarkText = input.remark?.trim() ?? "";
-    if (descriptionText || remarkText) {
-      // 现象描述内嵌截图:把 staging 里的图片复制到会话工作区 issue-images/,
-      // description 里的相对路径引用原样保留——AI 侧 inspect_image 直接可用。
-      // 同步在状态落盘前:失败只跳过(fail-open),不阻断登记。
-      if (descriptionText) {
-        syncIssueImagesToWorkspace({
-          description: descriptionText,
-          dataDir: this.options.dataDir,
-          workspace: root,
-          log: (message) => this.log(message),
-        });
-      }
-      // 登记附件(日志等):同一纪律,从 staging 复制到工作区 attachments/。
-      // 两源(#502):无单嵌在描述,DTS 发起随单上传的拼在附加信息尾部。
-      syncIssueAttachmentsToWorkspace({
-        description: descriptionText,
-        remark: remarkText,
-        dataDir: this.options.dataDir,
-        workspace: root,
-        log: (message) => this.log(message),
-      });
-    }
-    const environment = envResolution
-      ? this.storeEnvironment(id, envResolution.resolved,
-        envResolution.sourceIp)
-      : undefined;
     const now = new Date().toISOString();
-    const firstStage: FixedStage = fixedStages(scenario)[0];
+    const firstStage: FixedStage = registration ? "analyze" : fixedStages(scenario)[0];
+    const startIndex = fixedStageIndex(scenario, firstStage);
     const state: IssueSessionState = {
       id,
       account,
       reporter,
       created_at: now,
       updated_at: now,
+      token_usage_state: newIssueTokenUsage(now, "none"),
       title,
-      description: input.description?.trim() ?? "",
+      description: descriptionText,
       ...(remarkText ? { remark: remarkText } : {}),
       ...(input.interventionTier
         ? { intervention_tier: input.interventionTier } : {}),
       ...(input.autoClaim ? { auto_claim: true as const } : {}),
+      ...(input.cleancode ? { cleancode: true as const } : {}),
       source: input.source ?? "manual",
+      ...(registration ? {
+        registration_source_id: registration.id,
+        public_repos: registration.state.public_repos,
+        knowledge_repo: registration.state.knowledge_repo,
+      } : {}),
       ...(ticket ? { ticket } : {}),
       ...(repoUrls.length
         ? { repo_url: repoUrls[0], repo_urls: repoUrls }
@@ -2025,25 +2495,56 @@ export class IssueFlowService {
       ...(moduleId ? { module_id: moduleId } : {}),
       ...(moduleReferenceRepos?.length
         ? { reference_repos: moduleReferenceRepos } : {}),
-      ...(environment ? { environment } : {}),
       scenario,
+      ...(scenario === "no_ticket" ? { keep_workspace_for_dts: true } : {}),
       round: 1,
       // 首阶段直接 in_progress:登记即入场,等 complete_stage 收口
       // 后由 fixedAdvance 接管后续;全 pending 会让进度条首节点
       // 不亮,当前感无处安放。
       stage_states: initStageStates(scenario, 0)
         .map((entry, index) =>
-          index === 0 ? "in_progress" as const : entry),
+          index < startIndex ? "done" as const
+            : index === startIndex ? "in_progress" as const : entry),
       status: "queued",
       stage: firstStage,
-      stage_note: "已登记,固定流程启动",
+      stage_note: registration ? "已接续登记报告，等待提交确认" : "已登记,固定流程启动",
       stage_at: now,
     };
     recordTransition(state, {
       source: "platform", stage: firstStage,
-      note: `固定流程会话已登记(${scenario === "ticket" ? "有单五阶段" : "无单三节点"})`,
+      note: registration
+        ? `已接续登记 ${registration.id} 的现场和报告`
+        : `固定流程会话已登记(${scenario === "ticket" ? "有单五阶段" : "无单三节点"})`,
     });
-    saveState(root, state);
+    const initializeWorkspace = () => {
+      mkdirSync(root, { recursive: true });
+      // 将登记时上传的截图与附件从暂存区复制到会话，保持原有相对路径。
+      if (descriptionText) {
+        syncIssueImagesToWorkspace({
+          description: descriptionText,
+          dataDir: this.options.dataDir,
+          workspace: root,
+          log: (message) => this.log(message),
+        });
+      }
+      if (descriptionText || remarkText) {
+        syncIssueAttachmentsToWorkspace({
+          description: descriptionText,
+          remark: remarkText,
+          dataDir: this.options.dataDir,
+          workspace: root,
+          log: (message) => this.log(message),
+        });
+      }
+      if (envResolution) {
+        state.environment = this.storeEnvironment(id, envResolution.resolved, envResolution.sourceIp);
+      }
+    };
+    return { root, state, initializeWorkspace };
+  }
+
+  private registerIssue(root: string, state: IssueSessionState): IssueSummary {
+    const { id, account, reporter, ticket, title } = state;
     this.live.set(id, {
       id, root, state,
       humanGate: new HumanGate(join(root, "waiting.json")),
@@ -2053,7 +2554,7 @@ export class IssueFlowService {
     // 指派通知(ADR-0031):登记人≠责任人时一次性送达——登记完成即
     // 移交,开发责任人由此接到问题。旁路 fail-open:通知失败只留痕,
     // 登记照常成立、流程照走(与等待卡通知同款纪律)。
-    if (reporter !== account && this.options.notifier) {
+    if (reporter && reporter !== account && this.options.notifier) {
       this.options.notifier.notifyAssignment({
         taskId: id,
         account,
@@ -2066,7 +2567,7 @@ export class IssueFlowService {
     }
     // 自动接单通知(ADR-0061):发起人是系统,指派通知的"登记人递来"
     // 叙事不成立——换自动接单文案点名来源。同样旁路 fail-open。
-    if (input.autoClaim && this.options.notifier) {
+    if (state.auto_claim && this.options.notifier) {
       this.options.notifier.notifyAutoClaim({
         taskId: id,
         account,
@@ -2078,6 +2579,92 @@ export class IssueFlowService {
     }
     void this.pump();
     return this.summarize(state);
+  }
+
+  private registrationTransferNote(target: IssueSessionState): string {
+    return `DTS 单 ${target.ticket} 已接续现场，登记已归档`;
+  }
+
+  private async transferRegistration(
+    registration: LiveIssue,
+    { root, state, initializeWorkspace }: ReturnType<IssueFlowService["prepareIssue"]>,
+    ticket: DtsLaunchTicketFacts,
+  ): Promise<void> {
+    const journal = join(this.registrationTransfersRoot, `${state.id}.json`);
+    let transfer: RegistrationTransfer | undefined;
+    try {
+      const fixBranch = resolveFixBranch(state);
+      state.fix_branch = fixBranch;
+      mkdirSync(this.registrationTransfersRoot, { recursive: true, mode: 0o700 });
+      const intent: RegistrationTransfer = {
+        sourceId: registration.id, baseline: registration.state.baseline!, fixBranch, checkouts: [],
+      };
+      durableWriteFileSync(journal, JSON.stringify(intent));
+      transfer = intent;
+      const plan = await planRegistrationTransfer(registration.root, registration.state, fixBranch);
+      durableWriteFileSync(journal, JSON.stringify(plan));
+      transfer = plan;
+      initializeWorkspace();
+      await copyRegistrationAnalysis(registration.root, root);
+      await moveRegistrationWorkspace(registration.root, root, transfer);
+      this.repairRegistrationOwnership(root, transfer);
+      const { version, moduleId } = resolveDtsContinuationMatch(this.dataDir, state.ticket!, ticket);
+      if (moduleId !== state.module_id || version?.branch !== state.baseline
+          || version?.version !== state.product_version) {
+        throw new IssueControlError("该 DTS 单的所属模块或基线分支已变更，请刷新列表后重新选择登记或清空选择");
+      }
+      // 从复查到状态落盘没有异步操作。状态落盘前现场归原登记，落盘后只补归档。
+      saveState(root, state);
+    } catch (error) {
+      if (transfer) {
+        try {
+          this.restoreRegistrationTransferOwnership(registration.root, root, journal, transfer);
+        } catch (rollbackError) {
+          registration.unfinishedTransfer = true;
+          this.log(`[issue-flow] ${state.id} 登记现场恢复失败: ${String(rollbackError)}`);
+          throw new IssueControlError("发起失败，登记现场尚在恢复，请联系管理员");
+        }
+        try {
+          this.cleanRegistrationTarget(state.id, root, journal);
+        } catch (cleanupError) {
+          this.log(`[issue-flow] ${state.id} 无法清理未发起的 DTS 会话，重启后重试: ${String(cleanupError)}`);
+        }
+      }
+      if (error instanceof IssueControlError) throw error;
+      this.log(`[issue-flow] ${state.id} 登记移交失败: ${String(error)}`);
+      throw new IssueControlError("接续登记失败，现场仍保留，请稍后重试或清空选择");
+    }
+    try {
+      this.archiveRegistration(registration, this.registrationTransferNote(state));
+      rmSync(journal, { force: true });
+    } catch (error) {
+      registration.unfinishedTransfer = true;
+      this.log(`[issue-flow] ${state.id} 登记现场已移交，原登记待补归档: ${String(error)}`);
+    }
+  }
+
+  private restoreRegistrationTransferOwnership(
+    source: string, target: string, journal: string, transfer: RegistrationTransfer,
+  ): void {
+    rollBackRegistrationWorkspace(source, target, transfer);
+    this.repairRegistrationOwnership(source, transfer);
+    // 确认归还后，下一次恢复只清理目标目录，原登记可以先发起其他接续。
+    durableWriteFileSync(journal, JSON.stringify({ ...transfer, ownershipRestored: true }));
+  }
+
+  private cleanRegistrationTarget(id: string, root: string, journal: string): void {
+    this.vault.remove(id);
+    rmSync(root, { recursive: true, force: true });
+    rmSync(journal, { force: true });
+  }
+
+  private repairRegistrationOwnership(root: string, transfer: RegistrationTransfer): void {
+    for (const { name } of transfer.checkouts) {
+      repairContainerCloneOwnership({
+        workspace: root, dir: join(root, "repo", name, ".git"),
+        user: this.options.isolation?.user, runtime: this.options.ownershipRuntime,
+      });
+    }
   }
 
   /** 只增加已有 MR 的进入方式，后续使用同一问题会话、工具和流水线监看。 */
@@ -2106,7 +2693,8 @@ export class IssueFlowService {
       const id = this.nextId(), root = join(this.issuesRoot, id), now = new Date().toISOString();
       mkdirSync(root, { recursive: true });
       const state: IssueSessionState = { id, account, reporter: account, created_at: now, updated_at: now,
-        title: mr.title, description: `修复已有 MR ${mr.url} 的流水线失败；仅处理编译、测试和代码质量问题。`,
+        token_usage_state: newIssueTokenUsage(now, "none"),
+        title: mr.title, description: `修复已有 MR ${mr.url} 的编译、测试和代码质量问题，保留已有业务行为。`,
         source: "manual", scenario: "mr_repair", imported_mr: mr, repo_url: mr.repo, repo_urls: [mr.repo],
         baseline: mr.target_branch, fix_branch: mr.source_branch, round: 1, stage: "mr_green", stage_states: ["in_progress"],
         status: "queued", stage_at: now, stage_note: "先拉取 MR 源分支，再检查流水线失败；前置调查步骤不适用",
@@ -2129,7 +2717,13 @@ export class IssueFlowService {
 
   private nextId(): string {
     let max = 0;
-    for (const name of readdirSync(this.issuesRoot)) {
+    const names = readdirSync(this.issuesRoot);
+    if (this.options.purpose !== "pipeline_repair" && existsSync(this.registrationTransfersRoot)) {
+      for (const journal of readdirSync(this.registrationTransfersRoot)) {
+        if (/^issue-\d+\.json$/.test(journal)) names.push(basename(journal, ".json"));
+      }
+    }
+    for (const name of names) {
       const match = new RegExp(`^${this.idPrefix}(\\d+)$`).exec(name);
       if (match) max = Math.max(max, Number(match[1]));
     }
@@ -2218,7 +2812,7 @@ export class IssueFlowService {
     };
   }
 
-  /** 网管环境落盘的唯一路径:凭据只进 vault(AES-GCM 按会话隔离的
+  /** 服务环境落盘的唯一路径:凭据只进 vault(AES-GCM 按会话隔离的
    * 加密文件),issue.json/公开 API/事件只有引用；随后
    * environmentCredentials 会按 ADR-0003 解密到当前问题的 AI 上下文。
    * 后台凭据(both)供日志抓取(技能 fetch-logs)/build_deploy 消费,独立
@@ -2258,15 +2852,15 @@ export class IssueFlowService {
     };
   }
 
-  /** 登记元信息的网管凭据明文(ADR-0003:网管口令允许进 AI 上下文):
+  /** 登记元信息的服务凭据明文(ADR-0003:服务口令允许进 AI 上下文):
    * 开场词/续聊词的渲染与 get_issue_meta 工具共用同一解密路。
-   * 当前台账只保存后台 operator 与可选 root 凭据，不再采集网管页面账号；
+   * 当前台账只保存后台 sopuser 与可选 root 凭据，不再采集服务页面账号；
    * 老数据若在同一凭据组里还有其他账号，只在与 backend 不同时以 page 兼容带入。 */
   private environmentCredentials(live: LiveIssue): IssueEnvCredentials {
     const env = live.state.environment;
     if (!env) return {};
     const backend = env.credential_ref
-      ? this.vault.credential(live.id, env.credential_ref, "operator")?.password
+      ? this.vault.credential(live.id, env.credential_ref, "sopuser")?.password
       : undefined;
     // 独立 root 凭据只在显式存在时解出(继承后台密码的会话没有这一组,
     // 元信息出口自然不带——缺席即缺省)。
@@ -2275,7 +2869,7 @@ export class IssueFlowService {
         ?.password
       : undefined;
     // 老凭据组的兼容口：无用户名时取 accounts[0]。新台账组里只有
-    // operator，解出的与 backend 相同，按同值去重后不会伪造 page 凭据。
+    // sopuser，解出的与 backend 相同，按同值去重后不会伪造 page 凭据。
     const page = this.vault.credential(live.id, env.credential_ref)?.password;
     return {
       ...(backend ? { backend } : {}),
@@ -2296,7 +2890,7 @@ export class IssueFlowService {
   selectEnvironmentByIp(id: string, ip: string): string {
     const live = this.require(id);
     const { state } = live;
-    if (isTerminal(state.status)) {
+    if (isIssueWorkStopped(state.status)) {
       throw new IssueControlError(
         `会话已处于终态 ${state.status},不能补配环境`);
     }
@@ -2312,14 +2906,14 @@ export class IssueFlowService {
     const ungated = Boolean(state.env_declined);
     this.attachEnvironment(id, { environmentId: entry.id });
     const lines = [
-      `网管环境已挂载:${entry.ip}`
+      `服务环境已挂载:${entry.ip}`
       + (entry.port ? `:${entry.port}` : "")
       + `,形态${ENV_TYPE_LABELS[entry.form]}(环境管理台账快照)`
       + "——按技能 fetch-logs 直接抓取即可",
     ];
     if (replaced) lines.push("已覆盖会话原有环境(登记时的选择被替换)");
     if (unblocked) {
-      lines.push("挂着的网管环境配置卡已解除——平台已通知你重试刚才的操作");
+      lines.push("挂着的服务环境配置卡已解除——平台已通知你重试刚才的操作");
     }
     if (ungated) {
       lines.push("此前的环境拒绝记录已整册清除(解锢):同 scope 工具"
@@ -2328,9 +2922,9 @@ export class IssueFlowService {
     return lines.join("\n");
   }
 
-  /** 网管环境配置(问题卡 env_needed 闸的作答口,POST
+  /** 服务环境配置(问题卡 env_needed 闸的作答口,POST
    * /issues/:id/environment):登记时没配环境,拉日志/换库的工具现场
-   * 举闸后,用户在这里补地址与网管后台密码。密码进 vault 后即清闸并开
+   * 举闸后,用户在这里补地址与服务后台密码。密码进 vault 后即清闸并开
    * 平台回合,让 Agent 重试刚才的操作。快照语义(票 #150,ADR-0020):
    * input.environmentId 在场即从台账解密取值(服务端快照,前端零密码),
    * 与手填同一条落盘路径。options.saveToRegistry:手填作答顺带沉淀——
@@ -2346,7 +2940,7 @@ export class IssueFlowService {
     const { state } = live;
     // 状态守卫(体检 C-H3):终态会话不接受补配环境——补配会开平台
     // 回合,把已收口的会话悄悄复活成 running。
-    if (isTerminal(state.status)) {
+    if (isIssueWorkStopped(state.status)) {
       throw new IssueControlError(`会话已处于终态 ${state.status},不能补配环境`);
     }
     const { resolved, sourceIp } = this.resolveEnvironmentInput(input);
@@ -2377,20 +2971,20 @@ export class IssueFlowService {
     }
     recordTransition(state, {
       source: "platform",
-      note: `网管环境已配置(${environment.hosts.join(", ")})`
+      note: `服务环境已配置(${environment.hosts.join(", ")})`
         + (environment.env_type
           ? `,形态${ENV_TYPE_LABELS[environment.env_type]}`
           : ""),
     });
     saveState(live.root, state);
-    this.log(`[issue-flow] ${id} 网管环境已配置(${environment.name})`);
+    this.log(`[issue-flow] ${id} 服务环境已配置(${environment.name})`);
     this.startPlatformTurn(live, promptCopy("notices", "env.configured"));
     return this.summarize(state);
   }
 
-  /** 网管环境拒绝(问题卡 env_needed 闸的拒绝口,POST
+  /** 服务环境拒绝(问题卡 env_needed 闸的拒绝口,POST
    * /issues/:id/environment 的 decline 分支,票 93):拉日志/换库举闸
-   * 后,用户认定这一动作不需要网管环境——按闸上的 scope 记入拒绝台账
+   * 后,用户认定这一动作不需要服务环境——按闸上的 scope 记入拒绝台账
    * (硬拒绝:同 scope 工具再调不再举闸,防纠缠),清闸回落 idle,
    * 开平台回合通知 AI 基于现有证据继续。配置环境成功即整册清除
    * (解锢,见 attachEnvironment)。闸不在场如实打回:没有卡就无所谓
@@ -2399,7 +2993,7 @@ export class IssueFlowService {
     const live = this.require(id);
     const { state } = live;
     if (state.gate?.kind !== "env_needed") {
-      throw new IssueControlError("当前没有网管环境配置卡在等作答,无需拒绝");
+      throw new IssueControlError("当前没有服务环境配置卡在等作答,无需拒绝");
     }
     const scope = state.gate.scope ?? "logs";
     const note = input?.note?.trim();
@@ -2413,11 +3007,11 @@ export class IssueFlowService {
     if (state.status === "waiting_user") state.status = "idle";
     recordTransition(state, {
       source: "platform",
-      note: `网管环境配置被用户拒绝(无需${ENV_SCOPE_LABELS[scope]})`
+      note: `服务环境配置被用户拒绝(无需${ENV_SCOPE_LABELS[scope]})`
         + (note ? `:${note}` : ",未说明理由"),
     });
     saveState(live.root, state);
-    this.log(`[issue-flow] ${id} 网管环境配置被用户拒绝(${scope})`);
+    this.log(`[issue-flow] ${id} 服务环境配置被用户拒绝(${scope})`);
     this.startPlatformTurn(live, promptCopy("notices", "env.refused", {
       scope: ENV_SCOPE_LABELS[scope],
       note: note ? `\n用户理由: ${note}` : "",
@@ -2442,8 +3036,7 @@ export class IssueFlowService {
     // 终态守卫(与 reply 同款):archived/canceled/failed 不可续聊,发送
     // 只会写成永不送达的死信——如实打回。页面侧编辑器本就被终态闸隐藏,
     // 这里防的是直接调 API 的路径。
-    if (state.status === "archived" || state.status === "canceled"
-      || state.status === "failed") {
+    if (isIssueWorkStopped(state.status)) {
       throw new IssueControlError(
         "该问题单已结束(终态),不能再调整仓清单");
     }
@@ -2588,8 +3181,7 @@ export class IssueFlowService {
     const { state } = live;
     // 终态守卫(与调整仓清单同款):终态不可续聊,发送只会写成永不
     // 送达的死信。页面侧按钮本就被终态闸隐藏,这里防的是直调 API。
-    if (state.status === "archived" || state.status === "canceled"
-      || state.status === "failed") {
+    if (isIssueWorkStopped(state.status)) {
       throw new IssueControlError(
         "该问题单已结束(终态),不能再请求拉取日志");
     }
@@ -2599,12 +3191,12 @@ export class IssueFlowService {
     }
     recordTransition(state, {
       source: "platform",
-      note: "用户请求拉取网管日志——拉取由 Agent 按技能 fetch-logs 执行,"
+      note: "用户请求拉取服务日志——拉取由 Agent 按技能 fetch-logs 执行,"
         + "端点不代拉",
     });
     saveState(live.root, state);
     this.appendSessionEvent(live, "user_message", {
-      text: "请求拉取网管日志",
+      text: "请求拉取服务日志",
       via: "logs",
     });
     this.log(`[issue-flow] ${id} 用户请求拉取日志`);
@@ -2633,6 +3225,7 @@ export class IssueFlowService {
     live.auditTurnId = `t-${token}-${Date.now().toString(36)}`;
     this.turning.add(live.id);
     live.state.status = "running";
+    live.state.execution_started_at ??= this.executionStartedAt(live) ?? new Date().toISOString();
     live.state.nudges = 0;
     // 举卡即收口的回合标记(票 #573):新回合清零;存量 skill_select
     // 圈选闸在场时置位——封存闸按「在场」跨回合拦的旧语义,收编进
@@ -2714,9 +3307,8 @@ export class IssueFlowService {
     return live.branchTransfer ??= createBranchTransferMutex();
   }
 
-  /** 宿主合并以宿主身份写文件,交回容器前修属主(ADR-0071 同一纪律);
-   *  非隔离部署零开销。工具上下文与回合开始吸收共用一份——回合开始
-   *  吸收先于 driver 重建跑,不能经 toolContext 取。 */
+  /** 宿主 Git 写入后将目录交还容器用户；只拉取时修 .git，合并时
+   *  修整个仓库。工具上下文与回合开始的检查共用这个函数。 */
   private repairOwnershipFor(live: LiveIssue): (dir: string) => void {
     return (dir) => repairContainerCloneOwnership({
       workspace: live.root,
@@ -2877,7 +3469,7 @@ export class IssueFlowService {
     const taken = new Set(issueRepoWorkspaces(state, live.root)
       .map((repo) => repo.dir.split(/[\\/]/).at(-1) ?? ""));
     // 参考仓(ADR-0054)的名字同样占用:知识仓不与参考仓名相撞。
-    (state.public_repos ?? []).forEach((row) => taken.add(row.name));
+    issueReadOnlyCheckoutNames(state).forEach(name => taken.add(name));
     if (taken.has(name)) return skip(`仓名 ${name} 与关联仓撞名`);
     const target = join(live.root, "repo", name);
     try {
@@ -2955,11 +3547,8 @@ export class IssueFlowService {
     state.repo_url ??= merged[0];
     const repo = issueRepoWorkspaces(state, live.root)
       .find((item) => item.url === url)!;
-    // 有单场景:修复分支统一由宿主切好(分支名烧着单号,不交给起名)。
-    // 命名先行(ADR-0063):分支名在克隆之前解出——基线缺席在克隆前就
-    // 打回,不留停在默认分支上的半截克隆。拉仓路是定名唯一的持久化点:
-    // 首次解出即显式写 state.fix_branch 并保存(生成即持久化),时间戳
-    // 是首次建分支时刻,中断重试不重算,同会话所有仓全程同名。
+    // 有单会话由平台在克隆前确定并保存分支名。同一会话的所有仓和
+    // 中断后的重试沿用该分支名。接续登记时已保存的分支名直接复用。
     let branch: string | undefined;
     if (state.imported_mr) branch = state.imported_mr.source_branch;
     if (state.scenario === "ticket" && state.ticket) {
@@ -2994,13 +3583,6 @@ export class IssueFlowService {
           + `请到配置中心核对版本→分支映射,修正后重新拉取。原始错误: `
           + String(error).slice(0, 200));
       }
-    }
-    if (this.options.isolation && isMaeRepository(url)) {
-      await this.prepareMaeBuild(live);
-      repairContainerCloneOwnership({ workspace: live.root, dir: join(live.root, "repo"),
-        user: this.options.isolation.user, runtime: this.options.ownershipRuntime });
-      if (live.container?.isAlive) await live.container.exec(MAE_CONTAINER_BOOTSTRAP, live.root,
-        { onData: () => {}, timeout: 30 });
     }
     if (branch) {
       await ensureBranch({
@@ -3081,7 +3663,7 @@ export class IssueFlowService {
       const taken = new Set<string>([
         ...issueRepoWorkspaces(state, live.root)
           .map((repo) => repo.dir.split(/[\\/]/).at(-1) ?? ""),
-        ...(state.public_repos ?? []).map((row) => row.name),
+        ...issueReadOnlyCheckoutNames(state),
       ]);
       let candidate = base;
       let serial = 2;
@@ -3331,10 +3913,10 @@ export class IssueFlowService {
       // 闸缺席才轮到 Agent 卡(闸优先,两路互斥不重复作答)。
       this.maybeAutoAnswerAgentCard(live);
     }
-    if (isTerminal(state.status)) this.releaseDriver(live);
+    if (isIssueWorkStopped(state.status)) this.releaseDriver(live);
   }
 
-  /** 等待卡 → 通知服务(需求侧 notifyWaiting 的同款公共能力)。两条纪律:
+  /** 等待卡 → 小协作平台(需求侧 notifyWaiting 的同款公共能力)。两条纪律:
    * - 旁路 fail-open:发送失败只记日志,回合状态一字不动;
    * - 幂等靠 notifier 按 waiting_id 去重,恢复重放不重复轰炸。
    * 闸卡与 Agent 卡并存时闸优先——与作答分派(answer)同一优先级;
@@ -3391,7 +3973,7 @@ export class IssueFlowService {
     return this.tierOf(live) === "1";
   }
 
-  /** 从这次 HTTP 请求学内网入口(--public-url 缺席时通知深链的唯一
+  /** 从这次 HTTP 请求学私有网络入口(--public-url 缺席时通知深链的唯一
    *  完整地址来源;与需求侧 TaskService.observeLinkBase 同款纪律):
    *  回环地址永不入账——它只对本机成立,发给别人就是死链;管理员在
    *  服务器本机或经 SSH 隧道登录一次,不该把全体人的通知地址带沟里,
@@ -3414,7 +3996,7 @@ export class IssueFlowService {
     return this.options.linkBase ?? this.observedLinkBase;
   }
 
-  /** 会话工作台深链(等待卡/代答的通知服务通知共用;尾部斜杠归一)。
+  /** 会话工作台深链(等待卡/代答的小协作平台通知共用;尾部斜杠归一)。
    *  linkBase 缺席时回落从请求 Host 学到的入口,不再只剩路径后缀。 */
   private issueLink(issueId: string): string {
     return `${(this.notificationLinkBase() ?? "").replace(/\/+$/, "")}`
@@ -3517,7 +4099,7 @@ export class IssueFlowService {
 
   /** 业务知识资产定格(ADR-0012):进入 analyze 时按**当时**的绑定
    * 模块从发布库选取并只读投影(.mae-flow-work/business-modules/),
-   * 清单落台账——重启/续聊按台账渲染地图,版本不随发布库中途更新
+   * 清单落台账——重启/续聊只提示目录路径,版本不随发布库中途更新
    * 漂移(与需求侧"按任务固定版本"同一纪律)。与 skill 圈选闸同一
    * 扫描点但**不分介入档**:它不举卡、不等人,自动档照常定格。
    * 没绑模块=静默缺席;模块库故障 fail-open(知识旁路不能卡会话),
@@ -3762,8 +4344,15 @@ export class IssueFlowService {
    * 不能先把内存引用扔掉再把“已取消”返回给用户。 */
   private async stopContainer(live: LiveIssue): Promise<void> {
     const container = live.container;
-    const results = await Promise.allSettled([abortAuxiliarySessions(live), container?.stop()]);
-    if (results[1].status === "fulfilled" && live.container === container) live.container = undefined;
+    const results = await Promise.allSettled([abortAuxiliarySessions(live), container?.stop(),
+      ...[...(live.codecheckContainers?.keys() ?? [])].map(item => this.stopCodecheckContainer(live, item))]);
+    if (results[1].status === "fulfilled" && container) {
+      this.containerCacheKeys.delete(container);
+      if (live.container === container) {
+        live.container = undefined;
+        live.containerBuild = undefined;
+      }
+    }
     const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
     // 单一原因直接透传,理由同 control():包裹层会把真实病因吃掉。
     if (errors.length === 1) throw errors[0];
@@ -3771,12 +4360,85 @@ export class IssueFlowService {
     if (!this.shuttingDown && interruptWarmupReceipt(live.state.warmup)) saveState(live.root, live.state);
   }
 
-  /** 阶段自然收口仍不阻塞业务答复，但失败必须留住句柄并明确记账；服务
-   * 关停或用户取消会再次回收。 */
-  private stopContainerInBackground(live: LiveIssue, reason: string): void {
-    void this.stopContainer(live).catch((error) =>
-      this.log(`[issue-flow] ${live.id} ${reason}容器停止失败(保留待重试): ${
-        String(error)}`));
+  private readonly terminalStops = new WeakMap<LiveIssue, Promise<void>>();
+
+  private stopTerminalWork(live: LiveIssue): Promise<void> {
+    const pending = this.terminalStops.get(live);
+    if (pending) return pending;
+    const stop = async () => {
+      // 启动失败也可能留下一个没能停止的容器，等启动结束后统一检查。
+      await this.containerStarts.get(live)?.catch(() => {});
+      await this.stopContainer(live);
+    };
+    const work = stop().finally(() => this.terminalStops.delete(live));
+    this.terminalStops.set(live, work);
+    return work;
+  }
+
+  private stopRegistrationWork(live: LiveIssue): Promise<void> {
+    if (live.registrationStop) return live.registrationStop;
+    live.controlEpoch += 1;
+    const stopping = async () => {
+      const results = await Promise.allSettled([live.driver?.abort(), this.stopContainer(live)]);
+      const errors = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+      if (errors.length) throw new AggregateError(errors, errors.map(String).join("；"));
+      this.releaseDriver(live);
+    };
+    live.registrationStop = stopping().finally(() => { delete live.registrationStop; });
+    return live.registrationStop;
+  }
+
+  async endRegistrationWait(id: string): Promise<IssueSummary> {
+    const live = this.require(id);
+    this.reserveRegistration(live);
+    try {
+      await this.stopRegistrationForTransfer(live);
+      return this.archiveRegistration(live, "责任人结束等待，登记已归档");
+    } finally {
+      this.registrationHandoffs.delete(id);
+    }
+  }
+
+  private reserveRegistration(live: LiveIssue): void {
+    if (live.state.status !== "waiting_dts_continuation") {
+      throw new IssueControlError("该登记已不在等待 DTS 接续，请重新选择登记或清空选择");
+    }
+    if (this.registrationHandoffs.has(live.id)) {
+      throw new IssueControlError("该登记正在移交现场或结束等待，请稍后重试");
+    }
+    this.registrationHandoffs.add(live.id);
+  }
+
+  private async stopRegistrationForTransfer(live: LiveIssue): Promise<void> {
+    try {
+      await this.stopRegistrationWork(live);
+    } catch (error) {
+      throw new IssueControlError(`登记会话还未停止，请稍后重试。${String(error)}`);
+    }
+  }
+
+  private archivedRegistrationState(state: IssueSessionState, note: string): IssueSessionState {
+    if (state.status !== "waiting_dts_continuation") {
+      throw new IssueControlError("该登记已不在等待 DTS 接续");
+    }
+    const archived = structuredClone(state);
+    archived.stage_note = note;
+    recordTransition(archived, { source: "platform", stage: archived.stage, note });
+    archived.status = "archived";
+    return archived;
+  }
+
+  private archiveRegistration(live: LiveIssue, note: string): IssueSummary {
+    const archived = this.archivedRegistrationState(live.state, note);
+    saveState(live.root, archived);
+    live.state = archived;
+    this.finishTerminalHygiene(live);
+    return this.summarize(live.state);
+  }
+
+  private issueThinkingLevel(live: LiveIssue): ThinkingLevel {
+    const account = live.state.account;
+    return resolveThinkingLevel(account && this.options.personalThinkingLevel?.(account));
   }
 
   /** 网关解析咽喉(ADR-0039/0068,需求侧同款):settings 压部署参数;
@@ -3896,33 +4558,18 @@ export class IssueFlowService {
     });
   }
 
-  /** 辅助仓构建资源准备,失败降级不挡会话(2026-09-08 对齐 taskService
-   *  的 try/catch 口径):辅助仓只服务构建类阶段,analyze 以业务仓只读
-   *  证据为主,dirty 不影响分析正确性。此前裸抛使重启续跑撞上 warmup
-   *  编译链写脏的辅助仓(签名工具原地改写 config)就整会话 failed。
-   *  错误原文回传给调用方,ensureContainer 挂进 MFC_MAE_BUILD_ERROR
-   *  供构建类阶段感知。 */
-  private async prepareMaeBuild(live: LiveIssue): Promise<string | undefined> {
-    try {
-      await prepareMaeBuildSupport({ root: join(live.root, "repo"), dataDir: this.options.dataDir, user: this.options.isolation?.user,
-        repositories: live.state.repo_urls ?? (live.state.repo_url ? [live.state.repo_url] : []),
-        clone: (repoUrl, targetDir, baseline) => cloneRepository({ dataDir: this.options.dataDir,
-          repoUrl, targetDir, baseline, shallow: true, credential: this.options.gitCredential?.(live.state.account) }),
-        log: (message) => this.log(message) });
-      return undefined;
-    } catch (error) {
-      const detail = String(error instanceof Error ? error.message : error);
-      this.log(`[mae-build] ${live.id} 构建资源未就绪,降级不挡会话: ${detail}`);
-      recordTransition(live.state, {
-        source: "platform",
-        note: `构建资源未就绪,已降级继续(不影响分析): ${detail}`,
-      });
-      return detail;
-    }
+  private readonly containerStarts = new WeakMap<LiveIssue, Promise<void>>();
+
+  private ensureContainer(live: LiveIssue): Promise<void> {
+    const starting = this.containerStarts.get(live);
+    if (starting) return starting;
+    const work = this.prepareAndStartContainer(live).finally(() => this.containerStarts.delete(live));
+    this.containerStarts.set(live, work);
+    return work;
   }
 
-  private async ensureContainer(live: LiveIssue): Promise<void> {
-    if (this.shuttingDown || isTerminal(live.state.status)) throw new IssueControlError("会话已停止");
+  private async prepareAndStartContainer(live: LiveIssue): Promise<void> {
+    if (this.shuttingDown || isIssueWorkStopped(live.state.status)) throw new IssueControlError("会话已停止");
     const epoch = live.controlEpoch;
     if (!this.options.isolation) return;
     // 容器可能因为超时/OOM/外部因素已 stopped——引用还在但 lifecycle
@@ -3930,13 +4577,18 @@ export class IssueFlowService {
     if (live.container && live.container.isAlive) return;
     if (live.container) {
       this.log(`[issue-container] ${live.id} 容器已停(lifecycle≠running),重建`);
-      live.container = undefined;
+      const previous = live.container;
+      await previous.stop();
+      this.containerCacheKeys.delete(previous);
+      if (live.container === previous) {
+        live.container = undefined;
+        live.containerBuild = undefined;
+      }
     }
     const isolation = this.options.isolation;
     const instance = taskContainerInstance(this.options.dataDir);
     // 辅助仓拉取会等待网络；缓存目录要在等待结束后、登记容器前创建，
     // 避免准备期间被闲置回收，随后 Docker 又以 root 重建空挂载源。
-    const maeBuildError = await this.prepareMaeBuild(live);
     if (this.shuttingDown || live.controlEpoch !== epoch) throw new IssueControlError("会话已停止");
     // 分仓构建缓存挂载:与需求侧共用 perRepoBuildCacheMounts
     // (2026-09-03, issue #78 抽取;防覆盖守卫、合并顺序、touch/mkdir
@@ -3945,6 +4597,8 @@ export class IssueFlowService {
     // 不到 parent POM。cacheKey 按会话首个仓,缺了退会话 id。
     const mounts = perRepoBuildCacheMounts({
       cacheRoot: isolation.cacheRoot,
+      toolMounts: this.options.settings?.containerToolMounts?.(),
+      log: message => this.log(`[issue-container] ${message}`),
       cacheKeySource: live.state.repo_url
         ?? live.state.repo_urls?.[0] ?? live.id,
       volumes: isolation.volumes,
@@ -3958,12 +4612,7 @@ export class IssueFlowService {
       // 问题流没有宿主身份透传、防覆盖报错回显去尾斜杠形态:
       // 两个旗子都缺席,正是抽取前这里的既有行为。
     });
-    // The issue container exists before pull_repo; keep a stable parent bind so late host preparation is visible.
-    // 降级口径见 prepareMaeBuild:错误挂环境变量,不阻断容器与会话。
-    const volumes = [...mounts.volumes, `${MAE_BUILD_ASSETS}:${MAE_BUILD_MOUNT}:ro`];
-    const environment = { ...mounts.environment, MFC_MAE_BUILD_ROOT: join(live.root, "repo"),
-      MFC_MAE_BASELINE: live.state.baseline ?? "",
-      ...(maeBuildError ? { MFC_MAE_BUILD_ERROR: maeBuildError } : {}) };
+    const { volumes, environment } = mounts;
     const build: IssueContainerBuild = {
       image: isolation.image,
       workspace: live.root,
@@ -3981,6 +4630,7 @@ export class IssueFlowService {
       },
       options: {
         network: isolation.network,
+        runTimeoutMs: 60_000,
         ...(Object.keys(environment).length > 0 ? { environment } : {}),
         // ownership 标签与需求侧 createTaskContainer 同一套。少了它们,
         // kill -9 后的启动清扫(按 instance 指纹过滤)整批看不见 issue
@@ -4002,48 +4652,68 @@ export class IssueFlowService {
     } catch (cause) {
       throw issueInfraFailure(cause);
     }
-    // root 守护进程 + 非 root 容器用户时,把工作区属主在 docker run
-    // 前交给容器用户(与需求侧同款;非 root 服务自判 active:false 跳过)。
-    const prepared = prepareContainerHostPaths({
-      log: message => this.log(`${message} container=${live.id}`),
-      workspace: live.root,
-      volumes: volumes,
-      user: isolation.user,
-      markerRoot: join(this.options.dataDir, ".container-ownership"),
-      // cacheRoot 在场时,缓存目录会被 chown 给容器用户——不加这行
-      // /cache/maven 属主留 root,mfc 无法创建 repository 子目录。
-      ...(isolation.cacheRoot ? { cacheRoot: isolation.cacheRoot } : {}),
-    });
-    if (prepared.active
-        && (prepared.workspaceEntries || prepared.cacheTrees)) {
-      this.log(`[issue-container] ${live.id} 属主准备: `
-        + `workspace=${prepared.workspaceEntries},`
-        + `owner=${prepared.owner!.uid}:${prepared.owner!.gid}`);
-    }
-    // Maven settings.xml 通常以只读 volume 挂入容器。如果宿主文件是
-    // 640 root:root,容器用户 mfc 读不了——entrypoint 的 [ -r ] 检查
-    // 失败,不创建 ~/.m2/settings.xml 软链,Maven 找不到内部仓库配置,
-    // parent POM 不可解析。服务以 root 运行,启动前确保世界可读。
-    const mavenSettingsVolume = volumes.find(
-      (v) => v.split(":")[1]?.replace(/\/+$/, "") === "/etc/mae-flow/maven/settings.xml",
-    );
-    if (mavenSettingsVolume) {
-      const settingsPath = mavenSettingsVolume.split(":")[0];
-      if (existsSync(settingsPath)) {
-        const stat = statSync(settingsPath);
-        if (!(stat.mode & 0o044)) {
-          chmodSync(settingsPath, stat.mode | 0o044);
-          this.log(`[issue-container] ${live.id} Maven settings.xml 权限修正: `
-            + `${settingsPath} 添加世界可读(原 0${(stat.mode & 0o777).toString(8)})`);
+    const cacheRoot = isolation.cacheRoot;
+    this.containerCacheKeys.set(container, new Set(volumes
+      .map(volume => cacheRoot ? cacheKeyFromPath(cacheRoot, volume.split(":")[0]) : undefined)
+      .filter((key): key is string => !!key)));
+    try {
+      // root 守护进程 + 非 root 容器用户时,把工作区属主在 docker run
+      // 前交给容器用户(与需求侧同款;非 root 服务自判 active:false 跳过)。
+      const prepared = await prepareContainerHostPathsAsync({
+        log: message => this.log(`${message} container=${live.id}`),
+        workspace: live.root,
+        volumes: volumes,
+        user: isolation.user,
+        markerRoot: join(this.options.dataDir, ".container-ownership"),
+        // cacheRoot 在场时,缓存目录会被 chown 给容器用户——不加这行
+        // /cache/maven 属主留 root,mfc 无法创建 repository 子目录。
+        ...(isolation.cacheRoot ? { cacheRoot: isolation.cacheRoot } : {}),
+      });
+      if (prepared.active
+          && (prepared.workspaceEntries || prepared.cacheTrees)) {
+        this.log(`[issue-container] ${live.id} 属主准备: `
+          + `workspace=${prepared.workspaceEntries},`
+          + `owner=${prepared.owner!.uid}:${prepared.owner!.gid}`);
+      }
+      // Maven settings.xml 通常以只读 volume 挂入容器。如果宿主文件是
+      // 640 root:root,容器用户 mfc 读不了——entrypoint 的 [ -r ] 检查
+      // 失败,不创建 ~/.m2/settings.xml 软链,Maven 找不到内部仓库配置,
+      // parent POM 不可解析。服务以 root 运行,启动前确保世界可读。
+      const mavenSettingsVolume = volumes.find(
+        (v) => v.split(":")[1]?.replace(/\/+$/, "") === "/etc/mae-flow/maven/settings.xml",
+      );
+      if (mavenSettingsVolume) {
+        const settingsPath = mavenSettingsVolume.split(":")[0];
+        if (existsSync(settingsPath)) {
+          const stat = statSync(settingsPath);
+          if (!(stat.mode & 0o044)) {
+            chmodSync(settingsPath, stat.mode | 0o044);
+            this.log(`[issue-container] ${live.id} Maven settings.xml 权限修正: `
+              + `${settingsPath} 添加世界可读(原 0${(stat.mode & 0o777).toString(8)})`);
+          }
         }
       }
-    }
-    try {
-      await container.start();
+      await startIssueContainer(container, {
+        checkActive: () => {
+          if (this.shuttingDown || live.controlEpoch !== epoch || isTerminal(live.state.status)) {
+            throw new IssueControlError("会话已停止");
+          }
+        },
+        log: (message) => this.log(`[issue-container] ${live.id} ${message}`),
+      });
     } catch (cause) {
+      try {
+        await container.stop();
+        this.containerCacheKeys.delete(container);
+      } catch (cleanupError) {
+        live.container = container;
+        throw issueInfraFailure(new AggregateError([cause, cleanupError], "容器启动失败且未能确认清理"));
+      }
+      if (cause instanceof IssueControlError) throw cause;
       throw issueInfraFailure(cause);
     }
     live.container = container;
+    live.containerBuild = build;
     if (this.shuttingDown || live.controlEpoch !== epoch) {
       await this.stopContainer(live);
       throw new IssueControlError("会话已停止");
@@ -4077,7 +4747,7 @@ export class IssueFlowService {
    * (infrastructure_failure)不算编译完成,analyze 期间补跑,与需求
    * 侧 293343c3 同款守卫。 */
   private startBaselineWarmup(live: LiveIssue): void {
-    if (this.shuttingDown || isTerminal(live.state.status)) return;
+    if (this.shuttingDown || isIssueWorkStopped(live.state.status)) return;
     const configured = this.options.warmup;
     if (!configured || configured.enabled === false) return;
     if ((this.options.settings?.runtime?.().issue_warmup_enabled
@@ -4108,8 +4778,7 @@ export class IssueFlowService {
       return;
     }
     live.warmupActive = true;
-    const budgetMs = (live.state.repo_urls ?? [live.state.repo_url ?? ""]).some(isMaeRepository)
-      ? 90 * 60_000 : IssueFlowService.WARMUP_BUDGET_MS;
+    const budgetMs = IssueFlowService.WARMUP_BUDGET_MS;
     this.log(`[issue-warmup] ${live.id} 环境预热开跑(预算 `
       + `${Math.round(budgetMs / 60_000)} 分钟)`);
     void this.runWarmupSession(live, budgetMs)
@@ -4176,7 +4845,7 @@ export class IssueFlowService {
     live: LiveIssue,
     budgetMs: number,
   ): Promise<IssueWarmupOutcome> {
-    if (this.shuttingDown || isTerminal(live.state.status)) throw new IssueControlError("会话已停止");
+    if (this.shuttingDown || isIssueWorkStopped(live.state.status)) throw new IssueControlError("会话已停止");
     const sessionEpoch = auxiliarySessionEpoch(live);
     const runRoot = join(live.root, "warmup");
     // agentDir 与主会话共用顶层 pi-agent(需求侧同款):密钥目录的闸
@@ -4191,6 +4860,9 @@ export class IssueFlowService {
       JSON.stringify(model.json), { mode: 0o600 });
     const driver = await CloudSession.create({
       taskId: `${live.id}:warmup`,
+      onTokenUsage: sample => this.recordTokenUsage(live, sample),
+      onTokenUsageMissing: () => this.recordMissingTokenUsage(live),
+      thinkingLevel: () => this.issueThinkingLevel(live),
       repositoryResourceBlocks: () =>
         readResourceBlocks(this.options.dataDir),
       knowledgeContext: issueKnowledgeContext(live.state),
@@ -4275,6 +4947,52 @@ export class IssueFlowService {
     }
   }
 
+  private async stopCodecheckContainer(live: LiveIssue, container: TaskContainer): Promise<void> {
+    const starting = live.codecheckContainers?.get(container);
+    if (!starting) return;
+    await starting.catch(() => undefined);
+    await container.stop();
+    live.codecheckContainers?.delete(container);
+    this.containerCacheKeys.delete(container);
+  }
+
+  private async startCodecheckContainer(live: LiveIssue, epoch: number): Promise<TaskContainer> {
+    if (live.codecheckContainers?.size) {
+      throw new CodecheckEnvironmentError("上次 CodeCheck 检查容器尚未确认停止，请先停止会话并检查容器状态。");
+    }
+    const source = live.containerBuild;
+    const isolation = this.options.isolation;
+    if (!source || !isolation) throw new Error("无法准备 CodeCheck 检查容器");
+    const build: IssueContainerBuild = { ...source,
+      name: `${source.name}-codecheck-${randomUUID().slice(0, 8)}`,
+      options: { ...source.options, labels: { ...source.options.labels } },
+    };
+    const container = isolation.containerFactory
+      ? isolation.containerFactory(build)
+      : new TaskContainer(build.image, build.workspace, build.name,
+          build.log, build.volumes, build.limits, build.options);
+    this.containerCacheKeys.set(container, new Set(this.containerCacheKeys.get(live.container!) ?? []));
+    const containers = live.codecheckContainers ??= new Map();
+    const starting = startIssueContainer(container, {
+      checkActive: () => {
+        if (this.shuttingDown || live.controlEpoch !== epoch || isIssueWorkStopped(live.state.status)) {
+          throw new IssueControlError("会话已停止");
+        }
+      },
+      log: message => this.log(`[issue-codecheck] ${live.id} ${message}`),
+    });
+    containers.set(container, starting);
+    try {
+      await starting;
+      if (this.shuttingDown || live.controlEpoch !== epoch) throw new IssueControlError("会话已停止");
+      return container;
+    } catch (cause) {
+      try { await this.stopCodecheckContainer(live, container); }
+      catch (cleanup) { throw new AggregateError([cause, cleanup], "检查容器启动失败且未能确认清理"); }
+      throw cause;
+    }
+  }
+
   private async checkCodecheckBeforePush(live: LiveIssue, repo: { dir: string; url: string }): Promise<string> {
     const epoch = live.controlEpoch;
     const result = await runCodecheckPrepush({ repo: repo.dir, workspace: live.root,
@@ -4288,20 +5006,51 @@ export class IssueFlowService {
         if (!this.options.isolation) throw new Error("CodeCheck 需要任务执行容器，未回退到宿主运行");
         await this.ensureContainer(live);
         if (this.shuttingDown || live.controlEpoch !== epoch) throw new IssueControlError("会话已停止");
-        const model = this.modelChoice(live.state.account);
-        repairContainerMutationOwnership({ workspace: live.root, path: join(request.repo, ".codecheckcli"),
-          user: this.options.isolation?.user, runtime: this.options.ownershipRuntime, recursive: true });
-        return runCodecheckSkillSession(live, request, {
-          taskId: `${live.id}:codecheck`, workspace: live.root, agentDir: join(live.root, "pi-agent"),
-          provider: model.provider, model: model.model,
-          eventLog: new EventLog(join(live.root, "codecheck", "events.jsonl"), undefined, this.log),
-          transcript: new TranscriptStore(join(live.root, "codecheck", "transcript.jsonl"), "codecheck"),
-          humanGate: live.humanGate, streamBashOutput: true,
-          bashOperations: createContainerBashOperations(() => live.controlEpoch === epoch ? live.container : undefined),
-          afterFileMutation: path => { repairContainerMutationOwnership({ workspace: live.root, path,
-            user: this.options.isolation?.user, runtime: this.options.ownershipRuntime }); },
-          log: message => this.log(`[issue-codecheck] ${message}`),
-        });
+        const container = await this.startCodecheckContainer(live, epoch);
+        try {
+          const prepared = await container.exec("mkdir -p /tmp/mae-flow-build", live.root,
+            { onData: () => {}, timeout: 5 });
+          if (prepared.exitCode !== 0) throw new Error("无法准备 CodeCheck 容器的临时目录，本次检查和推送已停止。");
+          if (this.options.isolation.cacheRoot) {
+            try {
+              const result = await probeCodecheckRuntime(container, live.root);
+              this.log(`[${new Date().toISOString()}] [issue-codecheck] ${live.id} phase=runtime-probe result=${result}`);
+            } catch (error) {
+              this.log(`[${new Date().toISOString()}] [issue-codecheck] ${live.id} phase=runtime-probe result=failed`);
+              throw error;
+            }
+          }
+          if (this.shuttingDown || live.controlEpoch !== epoch) throw new IssueControlError("会话已停止");
+          const model = this.modelChoice(live.state.account);
+          repairContainerMutationOwnership({ workspace: live.root, path: join(request.repo, ".codecheckcli"),
+            user: this.options.isolation?.user, runtime: this.options.ownershipRuntime, recursive: true });
+          let abortCheck: (() => Promise<void>) | undefined;
+          const bash = createCodecheckBashOperations(container, async () => {
+            // 不等待 abort：它要等当前工具调用返回，等待会形成循环。
+            void abortCheck?.().catch(error => this.log(`[issue-codecheck] 中止会话失败: ${String(error)}`));
+            await this.stopCodecheckContainer(live, container);
+          });
+          let reply: string;
+          try { reply = await runCodecheckSkillSession(live, request, {
+            taskId: `${live.id}:codecheck`, workspace: live.root, agentDir: join(live.root, "pi-agent"),
+            onTokenUsage: sample => this.recordTokenUsage(live, sample),
+            onTokenUsageMissing: () => this.recordMissingTokenUsage(live),
+            thinkingLevel: () => this.issueThinkingLevel(live),
+            provider: model.provider, model: model.model,
+            eventLog: new EventLog(join(live.root, "codecheck", "events.jsonl"), undefined, this.log),
+            transcript: new TranscriptStore(join(live.root, "codecheck", "transcript.jsonl"), "codecheck"),
+            humanGate: live.humanGate, streamBashOutput: true,
+            bashOperations: bash.operations,
+            afterFileMutation: path => { repairContainerMutationOwnership({ workspace: live.root, path,
+              user: this.options.isolation?.user, runtime: this.options.ownershipRuntime }); },
+            log: message => this.log(`[issue-codecheck] ${message}`),
+          }, { onReady: driver => { abortCheck = () => driver.abort(); } }); }
+          catch (error) { bash.assertComplete(); throw error; }
+          bash.assertComplete();
+          return reply;
+        } finally {
+          await this.stopCodecheckContainer(live, container);
+        }
       }),
     });
     if (this.shuttingDown || live.controlEpoch !== epoch) throw new IssueControlError("会话已停止");
@@ -4311,7 +5060,7 @@ export class IssueFlowService {
   }
 
   private async openDriver(live: LiveIssue): Promise<CloudSession> {
-    if (this.shuttingDown || isTerminal(live.state.status)) throw new IssueControlError("会话已停止");
+    if (this.shuttingDown || isIssueWorkStopped(live.state.status)) throw new IssueControlError("会话已停止");
     const epoch = live.controlEpoch;
     if (live.driver) return live.driver;
     await this.ensureContainer(live);
@@ -4351,10 +5100,28 @@ export class IssueFlowService {
             throw new IssueControlError("已有 MR 的状态、仓库或分支已变化，已停止推送，请先核对");
           }
         }
-        return this.checkCodecheckBeforePush(live, repo);
+        if (live.turnToken !== undefined && live.codecheckBlockedTurn?.token === live.turnToken) {
+          throw new CodecheckEnvironmentError(`${live.codecheckBlockedTurn.message} 本回合不会重复启动检查，请先处理环境问题。`);
+        }
+        const started = Date.now();
+        live.checkingCodecheckStartedAt = started;
+        this.log(`[${new Date(started).toISOString()}] [issue-codecheck] ${live.id} phase=start`);
+        try {
+          const result = await this.checkCodecheckBeforePush(live, repo);
+          this.log(`[${new Date().toISOString()}] [issue-codecheck] ${live.id} phase=finished result=completed duration_ms=${Date.now() - started}`);
+          return result;
+        } catch (error) {
+          if (error instanceof CodecheckEnvironmentError && live.turnToken !== undefined) {
+            live.codecheckBlockedTurn = { token: live.turnToken, message: error.message };
+          }
+          this.log(`[${new Date().toISOString()}] [issue-codecheck] ${live.id} phase=finished result=failed duration_ms=${Date.now() - started}`);
+          throw error;
+        } finally {
+          live.checkingCodecheckStartedAt = undefined;
+        }
       },
       assertActive: () => {
-        if (this.shuttingDown || live.controlEpoch !== epoch || isTerminal(live.state.status)) throw new IssueControlError("会话已停止");
+        if (this.shuttingDown || live.controlEpoch !== epoch || isIssueWorkStopped(live.state.status)) throw new IssueControlError("会话已停止");
       },
       ops: this.createSessionOps(live) ?? this.options.opsTools,
       dts: this.options.dts,
@@ -4362,7 +5129,7 @@ export class IssueFlowService {
       environmentPassword: () => {
         const ref = live.state.environment?.credential_ref;
         return ref
-          ? service.vault.credential(live.id, ref, "operator")?.password
+          ? service.vault.credential(live.id, ref, "sopuser")?.password
           : undefined;
       },
       // 独立 root 密码(#150,ADR-0003 同一条明文进上下文的口):只在
@@ -4396,8 +5163,7 @@ export class IssueFlowService {
       // 业务知识资产定格(ADR-0012):进 analyze 时按绑定模块定格资产
       // 库知识并落台账;不分介入档,缺席静默(见 freezeBusinessKnowledge)。
       freezeBusinessKnowledge: () => this.freezeBusinessKnowledge(live),
-      // 业务知识地图(ADR-0012/0021):analyze 只注入按模块定格的
-      // 资产台账；仓内 docs 的发现权归仓内契约/skill。
+      // 问题分析只提示业务知识目录路径，条目和正文按需检索。
       businessKnowledgeBrief: () =>
         businessKnowledgeLines(live.state).join("\n"),
       // 拉仓工具的宿主实现(克隆+登记+建分支,凭据止步宿主)。
@@ -4454,6 +5220,8 @@ export class IssueFlowService {
     }
     const sessionOptions: import("../sessionDriver.ts").CloudSessionOptions = {
       taskId: live.id,
+      onTokenUsage: sample => this.recordTokenUsage(live, sample),
+      onTokenUsageMissing: () => this.recordMissingTokenUsage(live),
       workspace: live.root,
       agentDir,
       repositoryResourceBlocks: () =>
@@ -4480,6 +5248,7 @@ export class IssueFlowService {
       knowledgeModuleDataDir: this.options.dataDir,
       knowledgeContext,
       knowledgeScope: "issue",
+      thinkingLevel: () => this.issueThinkingLevel(live),
       provider: model.provider,
       model: model.model,
       ...(this.options.authRetryDelaysMs
@@ -4712,7 +5481,7 @@ export class IssueFlowService {
       // 环境闸的作答口是 POST /issues/:id/environment(问题卡上的专用
       // 表单),不是选项卡:走错口不动状态,如实指路。
       throw new IssueControlError(
-        "网管环境请在问题卡的配置表单里填写服务器地址与网管后台密码后提交");
+        "服务环境请在问题卡的配置表单里填写服务器地址与服务后台密码后提交");
     }
     if (gate.kind === "skill_select") {
       // skill 圈选闸的作答口是 selection 专用口(ADR-0011,与 env_needed
@@ -4747,6 +5516,16 @@ export class IssueFlowService {
     // 先裁决后动手:认不得的答复在状态未动前打回(不留下"闸已清、
     // 转移已记"的半截账)。
     const verdict = gateVerdict(gate.kind, code);
+    const isConfirmedIssue = verdict === "conclude" && code === "issue";
+    const waitsForDts = isConfirmedIssue && state.keep_workspace_for_dts === true;
+    if (isConfirmedIssue) {
+      try {
+        writeTicketTemplate(live.root, state);
+      } catch (error) {
+        this.log(`[issue-flow] ${live.id} 提单模板生成失败: ${String(error)}`);
+        if (waitsForDts) throw new IssueControlError("未能生成提单模板，请重试确认结论");
+      }
+    }
     if (gate.kind === "pipeline_evidence" && !(rawDecision || notes)) {
       // 证据卡的特殊空答:码到了但原文没贴——卡片协议要的是文本本体,
       // 选项标签不是证据,专项打回并把要求说全。
@@ -4832,36 +5611,32 @@ export class IssueFlowService {
       return this.summarize(state);
     }
 
-    if (verdict === "archive") {
-      // conclude 闸收口(ADR-0048):确认是问题与非问题都直接闭环归档
-      // ——挂起与转正退役,确认是问题即终态,当场产出提单模板(研究
-      // 成果以模板文本穿过 DTS 系统带到下一个有单会话);非问题也留
-      // 报告留痕。模板写盘 fail-open:失败不挡归档,读侧 404 如实。
-      const isIssue = code === "issue";
-      if (isIssue) {
-        try {
-          writeTicketTemplate(live.root, state);
-        } catch (error) {
-          this.log(`[issue-flow] ${live.id} 提单模板生成失败(归档不受阻): ${String(error)}`);
-        }
-      }
+    if (verdict === "conclude") {
       const now = new Date().toISOString();
-      fixedComplete(state, isIssue
-        ? "结论:是问题,已闭环归档(提单模板已出)"
-        : "结论:非问题,已闭环归档");
+      fixedComplete(state, waitsForDts
+        ? "已生成提单模板"
+        : isConfirmedIssue ? "确认是问题，已归档" : "确认非问题，已归档");
       state.conclusion = {
-        kind: isIssue ? "issue" : "non_issue",
+        kind: isConfirmedIssue ? "issue" : "non_issue",
         summary: gate.proposal?.summary
           ? `${gate.proposal.summary}${notes ? `;${notes}` : ""}`
           : decision,
         at: now,
       };
+      if (waitsForDts) {
+        delete state.takeover;
+        state.status = "waiting_dts_continuation";
+        saveState(live.root, state);
+        void this.stopRegistrationWork(live).catch(error => {
+          this.log(`[issue-flow] ${live.id} 待 DTS 接续的登记尚未停止执行: ${String(error)}`);
+        });
+        return this.summarize(state);
+      }
       state.status = "archived";
       saveState(live.root, state);
       this.releaseDriver(live);
-      this.stopContainerInBackground(live, isIssue ? "问题归档" : "非问题归档");
       this.finishTerminalHygiene(live);
-      this.log(`[issue-flow] ${live.id} 结论${isIssue ? "是问题(提单模板已出)" : "非问题"},已闭环归档`);
+      this.log(`[issue-flow] ${live.id} 结论${isConfirmedIssue ? "是问题" : "非问题"}，已归档`);
       return this.summarize(state);
     }
 
@@ -4909,7 +5684,7 @@ export class IssueFlowService {
       const mrs = state.mrs ?? [];
       if (mrs.length && mrs.every((mr) => Boolean(mr.merged_at))) {
         this.autoArchiveDelivered(live);
-        if (isTerminal(state.status)) return this.summarize(state);
+        if (isIssueWorkStopped(state.status)) return this.summarize(state);
       }
       const now = Date.now();
       const { budgetMs } = this.pipelineKnobs();
@@ -5002,6 +5777,7 @@ export class IssueFlowService {
           : []),
         ...(previousFailureLines(previousSha, previousSummary)
           .flatMap((line, index) => index === 0 ? ["", line] : [line]), ""),
+        PRESERVE_PIPELINE_REPAIR_BEHAVIOR,
         promptCopy("notices", "gate.evidence.tail"),
       ].join("\n"));
       return this.summarize(state);
@@ -5126,7 +5902,7 @@ export class IssueFlowService {
     if (status === "running" || this.turning.has(live.id)) {
       throw new IssueControlError("会话正在运行,请用「补充」(运行中输入会在当前步骤完成后送达)");
     }
-    if (isTerminal(status)) {
+    if (isIssueWorkStopped(status)) {
       throw new IssueControlError(`会话已${status === "archived" ? "归档" : "结束"},不能再续聊`);
     }
     let content = text?.trim();
@@ -5157,10 +5933,10 @@ export class IssueFlowService {
     const live = this.require(id);
     const content = text?.trim();
     if (!content) throw new IssueControlError("补充内容不能为空");
-    this.promoteMessageImages(live, content);
     if (live.state.status !== "running" || !live.driver) {
       throw new IssueControlError("会话不在运行中,补充无处送达");
     }
+    this.promoteMessageImages(live, content);
     void live.driver.steer(`${content}\n\n${concurrentWorkPrompt()}`, { display: content }).catch(() =>
       this.parkPlatformNotice(live, `${content}\n\n${concurrentWorkPrompt()}`));
     return this.summarize(live.state);
@@ -5179,7 +5955,7 @@ export class IssueFlowService {
     if (state.takeover) {
       throw new IssueControlError("已在人工接管中");
     }
-    if (isTerminal(state.status)) {
+    if (isIssueWorkStopped(state.status)) {
       throw new IssueControlError("会话已结束,不能接管");
     }
     if (state.status === "waiting_user") {
@@ -5272,7 +6048,7 @@ export class IssueFlowService {
       throw new IssueControlError(
         "检视重跑只支持固定流程会话(请直接发消息补充意见)");
     }
-    if (isTerminal(state.status)) {
+    if (isIssueWorkStopped(state.status)) {
       throw new IssueControlError("会话已结束,不能再检视");
     }
     const analyzeIndex = fixedStageIndex(state.scenario, "analyze");
@@ -5326,7 +6102,7 @@ export class IssueFlowService {
     const item = reviewStore(live.root).list().find(note => note.id === reviewId);
     const external = item?.external_review;
     if (!external) this.requireReviewable(live);
-    else if (isTerminal(live.state.status) || item?.agent_assigned) throw new IssueControlError("意见已交办或会话已结束");
+    else if (isIssueWorkStopped(live.state.status) || item?.agent_assigned) throw new IssueControlError("意见已交办或会话已结束");
     const dropped = reviewStore(live.root).drop(reviewId, live.state.account, true);
     if (external) {
       this.enqueueOwnerMrResolve(live, external.discussion_id);
@@ -5340,7 +6116,7 @@ export class IssueFlowService {
 
   updateExternalReview(id: string, reviewId: string, input: { context?: string; reply?: string; resolve_remote?: boolean }): Annotation {
     const live = this.require(id);
-    if (isTerminal(live.state.status)) throw new IssueControlError("会话已结束");
+    if (isIssueWorkStopped(live.state.status)) throw new IssueControlError("会话已结束");
     const store = reviewStore(live.root);
     const note = store.list().find(item => item.id === reviewId);
     if (!note?.external_review) throw new IssueControlError("MR 批注不存在");
@@ -5374,7 +6150,7 @@ export class IssueFlowService {
       (ids ? ids.includes(item.id) : !item.external_review) && item.status === "draft" && !item.owner_reply && !item.resolution);
     if (ids && (new Set(ids).size !== candidates.length)) throw new IssueControlError("部分意见已交办或闭环，请刷新");
     if (candidates.some(item => !item.external_review)) this.requireReviewable(live);
-    else if (isTerminal(state.status)) throw new IssueControlError("会话已结束");
+    else if (isIssueWorkStopped(state.status)) throw new IssueControlError("会话已结束");
     if (state.takeover) throw new IssueControlError("现场由你接管中；请交还 Agent 后提交修改意见");
     if (!candidates.length) {
       throw new IssueControlError("没有待提交的检视意见");
@@ -5425,7 +6201,9 @@ export class IssueFlowService {
     // 可能等很久,检视意见与验证互不相关,停靠到卡答完才送达 AI 就没法
     // 处理);修改型申报回退时 fixedRollback 自会清掉旧闸。
     const gatePending = state.status === "waiting_user" && !!state.gate;
-    const receipt = state.status === "queued"
+    const receipt = state.status === "running" && live.checkingCodecheckStartedAt !== undefined
+      ? `已接收 ${sent.length} 条检视意见；推送前代码检查正在执行，检查结束后交给 AI 处理。已耗时 ${Math.max(0, Math.floor((Date.now() - live.checkingCodecheckStartedAt) / 1000))} 秒。`
+      : state.status === "queued"
       ? `已接收 ${sent.length} 条检视意见；随任务启动一起送达，不用重复提交。`
       : state.status === "waiting_user" && !gatePending && !supersededCard
       ? `已接收 ${sent.length} 条检视意见；当前问题答复后一起送达，不用重复提交。`
@@ -5459,7 +6237,7 @@ export class IssueFlowService {
   replyToReview(id: string, reference: number | string, text: string): IssueSummary {
     const live = this.require(id);
     const { state } = live;
-    if (isTerminal(state.status)) throw new IssueControlError("会话已结束");
+    if (isIssueWorkStopped(state.status)) throw new IssueControlError("会话已结束");
     if (state.takeover) {
       throw new IssueControlError("现场由你接管中；请交还 Agent 后再回复检视意见");
     }
@@ -5514,12 +6292,10 @@ export class IssueFlowService {
     if (!TICKET_PATTERN.test(value)) {
       throw new IssueControlError("单号只能是字母数字下划线连字符");
     }
-    // 固定流程的会话不直接绑定单号(ADR-0048:有单会话发起即带单号,
-    // 无单会话确认是问题即闭环归档出提单模板,关联/绑定不复存在):
-    // 端点保留报错口径,兜住存量调用方。
+    // 保留旧接口的错误响应，提示调用方在 DTS 列表创建独立会话。
     throw new IssueControlError(
-      "固定流程的会话不直接绑定单号:有单会话发起即带单号;无单会话确认是"
-        + "问题即闭环归档并产出提单模板(研究成果带到下一个有单会话)");
+      "登记会话不直接绑定单号。请使用提单模板提单，再从 DTS 列表发起。"
+        + "如需带入登记现场，可在发起时选择「接续登记」。");
   }
 
   async control(id: string, input: {
@@ -5542,8 +6318,11 @@ export class IssueFlowService {
       && !ISSUE_CANCEL_REASONS.includes(input.reason)) {
       throw new IssueControlError(ISSUE_CANCEL_REASON_UNKNOWN_ERROR);
     }
-    if (isTerminal(live.state.status)
+    if (isIssueWorkStopped(live.state.status)
       && live.state.status !== "failed") {
+      if (live.state.status === "waiting_dts_continuation") {
+        throw new IssueControlError("该登记待 DTS 接续，请使用「结束等待」归档");
+      }
       throw new IssueControlError(`会话已处于终态 ${live.state.status}`);
     }
     // 取消是运行中会话的即时停止出口(turning 不挡),也是 failed 的
@@ -5673,25 +6452,13 @@ export class IssueFlowService {
     // 清理——异常前的在途账不越过复活线带进恢复回合。
     this.rearmInFlightLedgers(live, "异常重跑:", "异常重跑");
     this.log(`[issue-flow] ${live.id} 异常重跑:恢复回合启动`);
+    state.execution_started_at = new Date().toISOString();
     this.continueTurn(live, reviveResumeNotice(operatorNote)
       + recentHumanDecisionNotes(live.root));
     return this.summarize(state);
   }
 
-  /** 终态现场回收(磁盘治理票 01):canceled/archived 的 repo/ 无消费方
-   *  (不可续聊,过程记录全保留),后台回收——不阻塞响应(删 GB 级
-   *  node_modules 可能要数秒)。首次生成归属(ADR-0044)入队时,回收
-   *  挂在通道任务收尾之后(统计窗口与磁盘治理两全);旋钮关=不删。 */
-  /** 终态卫生尾巴:凡写 archived/canceled 终态的路径,收尾必须走到
-   *  这里——冻结终态快照(ADR-0042,待办作废账落定后)→清理环境凭据
-   *  →入队首次生成归属并在算完后回收现场(ADR-0044:响应不等计算,
-   *  伴生统计挂后台通道,现场回收为它让路;不入队(伴生已在/不支持
-   *  期/无仓)则当场后台回收;崩溃缺口由每小时清扫器兜底)。三处调用:
-   *  取消、结论闸闭环归档、交付自动归档(mr_repair 修绿总结轮后的落
-   *  终态也汇到 settle 的 archiveMrRepair,同走这里)。漏一处的代价
-   *  (#434 实证):单子顶着「待算」等下一轮清扫(最长 1h),凭据等
-   *  重启对账才清。停容器同步/异步、通知、提单模板由触发场景决定,
-   *  留在各路径。流水线修复会话同规则(ADR-0073 去掉了用途早退)。 */
+  /** 归档或取消时先保存指标、清理凭据。容器停止、代码归属统计结束后才回收文件。 */
   private finishTerminalHygiene(
     live: Pick<LiveIssue, "root" | "id" | "state">,
   ): void {
@@ -5704,6 +6471,12 @@ export class IssueFlowService {
       this.log(`[issue-flow] ${live.id} 环境凭据清理跳过: `
         + String(error instanceof Error ? error.message : error));
     }
+    const active = this.live.get(live.id);
+    if (active && (this.hasRunningContainer(live.id) || active.warmupActive)) {
+      void this.stopTerminalWork(active).then(() => this.reclaimAfterCodeOrigin(live)).catch(error =>
+        this.log(`[issue-flow] ${live.id} 归档后未能停止执行，保留工作区待清扫重试: ${String(error)}`));
+      return;
+    }
     this.reclaimAfterCodeOrigin(live);
   }
 
@@ -5715,35 +6488,55 @@ export class IssueFlowService {
     return !(typeof value === "number" && value === 0);
   }
 
+  private canReclaimTerminalWorkspace(id: string, state: IssueSessionState): boolean {
+    const live = this.live.get(id);
+    return !this.turning.has(id) && !live?.warmupActive && judgeIssueReclaim(live?.state ?? state, {
+      retentionEnabled: this.workspaceRetentionOn(), containerRunning: this.hasRunningContainer(id),
+    }).reclaim;
+  }
+
   private reclaimAfterCodeOrigin(
     live: Pick<LiveIssue, "root" | "id" | "state">,
   ): void {
     const reclaim = (): void => {
       setImmediate(() => {
-        // 代码现场:专属路径(开关+标记+事件账),先删——留痕标记
-        // repo_reclaimed_at 只有这条路写。
-        if (this.repoReclaimOn()) {
-          try {
-            const bytes = this.reclaimRepoDir(live.root, live.id, live.state);
-            if (bytes > 0) {
-              this.log(`[issue-flow] ${live.id} 终态现场已回收 `
-                + `(${(bytes / 1024 ** 3).toFixed(2)} GB)`);
+        void (async () => {
+          const current = this.live.get(live.id);
+          const canReclaim = this.canReclaimTerminalWorkspace(live.id, live.state);
+          if (canReclaim && this.improvements && current) {
+            // 回收 repo/ 前先冻结未一次解决单的变更代码差异与知识索引快照，避免丢代码证据。
+            await this.improvements.freezeBeforeReclaim(current.root, current.state, this.onceRateFacts(current));
+          }
+          if (canReclaim) {
+            // 代码现场:专属路径(开关+标记+事件账),先删——留痕标记
+            // repo_reclaimed_at 只有这条路写。
+            if (this.repoReclaimOn()) {
+              try {
+                const bytes = this.reclaimRepoDir(live.root, live.id, live.state);
+                if (bytes > 0) {
+                  this.log(`[issue-flow] ${live.id} 终态现场已回收 `
+                    + `(${(bytes / 1024 ** 3).toFixed(2)} GB)`);
+                }
+              } catch (error) {
+                this.log(`[issue-flow] ${live.id} 终态现场回收失败(下次清扫重试): `
+                  + String(error instanceof Error ? error.message : error));
+              }
             }
-          } catch (error) {
-            this.log(`[issue-flow] ${live.id} 终态现场回收失败(下次清扫重试): `
-              + String(error instanceof Error ? error.message : error));
+            try {
+              this.reclaimLooseEntries(live.root, live.id);
+            } catch (error) {
+              this.log(`[issue-flow] ${live.id} 名单外当场清失败(下次清扫重试): `
+                + String(error instanceof Error ? error.message : error));
+            }
           }
-        }
-        // 保留名单外当场清(ADR-0073):旋钮 0 整体禁运;repo 已被
-        // 上面(或开关关闭时原样保留),本模块跳过它。
-        if (this.workspaceRetentionOn()) {
-          try {
-            this.reclaimLooseEntries(live.root, live.id);
-          } catch (error) {
-            this.log(`[issue-flow] ${live.id} 名单外当场清失败(下次清扫重试): `
-              + String(error instanceof Error ? error.message : error));
+          if (this.improvements && current && this.canAutoRunImprovement()) {
+            this.improvements.consider({
+              issueRoot: current.root,
+              state: current.state,
+              facts: this.onceRateFacts(current),
+            });
           }
-        }
+        })();
       });
     };
     const queued = enqueueCodeOrigin(live.root, live.state, {
@@ -5756,6 +6549,19 @@ export class IssueFlowService {
    *  ——删除、逐条目事件账(条目名+字节数,漏项对账靠它定位到条)、
    *  日志。repo/ 不归这里(专属路径管)。返回释放字节数。 */
   private reclaimLooseEntries(root: string, id: string): number {
+    const live = this.live.get(id);
+    const usage = live?.state.token_usage_state;
+    if (live && usage?.history_status === "pending" && !usage.recovered) {
+      try {
+        const native = recoverNativeTokenHistory(root, usage.started_at);
+        if (native.counts) {
+          live.state.token_usage_state = { ...usage, recovered: native.counts, recovered_sessions: native.sessions };
+          saveState(root, live.state, { preserveUpdatedAt: true });
+        }
+      } catch (error) {
+        this.log(`[issue-flow] ${id} 保留历史模型用量失败: ${String(error)}`);
+      }
+    }
     const result = reclaimIssueWorkspace(root,
       { dataDir: this.options.dataDir });
     if (result.refused) {
@@ -5788,7 +6594,18 @@ export class IssueFlowService {
     return Math.max(0, hours) * 3_600_000;
   }
 
-  /** 终态整仓回收和闲置中间文件清理分别受各自配置控制；同一实例不重叠扫描。 */
+  private async retryWaitingRegistrationStops(): Promise<void> {
+    if (this.shuttingDown) return;
+    const waiting = [...this.live.values()].filter(live =>
+      live.state.status === "waiting_dts_continuation"
+      && (live.registrationStop || live.container || live.codecheckContainers?.size
+        || live.driver || hasAuxiliarySessions(live)));
+    await Promise.all(waiting.map(live => this.stopRegistrationWork(live).catch(error => {
+      this.log(`[issue-flow] ${live.id} 待 DTS 接续的登记尚未停止执行，下次清扫重试: ${String(error)}`);
+    })));
+  }
+
+  /** 重试停止待接续登记，再按各自配置清理现场；同一实例不重叠扫描。 */
   async sweepTerminalRepos(): Promise<{ reclaimed: number; bytes: number;
     productBytes: number; looseBytes: number }> {
     if (this.storageSweepActive) {
@@ -5796,6 +6613,7 @@ export class IssueFlowService {
     }
     this.storageSweepActive = true;
     try {
+      await this.retryWaitingRegistrationStops();
       return await this.sweepRepos();
     } finally {
       this.storageSweepActive = false;
@@ -5845,11 +6663,8 @@ export class IssueFlowService {
           // 兜底清扫(ADR-0073):崩溃缺口与存量欠账见一个清一个,不等
           // 保留期。判据与当场制同一把尺子(旋钮/终态/容器),单点住在
           // judgeIssueReclaim——容器探活统一走注册表,不再只看内存句柄。
-          const verdict = judgeIssueReclaim(
-            { status: state.status },
-            { retentionEnabled: retentionOn,
-              containerRunning: this.hasRunningContainer(name) });
-          if (!verdict.reclaim) continue;
+          if (live && this.hasRunningContainer(name)) await this.stopTerminalWork(live);
+          if (!this.canReclaimTerminalWorkspace(name, state)) continue;
           if (reclaimOn) {
             // 首次生成归属兜底(ADR-0044):现场还在而伴生缺失(进程曾在
             // 归档与算完之间退出),回收前补算一次再删;支持期外的终态
@@ -5862,6 +6677,7 @@ export class IssueFlowService {
               this.log(`[issue-flow] ${name} 首次生成归属补算异常(不阻塞回收): `
                 + String(error instanceof Error ? error.message : error));
             }
+            if (!this.canReclaimTerminalWorkspace(name, state)) continue;
             const size = this.reclaimRepoDir(root, name, state);
             if (size > 0) {
               reclaimed += 1;
@@ -5878,6 +6694,7 @@ export class IssueFlowService {
           if (!["idle", "waiting_user"].includes(state.status)
               || state.takeover || live?.warmupActive
               || (live && hasAuxiliarySessions(live))
+              || live?.codecheckContainers?.size
               || live?.container?.hasActiveProcesses
               || !(Date.parse(state.updated_at) <= cutoff)
               || (state.warmup?.finished_at && !(Date.parse(state.warmup.finished_at) <= cutoff))) continue;
@@ -5951,12 +6768,9 @@ export class IssueFlowService {
    *    留着是僵尸卡);跨仓红灯不推翻它,卡照常等人,新事实停靠随卡
    *    答完送达。新提交红灯落账后重举前置即满足,撤卡不丢终局。
    *  撤卡动作与 autoArchiveDelivered 清面同款:清 gate、作废等待待办、
-   *  等人回落空闲、转移账留痕。stage_note 不动——守闸器欠卡判据按
-   *  收口说明常量认现场(#248),动了它绿灯真空(新推送跑绿后没人
-   *  补举)就永远没人喊。parked_notices 原样保留(续聊照常注入)。
-   *  落盘点:armPipelineWatch 换 SHA(推送/重启补挂同函数)+ 
-   *  settlePipeline 红灯终态(兜住恢复直挂续表与「推送后 AI 同回合
-   *  补举」的窗口——raise_gate 前置只查收口不查在途流水线)。
+   *  等人回落空闲、转移账留痕。parked_notices 原样保留(续聊照常注入)。
+   *  新提交或红灯同时重开已完成的 MR 阶段；重新跑绿后按正常流程
+   *  重新申报，再交付环境验证卡。
    *  调用方负责 saveState。 */
   private dismissStaleGate(
     live: LiveIssue,
@@ -5966,7 +6780,7 @@ export class IssueFlowService {
   ): void {
     const { state } = live;
     const gate = state.gate;
-    if (!gate || isTerminal(state.status)) return;
+    if (!gate || isIssueWorkStopped(state.status)) return;
     if (gate.kind !== "env_verify"
         && !(gate.pipeline && gate.pipeline.repo === repo
           && gate.pipeline.sha !== sha)) {
@@ -6026,10 +6840,11 @@ export class IssueFlowService {
     if (watching?.sha && watching.sha !== sha) {
       this.resolveIssuePipelineFeedback(live, repo, "addressed",
         `已产生新提交 ${sha.slice(0, 12)}，等待新流水线核验`);
-      // 新推送使旧卡过期就撤(#374,见 dismissStaleGate):全绿/红灯
-      // 断言都绑定提交,推送即过期,不等结果。
-      this.dismissStaleGate(live, repo, sha, "push");
     }
+    this.reopenMrGreen(live, watching?.sha === sha
+      ? `正在重新验证提交 ${sha.slice(0, 12)} 的流水线`
+      : `发现新提交 ${sha.slice(0, 12)}，等待流水线重新验证`);
+    this.dismissStaleGate(live, repo, sha, "push");
     const now = Date.now();
     const { budgetMs } = this.pipelineKnobs();
     (state.pipelines ??= {})[repo] = {
@@ -6140,7 +6955,7 @@ export class IssueFlowService {
       while (
         state.pipelines?.[repo]?.sha === sha
         && state.pipelines[repo].watching
-        && !isTerminal(state.status)
+        && !isIssueWorkStopped(state.status)
         && Date.now() < Date.parse(state.pipelines[repo].deadline)
       ) {
         // 连续失败按 2 的幂退避；多等的时间补回截止时间，平台抖动
@@ -6160,7 +6975,7 @@ export class IssueFlowService {
         });
         if (state.pipelines?.[repo]?.sha !== sha
             || !state.pipelines[repo].watching
-            || isTerminal(state.status)) return;
+            || isIssueWorkStopped(state.status)) return;
         try {
           const status = await getPipelineStatus(call());
           failures = 0;
@@ -6182,7 +6997,7 @@ export class IssueFlowService {
       // 只有「同提交仍在监看+非终态」才是预算真到点,才轮到终查与延期。
       if (!(state.pipelines?.[repo]?.sha === sha
         && state.pipelines[repo].watching
-        && !isTerminal(state.status))) break;
+        && !isIssueWorkStopped(state.status))) break;
       let final: PipelineRun | undefined;
       try {
         final = (await getPipelineStatus(call())).runs.at(-1);
@@ -6220,7 +7035,7 @@ export class IssueFlowService {
     // 终态会话不写不算不喊(体检 C-H2):循环因 isTerminal 退出时也落
     // 到这里,不能给已取消/归档的会话改 stage_note、发"请人工"通知。
     if (state.pipelines?.[repo]?.sha === sha && state.pipelines[repo].watching
-        && !isTerminal(state.status)) {
+        && !isIssueWorkStopped(state.status)) {
       const extendedOnce = (state.pipelines[repo].deadline_extensions ?? 0) >= 1;
       const extensionNote = extendedOnce ? "(已自动延期一次)" : "";
       state.pipelines[repo].watching = false;
@@ -6272,7 +7087,7 @@ export class IssueFlowService {
     const { pollMs } = this.pipelineKnobs();
     let failures = 0;
     for (;;) {
-      if (this.shuttingDown || isTerminal(live.state.status)
+      if (this.shuttingDown || isIssueWorkStopped(live.state.status)
           || live.state.stage !== "mr_green" || !live.state.mrs?.length
           || (live.state.scenario === "mr_repair" && this.mrGreenClosed(live.state))) {
         return;
@@ -6299,7 +7114,7 @@ export class IssueFlowService {
     // 终态复核(体检 C-H1/C-H2 同族):取消/归档落在轮询迭代内时,
     // 不再写终态会话的账与通知;归档竞态核对路(control)在终态前调用,
     // 不受影响。
-    if (isTerminal(state.status)) {
+    if (isIssueWorkStopped(state.status)) {
       const frozen = state.mrs ?? [];
       return { all_merged: frozen.length > 0
         && frozen.every((mr) => Boolean(mr.merged_at)), failures: 0 };
@@ -6307,6 +7122,10 @@ export class IssueFlowService {
     let changed = false;
     let failures = 0;
     for (const mr of state.mrs ?? []) {
+      const latestPush = () => state.pushes?.find(
+        (record) => record.repo === mr.repo && record.branch === mr.branch);
+      const pushBeforeQuery = latestPush();
+      const transferInFlight = live.branchTransfer?.inFlight();
       const view = await this.fetchMrViewFor(live, mr);
       if (!view) {
         failures++;
@@ -6315,11 +7134,11 @@ export class IssueFlowService {
         continue;
       }
       this.failureLog.reset(`[issue-flow] ${live.id} ${mr.repo} 合入状态`);
-      // 检查目标跟随分支最新提交(ADR-0041):平台带回的源分支最新提交
-      // 与流水线检查账不一致即切换(幂等,见 followBranchHead)。本函数
-      // 的调用方(合入状态循环、merge-status 端点)都会走到这里,切换
-      // 事实只落一次。
-      if (view.sourceSha && this.followBranchHead(live, mr.repo, view.sourceSha)) {
+      // 推送过程中远端可能已经更新，回执还没写入。推送前发出的查询
+      // 也可能迟到。等下一次查询确认分支头，照常记录合入或关闭状态。
+      if (view.sourceSha && !transferInFlight && !live.branchTransfer?.inFlight()
+          && pushBeforeQuery === latestPush()
+          && this.followBranchHead(live, mr.repo, mr.branch, view.sourceSha)) {
         changed = true;
       }
       const now = new Date().toISOString();
@@ -6364,13 +7183,16 @@ export class IssueFlowService {
   private followBranchHead(
     live: LiveIssue,
     repo: string,
+    branch: string,
     sourceSha: string,
   ): boolean {
     const state = live.state;
     const watch = state.pipelines?.[repo];
     if (!watch || watch.sha === sourceSha) return false;
-    const own = state.pushes?.find((item) => item.repo === repo)?.sha;
-    const external = sourceSha !== own;
+    const own = state.pushes?.find((item) => item.repo === repo && item.branch === branch)?.sha;
+    const external = sourceSha !== own
+      && !ledgerReceiptsOf(state.transitions ?? [], repo, branch).some(
+        (push) => push.remote_push?.updated && push.remote_push.sha === sourceSha);
     const now = Date.now();
     const { budgetMs } = this.pipelineKnobs();
     state.pipelines![repo] = {
@@ -6383,6 +7205,8 @@ export class IssueFlowService {
       reds: 0,
       ...(external ? { external_head: true as const } : {}),
     };
+    this.reopenMrGreen(live, `发现新提交 ${sourceSha.slice(0, 12)}，等待流水线重新验证`);
+    this.dismissStaleGate(live, repo, sourceSha, "push");
     recordTransition(state, {
       source: "platform",
       note: external
@@ -6406,7 +7230,7 @@ export class IssueFlowService {
    *  的会话阶段已离开 mr_green,轮询退出,到不了这里。 */
   private autoArchiveDelivered(live: LiveIssue): void {
     const state = live.state;
-    if (isTerminal(state.status) || this.turning.has(live.id)) return;
+    if (isIssueWorkStopped(state.status) || this.turning.has(live.id)) return;
     if (state.scenario !== "ticket") return;
     const mrs = state.mrs ?? [];
     if (!mrs.length || !mrs.every((mr) => Boolean(mr.merged_at))) return;
@@ -6432,7 +7256,6 @@ export class IssueFlowService {
       }
     }
     this.releaseDriver(live);
-    this.stopContainerInBackground(live, "交付完成自动归档");
     this.finishTerminalHygiene(live);
     this.notifyMergeFact(live,
       `全部 MR 已合入(${mrs.length} 个)——已自动归档收口,交付完成`);
@@ -6467,7 +7290,6 @@ export class IssueFlowService {
       }
     }
     this.releaseDriver(live);
-    this.stopContainerInBackground(live, "修复完成自动归档");
     this.finishTerminalHygiene(live);
     this.log(`[issue-flow] ${live.id} 流水线修复完成,已归档收口`);
   }
@@ -6476,7 +7298,7 @@ export class IssueFlowService {
     void this.options.notifier?.notifyOutcome({
       taskId: live.id,
       account: live.state.account,
-      // 状态词与其它 outcome 通知分开:通知服务按 taskId:outcome:状态
+      // 状态词与其它 outcome 通知分开:小协作平台按 taskId:outcome:状态
       // 幂等,同词会被前一条吞掉。
       status: summary.includes("已合入") ? "已合入" : "MR被关闭",
       summary,
@@ -6532,7 +7354,7 @@ export class IssueFlowService {
     const credential = this.options.gitCredential?.(live.state.account);
     let failures = 0;
     for (;;) {
-      if (this.shuttingDown || isTerminal(live.state.status)
+      if (this.shuttingDown || isIssueWorkStopped(live.state.status)
           || !live.state.mrs?.length
           || (live.state.scenario === "mr_repair" && this.mrGreenClosed(live.state))) {
         // 退出清算(H4):监看循环退出后没人再替信箱里的 pending 条目
@@ -6782,7 +7604,7 @@ export class IssueFlowService {
   private async flushMrReviewRepliesOnce(live: LiveIssue): Promise<void> {
     // 终态复核(体检 C-H5):取消/归档落在迭代内,不再向平台发送
     // 已装箱回复——终态会话不该再产生外部副作用。
-    if (isTerminal(live.state.status)) return;
+    if (isIssueWorkStopped(live.state.status)) return;
     const outbox = this.readMrReviewOutbox(live);
     const pending = outbox.items.filter((item) => item.status === "pending");
     if (!pending.length) return;
@@ -7077,11 +7899,11 @@ export class IssueFlowService {
     });
     // 终态复核(体检 C-H1):取消/归档可能落在监看迭代的 sleep/fetch
     // 窗口内——终态处理与它触发的举闸都不得再写已终态会话的状态。
-    if (isTerminal(state.status)) return;
+    if (isIssueWorkStopped(state.status)) return;
     const watch = state.pipelines?.[repo];
     if (watch?.sha !== sha) return;
     const epoch = live.controlEpoch;
-    const current = () => !this.shuttingDown && !isTerminal(state.status)
+    const current = () => !this.shuttingDown && !isIssueWorkStopped(state.status)
       && live.controlEpoch === epoch && state.pipelines?.[repo] === watch
       && watch.sha === sha && (run.status === "success" || (watch.status !== "success"
         && !state.mrs?.some(mr => mr.repo === repo && (mr.merged_at || mr.closed_at))));
@@ -7203,6 +8025,7 @@ export class IssueFlowService {
     });
     // 红=申报打回:清掉申报账,修复后要重新申报再过验绿门。
     delete state.mr_gate;
+    this.reopenMrGreen(live, `流水线未通过(${repo})，修复后重新验证`);
     // 红灯兜底撤卡(#374,见 dismissStaleGate):推送撤卡(main 路)漏
     // 掉的现场——恢复直挂续表绕过 armPipelineWatch、推送后 AI 同回合
     // 补举的验证卡——到红灯这里必须让失败事实正常送达,不再停靠旧卡。
@@ -7329,6 +8152,9 @@ export class IssueFlowService {
       ...(previousFailureLines(previousSha, previousSummary)
         .flatMap((line, index) => index === 0 ? ["", line] : [line])),
       "",
+      live.container?.diagnostics?.crossRepoSearch ?? "",
+      REPAIR_CROSS_REPO_SEARCH,
+      PRESERVE_PIPELINE_REPAIR_BEHAVIOR,
       promptCopy("notices", "red.deliver.guidance", { repo }),
     ].join("\n"));
     this.log(`[issue-flow] ${live.id} 流水线红灯(${repo})`
@@ -7442,7 +8268,7 @@ export class IssueFlowService {
   }
 
   /** mr_green 收口(2026-09-02 拍板,ADR-0013:流程终点=流水线全绿,
-   * 换库验证封存):当前阶段 fixedComplete、用户通知服务通知、等归属人
+   * 换库验证封存):当前阶段 fixedComplete、用户小协作平台通知、等归属人
    * 合入即自动归档(ADR-0034,归档收尾走终态卫生尾巴)。合入前用户
    * 续聊即重开本阶段返工(见 reply 的收口重开),AI 修完重推再申报,
    * 可多轮。ticket 场景状态保持 idle——收口是"等合入事实",不是终态;
@@ -7482,6 +8308,50 @@ export class IssueFlowService {
     const index = fixedStageIndex(state.scenario, "mr_green");
     return index >= 0
       && (state.stage_states?.[index] ?? "pending") === "done";
+  }
+
+  /** 新提交或失败结果使原来的全绿结论失效。 */
+  private reopenMrGreen(live: LiveIssue, note: string): void {
+    if (live.state.stage !== "mr_green" || !this.mrGreenClosed(live.state)) return;
+    fixedAdvance(live.state, "mr_green", note);
+    delete live.state.mr_repair_closing;
+  }
+
+  /** 恢复旧会话时复查互相矛盾的记录，确认仍失败后才撤销旧结论。 */
+  private async reconcileStaleMrGreen(live: LiveIssue): Promise<void> {
+    const { state } = live;
+    const platformUrl = this.options.platformUrl;
+    if (!platformUrl || state.stage !== "mr_green" || !this.mrGreenClosed(state)) return;
+    const stageAt = state.stage_at;
+    const round = state.round;
+    for (const mr of state.mrs ?? []) {
+      const watch = state.pipelines?.[mr.repo];
+      if (!watch || watch.status !== "failed" || watch.watching || mr.merged_at || mr.closed_at) continue;
+      const sha = watch.sha;
+      try {
+        const recheck = await this.recheckMrForSettle(live, mr.repo, sha);
+        if (recheck?.headMoved || recheck?.mrState === "merged" || recheck?.mrState === "closed") continue;
+        const latest = (await getPipelineStatus({
+          platformUrl, repo: mr.repo, sha,
+          ...(mr.iid ? { mr: mr.iid } : {}),
+          credential: this.options.gitCredential?.(state.account),
+        })).runs.at(-1);
+        if (latest?.status !== "failed" || (latest.sha && latest.sha !== sha)
+            || latest.is_valid === false) continue;
+        if (this.shuttingDown || isIssueWorkStopped(state.status)
+            || state.stage !== "mr_green" || !this.mrGreenClosed(state)
+            || state.stage_at !== stageAt || state.round !== round || !state.mrs?.includes(mr)
+            || state.pipelines?.[mr.repo] !== watch || watch.status !== "failed"
+            || watch.sha !== sha || watch.watching || mr.merged_at || mr.closed_at) return;
+        this.reopenMrGreen(live, `流水线未通过(${mr.repo})，修复后重新验证`);
+        this.dismissStaleGate(live, mr.repo, sha, "red");
+        saveState(live.root, state);
+        return;
+      } catch (error) {
+        this.log(`[issue-flow] ${live.id} 复查旧流水线状态失败(${mr.repo}): `
+          + String(error instanceof Error ? error.message : error));
+      }
+    }
   }
 
   /** 红灯取证的评估输入:把刚镜像到会话工作区 pipeline/ 的产物读回
@@ -7593,7 +8463,7 @@ export class IssueFlowService {
     }
   }
 
-  /** 放弃点 → 通知服务(票 81,需求侧 notifyRepairStopped 同语义):
+  /** 放弃点 → 小协作平台(票 81,需求侧 notifyRepairStopped 同语义):
    * 预算烧完/轮询超时这类"机器放弃、需要人接手"的时刻必须主动喊人,
    * 不能等人自己刷网页。两条纪律:
    * - 幂等靠 outcome 通道既有机制(键=会话:原因:仓:提交,taskId 已含
@@ -7647,16 +8517,16 @@ export class IssueFlowService {
     // 话递进正在跑的回合;收口前没送达的由 settle 的补发分支接力;
     // 现场不在(排队窗口)或等人/终态才落便签等续聊带上。
     if (this.turning.has(live.id) && live.driver
-        && !isTerminal(state.status) && state.status !== "waiting_user" && !state.takeover) {
+        && !isIssueWorkStopped(state.status) && state.status !== "waiting_user" && !state.takeover) {
       delivery("steer", "回合进行中,递进在跑的回合;收口未送达由 settle 补发接力");
       // steer 只入队不抛错;旁路 fail-open,递不进去就退回挂便签。
       void live.driver.steer(message)
         .catch(() => this.parkPlatformNotice(live, message));
       return;
     }
-    if (isTerminal(state.status) || this.turning.has(live.id)
+    if (isIssueWorkStopped(state.status) || this.turning.has(live.id)
         || state.status === "waiting_user" || state.status === "queued" || !!state.takeover) {
-      delivery("parked", isTerminal(state.status) ? "会话已终态"
+      delivery("parked", isIssueWorkStopped(state.status) ? "会话已终态"
         : state.status === "waiting_user" ? "等人状态,随续聊带上"
         : state.status === "queued" ? "排队窗口,现场不在"
         : "现场由责任人接管中");
@@ -7736,7 +8606,12 @@ export class IssueFlowService {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = undefined;
     }
+    await Promise.allSettled([
+      ...this.pendingDtsLaunches.values(),
+      ...(this.improvements ? [this.improvements.shutdown()] : []),
+    ]);
     const work = [...this.live.values()].map(async (live) => {
+      if (live.state.status === "waiting_dts_continuation") return this.stopRegistrationWork(live);
       live.controlEpoch += 1;
       const stopped = await Promise.allSettled([live.driver?.abort(), this.stopContainer(live)]);
       const errors = stopped.flatMap((item) => item.status === "rejected" ? [item.reason] : []);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, linkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -100,13 +100,15 @@ async function serviceFixture(t: test.TestContext, pushed: boolean, withMr: bool
       workspace: s.workspace, repo_url: s.remote, baseline: "master", created_at: new Date().toISOString(),
       delivery: { source_branch: "master_owner_REQ111", target_branch: "master", last_reviewed_head: s.head } } };
   if (pushed) { git(s.cwd, "push", "-q", "origin", "HEAD"); task.summary.delivery.git_push = { sha: s.head, ref: "refs/heads/master_owner_REQ111", remote: "origin", url: s.remote }; task.summary.delivery.sha = s.head; }
-  if (withMr) Object.assign(task.summary.delivery, { mr_id: 1, mr_url: "http://code/merge_requests/1" });
+  if (withMr) Object.assign(task.summary.delivery, { mr_id: 1, mr_url: "http://code/merge_requests/1",
+    initial_mr: { url: "http://code/merge_requests/1", head: s.head, base: s.base } });
   (service as any).tasks.set("task-1", task);
   // 监听本身另有集成测试；此处避免用固定假平台的旧 SHA 在完成后触发新动作。
-  (service as any).ensureMergeWatch = () => {};
+  const watched: string[] = [];
+  (service as any).ensureMergeWatch = (current: typeof task) => watched.push(current.summary.delivery?.mr_url);
   t.after(() => service.shutdown());
   const correct = async () => { service.correctTicket("task-1", { ticket: "REQ222", title: "准确 AR 描述" }, "owner"); await (service as any).ticketCorrections.get("task-1"); };
-  return { ...s, service, task, requests, correct, creates: () => creates, allowClose: () => { fail = false; } };
+  return { ...s, service, task, watched, requests, correct, creates: () => creates, allowClose: () => { fail = false; } };
 }
 for (const [pushed, mr] of [[false, false], [true, false], [true, true]]) {
   test(`服务完整纠正：已推送=${pushed}、已有 MR=${mr}`, async t => {
@@ -118,12 +120,20 @@ for (const [pushed, mr] of [[false, false], [true, false], [true, true]]) {
     assert.equal(branches.includes("REQ222"), pushed); assert.equal(branches.includes("REQ111"), false);
     assert.equal(s.creates(), mr ? 1 : 0);
     if (!pushed) assert.equal(s.requests.length, 0);
-    if (mr) assert.equal(s.task.summary.delivery.mr_id, 2);
+    if (mr) {
+      const delivery = s.task.summary.delivery;
+      assert.equal(delivery.mr_id, 2);
+      assert.deepEqual(delivery.initial_mr, { url: "http://code/merge_requests/2", head: delivery.git_push.sha });
+      assert.equal(s.task.summary.ticket_correction.closed_mr_url, "http://code/merge_requests/1");
+      assert.equal(s.watched.at(-1), delivery.initial_mr.url);
+    } else assert.equal(s.task.summary.delivery.initial_mr, undefined);
   });
 }
 test("旧 MR 关闭失败后重试只补清理，不重复推送/建单，旧分支保留到成功", async t => {
   const s = await serviceFixture(t, true, true, true); await s.correct();
   assert.equal(s.task.summary.ticket_correction.state, "failed");
+  assert.equal(s.task.summary.ticket_correction.closed_mr_url, undefined);
+  assert.equal(s.task.summary.delivery.initial_mr.url, "http://code/merge_requests/2");
   assert.equal(s.task.summary.delivery.mr_id, 2);
   assert.ok(git(s.root, "--git-dir=" + s.remote, "rev-parse", "refs/heads/master_owner_REQ111"));
   s.allowClose(); await s.correct();
@@ -164,6 +174,23 @@ test("重启保留纠正断点，不用旧推送收据覆盖新 MR；重试只�
   s.allowClose(); recovered.correctTicket("task-1", { ticket: "REQ222", title: "准确 AR 描述" }, "owner");
   await (recovered as any).ticketCorrections.get("task-1");
   assert.equal(restored.summary.ticket_correction.state, "completed", restored.summary.detail);
+  assert.equal(s.creates(), 1);
+});
+
+test("恢复旧版换单任务时，以换单日志里的首次推送修正初版和已关闭链接", async t => {
+  const s = await serviceFixture(t, true, true);
+  await s.correct();
+  const d = s.task.summary.delivery, replacementHead = d.git_push.sha;
+  d.initial_mr = { url: "http://code/merge_requests/1", head: s.head, base: s.base };
+  d.git_push.sha = s.base; // 模拟后来又推送过，当前版本不能作为初版。
+  delete s.task.summary.ticket_correction.closed_mr_url;
+  (s.service as any).persist(s.task);
+  await s.service.shutdown();
+  const recovered = new TaskService(s.service.options); t.after(() => recovered.shutdown());
+  recovered.recover();
+  const summary = recovered.get("task-1")!;
+  assert.deepEqual(summary.delivery?.initial_mr, { url: "http://code/merge_requests/2", head: replacementHead });
+  assert.equal(summary.ticket_correction?.closed_mr_url, "http://code/merge_requests/1");
   assert.equal(s.creates(), 1);
 });
 
@@ -212,6 +239,7 @@ test("换号不顺带发布本地尚未交付的新提交", async t => {
   assert.equal(git(s.cwd, "rev-parse", "HEAD^{tree}"), localTree);
   assert.equal(git(s.root, "--git-dir=" + s.remote, "rev-parse", "refs/heads/master_owner_REQ222^{tree}"), remoteTree);
   assert.notEqual(git(s.cwd, "rev-parse", "HEAD"), s.task.summary.delivery.git_push.sha);
+  assert.equal(s.task.summary.delivery.initial_mr.head, s.task.summary.delivery.git_push.sha);
 });
 
 test("纠正单号 HTTP 入口只有责任人可用，任务详情返回进度与结果", async t => {
@@ -279,4 +307,43 @@ test("纠正等待已发出的宿主操作落账，保留刚取得的 MR，不�
   assert.equal(s.task.summary.delivery.mr_id, 2);
   assert.equal(new TaskHostLedger(s.task.summary).pending()?.mr_receipt?.id, 2);
   assert.equal(s.requests.filter(r => r === "POST /mr/close").length, 1);
+});
+
+test("纠正单号在任何迁移前拒绝目录链接、文件链接和非法旧单号", t => {
+  const { root, cwd } = fixture(t);
+  const work = join(cwd, ".mae-flow-work"), old = join(work, "REQ111"), next = join(work, "REQ222");
+  const outside = join(root, "outside");
+  mkdirSync(outside);
+  writeFileSync(join(outside, ".ticket-id"), "REQ111");
+  symlinkSync(outside, work);
+  assert.throws(() => migrateTicketArtifacts(cwd, "REQ111", "REQ222"), /目录必须是真实目录/);
+  rmSync(work);
+  mkdirSync(old, { recursive: true });
+  const inner = join(old, ".ticket-id");
+  symlinkSync(join(outside, ".ticket-id"), inner);
+  assert.throws(() => migrateTicketArtifacts(cwd, "REQ111", "REQ222"), /必须是普通文件/);
+  rmSync(inner);
+  writeFileSync(inner, "REQ111");
+  const marker = join(cwd, ".ticket-id");
+  linkSync(join(outside, ".ticket-id"), marker);
+  assert.throws(() => migrateTicketArtifacts(cwd, "REQ111", "REQ222"), /必须是普通文件/);
+  assert.throws(() => migrateTicketArtifacts(cwd, "../outside", "REQ222"), /单号必须/);
+  assert.equal(readFileSync(join(outside, ".ticket-id"), "utf8"), "REQ111");
+  assert.equal(readFileSync(inner, "utf8"), "REQ111");
+  assert.equal(existsSync(next), false);
+});
+
+test("单号纠正入口发现链接材料时保留原分支和 MR", async t => {
+  const f = await serviceFixture(t, true, true);
+  const outside = join(f.root, "external-ticket");
+  writeFileSync(outside, "REQ111");
+  symlinkSync(outside, join(f.cwd, ".ticket-id"));
+  await assert.rejects(f.correct(), /必须是普通文件/);
+  assert.equal(f.task.summary.ticket, "REQ111");
+  assert.equal(f.task.summary.ticket_correction, undefined);
+  assert.equal(f.task.summary.delivery.mr_id, 1);
+  assert.equal(git(f.cwd, "rev-parse", "HEAD"), f.head);
+  assert.equal(git(f.cwd, "branch", "--show-current"), "master_owner_REQ111");
+  assert.equal(readFileSync(outside, "utf8"), "REQ111");
+  assert.deepEqual(f.requests, []);
 });

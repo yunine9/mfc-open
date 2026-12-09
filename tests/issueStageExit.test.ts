@@ -178,7 +178,7 @@ function chainScenes(origin: string, steps: Array<string[] | Scene>): Scene[] {
     { tool: { name: "bash", input: { command: commit(`[${TICKET}][fix] 修复`) } } },
     { tool: { name: "complete_stage", input: { note: "修复完成(UT 已跑绿)" } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     ...steps.map((step): Scene =>
       Array.isArray(step)
         ? { tool: { name: "complete_stage", input: { note: "MR 已申报", mrs: step } } }
@@ -239,7 +239,7 @@ async function startChain(options: {
     chainScenes(origin, options.steps?.(origin) ?? []),
     "scripted-v1", { linear: true });
   await model.start();
-  // 假通知服务挂上收口通知:mr_green 全绿收口要点名用户待归档(ADR-0013)。
+  // 假小协作平台挂上收口通知:mr_green 全绿收口要点名用户待归档(ADR-0013)。
   const luban = new FakeLubanServer();
   await luban.start();
   const notifier = new Notifier({
@@ -495,7 +495,7 @@ test("MR 验绿门·全绿当场收口:申报即核验,全绿即流程终点待�
     // 独有断言,该用例与本条重复已于 2026-09-18 删除)。
     assert.match(chain.okReceipts(), /环境验证卡交给用户/);
     assert.match(chain.trail(), /MR 核验通过/, "核验裁决要进台账");
-    // 收口要点名用户:通知服务通知"全部跑绿,待归档"(ADR-0013)。
+    // 收口要点名用户:小协作平台通知"全部跑绿,待归档"(ADR-0013)。
     // (等待闸卡也发通知,按内容取收口那条。)
     const notice = await until(() =>
       chain.notifier.list().find((record) => /归档/.test(record.summary ?? "")),
@@ -617,7 +617,7 @@ test("MR 验绿门·过期结果防御:窗口期旧 SHA 红灯不冤枉重推的
         `cd repo/origin && git -c user.name=test -c user.email=t@e`
           + ` commit -q --allow-empty -m '[${TICKET}][fix] 修复陈灯误伤'` } } },
       { tool: { name: "push_branch", input: {} } },
-      { tool: { name: "create_mr", input: {} } },
+      { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
       // 窗口期重申报:必须按在跑受理停等,不许拿旧红打回清申报账。
       [origin],
     ],

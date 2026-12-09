@@ -33,7 +33,7 @@ const guides: Readonly<Record<string, TaskDemoGuideContent>> = {
     agent: "先研究整体方案，再拆清任务、接口和依赖，让多个 Agent 围绕同一交付目标协作。",
     platform: "将确认后的分工转为可执行任务，按依赖自动调度、传递前置结果，减少人工催办和任务间反复交接。",
     human: "各模块开发共同检视接口和职责，需求 owner 协调分工与交付顺序，对整体集成效果负责。",
-    artifactPatterns: [/(?:overall[-_]story|requirement[-_]analysis|整体拆分方案|拆分方案)[^/]*\.(?:md|html)$/i],
+    artifactPatterns: [/(?:overall[-_]story|requirement[-_]analysis|需求设计|整体拆分方案|拆分方案)[^/]*\.(?:md|html)$/i],
     caption: {
       document: "看任务分工、接口约定和前后依赖。",
       message: "对照拆分建议及确认记录，说明任务如何衔接。",

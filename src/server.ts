@@ -1,3 +1,4 @@
+import { addDataIntegrityNotice, dataIntegrityDiagnostics, publicIntegrityFields, reportDataIntegrity } from "./dataIntegrity.ts";
 import { listKnowledgeDocuments } from "./knowledgeDocuments.ts";
 import { readHostSkillPackage, readSkillSubmissionPackage } from "./hostSkillLibrary.ts";
 import { readKnowledgeSkillContext, saveKnowledgeSkillContext } from "./knowledgeSkillContext.ts";
@@ -7,6 +8,11 @@ import { projectKnowledgeProduction } from "./knowledgeProductionState.ts";
 import { listKnowledgeReviewNotes, saveKnowledgeReviewNote, applyKnowledgeReviewNotes, resolveKnowledgeReviewNotes, type KnowledgeReviewKind, type KnowledgeReviewNoteInput } from "./knowledgeReviewNotes.ts";
 import { componentKnowledgeRoute } from "./componentKnowledgeRoutes.ts";
 import { readFinalMrComparison } from "./deliveryAnalytics.ts";
+import { readPlGroupAnalytics } from "./plGroupAnalyticsReader.ts";
+import { exportPlGroupAnalytics } from "./plGroupAnalytics.ts";
+import { readPlRequirementStatistics } from "./plRequirementStatistics.ts";
+import { createDtsStatistics, DtsStatisticsQueryError, pageDtsStatisticsDetails } from "./dtsStatistics.ts";
+import type { DtsStatisticsCollector } from "./dtsStatisticsCollector.ts";
 import { normalizeRepairMrUrl } from "./mrImportTypes.ts";
 import { continuationHistoryZip } from "./taskContinuation.ts";
 import { finalMrContinuationBlock } from "./finalMrContinuationPolicy.ts";
@@ -20,6 +26,8 @@ import { randomUUID } from "node:crypto";
 import { traceHttpRequest, sanitizeBrowserTimings } from "./runtimeDiagnostics.ts";
 import { MemoryStore } from "./taskMemory.ts";
 import { listProductVersions, saveProductVersion, deleteProductVersion } from "./configurationCenter.ts";
+import { listPlGroups, savePlGroup, deletePlGroup, listRepositoryOwners, saveRepositoryOwner, exportPlGroups } from "./teamConfiguration.ts";
+import { completedInRange, validateCompletionRange } from "./completionRange.ts";
 import { listTechnologyStacks, createTechnologyStack, updateTechnologyStack, requireTechnologyStacks, TechnologyStackError } from "./technologyStacks.ts";
 import { deleteTechnologyStack } from "./technologyStackDeletion.ts";
 import { readKnowledgeRepoConfig, saveKnowledgeRepoConfig, clearKnowledgeRepoConfig } from "./knowledgeRepoConfig.ts";
@@ -88,11 +96,11 @@ import { readResourceBlocks } from "./repositoryResourcePolicy.ts";
 import { createServer, type Server } from "node:http";
 import { readTaskKnowledgeSource } from "./taskKnowledgeSource.ts";
 import { isIssueInterventionTier } from "./auth.ts";
-import { storyArchitecture } from "./storyArchitecture.ts";
-import { currentStoryFile, readCurrentStoryArchitecture } from "./overallStoryStore.ts";
+import { currentStoryFile, selectStoryArchitecture } from "./overallStoryStore.ts";
 import { readArchitectureStory } from "./storyArchitectureSource.ts";
 import { isMainTaskDelivery } from "./requirementDecisionContract.ts";
-import { renderArchify, ARCHIFY_COMMIT } from "./archifyRender.ts";
+import { renderArchifyForDisplay, ARCHIFY_COMMIT } from "./archifyRender.ts";
+import { relayoutSemanticArchitecture } from "./semanticArchitecture.ts";
 import {
   createReadStream,
   closeSync,
@@ -125,6 +133,7 @@ import {
   listArtifactsAsync,
   listArtifactChangeDirectoryAsync,
   readArtifactAsync,
+  readPipelineEvidenceSource,
   readArtifactFileDiffAsync,
 } from "./artifacts.ts";
 import { WEB_PAGE } from "./webPage.ts";
@@ -135,7 +144,8 @@ import {
   type AuthUser,
   type LocalAuth,
 } from "./auth.ts";
-import { SettingsError } from "./settings.ts";
+import { KNOWLEDGE_INDEX_ENABLED_DEFAULT, modelTokenLimits, SettingsError } from "./settings.ts";
+import { isThinkingLevel } from "./agentThinking.ts";
 import {
   checkModelGateway,
   GatewayCheckError,
@@ -293,8 +303,9 @@ function json(
   response: import("node:http").ServerResponse,
   status: number,
   body: unknown,
+  diagnostics = false,
 ): void {
-  const text = JSON.stringify(body);
+  const text = JSON.stringify(body, diagnostics ? undefined : publicIntegrityFields);
   response.writeHead(status, { "content-type": "application/json" });
   response.end(text);
 }
@@ -378,6 +389,7 @@ export function createTaskServer(
     lubanKnowledgeToken?: string;
     knowledgeAnswers?: KnowledgeAnswers;
     issueFlow?: import("./issueFlow/service.ts").IssueFlowService;
+    dtsStatistics?: DtsStatisticsCollector;
     pipelineRepairs?: import("./issueFlow/service.ts").IssueFlowService;
     mcpGateway?: import("./issueFlow/gateways.ts").McpGateway;
     /** DTS 网关:问题路由直连拉单/详情/内嵌图代理(服务不再转手)。 */
@@ -461,12 +473,12 @@ export function createTaskServer(
         options.issueFlow?.observeLinkBase(linkBase);
       }
 
-      // 通知服务插件回调使用独立固定 Token，不依赖浏览器 Cookie。插件
+      // 小协作平台插件回调使用独立固定 Token，不依赖浏览器 Cookie。插件
       // 只获得这一个纯文本入口，绝不能借它穿透成通用任务 API。
       if (parts[0] === "integrations" && parts[1] === "luban"
           && parts[2] === "plugin" && parts.length === 3) {
         if (!options.lubanApproval) {
-          return json(response, 404, { error: "未启用通知服务手机审批" });
+          return json(response, 404, { error: "未启用小协作平台手机审批" });
         }
         if (request.method !== "POST") {
           response.setHeader("allow", "POST");
@@ -528,7 +540,7 @@ export function createTaskServer(
         }
         if (needs.luban_token && !options.auth.lubanToken(who.username)) {
           missing.push({ key: "luban_token", where: "me",
-            label: "通知服务 Token 未配置（个人设置 → 个人接入），"
+            label: "小协作平台 Token 未配置（个人设置 → 个人接入），"
               + "没有它就无法及时提醒你处理任务" });
         }
         return missing;
@@ -602,15 +614,15 @@ export function createTaskServer(
             ? service.sweepMoonlight(viewer.username) : 0;
           return json(response, 200, { moonlight: on, swept, ...preview });
         }
-        // push 前清单过目的个人默认(缺省即开):谁登录改谁的。
-        // 关掉不撤已举的卡——那张卡按当时意愿举的,点确认即走。
         if (request.method === "PUT" && parts[1] === "me"
-            && parts[2] === "push-confirmation") {
+            && parts[2] === "thinking-level" && parts.length === 3) {
           if (!viewer) return json(response, 401, { error: "尚未登录" });
           const body = await readBody(request);
-          options.auth!.setPushConfirmation(viewer.username, body.on === true);
-          return json(response, 200,
-            options.auth!.sessionView(viewer.username));
+          if (!isThinkingLevel(body.thinking_level)) {
+            return json(response, 400, { error: "思考强度只能选低、中或高" });
+          }
+          options.auth!.setThinkingLevel(viewer.username, body.thinking_level);
+          return json(response, 200, options.auth!.sessionView(viewer.username));
         }
         // 问题处理介入档位(ADR-0019,与需求侧两轴路由平行):三档
         // 缺省二档,一人一根旋钮。闸位策略由问题流按档位现读现判,
@@ -660,7 +672,7 @@ export function createTaskServer(
           return json(response, 200,
             options.auth!.gitProfile(viewer.username));
         }
-        // 个人通知令牌(通知服务):同样只写不读。按人存是因为那个接口
+        // 个人通知令牌(小协作平台):同样只写不读。按人存是因为那个接口
         // 以令牌对应的人的身份发消息——管理员配一个服务号,所有人收到
         // 的都是同一个机器人；各人配自己的，普通提醒发给自己，主动
         // 邀请检视时则发给所选 Committer 工号。
@@ -685,11 +697,11 @@ export function createTaskServer(
           if (!viewer) return json(response, 401, { error: "尚未登录" });
           const notifier = service.options.notifier;
           if (!notifier) {
-            return json(response, 503, { error: "当前部署未启用通知服务通知" });
+            return json(response, 503, { error: "当前部署未启用小协作平台通知" });
           }
           if (notifier.needsPersonalToken()
               && !options.auth!.lubanToken(viewer.username)) {
-            return json(response, 409, { error: "请先保存通知服务 Token" });
+            return json(response, 409, { error: "请先保存小协作平台 Token" });
           }
           const result = await notifier.testDelivery(viewer.username);
           if (!result.ok) {
@@ -701,7 +713,7 @@ export function createTaskServer(
           }
           return json(response, 200, {
             ok: true,
-            message: "测试消息已发送，请在通知服务中确认是否收到。",
+            message: "测试消息已发送，请在小协作平台中确认是否收到。",
           });
         }
         // 个人模型网关(ADR-0068):成员自助配模型接入,四字段与平台
@@ -804,7 +816,7 @@ export function createTaskServer(
               return json(response, 400, { error: humanError(error) });
             }
           }
-          // 内部平台的管理员特权(用户拍板:内网自用,不要自助找回那
+          // 内部平台的管理员特权(用户拍板:私有网络自用,不要自助找回那
           // 套):改密码不验旧密码;删号即物理删除。守自己的两条底线
           // (删自己/删最后一个管理员)在 LocalAuth 里,这儿只递操作人。
           if (request.method === "PUT" && parts.length === 4
@@ -838,7 +850,7 @@ export function createTaskServer(
         // 跨仓分工候选：所有登录者都可读，但只给“是否就绪+缺项”，
         // 不给 token hint、邮箱或管理员账号。服务形态决定哪些配置必需;
         // ?flow=issue 是问题登记指派的固定映射(ADR-0031):只认 Git
-        // 令牌+署名邮箱,不问通知服务令牌——问题通知是旁路,不因缺通知
+        // 令牌+署名邮箱,不问小协作平台令牌——问题通知是旁路,不因缺通知
         // 令牌挡指派。映射钉死在服务端,客户端只点名场景,不递需求。
         if (request.method === "GET" && parts[1] === "collaboration-assignees") {
           if (!viewer) return json(response, 401, { error: "尚未登录" });
@@ -886,6 +898,7 @@ export function createTaskServer(
             defaults: {
               runtime: {
                 max_concurrent: service.options.maxConcurrent ?? 2,
+                knowledge_index_enabled: KNOWLEDGE_INDEX_ENABLED_DEFAULT,
                 // 问题流回合并发缺省(--issue-max-turns);实际生效值
                 // 还可能被管理页运行时旋钮 issue_max_turns 覆盖,
                 // 与 max_concurrent 同一展示口径:这里只给部署层缺省。
@@ -924,6 +937,7 @@ export function createTaskServer(
                 configured: !!modelSpec.baseUrl && !!modelSpec.apiKey && !!model,
                 url: modelSpec.baseUrl ? String(modelSpec.baseUrl) : undefined,
                 model: model || undefined,
+                ...modelTokenLimits(modelSpec.models, model),
                 // 协议随默认配置一并下发:健康检查必须按部署真实协议
                 // 测,不能 UI 默认 openai、部署实际 anthropic——同一份
                 // 配置一边假绿一边假红(MFC-011)。
@@ -958,6 +972,7 @@ export function createTaskServer(
           }
           if (request.method === "PUT" && parts[1] === "runtime") {
             settings.updateRuntime(await readBody(request));
+            service.refreshKnowledgeIndexSetting?.();
             return json(response, 200, settingsView());
           }
           if (request.method === "PUT" && parts[1] === "execution-policy") {
@@ -1011,7 +1026,7 @@ export function createTaskServer(
 
       // MCP 网关健康检查(GET /mcp-health):握手 + tools/list,一次
       // 验证连通性、token 有效性与工具清单(inputSchema 原样带回——
-      // 华为网关 arg0/arg1 的参数映射就靠它对拍)。无鉴权:探活端点
+      // 服务提供方网关 arg0/arg1 的参数映射就靠它对拍)。无鉴权:探活端点
       // 只暴露工具名与 schema,不含 token 也不含单据数据。网关没配
       // 返回 200+ok:false(服务活着,MCP 未启用不是故障);连不上才 502。
       if (request.method === "GET" && url.pathname === "/mcp-health") {
@@ -1044,7 +1059,7 @@ export function createTaskServer(
           });
         }
         // GET /issues 与 /issues/:id 既是 API 也是问题工作台的深链地址
-        // (裸 /issues=登记页,带 id=会话工作台;通知服务通知点开即达)。
+        // (裸 /issues=登记页,带 id=会话工作台;小协作平台通知点开即达)。
         // 与 /tasks/:id 的旧通知兼容同一判别式:浏览器导航(Accept 要
         // text/html)让给前端 SPA,程序 fetch(默认 Accept: */*)照旧拿
         // JSON,API 契约零变化。
@@ -1186,6 +1201,7 @@ export function createTaskServer(
         || url.pathname === "/launch-knowledge-preview"
         || url.pathname === "/knowledge-insights"
         || parts[0] === "delivery-analytics"
+        || url.pathname === "/admin/data-integrity"
         || url.pathname.startsWith("/memory-insights")
         || parts[0] === "reviews" || parts[0] === "repository-skills"
         || parts[0] === "repositories"
@@ -1199,6 +1215,7 @@ export function createTaskServer(
         || parts[0] === "knowledge-repo"
         || parts[0] === "technology-stacks"
         || parts[0] === "repository-profiles"
+        || parts[0] === "pl-groups" || parts[0] === "repository-owners"
         || parts[0] === "knowledge-documents"
         || parts[0] === "knowledge-answers"
         || parts[0] === "workflow-assets"
@@ -1220,6 +1237,12 @@ export function createTaskServer(
         return json(response, 401, { error: "请先登录" });
       }
 
+      if (request.method === "GET" && url.pathname === "/admin/data-integrity") {
+        if (viewer?.role !== "admin") return json(response, 403, { error: "只有管理员可以查看数据诊断" });
+        response.setHeader("cache-control", "no-store");
+        return json(response, 200, { records: dataIntegrityDiagnostics(service.options.dataDir) }, true);
+      }
+
       // 历史读侧(§11):任务摘要投影来自 PG,跨进程生命周期。
       // 必须先于静态托管兜底判定——非 /tasks 前缀的 GET 会被它接管。
       if (request.method === "GET" && url.pathname === "/history") {
@@ -1235,14 +1258,109 @@ export function createTaskServer(
       if (request.method === "GET" && url.pathname === "/knowledge-insights") {
         return json(response, 200, service.knowledgeInsights());
       }
+      if (parts[0] === "delivery-analytics" && parts[1] === "dts-statistics") {
+        const collector = options.dtsStatistics;
+        const admin = !options.auth || viewer?.role === "admin";
+        const status = () => collector?.status() ?? { available: false, collecting: false };
+        const endpoint = parts.slice(2).join("/");
+        if (endpoint === "refresh" && request.method === "POST") {
+          if (!admin) return json(response, 403, { error: "只有管理员可以采集 DTS 数据" });
+          if (!collector?.refresh()) return json(response, 409, { error: "DTS 统计采集未配置" });
+          return json(response, 202, status());
+        }
+        if (endpoint === "status" && request.method === "GET") return json(response, 200, status());
+        if ((endpoint === "" || endpoint === "details") && request.method === "GET") {
+          try {
+            const snapshot = collector?.snapshot();
+            const range = { from: url.searchParams.get("from") ?? undefined, before: url.searchParams.get("before") ?? undefined };
+            const issueFlow = options.issueFlow;
+            const stats = createDtsStatistics({
+              dataDir: service.options.dataDir, people: options.auth?.listUsers() ?? [],
+              snapshots: snapshot?.members, groupId: url.searchParams.get("group_id") || undefined,
+              range,
+              readPlatform: tickets => tickets.size && issueFlow ? issueFlow.latestRunByDtsTicket(tickets) : new Map(),
+            });
+            if (endpoint === "details") {
+              return json(response, 200, pageDtsStatisticsDetails(
+                stats.detail(url.searchParams.get("account") || undefined, url.searchParams.get("module") || undefined),
+                url.searchParams, snapshot?.collected_at));
+            }
+            const state = status();
+            const report = stats.report();
+            if (issueFlow && url.searchParams.get("sessions") === "1") {
+              const assignments = stats.platformAssignments();
+              const sessions = issueFlow.dtsSessionDetails(new Set(assignments.keys()));
+              return json(response, 200, { ...state, can_refresh: admin && state.available, ...report, sessions: {
+                ...sessions, rows: sessions.rows.map(row => ({ ...row, ...assignments.get(row.id) })),
+              } });
+            }
+            return json(response, 200, { ...state, can_refresh: admin && state.available, ...report });
+          } catch (error) {
+            if (error instanceof DtsStatisticsQueryError) return json(response, 400, { error: error.message });
+            throw error;
+          }
+        }
+        return json(response, 404, { error: "未找到统计接口" });
+      }
+      if (request.method === "GET" && url.pathname === "/delivery-analytics/pl-groups/requirements") {
+        try {
+          const report = readPlRequirementStatistics({
+            groups: listPlGroups(service.options.dataDir), people: options.auth?.listUsers() ?? [],
+            modules: listBusinessModules(service.options.dataDir).modules,
+            groupId: url.searchParams.get("group_id") || undefined,
+            range: { from: url.searchParams.get("from") ?? undefined, before: url.searchParams.get("before") ?? undefined },
+            readDelivery: () => service.deliveryAnalysis(),
+          });
+          return json(response, 200, report);
+        } catch (error) { return json(response, 400, { error: humanError(error) }); }
+      }
+      if (request.method === "GET" && (url.pathname === "/delivery-analytics/pl-groups" || url.pathname === "/delivery-analytics/pl-groups/export")) {
+        try {
+          const report = readPlGroupAnalytics(service, {
+            groupId: url.searchParams.get("group_id") || undefined,
+            range: { from: url.searchParams.get("from") || undefined, before: url.searchParams.get("before") || undefined },
+            refresh: url.searchParams.get("refresh") === "1", people: options.auth?.listUsers() ?? [], issueFlow: options.issueFlow,
+            dtsSnapshots: options.dtsStatistics?.snapshot()?.members,
+          });
+          if (url.pathname.endsWith("/export")) {
+            const workbook = exportPlGroupAnalytics(report);
+            response.writeHead(200, { "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              "content-disposition": `attachment; filename="pl-results.xlsx"; filename*=UTF-8''${encodeURIComponent("PL组建设与结果.xlsx")}`,
+              "content-length": workbook.length, "cache-control": "no-store" });
+            return response.end(workbook);
+          }
+          return json(response, 200, report);
+        } catch (error) { return json(response, 400, { error: humanError(error) }); }
+      }
       if (request.method === "GET" && url.pathname === "/delivery-analytics") {
-        const report = service.deliveryAnalysis(url.searchParams.get("refresh") === "1");
-        return json(response, 200, report.improvement_policy ? { ...report, improvement_policy: { ...report.improvement_policy, can_configure: !options.auth || viewer?.role === "admin" } } : report);
+        try {
+          const range = validateCompletionRange({ from: url.searchParams.get("from") ?? undefined, before: url.searchParams.get("before") ?? undefined });
+          const report = service.deliveryAnalysis(url.searchParams.get("refresh") === "1");
+          const rows = report.rows.filter(row => completedInRange(row.completed_at, range));
+          return json(response, 200, { ...report, rows, improvement_policy: report.improvement_policy && {
+            ...report.improvement_policy, can_configure: !options.auth || viewer?.role === "admin",
+          } });
+        } catch (error) { return json(response, 400, { error: humanError(error) }); }
       }
       if (request.method === "PUT" && url.pathname === "/delivery-analytics/improvement-policy") {
         if (options.auth && viewer?.role !== "admin") return json(response, 403, { error: "只有管理员可以修改自动分析设置" });
         try { return json(response, 200, service.improvementPolicy(await readBody(request))); }
         catch (error) { return json(response, 400, { error: humanError(error) }); }
+      }
+      if (url.pathname === "/delivery-analytics/issue-improvement-policy") {
+        const canConfigure = !options.auth || viewer?.role === "admin";
+        if (!options.issueFlow) return json(response, 404, { error: "问题处理服务未启用" });
+        if (request.method === "GET") {
+          return json(response, 200, { ...options.issueFlow.issueImprovementPolicy(), can_configure: canConfigure });
+        }
+        if (request.method === "PUT") {
+          if (!canConfigure) return json(response, 403, { error: "只有管理员可以修改问题单自动分析设置" });
+          try {
+            return json(response, 200, { ...options.issueFlow.issueImprovementPolicy(await readBody(request)), can_configure: true });
+          } catch (error) {
+            return json(response, 400, { error: humanError(error) });
+          }
+        }
       }
       // 登录成员共同维护经验；修改只影响知识复用，不授予任务操作权限。
       if (parts[0] === "memory-insights") {
@@ -1559,8 +1677,37 @@ export function createTaskServer(
         } catch (error) { return json(response, 400, { error: humanError(error) }); }
       }
 
-      // 业务模块统一保存仓库映射和领域知识读写目录；知识页不另存一份设置。
-      // 旧 Owner 字段仅保留历史元数据，不承担权限判定。
+      if (parts[0] === "pl-groups" || parts[0] === "repository-owners") {
+        try {
+          const dataDir = service.options.dataDir;
+          const operator = viewer?.username ?? "local";
+          const people = options.auth?.listUsers().map(user => ({ username: user.username, display_name: user.display_name })) ?? [{ username: operator }];
+          if (parts[0] === "repository-owners") {
+            if (request.method === "GET" && parts.length === 1) return json(response, 200, { owners: listRepositoryOwners(dataDir) });
+            if (request.method === "PUT" && parts.length === 1) return json(response, 200, saveRepositoryOwner(dataDir, await readBody(request), people));
+          } else {
+            if (request.method === "GET" && parts.length === 1) return json(response, 200, { groups: listPlGroups(dataDir) });
+            if (request.method === "GET" && parts.length === 2 && parts[1] === "export") {
+              const workbook = exportPlGroups(dataDir, people);
+              response.writeHead(200, { "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "content-disposition": `attachment; filename="pl-groups.xlsx"; filename*=UTF-8''${encodeURIComponent("PL组配置.xlsx")}`,
+                "content-length": workbook.length, "cache-control": "no-store" });
+              return response.end(workbook);
+            }
+            if ((request.method === "POST" && parts.length === 1) || (request.method === "PUT" && parts.length === 2)) {
+              return json(response, request.method === "POST" ? 201 : 200, savePlGroup(dataDir,
+                parts.length === 2 ? decodeURIComponent(parts[1]) : undefined, await readBody(request), people, operator));
+            }
+            if (request.method === "DELETE" && parts.length === 2) {
+              deletePlGroup(dataDir, decodeURIComponent(parts[1]));
+              return json(response, 200, { ok: true });
+            }
+          }
+          return json(response, 405, { error: "不支持的团队配置操作" });
+        } catch (error) { return json(response, 400, { error: humanError(error) }); }
+      }
+
+      // 模块 Owner 是整体业务负责人；配置与知识维护权限仍对团队成员开放。
       if (parts[0] === "business-modules") {
         const dataDir = service.options.dataDir;
         const operator = viewer?.username ?? "本地部署";
@@ -2158,7 +2305,7 @@ export function createTaskServer(
           && (url.pathname === "/" || parts[0] !== "tasks")) {
         const workspaceRoute = parts[0] === "work" && parts.length >= 2;
         const helpRoute = parts[0] === "help" && extname(url.pathname) === "";
-        // 问题工作台深链(通知服务通知的落点):上一段已把带 text/html 的
+        // 问题工作台深链(小协作平台通知的落点):上一段已把带 text/html 的
         // GET /issues 与 /pipeline-repairs 的列表、详情让出，这里交给 React。
         const issuesRoute = parts[0] === "issues" || parts[0] === "pipeline-repairs";
         // 环境管理页签深链(#149):API 判别式放行的 text/html GET 在这里接住交给 React。
@@ -2256,7 +2403,7 @@ export function createTaskServer(
         // “未指定”，交给 TaskService 采用内核默认交付方式。
         const lane = body.lane === undefined
           ? undefined : String(body.lane).trim() || undefined;
-        const ticket = body.ticket === undefined
+        const ticket = body.ticket == null
           ? undefined : String(body.ticket);
         const repositoryTickets = body.repository_tickets
             && typeof body.repository_tickets === "object"
@@ -2468,6 +2615,11 @@ export function createTaskServer(
         }
       }
       if (request.method === "GET" && url.pathname === "/tasks") {
+        const view = url.searchParams.get("view");
+        if (view === "cards" && service.listCards) return json(response, 200, service.listCards());
+        if (view === "search" && service.searchRequirementIds) return json(response, 200, {
+          task_ids: service.searchRequirementIds(url.searchParams.get("q") ?? ""),
+        });
         return json(response, 200, service.list());
       }
       if (parts[0] === "tasks" && parts.length >= 2) {
@@ -2521,7 +2673,9 @@ export function createTaskServer(
           catch (error) { return json(response, 400, { error: humanError(error) }); }
         }
         if (request.method === "GET" && parts.length === 2) {
-          const task = service.getAsync ? await service.getAsync(id) : service.get(id);
+          const task = url.searchParams.get("view") === "workspace" && service.getWorkspaceTask
+            ? service.getWorkspaceTask(id)
+            : service.getAsync ? await service.getAsync(id) : service.get(id);
           if (!task) return json(response, 404, { error: `任务 ${id} 不存在` });
           return json(response, 200, task);
         }
@@ -2673,7 +2827,7 @@ export function createTaskServer(
             answers: body.answers && typeof body.answers === "object"
               ? body.answers : undefined,
             notes: body.notes ? String(body.notes) : undefined,
-            annotation_ids: Array.isArray(body.annotation_ids)
+            annotation_ids: Array.isArray(body.annotation_ids) && body.annotation_ids.length > 0
               ? body.annotation_ids.map(String) : undefined,
             repository_skill_catalog_token:
               body.repository_skill_catalog_token === undefined
@@ -2693,7 +2847,7 @@ export function createTaskServer(
               && !Array.isArray(body.repository_tickets)
               ? Object.fromEntries(Object.entries(body.repository_tickets)
                   .map(([repositoryId, ticket]) =>
-                    [repositoryId, String(ticket)]))
+                    [repositoryId, String(ticket ?? "")]))
               : undefined,
             delivery_paths: Array.isArray(body.delivery_paths)
               ? body.delivery_paths.map(String) : undefined,
@@ -2756,30 +2910,11 @@ export function createTaskServer(
             && !Array.isArray(body.repository_tickets)
             ? Object.fromEntries(Object.entries(body.repository_tickets)
                 .map(([repositoryId, ticket]) =>
-                  [repositoryId, String(ticket)]))
+                  [repositoryId, String(ticket ?? "")]))
             : undefined;
           return json(response, 200,
             service.saveRequirementRepositoryAssignmentDraft(
               id, assignments, tickets));
-        }
-        // push 前人工确认交付范围(任务级显式开关)。未显式设置时按
-        // 个人默认；开着时宿主在 prepush 收敛后挂云端原生 diff 卡。
-        if (request.method === "PUT" && parts[2] === "push-confirmation") {
-          const target = service.get(id);
-          if (!target) return json(response, 404, { error: `任务 ${id} 不存在` });
-          if (!canOperate(viewer, target.luban_account, !!options.auth)) {
-            return json(response, 403, { error: "只能调整分配给自己的任务" });
-          }
-          const body = await readBody(request);
-          try {
-            return json(response, 200,
-              service.setPushConfirmation(id, body.on === true));
-          } catch (error) {
-            if (error instanceof TaskControlError) {
-              return json(response, 409, { error: error.message });
-            }
-            throw error;
-          }
         }
         // 多仓需求图的结构化确认:平台自己的按钮,不依赖模型把
         // 「确认并生成任务」的选项原文写对(魔法字符串漂了会静默丢单,
@@ -2809,7 +2944,7 @@ export function createTaskServer(
               && !Array.isArray(body.repository_tickets)
               ? Object.fromEntries(Object.entries(body.repository_tickets)
                   .map(([repositoryId, ticket]) =>
-                    [repositoryId, String(ticket)]))
+                    [repositoryId, String(ticket ?? "")]))
               : undefined,
           }));
         }
@@ -2941,7 +3076,7 @@ export function createTaskServer(
           if (!target) return json(response, 404, { error: `任务 ${id} 不存在` });
           if (!canOperate(viewer, target.luban_account, !!options.auth))
             return json(response, 403, { error: "只有任务责任人或管理员可以生成或更新交付报告" });
-          return json(response, 202, service.generateDeliveryReport(id));
+          return json(response, 202, await service.generateDeliveryReport(id));
         }
         if (parts[2] === "overall-story") {
           const target = storedTask(service, id);
@@ -2982,10 +3117,24 @@ export function createTaskServer(
           return json(response, 200, parts[3] === "preview"
             ? service.previewEarlyStart(id, actor, input) : service.startTaskEarly(id, actor, input));
         }
+        if (request.method === "GET" && parts[2] === "change-rounds") {
+          if (parts.length === 3) return json(response, 200, await service.listChangePeriods(id));
+          if (parts.length === 5 && parts[4] === "title") return json(response, 200, await service.readRoundTitle(id, parts[3]));
+          if (parts.length === 4) {
+            const path = url.searchParams.get("path");
+            return json(response, 200, await service.readAgentRound(id, parts[3],
+              path ? { path, kind: url.searchParams.get("kind") ?? "code" } : undefined));
+          }
+        }
         if (parts[2] === "annotations") {
           const target = storedTask(service, id);
           if (!target) return json(response, 404, { error: `任务 ${id} 不存在` });
           const author = viewer?.username ?? "本地用户";
+          if (request.method === "GET" && parts.length === 5 && parts[4] === "changes") {
+            const path = url.searchParams.get("path");
+            return json(response, 200, await service.readReviewRound(id, decodeURIComponent(parts[3]),
+              url.searchParams.get("at") ?? "", path ? { path, kind: url.searchParams.get("kind") ?? "code" } : undefined));
+          }
           if (request.method === "GET" && parts.length === 3) {
             // 闭环判定连同人名一起在服务端算完:页面只渲染,不推断。
             const people = options.auth?.listUsers() ?? [];
@@ -3001,7 +3150,15 @@ export function createTaskServer(
           }
           if (request.method === "POST" && parts.length === 3) {
             const body = await readBody(request);
+            if (body.overall_review) {
+              if (author !== (target.luban_account ?? "本地用户")) return json(response, 403, { error: "只有当前任务责任人可以提整体意见" });
+              return json(response, 201, service.saveOverallReview(id, author, String(body.note ?? ""), {
+                waiting_id: String(body.overall_review.waiting_id ?? ""), state_version: Number(body.overall_review.state_version),
+                answer: String(body.overall_review.answer ?? ""),
+              }));
+            }
             return json(response, 201, service.addAnnotation(id, {
+              pipeline_source: readPipelineEvidenceSource(body.pipeline_source),
               author,
               artifact: String(body.artifact ?? ""),
               file: String(body.file ?? ""),
@@ -3022,6 +3179,7 @@ export function createTaskServer(
             if (author !== (target.luban_account ?? "本地用户"))
               return json(response, 403, { error: "只有当前任务责任人可以转交检视意见" });
             const body = await readBody(request);
+            if (body.review_reply) return json(response, 409, { error: "请刷新页面，保存整体意见后在看板勾选交办" });
             const ids = Array.isArray(body.ids) ? body.ids.map(String) : undefined;
             return json(response, 200,
               await service.sendAnnotations(id, ids, author,
@@ -3077,19 +3235,78 @@ export function createTaskServer(
               return json(response, 409, { error: "请刷新意见后逐条处置，缺少当前意见版本" });
             }
             const annotationId = decodeURIComponent(parts[3]);
-            if (parts[4] === "reopen") return json(response, 200, await service.reopenAnnotation(
-              id, annotationId, author, Number(body.revision)));
-            return json(response, 200, service.verifyAnnotation(id, annotationId, author, false, {
-              revision: Number(body.revision), outcome: parts[4] === "verify" ? "fixed" : body.outcome,
+            if (parts[4] === "reopen") {
+              const clarification = body.clarification;
+              if (clarification !== undefined && (typeof clarification?.answer !== "string"
+                  || typeof clarification?.responded_at !== "string")) {
+                return json(response, 400, { error: "回复缺少原追问信息，请刷新后重试" });
+              }
+              if (body.rework_request !== undefined && typeof body.rework_request !== "string") {
+                return json(response, 400, { error: "返工意见必须是文本" });
+              }
+              return json(response, 200, await service.reopenAnnotation(
+                id, annotationId, author, Number(body.revision), clarification, body.rework_request));
+            }
+            return json(response, 200, service.verifyAnnotation(id, annotationId, author, false, parts[4] === "verify" ? Number(body.revision) : {
+              revision: Number(body.revision), outcome: body.outcome,
               reason: String(body.reason ?? ""),
             }));
           }
+        }
+        if (request.method === "POST" && parts.length === 5 && parts[2] === "feedback" && parts[4] === "close") {
+          service.closeMrFeedback(id, decodeURIComponent(parts[3]), viewer?.username ?? "本地用户");
+          return json(response, 200, { ok: true });
+        }
+        // 当前任务会话可用于 `/` 斜杠命令补全的 iCode Skill 列表。
+        if (request.method === "GET" && parts.length === 3 && parts[2] === "skills") {
+          return json(response, 200, await service.listTaskSkills(id));
         }
         // 任务责任人显式补充新上架的团队技能，保留原快照版本。
         if (request.method === "POST" && parts.length === 4 && parts[2] === "skills" && parts[3] === "sync") {
           return json(response, 200, await service.syncTaskSkills(id, viewer?.username ?? "本地用户"));
         }
         // 跑动中插话(本地 CLI 的 ESC 等价物):发送即打断,模型把手头
+        // 统一人工介入通道（插话 + 检视意见交办 + 确认卡退回修改）
+        if (parts[2] === "intervene") {
+          const target = service.get(id);
+          if (!target) return json(response, 404, { error: `任务 ${id} 不存在` });
+          if (request.method === "GET" && parts[3] === "queue") {
+            return json(response, 200, { items: service.listInterventionQueue(id) });
+          }
+          if (!canCollaborate(viewer, target, !!options.auth)) {
+            return json(response, 403, { error: "只有任务责任人或受邀协作者可以发送指令" });
+          }
+          if (request.method === "DELETE" && parts[3] === "queue" && parts[4]) {
+            return json(response, 200, {
+              items: service.cancelQueuedIntervention(id, decodeURIComponent(parts[4]), viewer?.username),
+            });
+          }
+          if (request.method === "POST" && parts[3] === "queue" && parts[4] && parts[5] === "promote") {
+            return json(response, 200, {
+              items: await service.promoteQueuedIntervention(id, decodeURIComponent(parts[4]), viewer?.username),
+            });
+          }
+          if (request.method === "POST" && parts.length === 3) {
+            const body = await readBody(request);
+            const references = Array.isArray(body.references)
+              ? (body.references as Array<Record<string, unknown>>).map((item) => ({
+                  kind: String(item?.kind ?? "") as SteerKnowledgeReference["kind"],
+                  directory: item?.directory === undefined ? undefined : String(item.directory),
+                  module_id: item?.module_id === undefined ? undefined : String(item.module_id),
+                  asset_id: item?.asset_id === undefined ? undefined : String(item.asset_id),
+                }))
+              : undefined;
+            const textWithAttachments = service.withConversationAttachments(id, String(body.text ?? ""), body.attachments);
+            const annotationIds = Array.isArray(body.annotation_ids) ? body.annotation_ids.map(String) : undefined;
+            const mode = body.mode === "queue" ? "queue" : "immediate";
+            return json(response, 200, await service.intervene(id, {
+              text: textWithAttachments,
+              annotation_ids: annotationIds,
+              mode,
+              references,
+            }, viewer?.username));
+          }
+        }
         // 这一轮做完就收到。权限同决定——插话也是在指挥这一单,不是围观。
         if (request.method === "POST" && parts[2] === "interrupt") {
           const target = service.get(id);
@@ -3129,6 +3346,16 @@ export function createTaskServer(
             viewer?.username ?? target.luban_account ?? "本地用户",
             String(body.text ?? ""),
           ));
+        }
+        if (request.method === "PUT" && parts[2] === "owner" && parts.length === 3) {
+          const body = await readBody(request);
+          const account = typeof body.account === "string" ? body.account.trim() : "";
+          if (options.auth && !options.auth.listUsers().some(user => user.username === account)) {
+            return json(response, 400, { error: "人员账号不存在，请重新选择责任人" });
+          }
+          const task = service.setOwner(id, account, viewer?.username ?? "本地用户");
+          options.lubanApproval?.purgeTask(id);
+          return json(response, 200, task);
         }
         if (request.method === "POST" && parts[2] === "correct-ticket" && parts.length === 3) {
           const target = service.get(id);
@@ -3365,47 +3592,46 @@ export function createTaskServer(
         // Story 只提供版本和设计定位；架构页只读平台内部 architecture.json，
         // 不接受客户端提供任意图源或文件路径。
         if (request.method === "GET" && parts[2] === "architecture" && parts.length <= 4) {
-          const load = async () => {
+          const load = () => {
             const target = storedTask(service, id);
-            if (!target) return undefined;
-            return readArchitectureStory(target, service.artifactRoot(id));
-          };
-          const loadArchify = (): string | undefined => {
-            const target = storedTask(service, id);
-            if (!target) return undefined;
-            // 主、子任务刷新都发布到各自工作区；优先读取与当前 Story 绑定的发布版本。
-            const published = readCurrentStoryArchitecture(target.workspace, readArchitectureStory(target, service.artifactRoot(id))?.content ?? "");
-            if (published) return published;
+            if (!target) return {};
             const root = service.artifactRoot(id);
-            if (!root) return undefined;
-            const path = join(root, ".mae-flow-work", target.ticket ?? target.id, "architecture.json");
-            if (!existsSync(path)) return undefined;
-            const stat = statSync(path);
-            if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return undefined;
-            return readFileSync(path, "utf8");
+            const document = readArchitectureStory(target, root);
+            if (!document || document.truncated) return { target, document };
+            const selection = selectStoryArchitecture(target.workspace, document.content, root
+              ? { path: join(root, ".mae-flow-work", target.ticket ?? target.id, "architecture.json"), workspace: root }
+              : undefined);
+            return { target, document, projection: selection.projection, path: selection.path };
           };
-          const artifact = await load();
-          if (!artifact) return json(response, 404, {
-            error: storedTask(service, id)?.parent_task_id
-              ? "尚无模块 Story，请先完成当前模块设计"
-              : "尚无全局 Story，请先完成主任务分析",
-          });
-          if (artifact.truncated) return json(response, 413, { error: "Story 超过读取上限，请先阅读完整文档" });
-          const architecture = loadArchify();
-          const projection = storyArchitecture(artifact.content, architecture);
+          const { target, document, projection, path } = load();
+          if (!target) return json(response, 404, { error: `任务 ${id} 不存在` });
+          if (!document) return json(response, 404, { error: target.parent_task_id
+            ? "尚无模块 Story，请先完成当前模块设计" : "尚无全局 Story，请先完成主任务分析" });
+          if (!projection) return json(response, 413, { error: "Story 超过读取上限，请先阅读完整文档" });
           response.setHeader("cache-control", "no-store");
-          if (parts.length === 3) return json(response, 200, {
-            ...projection, renderer: ARCHIFY_COMMIT,
-            diagrams: projection.diagrams.map(({ source: _source, ...diagram }) => diagram),
-          });
+          if (parts.length === 3) {
+            const generation = !projection.diagrams.length && !service.historyMutationInProgress(id)
+              ? service.overallStories.ensureArchitecture(id, document.content) : undefined;
+            const invalid = projection.warnings.filter(message => /^平台架构产物(?:第|：)/.test(message)
+              && !message.endsWith("图源对应的 Story 版本已经变化"));
+            const warnings = projection.warnings.filter(message => !invalid.includes(message));
+            if (invalid.length) {
+              if (path) reportDataIntegrity(service.options.dataDir, path,
+                invalid.join("；"), { area: "architecture", operation: "读取架构图", task_id: id, module_id: target.business_module?.id });
+              addDataIntegrityNotice(warnings);
+            }
+            return json(response, 200, { ...projection, warnings, generation, renderer: ARCHIFY_COMMIT,
+              diagrams: projection.diagrams.map(({ source: _source, ...diagram }) => diagram) });
+          }
           if (url.searchParams.get("revision") !== projection.revision) {
             return json(response, 409, { error: "Story 已更新，请刷新架构图" });
           }
           const diagram = projection.diagrams.find((item) => item.id === parts[3]);
           if (!diagram) return json(response, 404, { error: "当前 Story 中没有这张图" });
-          const result = await renderArchify(diagram.source);
-          const after = await load();
-          if (!after || after.content !== artifact.content || loadArchify() !== architecture) {
+          // 只优化平台生成图的展示布局；手写图保持原坐标。
+          const result = await renderArchifyForDisplay(diagram.source,
+            diagram.id === "archify-module-collaboration" ? relayoutSemanticArchitecture : undefined);
+          if (load().projection?.revision !== projection.revision) {
             return json(response, 409, { error: "生成期间 Story 或平台图源已更新，请刷新架构图" });
           }
           return json(response, 200, { ...result, revision: projection.revision });
@@ -3423,6 +3649,7 @@ export function createTaskServer(
             publishedStory: !!currentStoryFile(target.workspace),
             analysisStory: target.requirement_graph && !target.parent_task_id && !isMainTaskDelivery(target)
               ? `${target.ticket ?? target.id}/story.md` : undefined,
+            singleUnitDelivery: isMainTaskDelivery(target),
           };
           if (parts.length === 3) {
             // 代码现场尚未 init 时也可能已有任务级流水线补证材料；两路

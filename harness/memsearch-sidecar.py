@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """任务记忆检索旁路进程(docs/knowledge-memory-design.md §7)。
 
-宿主是 Node,memsearch 是 Python;CLI 每次冷启动要重载 ONNX 模型(内网实测
+宿主是 Node,memsearch 是 Python;CLI 每次冷启动要重载 ONNX 模型(私有网络实测
 2.8s、本机 1.4s),所以常驻:宿主起我一次,stdin 一行一个 JSON 请求,stdout
 一行一个 JSON 应答,按 id 配对。四个动作:
 
@@ -30,7 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from knowledge_retrieval import retrieve, index_document
-from memory_runtime import Scheduler, local_client_options, phase, check_deadline
+from memory_runtime import Scheduler, local_client_options, phase, check_deadline, work_window
 from memory_embedding import onnx_options, BoundedEmbedding, EMBEDDING_BATCH_SIZE
 from memory_limits import ResourceGuard, limit_address_space, resident_bytes
 
@@ -51,6 +51,10 @@ MEMORY_ID = re.compile(r"^(c-[a-z0-9]+-[a-f0-9]+)\.md$")
 def memory_id_of(source: str) -> str:
     match = MEMORY_ID.match(Path(source).name)
     return match.group(1) if match else ""
+
+
+def indexed_file_stamp(stat: os.stat_result) -> str:
+    return f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
 
 
 def read_front(path: Path) -> dict:
@@ -113,21 +117,30 @@ class Sidecar:
         return {"ok": True, "corpus": str(self.corpus), "rss_bytes": resident_bytes()}
 
     async def ingest(self, req: dict) -> dict:
-        path = Path(str(req.get("path", ""))).expanduser().resolve()
-        if not str(path).startswith(str(self.corpus) + os.sep):
-            raise ValueError("只索引语料目录里的文件")
-        if not path.is_file():
-            raise ValueError(f"文件不存在: {path}")
-        if not self.indexable(path):
-            return {"ok": True, "chunks": 0}
+        with work_window():
+            path = Path(str(req.get("path", ""))).expanduser().resolve()
+            if not str(path).startswith(str(self.corpus) + os.sep):
+                raise ValueError("只索引语料目录里的文件")
+            if not path.is_file():
+                raise ValueError(f"文件不存在: {path}")
+            if not self.indexable(path):
+                return {"ok": True, "chunks": 0}
         count = await self.ensure_indexed(path)
-        return {"ok": True, "chunks": count, "sections": len(self.ms._store.hashes_by_source(str(path)))}
+        with work_window():
+            sections = len(self.ms._store.hashes_by_source(str(path)))
+        return {"ok": True, "chunks": count, "sections": sections}
 
     async def reindex(self, _req: dict) -> dict:
         # 候选留档不参与向量索引。旧索引命中仍由搜索和 Cloud 正本过滤。
         count = 0
-        for path in self.corpus.rglob("*.md"):
-            if self.indexable(path):
+        paths = self.corpus.rglob("*.md")
+        while True:
+            with work_window():
+                path = next(paths, None)
+                if path is None:
+                    break
+                eligible = self.indexable(path)
+            if eligible:
                 count += await self.ensure_indexed(path)
                 if self.yield_reads:
                     await self.yield_reads()
@@ -148,19 +161,21 @@ class Sidecar:
         return {"ok": True, "chunks": len(hashes)}
 
     async def ensure_indexed(self, path: Path) -> int:
-        stat = path.stat()
-        fingerprint = (stat.st_mtime_ns, stat.st_size)
-        cache = getattr(self, "_indexed_files", {})
-        if cache.get(str(path)) == fingerprint:
-            return 0
+        with work_window():
+            stat = path.stat()
+            fingerprint = indexed_file_stamp(stat)
+            cache = getattr(self, "_indexed_files", {})
+            if cache.get(str(path)) == fingerprint:
+                return 0
         with phase("index_ms"):
             count = await index_document(self.ms, path, checkpoint=self.yield_reads)
-        check_deadline()
         # If edited during indexing, do not mark the new revision as ready.
-        if (path.stat().st_mtime_ns, path.stat().st_size) != fingerprint:
-            raise RuntimeError("索引期间文档已修改，需要按新版本重试")
-        cache[str(path)] = fingerprint
-        self._indexed_files = cache
+        with work_window():
+            stat = path.stat()
+            if indexed_file_stamp(stat) != fingerprint:
+                raise RuntimeError("索引期间文档已修改，需要按新版本重试")
+            cache[str(path)] = fingerprint
+            self._indexed_files = cache
         return count
 
     def indexable(self, path: Path) -> bool:
@@ -187,6 +202,9 @@ class Sidecar:
                 raise ValueError("sources 必须是数组")
             paths = [Path(item["path"]) for item in supplied] if supplied is not None else self.corpus.rglob("*.md")
             supplied_ids = {str(Path(item["path"]).resolve()): item["id"] for item in supplied or []}
+            restored = {str(Path(item["path"]).resolve()): item["indexed_file"] for item in supplied or []
+                        if isinstance(item.get("indexed_file"), str)}
+            schedule_missing = req.get("schedule_missing", True)
             for path in paths:
                 check_deadline()
                 path = path.resolve()
@@ -213,14 +231,19 @@ class Sidecar:
             # in small background batches and excluded until their current revision
             # is ready, so stale snippets cannot be presented as the new document.
             pending = []
+            cache = getattr(self, "_indexed_files", {})
             for source in list(sources):
                 path = Path(source)
                 stat = path.stat()
-                if getattr(self, "_indexed_files", {}).get(source) != (stat.st_mtime_ns, stat.st_size):
+                fingerprint = indexed_file_stamp(stat)
+                if restored.get(source) == fingerprint:
+                    cache[source] = fingerprint
+                if cache.get(source) != fingerprint:
                     pending.append(source)
                     del sources[source]
-                    if self.schedule_index:
+                    if schedule_missing and self.schedule_index:
                         self.schedule_index(path)
+            self._indexed_files = cache
         if pending and not sources:
             return {"error": "相关知识索引正在准备，请稍后重试", "pending_sources": len(pending)}
         check_deadline()
@@ -232,8 +255,8 @@ class Sidecar:
             if not self.indexable(Path(source)):
                 continue
             stat = Path(source).stat()
-            if self._indexed_files.get(source) != (stat.st_mtime_ns, stat.st_size):
-                if self.schedule_index:
+            if self._indexed_files.get(source) != indexed_file_stamp(stat):
+                if schedule_missing and self.schedule_index:
                     self.schedule_index(Path(source))
                 continue
             front = sources[source]

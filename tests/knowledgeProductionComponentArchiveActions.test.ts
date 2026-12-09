@@ -44,8 +44,8 @@ async function archiveBrowserContract(scenario: "manual" | "switch" | "unpublish
     stop(); fs.rmSync(dir, { recursive: true, force: true });
   }
 }
-test("生产线验收5/8/10/14：桌面手动归档只导出正式版本，创建MR即结束，多仓失败仅重试失败仓", { timeout: 70_000, skip: !fs.existsSync(chrome) && "需要 Chrome" }, () => archiveBrowserContract());
+test("生产线验收5/8/10/14：桌面组件归档导出正式版本、领域 MR 提交选中候选，创建MR即结束，多仓失败仅重试失败仓", { timeout: 70_000, skip: !fs.existsSync(chrome) && "需要 Chrome" }, () => archiveBrowserContract());
 test("生产线验收2/5/10：归档等待中换任务不继承busy，迟到旧结果不覆盖或释放新操作", { timeout: 70_000, skip: !fs.existsSync(chrome) && "需要 Chrome" }, () => archiveBrowserContract("switch"));
 test("生产线验收5/10/14：无正式知识不请求归档预览，平台发布后只在用户点击时读取新事实", { timeout: 70_000, skip: !fs.existsSync(chrome) && "需要 Chrome" }, () => archiveBrowserContract("unpublished"));
 test("组件110项能力归档：桌面直接指定仓内相对目录，预览完成后确认并创建MR", { timeout: 70_000, skip: !fs.existsSync(chrome) && "需要 Chrome" }, () => archiveBrowserContract("paths"));
-test("领域重新创建MR：跨路径确认窗口保留本次单号和描述，旧预览不覆盖新输入", { timeout: 70_000, skip: !fs.existsSync(chrome) && "需要 Chrome" }, () => archiveBrowserContract("issue"));
+test("领域创建MR：路径确认保留本次单号和描述，旧预览不覆盖新输入", { timeout: 70_000, skip: !fs.existsSync(chrome) && "需要 Chrome" }, () => archiveBrowserContract("issue"));

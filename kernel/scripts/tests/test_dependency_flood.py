@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """依赖目录不能被当成交付内容灌进任务卡与面板。
 
-内网实战:grill-critic 的任务卡里出现"### 未跟踪文件:
+私有网络实战:grill-critic 的任务卡里出现"### 未跟踪文件:
 node_modules/@fission-ai/openspec/dist/cli/index.js"无穷重复,Agent 当场卡死。
 
 根因是 `git ls-files --others --exclude-standard` 只认 .gitignore——仓里没忽略

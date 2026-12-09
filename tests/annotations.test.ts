@@ -13,8 +13,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readJson } from "../src/jsonBody.ts";
-import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -34,6 +35,7 @@ import { createTaskServer } from "../src/server.ts";
 import type { AddressInfo } from "node:net";
 import { LocalAuth } from "../src/auth.ts";
 import { FakeLubanServer, Notifier } from "../src/notifier.ts";
+import { DIFF_NAME } from "../src/artifacts.ts";
 
 function store(): AnnotationStore {
   return new AnnotationStore(
@@ -46,7 +48,7 @@ function seed(
   over: Partial<Annotation> = {},
 ): Annotation {
   return target.add({
-    author: over.author ?? "developer",
+    author: over.author ?? "demo-owner",
     artifact: over.artifact ?? "REQ-1/spec.md",
     file: over.file ?? "spec.md",
     line: over.line ?? 42,
@@ -239,6 +241,41 @@ test("重复原文即使占着旧行号也不能冒充唯一命中", () => {
   assert.equal(check.state, "ambiguous");
 });
 
+test("工作台能定位整仓差异截断之后的代码批注，并读取新的未提交变化", async () => {
+  const service = new TaskService({
+    dataDir: mkdtempSync(join(tmpdir(), "mfc-anno-file-diff-")),
+    provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
+  });
+  try {
+    const summary = service.create("查看代码差异", { deferQueue: true });
+    const internal = (service as any).tasks.get(summary.id);
+    const repo = join(summary.workspace, "repo");
+    mkdirSync(repo, { recursive: true });
+    internal.cwd = repo;
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    git("init", "-q");
+    writeFileSync(join(repo, "a-large.txt"), "old\n");
+    writeFileSync(join(repo, "z-code.ts"), "before\n");
+    git("add", ".");
+    git("-c", "user.name=Fixture", "-c", "user.email=test@example.test", "commit", "-qm", "baseline");
+    writeFileSync(join(repo, ".mae-flow.json"), JSON.stringify({ step_heads: { branch_create: git("rev-parse", "HEAD") } }));
+    writeFileSync(join(repo, "a-large.txt"), "large line\n".repeat(55_000));
+    writeFileSync(join(repo, "z-code.ts"), "const reviewed = true;\n");
+    const note = service.addAnnotation(summary.id, {
+      author: "reviewer", artifact: DIFF_NAME, file: "z-code.ts", kind: "code",
+      line: 1, anchor: "const reviewed = true;", note: "核对这个分支",
+    });
+
+    const first = await service.listAnnotationsAsync(summary.id);
+    assert.deepEqual(first.checks.find(check => check.id === note.id), { id: note.id, state: "hit", line: 1 });
+    writeFileSync(join(repo, "z-code.ts"), "// moved\nconst reviewed = true;\n");
+    const second = await service.listAnnotationsAsync(summary.id);
+    assert.deepEqual(second.checks.find(check => check.id === note.id), { id: note.id, state: "moved", line: 2 });
+  } finally {
+    await service.shutdown();
+  }
+});
+
 test("需求原文批注直接锚定任务快照，现场不存在也能跟随新行号", async () => {
   const service = new TaskService({
     dataDir: mkdtempSync(join(tmpdir(), "mfc-anno-requirement-")),
@@ -307,8 +344,8 @@ test("append-only:软删留痕、已送出可移出看板、半行 JSON 只丢�
   const yours = seed(target, "别人写的", { author: "wangwu" });
 
   // 只能删自己的:替别人删等于替他改主意
-  assert.throws(() => target.drop(yours.id, "developer"), AnnotationError);
-  target.drop(mine.id, "developer");
+  assert.throws(() => target.drop(yours.id, "demo-owner"), AnnotationError);
+  target.drop(mine.id, "demo-owner");
   assert.deepEqual(target.drafts().map((item) => item.id), [yours.id]);
   // 软删留痕:记录还在,只是不再是 draft
   assert.equal(target.list().find((item) => item.id === mine.id)?.status,
@@ -660,13 +697,13 @@ test("检视闭环:确认通过收口,返工退回草稿再送一轮", () => {
   target.markSent([first.id], "interrupt");
 
   // 通过:状态落 verified,不再出现在待送出里
-  const verified = target.verify(first.id, "developer");
+  const verified = target.verify(first.id, "demo-owner");
   assert.equal(verified.status, "verified");
   assert.ok(verified.verified_at);
   assert.equal(target.drafts().length, 0);
 
   // 返工:退回 draft,轮次 +1,锚点可更新且历史留档
-  const reopened = target.reopen(first.id, "developer",
+  const reopened = target.reopen(first.id, "demo-owner",
     { line: 50, anchor: "掩码保留后四位(新写法)" });
   assert.equal(reopened.status, "draft");
   assert.equal(reopened.rework, 1);
@@ -683,7 +720,7 @@ test("检视闭环:确认通过收口,返工退回草稿再送一轮", () => {
 
   // 边界:草稿没有可裁决的改动;别人的意见不能替裁
   const draft = seed(target, "另一条");
-  assert.throws(() => target.verify(draft.id, "developer"), /没有可裁决/);
+  assert.throws(() => target.verify(draft.id, "demo-owner"), /没有可裁决/);
   target.markSent([draft.id], "decision");
   assert.throws(() => target.verify(draft.id, "路人"), /只能由他裁决/);
 });
@@ -707,7 +744,7 @@ test("逐条回执:按 revision 追加留痕,返工后旧回应不能冒充新�
   assert.equal(target.list()[0].response?.fixed_sha, "abc123",
     "append-only 台账重放后回应仍须存在");
 
-  const reopened = target.reopen(note.id, "developer");
+  const reopened = target.reopen(note.id, "demo-owner");
   assert.equal(reopened.response, undefined, "返工必须清掉上一轮机器回应");
   target.markSent([note.id], "review_repair");
   assert.throws(() => target.respond(note.id, {
@@ -760,7 +797,7 @@ test("批注随决定提交:只送决定者自己的草稿,旁观记录不越权
       () => service.get(id)?.status === "waiting_for_human", "任务等人");
 
     const one = service.addAnnotation(id, {
-      author: "developer", artifact: "REQ-1/spec.md", file: "SmsHandler.java",
+      author: "demo-owner", artifact: "REQ-1/spec.md", file: "SmsHandler.java",
       line: 23, anchor: "retry(3)", note: "重试只该对网关失败生效",
       kind: "code",
     });
@@ -776,7 +813,7 @@ test("批注随决定提交:只送决定者自己的草稿,旁观记录不越权
       state_version: waiting.state_version,
       decision: "需要修改",
       annotation_ids: [one.id],
-      actor: "developer",
+      actor: "demo-owner",
     });
     const durable = (service as any).tasks.get(id).humanGate.get(waiting.waiting_id);
     assert.deepEqual(durable.continuation.annotation_versions,
@@ -843,7 +880,7 @@ test("未闭环检视意见不能随直接提交分支越过返工", async () =>
     await until(
       () => service.get(id)?.status === "waiting_for_human", "任务等人");
     const note = service.addAnnotation(id, {
-      author: "developer", artifact: "未提交改动", file: "SmsHandler.java",
+      author: "demo-owner", artifact: "未提交改动", file: "SmsHandler.java",
       line: 23, anchor: "retry(3)", note: "这里只重试网关错误", kind: "code",
     });
 
@@ -863,7 +900,7 @@ test("未闭环检视意见不能随直接提交分支越过返工", async () =>
       state_version: waiting.state_version,
       decision: "代码无需调整，继续提交",
     }), (error) => error instanceof TaskControlError
-      && /仍有 1 条检视意见未闭环.*建议选择.*需要调整代码/.test(error.message));
+      && /还有 1 条检视意见未闭环.*逐条处理/.test(error.message));
 
     assert.equal(service.get(id)?.status, "waiting_for_human",
       "矛盾决定不能消费等待卡");
@@ -874,8 +911,8 @@ test("未闭环检视意见不能随直接提交分支越过返工", async () =>
   }
 });
 
-test("MR 修复轮的意见不拦内核中途的确认卡:作者只能在最终推送卡上闭环", async () => {
-  // 内网实锤 2026-09-04:9 条意见经修复通道送出,Agent 中途举卡说全闭环,
+test("人工阶段检视不会越过已交办给 MR 修复轮的意见", async () => {
+  // 私有网络实锤 2026-09-04:9 条意见经修复通道送出,Agent 中途举卡说全闭环,
   // 责任人点确认被"未闭环不能放行"拦下,作者又因回执未登记点不了通过,
   // 只剩"需要调整"。拦截只能放在人能闭环的地方——最终推送确认卡。
   const kernelRoot = mkdtempSync(join(tmpdir(), "mfc-anno-kernel-"));
@@ -913,7 +950,7 @@ test("MR 修复轮的意见不拦内核中途的确认卡:作者只能在最终�
     await until(
       () => service.get(id)?.status === "waiting_for_human", "任务等人");
     const note = service.addAnnotation(id, {
-      author: "developer", artifact: "未提交改动", file: "SmsHandler.java",
+      author: "demo-owner", artifact: "未提交改动", file: "SmsHandler.java",
       line: 23, anchor: "retry(3)", note: "这里只重试网关错误", kind: "code",
     });
     const internal = (service as any).tasks.get(id);
@@ -921,23 +958,14 @@ test("MR 修复轮的意见不拦内核中途的确认卡:作者只能在最终�
     (service.options as any).host = { kernelRoot, repoPath: "/unused" };
     // 模拟 MR 已开、意见经修复通道送出:回执要等本轮结束,作者此刻点不了通过。
     (service as any).annotations(internal)
-      .markSent([note.id], "review_repair", "developer");
+      .markSent([note.id], "review_repair", "demo-owner");
     (service as any).persist(internal);
     const waiting = service.get(id)!.waiting!;
-    let rejected: unknown;
-    try {
-      await service.decide(id, {
-        state_version: waiting.state_version,
-        decision: "代码无需调整，继续提交",
-      });
-    } catch (error) {
-      rejected = error;
-    }
-    assert.ok(!(rejected instanceof TaskControlError)
-      || !/未闭环/.test(rejected.message),
-      `中途确认卡不该被修复轮意见拦下:${String(rejected)}`);
-    assert.equal(service.listAnnotations(id).items[0].status, "sent",
-      "意见仍在账上,等最终推送卡上由作者闭环");
+    await assert.rejects(service.decide(id, {
+      state_version: waiting.state_version,
+      decision: "代码无需调整，继续提交",
+    }), /还有 1 条检视意见未闭环/);
+    assert.equal(service.listAnnotations(id).items[0].status, "sent");
   } finally {
     await model.stop();
   }
@@ -1040,7 +1068,7 @@ test("批注已主动送达后，检视决定的补充说明仍可提交且不�
     const id = service.create("主动批注后继续检视").id;
     await until(() => model.requests.length >= 1, "模型开跑");
     const note = service.addAnnotation(id, {
-      author: "developer", artifact: "未提交改动", file: "SmsHandler.java",
+      author: "demo-owner", artifact: "未提交改动", file: "SmsHandler.java",
       line: 23, anchor: "retry(3)", note: "这里只重试网关错误", kind: "code",
     });
     await service.sendAnnotations(id, [note.id]);
@@ -1101,7 +1129,7 @@ test("重锚定:缩进不同也算命中——两边必须一把尺子量", () =
 });
 
 test("重锚定:渲染吃掉的 markdown 语法不该被判成原文消失", () => {
-  // 2026-08-20 内网实锤:锚点是页面渲染后的 textContent,**加粗**、
+  // 2026-08-20 私有网络实锤:锚点是页面渲染后的 textContent,**加粗**、
   // `行内代码`、[链接]、表格 |、标题 # 的语法字符全被渲染剥掉;拿这份
   // "干净文本"回源文件搜,批注刚圈上(还没送给 agent)就被判"原位置
   // 内容已删除,请核查"。
@@ -1154,7 +1182,7 @@ test("重锚定:跨行代码块的整块锚点刚创建时不能立刻 gone", ()
 test("划选一块:整块原文给模型看、跨行行号如实抬头、超长截断;定位仍靠首行", () => {
   const target = store();
   const base = {
-    author: "developer", artifact: "REQ-1/spec.md", file: "spec.md",
+    author: "demo-owner", artifact: "REQ-1/spec.md", file: "spec.md",
     line: 3, anchor: "背景:先看渠道开关", kind: "doc" as const,
   };
   const item = target.add({ ...base, line_end: 5, note: "这一整段记下来",
@@ -1174,13 +1202,13 @@ test("划选一块:整块原文给模型看、跨行行号如实抬头、超长�
 test("记为记忆可以只圈不写;交给人的意见仍必须有内容", () => {
   const target = store();
   const silent = target.add({
-    author: "developer", artifact: "REQ-1/spec.md", file: "spec.md", line: 3,
+    author: "demo-owner", artifact: "REQ-1/spec.md", file: "spec.md", line: 3,
     anchor: "背景:先看渠道开关", kind: "doc", route: "memory", note: "   ",
   });
   assert.equal(silent.note, "");
   assert.equal(silent.status, "verified");
   assert.throws(() => target.add({
-    author: "developer", artifact: "REQ-1/spec.md", file: "spec.md", line: 3,
+    author: "demo-owner", artifact: "REQ-1/spec.md", file: "spec.md", line: 3,
     anchor: "背景:先看渠道开关", kind: "doc", note: "",
   }), /批注内容不能为空/);
 });
@@ -1192,7 +1220,7 @@ test("追问留档:作者改字重提时 Agent 的问题不随回执抹掉,下�
   target.respond(item.id, {
     outcome: "needs_clarification", summary: "空值指的是入参还是返回值？", evidence: [],
   });
-  const edited = target.edit(item.id, "空值指入参:入参为空时返回空列表", "developer");
+  const edited = target.edit(item.id, "空值指入参:入参为空时返回空列表", "demo-owner");
   assert.equal(edited.status, "draft", "改字即退回待提交");
   assert.equal(edited.response, undefined);
   assert.deepEqual(edited.clarifications?.map((row) => row.question),
@@ -1254,4 +1282,16 @@ test("跨行代码原文保留换行，重复首行通过整块原文定位", ()
   assert.equal(check.state, "moved");
   assert.equal(check.line, 4);
   assert.equal(check.line_end, 6);
+});
+
+test("普通代码任务可以核对只有 Git 而没有内核标记的仓库，多个候选时不猜", async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), "mfc-plain-git-review-"));
+  const service = new TaskService({ dataDir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
+  t.after(async () => { await service.shutdown(); rmSync(dataDir, { recursive: true, force: true }); });
+  const task = service.create("库存标签", { account: "owner" });
+  const root = join(task.workspace, "repo");
+  mkdirSync(join(root, ".git"), { recursive: true });
+  assert.equal(realpathSync(service.artifactRoot(task.id)!), realpathSync(root));
+  mkdirSync(join(task.workspace, "other", ".git"), { recursive: true });
+  assert.equal(service.artifactRoot(task.id), undefined);
 });

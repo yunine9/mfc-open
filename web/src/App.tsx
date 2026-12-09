@@ -1,9 +1,10 @@
 import { issueSessionPath } from "./issues/issueLink";
 import { isReviewTaskEnded } from "../../src/reviewParticipation";
+import { taskAwaitingDecision } from "../../src/requirementRevisionState";
 import { KnowledgeAnswerPage, openKnowledgeAnswer } from "./KnowledgeAnswerPage";
 import { KnowledgeLibrary } from "./KnowledgeLibrary";
 import { PeopleProvider, PersonName, usePersonName } from "./People";
-import { DeliveryAnalytics } from "./DeliveryAnalytics";
+import { defaultDeliveryAnalyticsTab, DeliveryAnalytics, type DeliveryAnalyticsTab } from "./DeliveryAnalytics";
 /**
  * 管理员默认看团队全局，开发默认直达我的需求；
  * 登录身份决定任务归属与操作权限，任务事实仍来自服务端。
@@ -34,9 +35,9 @@ import {
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
-  createUser, deleteUser, getBuildInfo, getIssueAutoClaimNextRun, getLaunchOptions, getSession, getTask, isIssueActive, listAllIssues, listIssues, listMyReviews, listTasks, listUsers,
-  login, logout, putCommitter, putMyIssueAutoClaim, putUserDisplayName, resetUserPassword,
-  type AuthUser, type IssueSummary, type TaskStatus, type TaskSummary,
+  createUser, deleteUser, getBuildInfo, getIssueAutoClaimNextRun, getIssueListCounts, getLaunchOptions, getSession, getTask, listIssueCards, listMyReviews, listTasks, listUsers,
+  login, logout, putCommitter, putMyIssueAutoClaim, putUserDisplayName, resetUserPassword, searchRequirementIds, TaskReadError,
+  type AuthUser, type IssueListCounts, type IssueListRow, type TaskStatus, type TaskSummary,
   type ReviewRequest, type UserRole,
 } from "./api";
 import type { IssueChildTab } from "./issues/IssueBoard";
@@ -50,10 +51,10 @@ import { SettingsBoard } from "./SettingsView";
 import { GitTokenCard } from "./GitTokenCard";
 import { LubanTokenCard } from "./LubanTokenCard";
 import { PersonalModelsCard } from "./PersonalModelsCard";
+import { PersonalThinkingSetting } from "./PersonalThinkingSetting";
 import {
   getMoonlightPreview,
   putMoonlight,
-  putPersonalPushConfirmation,
   putIssueInterventionTier,
 } from "./api";
 import { ConfigurationCenter } from "./ConfigurationCenter";
@@ -66,7 +67,7 @@ import {
   matchesTeamScope,
   responsibleOf,
   teamDeliveryBreakdown,
-  teamDeliveryStatusGroup,
+  teamDeliveryTaskStatusGroup,
   type TeamDeliveryBreakdown,
   type TeamScope,
   type TeamTask,
@@ -77,7 +78,7 @@ import {
   launchGateCopy,
   type LaunchGateState,
 } from "./launchGate";
-import { startVisiblePolling } from "./visiblePolling";
+import { startVisiblePolling, startVisibleRequestPolling } from "./visiblePolling";
 import { KnowledgeAssetsWorkspace } from "./KnowledgeAssets";
 import { WishWall, type WishWallDraft } from "./WishWall";
 import { QuickWishButton } from "./WishQuickCreate";
@@ -205,7 +206,7 @@ function workspacePath(taskId: string, reviewId = ""): string {
     + (reviewId ? `/review/${encodeURIComponent(reviewId)}` : "");
 }
 
-/** 问题会话工作台深链(/issues/:id,通知服务通知的落点)。匹配返回会话
+/** 问题会话工作台深链(/issues/:id,小协作平台通知的落点)。匹配返回会话
  * id,其余路径返回空串。 */
 function readIssueRoute(): string {
   const match = location.pathname.match(/^\/(?:issues|pipeline-repairs)\/([^/]+)\/?$/);
@@ -217,26 +218,6 @@ function readIssueRoute(): string {
  * 同事,登录后落到页签本身(台账没有单条详情页,整页即深链落点)。 */
 function readEnvironmentRoute(): boolean {
   return /^\/(?:environments|configuration)\/?$/.test(location.pathname);
-}
-
-export type WorkspaceTargetResolution =
-  | { kind: "pending" }
-  | { kind: "missing" }
-  | { kind: "ready"; task: TaskSummary };
-
-/** 深链只能在任务目录完成一次权威读取后判失效。`tasks.length` 不能充当
- * “已加载”标记：一个完全没有任务的新账号，合法结果本来就是空数组。 */
-export function resolveWorkspaceTarget(
-  taskId: string,
-  openedTaskId: string,
-  tasks: TaskSummary[],
-  taskListLoaded: boolean,
-): WorkspaceTargetResolution {
-  if (!taskId || openedTaskId === taskId || !taskListLoaded) {
-    return { kind: "pending" };
-  }
-  const task = tasks.find((candidate) => candidate.id === taskId);
-  return task ? { kind: "ready", task } : { kind: "missing" };
 }
 
 function initialView(user: AuthUser): View {
@@ -260,29 +241,18 @@ function initialView(user: AuthUser): View {
   return "mine";
 }
 
-/** 人工介入程度(用户拍板:一个旋钮说清,不做任务粒度设置)。
- * 两个正交轴合成四档:过程节点停不停,推送前给不给人看变更清单。
- * 2026-09 按流剥离:需求交付与问题处理各一对轴、独立取值互不带动,
- * 同一张四档卡在设置页各渲染一份。需求侧月光转开仍走预览/是否处理
- * 当前待办的既有流程(存量待办可一并清扫);问题侧闸卡现读现判,
- * 开闸不追溯,已在等待的卡仍等真人。MR 人工合入与流水线绑 SHA 不归
- * 此旋钮,始终生效。 */
 const INTERVENTION_PRESETS = [
-  { key: "full", moonlight: false, push: true, title: "全程把关", isDefault: true,
-    detail: "过程问你 · 推送问你" },
-  { key: "process", moonlight: false, push: false, title: "只问过程", isDefault: false,
-    detail: "过程问你 · 推送直走" },
-  { key: "delivery", moonlight: true, push: true, title: "只问推送", isDefault: false,
-    detail: "过程自动 · 推送问你" },
-  { key: "auto", moonlight: true, push: false, title: "全自动", isDefault: false,
-    detail: "过程自动 · 推送直走" },
+  { moonlight: false, title: "全程把关", isDefault: true,
+    detail: "过程节点等你确认，代码自动推送" },
+  { moonlight: true, title: "全自动", isDefault: false,
+    detail: "自动处理可代答的过程节点，代码自动推送" },
 ] as const;
 
-/** 问题处理介入档位(ADR-0019):三档,与需求交付四档互不带动,
+/** 问题处理介入档位(ADR-0019):三档,与需求交付独立,
  * 缺省二档。 */
 const ISSUE_INTERVENTION_TIERS = [
   { key: "1", title: "全自动", isDefault: false,
-    detail: "零介入 · 缺网管环境仍举卡 · 一路跑到 MR 变绿才提醒" },
+    detail: "零介入 · 缺服务环境仍举卡 · 一路跑到 MR 变绿才提醒" },
   { key: "2", title: "优先报告", isDefault: true,
     detail: "只在报告检视停一次 · 其余直达变绿" },
   { key: "3", title: "优先对齐", isDefault: false,
@@ -309,62 +279,36 @@ function InterventionSetting({
   onChanged: (patch: Partial<AuthUser>) => Promise<void>;
 }) {
   const [moon, setMoon] = useState(!!session.moonlight);
-  const [push, setPush] = useState(session.push_confirmation !== false);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
-  const current = INTERVENTION_PRESETS
-    .find((preset) => preset.moonlight === moon && preset.push === push)!;
+  const current = INTERVENTION_PRESETS.find(preset => preset.moonlight === moon)!;
   async function select(preset: typeof INTERVENTION_PRESETS[number]) {
-    if (busy || preset.key === current.key) return;
+    if (busy || preset.moonlight === moon) return;
     setBusy(true);
     try {
-      const notes: string[] = [];
-      let nextMoon = moon;
-      let nextPush = push;
-      if (preset.moonlight !== moon) {
-        let includeCurrent = false;
-        let expectedEligible: number | undefined;
-        if (preset.moonlight) {
-          const preview = await getMoonlightPreview();
-          expectedEligible = preview.eligible;
-          if (preview.eligible > 0) {
-            // 二选一不是真假确认:两个语义化按钮直接说清各自后果,
-            // 不再借浏览器框的"确定/取消"让人读小字猜(spec #52/T3)。
-            includeCurrent = await confirmDialog({
-              title: "切换到「月光」档",
-              message: <>过程自动放行默认仅对后续节点生效。当前有
-                {" "}{preview.eligible} 项可自动处理
-                {preview.blocked_annotations > 0
-                  ? <>，另有 {preview.blocked_annotations}
-                    项因存在检视意见不会自动放行</>
-                  : null}。</>,
-              cancelLabel: "仅对后续节点生效",
-              confirmLabel: "连当前待办一起处理",
-            });
-          }
+      let includeCurrent = false;
+      let expectedEligible: number | undefined;
+      if (preset.moonlight) {
+        const preview = await getMoonlightPreview();
+        expectedEligible = preview.eligible;
+        if (preview.eligible > 0) {
+          includeCurrent = await confirmDialog({
+            title: "切换到「全自动」",
+            message: <>过程节点默认只对后续自动处理。当前有 {preview.eligible} 项可以一并自动处理
+              {preview.blocked_annotations > 0 && <>，另有 {preview.blocked_annotations} 项含检视意见的待办仍需人工处理</>}。</>,
+            cancelLabel: "仅对后续生效",
+            confirmLabel: "同时处理当前待办",
+          });
         }
-        const result = await putMoonlight(
-          preset.moonlight, includeCurrent, expectedEligible);
-        nextMoon = result.moonlight;
-        setMoon(result.moonlight);
-        notes.push(result.moonlight
-          ? (result.swept > 0
-              ? `过程节点已自动放行，并处理 ${result.swept} 项当前待办`
-              : result.blocked_annotations > 0
-                ? `过程节点对后续生效；${result.blocked_annotations} 项含检视意见的待办仍需人工处理`
-                : "过程节点对后续生效，当前待办保持不变")
-          : "过程节点恢复等你拍板");
       }
-      if (preset.push !== push) {
-        const user = await putPersonalPushConfirmation(preset.push);
-        nextPush = user.push_confirmation !== false;
-        setPush(nextPush);
-        notes.push(nextPush
-          ? "后续每次推送前会先给你看变更清单,确认一次放行一次"
-          : "后续推送不再等待清单确认;已在等确认的任务点一下确认即可");
-      }
-      setNote(notes.join("；"));
-      await onChanged({ moonlight: nextMoon, push_confirmation: nextPush });
+      const result = await putMoonlight(preset.moonlight, includeCurrent, expectedEligible);
+      setMoon(result.moonlight);
+      setNote(result.moonlight
+        ? result.swept > 0
+          ? `已自动处理 ${result.swept} 项当前待办`
+          : "后续可代答的过程节点将自动处理"
+        : "过程节点恢复等你确认");
+      await onChanged({ moonlight: result.moonlight });
     } catch (cause) {
       setNote(String((cause as Error).message ?? cause));
     } finally { setBusy(false); }
@@ -375,15 +319,14 @@ function InterventionSetting({
       <div><h2 id="approval-setting-title" className="m-0 text-[19px] tracking-[-0.025em] text-(--text-strong)">人工介入程度 · 需求交付</h2></div>
       <span className="rounded-full border border-(--accent)/20 bg-(--accent-soft) px-[9px] py-[5px] text-sm font-bold text-(--accent) max-[480px]:col-start-2 max-[480px]:justify-self-start">当前：{current.title}</span>
     </header>
-    <p className="my-3.5 text-sm text-(--muted)">一处设定，需求交付的任务全程生效（问题处理在下方单独设定）。"过程"指分析报告确认、无单结论确认、网管环境补配这些等你拍板的卡；"推送"指每次 push 前先给你看变更清单（确认一次放行一次）。无论选哪档，MR 人工合入、流水线绑 SHA 等门禁始终生效；人工检视意见引发的修改一定回到意见作者复检。</p>
-    <div className="grid grid-cols-2 gap-[9px] max-[760px]:grid-cols-1" role="group" aria-label="人工介入程度 · 需求交付">
-      {INTERVENTION_PRESETS.map((preset) => <button type="button" key={preset.key}
-        className={cn(approvalCard, current.key === preset.key
+    <div className="mt-4 grid grid-cols-2 gap-[9px] max-[760px]:grid-cols-1" role="group" aria-label="人工介入程度 · 需求交付">
+      {INTERVENTION_PRESETS.map((preset) => <button type="button" key={preset.title}
+        className={cn(approvalCard, current.moonlight === preset.moonlight
           ? "border-(--accent)/40 bg-(--accent-soft) text-(--text)"
           : "border-(--line) bg-(--surface-soft) text-(--muted) hover:border-(--accent)/35")}
         disabled={busy}
         onClick={() => void select(preset)}>
-        <i aria-hidden className={cn(approvalCardIcon, current.key === preset.key
+        <i aria-hidden className={cn(approvalCardIcon, current.moonlight === preset.moonlight
           ? "border-(--accent) bg-(--accent) text-(--accent-fg)"
           : "border-(--line) bg-(--surface) text-(--faint)")}>{preset.moonlight
           ? <svg viewBox="0 0 20 20"><path d="M15.5 12.5A6.5 6.5 0 0 1 7.5 4.5a6.5 6.5 0 1 0 8 8Z" /></svg>
@@ -421,7 +364,7 @@ function IssueInterventionSetting({
       const applied = user.issue_intervention_tier ?? "2";
       setTier(applied);
       setNote(applied === "1"
-        ? "问题处理已切到全自动:不再向你提问,缺网管环境时仍会举配置卡等你补配或拒绝,一路跑到 MR 变绿(或办不了停下)才提醒你"
+        ? "问题处理已切到全自动:不再向你提问,缺服务环境时仍会举配置卡等你补配或拒绝,一路跑到 MR 变绿(或办不了停下)才提醒你"
         : applied === "2"
           ? "问题处理只在分析报告检视时停一次,其余直达变绿"
           : "问题处理恢复优先对齐:现象对齐、结论确认");
@@ -636,6 +579,7 @@ export function PersonalSettingsPage({
   onTasksChanged: () => Promise<void>;
 }) {
   return <div className="grid gap-6">
+    <PersonalThinkingSetting session={session} onChanged={onSessionPatch} />
     <InterventionSetting session={session} onChanged={async (patch) => {
       onSessionPatch(patch);
       await onTasksChanged();
@@ -814,15 +758,12 @@ export function App() {
   });
   const [teamTaskTab, setTeamTaskTab] = useState<TeamTaskTab>("current");
   /** 交付分析入场页签:团队DTS档案的「交付统计」跳转指定落「DTS」,
-   * 侧栏与直连不经过它,恒为需求交付。 */
-  const [deliveryAnalyticsTab, setDeliveryAnalyticsTab] = useState<
-    "requirement" | "issue" | "registration" | "knowledge">("requirement");
+   * 默认进入需求交付。 */
+  const [deliveryAnalyticsTab, setDeliveryAnalyticsTab] = useState<DeliveryAnalyticsTab>(defaultDeliveryAnalyticsTab);
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
-  const [teamIssues, setTeamIssues] = useState<IssueSummary[]>([]);
-  // 本人问题列表(GET /issues,服务端按「归属或登记人是自己」过滤,
-  // ADR-0031):只喂侧栏「问题处理」父行徽章。admin 的同名请求返回的
-  // 是全量(服务端只对非 admin 收窄),与 teamIssues 重复,故 admin 不拉。
-  const [myIssues, setMyIssues] = useState<IssueSummary[]>([]);
+  const [teamIssues, setTeamIssues] = useState<IssueListRow[]>([]);
+  const [issueCounts, setIssueCounts] = useState<IssueListCounts>();
+  const issueCountPolling = useRef<ReturnType<typeof startVisibleRequestPolling> | undefined>(undefined);
   const [teamUsers, setTeamUsers] = useState<AuthUser[]>([]);
   const [teamAssetTab, setTeamAssetTab] = useState<TeamAssetTab>(() =>
     readKnowledgeAssetFocus()?.kind === "business" ? "modules" : "knowledge");
@@ -837,8 +778,9 @@ export function App() {
     catch { return "getting-started"; }
   });
   const [myReviews, setMyReviews] = useState<ReviewRequest[]>([]);
-  const [artifactTaskId, setArtifactTaskId] = useState("");
   const [artifactTaskSnapshot, setArtifactTaskSnapshot] = useState<TaskSummary>();
+  const [workspaceSync, setWorkspaceSync] = useState<TaskSyncState>({ kind: "loading" });
+  const workspacePolling = useRef<ReturnType<typeof startVisibleRequestPolling> | undefined>(undefined);
   const [launchOpen, setLaunchOpen] = useState(false);
   const [wishDraft, setWishDraft] = useState<WishWallDraft>();
   const [launchGate, setLaunchGate] = useState<LaunchGateState>({ kind: "checking" });
@@ -846,11 +788,12 @@ export function App() {
   const [taskSync, setTaskSync] = useState<TaskSyncState>({ kind: "loading" });
   /** 深链指向的任务已不存在时的提示(空串=无提示)。 */
   const [missingTaskNotice, setMissingTaskNotice] = useState("");
-  const refreshInFlight = useRef<Promise<void> | undefined>(undefined);
+  const taskListPolling = useRef<ReturnType<typeof startVisibleRequestPolling> | undefined>(undefined);
   const sidebarRefreshInFlight = useRef<Promise<unknown> | undefined>(undefined);
   const [targetRoute, setTargetRoute] = useState(readWorkspaceRoute);
   const targetTaskId = targetRoute.taskId;
   const targetReviewId = targetRoute.reviewId;
+  const artifactTaskId = targetTaskId;
   // 问题会话工作台路由(/issues/:id):App 层是唯一写入口(openIssueSession/
   // closeIssueSession/selectView 对表),快照与 URL 同生共死——不变量:
   // issueRouteId 非空 ⇔ 当前 URL 是 /issues/:id。
@@ -892,7 +835,6 @@ export function App() {
         setView("issues");
       }
       if (!next.taskId) {
-        setArtifactTaskId("");
         setArtifactTaskSnapshot(undefined);
       }
     };
@@ -1019,7 +961,7 @@ export function App() {
     });
   }
 
-  // 发起条件必须以服务端为准：部署形态决定是否需要 Git / 通知服务，
+  // 发起条件必须以服务端为准：部署形态决定是否需要 Git / 小协作平台，
   // 管理员配置也可能热更新。个人设置保存后 session hint 改变，会立即
   // 复查；不能再靠前端硬编码几个字段猜测。
   useEffect(() => {
@@ -1033,64 +975,87 @@ export function App() {
     session?.luban_token_hint,
   ]);
 
-  function refresh(): Promise<void> {
-    if (!session || signOutInFlight.current) return Promise.resolve();
+  async function readTaskList(signal: AbortSignal): Promise<void> {
+    if (signOutInFlight.current) return;
     const generation = authGeneration.current;
-    const currentSession = () => authGeneration.current === generation;
+    const currentSession = () => !signal.aborted && authGeneration.current === generation;
     // 旁栏各自更新，慢请求或接口未启用都不能拖住任务列表和任务深链。
     if (!sidebarRefreshInFlight.current) {
-      const sidebars = Promise.allSettled([
-        listMyReviews().then((rows) => { if (currentSession()) setMyReviews(rows); }),
-        listAllIssues().then((rows) => { if (currentSession()) setTeamIssues(rows); }),
-        session?.role === "admin" ? Promise.resolve()
-          : listIssues().then((rows) => { if (currentSession()) setMyIssues(rows); }),
-      ]);
+      const sidebars = listMyReviews().then((rows) => {
+        if (currentSession()) setMyReviews(rows);
+      }).catch(() => undefined);
       sidebarRefreshInFlight.current = sidebars;
       void sidebars.finally(() => {
         if (sidebarRefreshInFlight.current === sidebars) sidebarRefreshInFlight.current = undefined;
       });
     }
-    if (refreshInFlight.current) return refreshInFlight.current;
     // 等人的排最前、等最久的第一:这块屏幕先回答"谁在等我"。
     setTaskSync((current) => current.kind === "error"
       ? { kind: "loading", last_success_at: current.last_success_at }
       : current);
-    const running = (async () => {
-      try {
-        const rows = await listTasks();
-        if (!currentSession()) return;
-        setTasks(rows.sort(byUrgency));
-        setTaskSync({ kind: "live", last_success_at: new Date().toISOString() });
-      } catch (cause) {
-        if (!currentSession()) return;
-        // 网络抖动不能把用户踢回登录页；只有 /auth/me 明确返回未登录才退出。
-        let current: AuthUser | null | undefined;
-        try { current = await readSession(); } catch { current = undefined; }
-        if (!currentSession()) return;
-        if (current === null) {
-          invalidateSessionRequests();
-          setSession(null);
-          return;
-        }
-        setTaskSync((previous) => ({
-          kind: "error",
-          last_success_at: previous.last_success_at,
-          detail: cause instanceof Error ? cause.message : String(cause),
-        }));
+    try {
+      const rows = await listTasks(signal);
+      if (!currentSession()) return;
+      setTasks(rows.sort(byUrgency));
+      setTaskSync({ kind: "live", last_success_at: new Date().toISOString() });
+    } catch (cause) {
+      if (!currentSession()) return;
+      // 网络抖动不能把用户踢回登录页；只有 /auth/me 明确返回未登录才退出。
+      let current: AuthUser | null | undefined;
+      try { current = await readSession(); } catch { current = undefined; }
+      if (!currentSession()) return;
+      if (current === null) {
+        invalidateSessionRequests();
+        setSession(null);
+        return;
       }
-    })();
-    refreshInFlight.current = running;
-    void running.finally(() => {
-      if (refreshInFlight.current === running) refreshInFlight.current = undefined;
-    });
-    return running;
+      setTaskSync((previous) => ({
+        kind: "error",
+        last_success_at: previous.last_success_at,
+        detail: cause instanceof Error ? cause.message : String(cause),
+      }));
+      throw cause;
+    }
+  }
+
+  function refresh(): Promise<void> {
+    return taskListPolling.current?.refresh() ?? Promise.resolve();
   }
 
   useEffect(() => {
     if (!session) return;
     setTaskSync({ kind: "loading" });
-    return startVisiblePolling(() => void refresh(), 1500, document);
-  }, [session?.username]);
+    const polling = startVisibleRequestPolling(readTaskList, 10_000, document);
+    taskListPolling.current = polling;
+    return () => {
+      polling.stop();
+      taskListPolling.current = undefined;
+    };
+  }, [session?.username, session?.role]);
+
+  useEffect(() => {
+    if (!session) return;
+    const generation = authGeneration.current;
+    const polling = startVisibleRequestPolling(async signal => {
+      const counts = await getIssueListCounts(signal);
+      if (!signal.aborted && authGeneration.current === generation) setIssueCounts(counts);
+    }, 10_000, document);
+    issueCountPolling.current = polling;
+    return () => {
+      polling.stop();
+      issueCountPolling.current = undefined;
+    };
+  }, [session?.username, session?.role]);
+
+  useEffect(() => {
+    if (!session || view !== "teamIssues") return;
+    const generation = authGeneration.current;
+    const polling = startVisibleRequestPolling(async signal => {
+      const rows = await listIssueCards("team", signal);
+      if (!signal.aborted && authGeneration.current === generation) setTeamIssues(rows);
+    }, 30_000, document);
+    return polling.stop;
+  }, [session?.username, session?.role, view]);
 
   useEffect(() => {
     if (!session) return;
@@ -1134,66 +1099,67 @@ export function App() {
     return () => clearTimeout(timer);
   }, [view, targetTaskId, tasks.length]);
 
-  // 通知/复制链接进入时直接打开指定任务工作台。Committer 不要求任务
-  // 归属本人；能否操作仍由服务端和 canOperate 决定，URL 不授予权限。
+  // 先读目标任务，让决定卡和进展独立于全站任务列表更新。
   useEffect(() => {
-    const resolution = resolveWorkspaceTarget(
-      targetTaskId,
-      artifactTaskId,
-      tasks,
-      taskSync.kind === "live",
-    );
-    if (resolution.kind === "pending") return;
-    if (resolution.kind === "missing") {
-      // 深链指向的任务不在列表里(已删除/链接过期):静默返回的话页面
-      // 停在普通"我的工作",人只会怀疑自己点错或系统坏了(2026-08-30
-      // 审计)。说破并把 URL 收回根路径。
-      setMissingTaskNotice(targetTaskId);
-      setTargetRoute({ taskId: "", reviewId: "" });
-      history.replaceState({}, "", "/");
-      return;
-    }
-    const target = resolution.task;
+    if (!session || !artifactTaskId) return;
+    const generation = authGeneration.current;
+    setArtifactTaskSnapshot(undefined);
+    setWorkspaceSync({ kind: "loading" });
     setMissingTaskNotice("");
-    setArtifactTaskSnapshot(target);
-    setArtifactTaskId(target.id);
-    const canonical = workspacePath(targetTaskId, targetReviewId);
-    if (location.pathname + location.search !== canonical) {
-      history.replaceState({}, "", canonical);
-    }
-  }, [targetReviewId, targetTaskId, tasks, artifactTaskId, taskSync.kind]);
-
-  // 打开的工作台必须跨轮询稳定存在。任务在状态切换时可能有一拍没出现在
-  // 列表响应里；若直接用 tasks.find 渲染,组件会被卸载再挂载,表现为
-  // “一点专注审阅就闪退”,同时丢掉当前文件和展开状态。
-  useEffect(() => {
-    if (!artifactTaskId) return;
-    const latest = tasks.find((task) => task.id === artifactTaskId);
-    if (latest) setArtifactTaskSnapshot((current) => current?.id === latest.id
-      ? {
-          ...current,
+    let detailStarted = false;
+    const polling = startVisibleRequestPolling(async signal => {
+      const currentSession = () => !signal.aborted && generation === authGeneration.current;
+      try {
+        const latest = await getTask(artifactTaskId, { workspace: true, signal });
+        if (!currentSession()) return;
+        setArtifactTaskSnapshot(current => ({
           ...latest,
-          // 易变字段必须以最新响应为准——包括"从有到无"。waiting 清掉
-          // 后 JSON 里没有这个键,普通 spread 会让旧决策卡/勾选条永远
-          // 残留在工作台上(MFC-009:await_merge 后仍显示"最终范围
-          // 2/21")。undefined 覆盖即删除。
-          waiting: latest.waiting,
-          delivery: latest.delivery,
-          delivery_selection: latest.delivery_selection,
-          knowledge_usage: current.knowledge_usage,
+          knowledge_usage: current?.knowledge_usage,
+          execution_plan: current?.execution_plan,
+          execution_plan_alerts: current?.execution_plan_alerts,
+        }));
+        setWorkspaceSync({ kind: "live", last_success_at: new Date().toISOString() });
+        if (!detailStarted) {
+          detailStarted = true;
+          void getTask(artifactTaskId, { signal }).then(detail => {
+            if (!currentSession()) return;
+            setArtifactTaskSnapshot(current => current?.id === detail.id ? {
+              ...current,
+              knowledge_usage: detail.knowledge_usage,
+              execution_plan: detail.execution_plan,
+              execution_plan_alerts: detail.execution_plan_alerts,
+            } : current);
+          }).catch(() => { detailStarted = false; });
         }
-      : latest);
-  }, [tasks, artifactTaskId]);
+      } catch (error) {
+        if (!currentSession()) return;
+        if (error instanceof TaskReadError && error.status === 404) {
+          setMissingTaskNotice(artifactTaskId);
+          setArtifactTaskSnapshot(undefined);
+          setTargetRoute({ taskId: "", reviewId: "" });
+          history.replaceState({}, "", "/");
+          return;
+        }
+        setWorkspaceSync(current => ({ kind: "error", last_success_at: current.last_success_at,
+          detail: error instanceof Error ? error.message : String(error) }));
+        throw error;
+      }
+    }, 4000, document);
+    workspacePolling.current = polling;
+    return () => {
+      polling.stop();
+      workspacePolling.current = undefined;
+    };
+  }, [session?.username, session?.role, artifactTaskId]);
 
-  // 列表轮询保持轻量；只有真正打开工作台时才读取知识足迹和完整收据。
   useEffect(() => {
-    if (!artifactTaskId) return;
-    let alive = true;
-    void getTask(artifactTaskId).then((detail) => {
-      if (alive) setArtifactTaskSnapshot(detail);
-    }).catch(() => undefined);
-    return () => { alive = false; };
-  }, [artifactTaskId]);
+    if (!artifactTaskId || artifactTaskSnapshot?.id !== artifactTaskId) return;
+    const url = new URL(location.href);
+    url.pathname = workspacePath(artifactTaskId, targetReviewId);
+    url.searchParams.delete("task");
+    url.searchParams.delete("review");
+    if (url.href !== location.href) history.replaceState({}, "", url);
+  }, [artifactTaskId, artifactTaskSnapshot?.id, targetReviewId]);
 
   // 受邀参与讨论(协作者/逐仓责任人)的分析单也算我的活:卡等的是你的
   // 回答,只在团队列表亮个信号灯等于邀请了没喊人。分析确认后 stage
@@ -1229,15 +1195,13 @@ export function App() {
   function invalidateSessionRequests(): number {
     authGeneration.current += 1;
     for (const request of authRequests.current) request.abort();
-    refreshInFlight.current = undefined;
     sidebarRefreshInFlight.current = undefined;
     launchGateRequest.current += 1;
     setTasks([]);
     setTeamIssues([]);
-    setMyIssues([]);
+    setIssueCounts(undefined);
     setMyReviews([]);
     setTeamUsers([]);
-    setArtifactTaskId("");
     setArtifactTaskSnapshot(undefined);
     setTaskSync({ kind: "loading" });
     return authGeneration.current;
@@ -1281,28 +1245,21 @@ export function App() {
     setSession((current) => current ? { ...current, ...patch } : current);
   }
 
-  const waitingCount = tasks.filter((task) => task.status === "waiting_for_human").length;
-  // 团队问题徽章与「等你答复」同口径(idle 归一进待答复,与问题处理页一致)。
-  const issueWaitingCount = teamIssues.filter((issue) =>
-    issue.status === "waiting_user" || issue.status === "idle").length;
-  // 「问题处理」父行徽章=名下进行中的问题数:归属或登记人是自己(GET
-  // /issues 与列表页同一份数据),未收口(非归档/非取消),与页内默认
-  // 筛选项「进行中」共用 isIssueActive 同一判定。admin 只读围观不推进
-  // 问题,不挂徽章。
-  const myActiveIssueCount = myIssues
-    .filter((issue) => isIssueActive(issue.status)).length;
+  const waitingCount = tasks.filter(taskAwaitingDecision).length;
+  const issueWaitingCount = issueCounts?.team_waiting ?? 0;
+  const myActiveIssueCount = issueCounts?.my_active ?? 0;
   const myTasks = [...assignedToMe, ...discussingWithMe];
-  const myWaiting = myTasks.filter((task) => task.status === "waiting_for_human");
+  const myWaiting = myTasks.filter(taskAwaitingDecision);
   const pendingReviews = myReviews.filter((review) => review.status === "pending"
     && !isReviewTaskEnded(tasks.find((task) => task.id === review.task_id)?.status));
   const myBlocked = myTasks.filter((task) =>
-    task.status !== "waiting_for_human" && isBlocked(task));
+    !taskAwaitingDecision(task) && isBlocked(task));
   const myPaused = myTasks.filter((task) => task.status === "paused");
   const myIntervention = [...new Map(
     [...myBlocked, ...myPaused].map((task) => [task.id, task]),
   ).values()].sort(byTeamAttention);
   const myActive = myTasks.filter((task) =>
-    task.status !== "waiting_for_human" && !isBlocked(task)
+    !taskAwaitingDecision(task) && !isBlocked(task)
     && task.status !== "paused" && task.status !== "canceled"
     && !DELIVERY_HANDOFF_STATUSES.includes(task.status));
   // 子任务跟着父任务所在的桶走:先完成的子任务不从父任务下面消失。
@@ -1335,14 +1292,12 @@ export function App() {
     : mineScope === "intervention" ? "需要介入 / 已暂停"
       : mineScope === "active" ? "自动推进中"
         : mineScope === "delivered" ? "等待合入与最近完成" : "当前任务";
-  const artifactTask = artifactTaskId
-    ? artifactTaskSnapshot?.id === artifactTaskId
-      ? artifactTaskSnapshot
-      : tasks.find((task) => task.id === artifactTaskId)
-    : undefined;
+  const artifactTask = artifactTaskSnapshot?.id === artifactTaskId ? artifactTaskSnapshot : undefined;
+  const refreshWorkspace = async () => {
+    void refresh();
+    await workspacePolling.current?.refresh();
+  };
   const openArtifacts = (task: TaskSummary) => {
-    setArtifactTaskSnapshot(task);
-    setArtifactTaskId(task.id);
     const next = workspacePath(task.id);
     if (location.pathname + location.search !== next) {
       history.pushState({}, "", next);
@@ -1393,7 +1348,6 @@ export function App() {
     if (related) openArtifacts(related);
   };
   const closeArtifacts = () => {
-    setArtifactTaskId("");
     setArtifactTaskSnapshot(undefined);
     history.replaceState({}, "", "/");
     setTargetRoute({ taskId: "", reviewId: "" });
@@ -1415,7 +1369,7 @@ export function App() {
     issues: { title: "问题处理", description: session.role === "admin"
       ? "全员问题会话只读查看:进入单个会话围观现场,操作仍属归属人。"
       : "登记问题并指派责任人，或处理指派到你名下的问题：先定位，后补单，非问题也是合法结论。" },
-    profile: { title: "个人设置", description: "集中管理任务审批方式、CodeHub 提交身份和通知服务通知。" },
+    profile: { title: "个人设置", description: "集中管理任务审批方式、CodeHub 提交身份和小协作平台通知。" },
     library: { title: "知识库", description: "" },
     answers: { title: "知识问答", description: "" },
     knowledge: { title: "知识全文", description: "下单时匹配到的模块知识或 Skill 原文。" },
@@ -1423,7 +1377,7 @@ export function App() {
     users: { title: "账号管理", description: "创建本地账号并分配管理员或开发权限。" },
     settings: { title: "服务设置", description: "集中管理模型网关和团队运行策略；部署链路在此只读自检。" },
     environments: { title: "配置中心", description: "统一维护环境、基础映射和团队工作流，供需求、问题单和知识库直接使用。" },
-    deliveryAnalysis: { title: "交付分析", description: "从首次提交到最终合入，看清代码保留与后续返工。" },
+    deliveryAnalysis: { title: "交付分析", description: "" },
     help: { title: "使用帮助", description: "用大白话讲清每个功能：什么时候用、点哪里、接下来会发生什么。" },
   }[view];
   // 问题处理域页头随子页签换文案(spec #171 评审拍板):整域的静态说明
@@ -1441,8 +1395,11 @@ export function App() {
   const viewHeader = view === "issues"
     ? issueChildHeaders[activeIssueChild]
     : header;
-  // DTS 列表子页签全宽:标题条与内容区一起放开书页宽,左边缘对齐。
-  const dtsWide = view === "issues" && activeIssueChild === "dts";
+  const isDeliveryAnalysis = view === "deliveryAnalysis";
+  const wideLayout = (view === "issues" && activeIssueChild === "dts")
+    || isDeliveryAnalysis || view === "library" || view === "answers";
+  const pageWidth = wideLayout ? "max-w-none" : "max-w-(--page-width)";
+  const pageGutter = isDeliveryAnalysis ? "px-6" : "px-10 max-[1080px]:px-7";
   const relevantWaiting = view === "mine"
     ? personalActionItems.length
     : view === "team" && teamTaskTab === "current" ? waitingCount
@@ -1558,7 +1515,7 @@ export function App() {
                 <NavButton view="library" current={view} onSelect={selectView} label="知识库" />
                 <NavButton view="answers" current={view} onSelect={selectView} label="知识问答" />
 
-                <NavButton view="deliveryAnalysis" current={view} onSelect={selectView} label="交付分析" />
+                <NavButton view="deliveryAnalysis" current={view} onSelect={next => { setDeliveryAnalyticsTab(defaultDeliveryAnalyticsTab); selectView(next); }} label="交付分析" />
                 {/* 台账对 admin 同样是团队资源而非系统工具(ADR-0020:admin 可
                     管理),与团队资产同进「管理视角」组。 */}
                 <NavButton view="environments" current={view} onSelect={selectView} label="配置中心" />
@@ -1597,7 +1554,7 @@ export function App() {
                 <NavButton view="library" current={view} onSelect={selectView} label="知识库" />
                 <NavButton view="answers" current={view} onSelect={selectView} label="知识问答" />
 
-                <NavButton view="deliveryAnalysis" current={view} onSelect={selectView} label="交付分析" />
+                <NavButton view="deliveryAnalysis" current={view} onSelect={next => { setDeliveryAnalyticsTab(defaultDeliveryAnalyticsTab); selectView(next); }} label="交付分析" />
                 {/* 环境台账是全局团队资源(登录即可读写,ADR-0020):与团队资产
                     同组,不进 admin 专属的「系统管理」——那组是管理员工具。 */}
                 <NavButton view="environments" current={view} onSelect={selectView} label="配置中心" />
@@ -1618,21 +1575,19 @@ export function App() {
       </SidebarFooter>
     </Sidebar>
     <SidebarInset>
-    {/* 工作台壳(#228 工具类化):书页宽由 max-w 条件直译,DTS 全宽时
-        与主区一起放开(不再有 is-wide 修饰类与 legacy 全宽规则)。 */}
-    <div className="min-h-screen min-w-0 bg-(--canvas)">
-      {view !== "library" && view !== "answers" && <header className={cn("mx-auto flex w-full items-end justify-between gap-6 px-10 pb-[26px] pt-8",
-        // 与主区同一判据（标题条只在非 library 视图渲染）：783431e2 把 knowledge 移出主区
-        // 全宽时漏了这里，宽屏上标题条与内容左边缘错开。
-        dtsWide ? "max-w-none" : "max-w-(--page-width)",
-        "max-[1080px]:px-7 max-[760px]:flex-col max-[760px]:items-start max-[760px]:gap-3.5 max-[760px]:px-[18px] max-[760px]:pt-[26px] max-[480px]:px-[13px]")}>
+    <div className={cn("min-h-screen min-w-0 bg-(--canvas)", isDeliveryAnalysis && "delivery-page-shell")}>
+      {view !== "library" && view !== "answers" && !isDeliveryAnalysis && <header className={cn("mx-auto flex w-full items-end justify-between gap-6 pb-[26px] pt-8",
+        pageWidth, pageGutter,
+        "max-[760px]:flex-col max-[760px]:items-start max-[760px]:gap-3.5 max-[760px]:px-[18px] max-[760px]:pt-[26px] max-[480px]:px-[13px]")}>
         <div className={view === "knowledge" ? "team-assets-heading" : undefined}>
           <h1 className="mb-2 text-[28px] font-[650] leading-[1.25] tracking-[-0.035em] text-(--text-strong) max-[760px]:text-xl">{viewHeader.title}</h1>
-          {<p className={cn("m-0 text-sm text-(--muted)", view === "mine" && "flex flex-wrap items-center gap-2")}>{view === "mine" && <span className="font-mono text-sm font-medium leading-[1.4] text-(--muted) after:ml-2 after:content-['·'] after:text-(--faint)"><PersonName account={session.username} /></span>}<span>{viewHeader.description}</span></p>}
+          {viewHeader.description && <p className={cn("m-0 text-sm text-(--muted)", view === "mine" && "flex flex-wrap items-center gap-2")}>{view === "mine" && <span className="font-mono text-sm font-medium leading-[1.4] text-(--muted) after:ml-2 after:content-['·'] after:text-(--faint)"><PersonName account={session.username} /></span>}<span>{viewHeader.description}</span></p>}
 
         </div>
         <div className="flex items-center justify-end gap-3 max-[1080px]:flex-wrap max-[760px]:w-full max-[760px]:justify-start">
-          {(view === "mine" || view === "team") && <TaskSyncIndicator state={taskSync} onRetry={refresh} />}
+          {artifactTaskId && !artifactTask
+            ? <TaskSyncIndicator state={workspaceSync} onRetry={refreshWorkspace} />
+            : (view === "mine" || view === "team") && <TaskSyncIndicator state={taskSync} onRetry={refresh} />}
           {relevantWaiting > 0 && view !== "users" && view !== "settings" && (
             <div className="flex h-8 items-center gap-2 whitespace-nowrap rounded-[8px] border border-(--attention)/10 bg-(--attention-soft) pl-[9px] pr-2.5 text-sm font-medium text-(--attention)">
               <span className="size-[7px] rounded-full bg-(--attention)" aria-hidden />
@@ -1657,10 +1612,8 @@ export function App() {
           )}
         </div>
       </header>}
-      {/* 全宽时标题条与内容区同步放开,左边缘对齐(不再悬在书页宽)。 */}
-      <main className={cn("mx-auto w-full px-10 pb-[72px]",
-        (dtsWide || view === "library" || view === "answers") ? "max-w-none" : "max-w-(--page-width)",
-        "max-[1080px]:px-7 max-[760px]:px-[18px] max-[760px]:pb-[52px] max-[480px]:px-[13px]", view === "library" && "knowledge-app-main", view === "answers" && "ka-app-main")}>
+      <main className={cn("mx-auto w-full pb-[72px]", pageWidth, pageGutter,
+        "max-[760px]:px-[18px] max-[760px]:pb-[52px] max-[480px]:px-[13px]", view === "library" && "knowledge-app-main", view === "answers" && "ka-app-main")}>
         {view === "team" && <section className="min-w-0">
           <TeamWorldTabs domain="requirement" tab={teamTaskTab}
             onSelect={setTeamTaskTab}>
@@ -1759,7 +1712,7 @@ export function App() {
           </section>
           {mineScope === "all" && myDelivered.length > 0 && <TaskGroup kicker="DELIVERY" title="等待合入与最近完成" tasks={visibleMyDelivered} allTasks={tasks} onChanged={refresh} onOpenArtifacts={openArtifacts} targetTaskId={targetTaskId} />}
         </>}
-        {view === "issues" && <Suspense fallback={<div className="p-10 text-(--muted)">问题处理页加载中…</div>}><IssueBoard viewer={session} initialOpenId={issueRouteId} onOpenIssue={openIssueSession} onCloseIssue={closeIssueSession} onNavigateProfile={session.role !== "admin" ? () => { leaveIssueRoute("profile"); setView("profile"); } : undefined} childTab={activeIssueChild} onChildTabChange={selectIssueChild} /></Suspense>}
+        {view === "issues" && <Suspense fallback={<div className="p-10 text-(--muted)">问题处理页加载中…</div>}><IssueBoard viewer={session} initialOpenId={issueRouteId} onOpenIssue={openIssueSession} onCloseIssue={closeIssueSession} onNavigateProfile={session.role !== "admin" ? () => { leaveIssueRoute("profile"); setView("profile"); } : undefined} childTab={activeIssueChild} onChildTabChange={selectIssueChild} onListChanged={() => issueCountPolling.current?.refresh()} /></Suspense>}
         {view === "profile" && session.role !== "admin" && <PersonalSettingsPage
           session={session}
           onSessionPatch={patchSession}
@@ -1769,11 +1722,7 @@ export function App() {
           && <UsersBoard me={session.username} />}
         {view === "settings" && session.role === "admin" && <SettingsBoard />}
         {view === "environments" && <ConfigurationCenter admin={session.role === "admin"} />}
-        {view === "deliveryAnalysis" && <DeliveryAnalytics initialTab={deliveryAnalyticsTab} role={session?.role} onOpenTask={(taskId) => {
-          const target = tasks.find((task) => task.id === taskId);
-          if (target) openArtifacts(target);
-          else location.assign(`/work/${encodeURIComponent(taskId)}`);
-        }} />}
+        {view === "deliveryAnalysis" && <DeliveryAnalytics title={viewHeader.title} initialTab={deliveryAnalyticsTab} role={session?.role} />}
         {view === "help" && <Suspense fallback={<div className="help-loading">使用帮助加载中…</div>}>
           <HelpCenter viewer={session}
             initialArticleId={helpArticleId}
@@ -1812,14 +1761,6 @@ export function App() {
           history.pushState(appHistoryState("knowledge",
             target.kind === "business" ? "modules" : "knowledge"), "", next);
         }
-      }}
-      onOpenWorkflowAssets={(workflowId) => {
-        // 团队工作流只在配置中心维护（团队资产视图已拆散），带 id 直达该方案。
-        setLaunchOpen(false);
-        setKnowledgeFocus(undefined);
-        history.pushState(appHistoryState("environments"), "",
-          `/configuration?tab=workflows${workflowId ? `&workflow=${encodeURIComponent(workflowId)}` : ""}`);
-        setView("environments");
       }} />}
     <QuickWishButton onOpenWall={() => {
       // 快速许愿的「查看许愿墙」也可能从 /issues/X 工作台点出,同样
@@ -1846,7 +1787,7 @@ export function App() {
       canRequestReview={responsibleOf(artifactTask) === session.username
         && !isReviewTaskEnded(artifactTask.status)}
       reviewAssignment={pendingReviews.find((review) => review.task_id === artifactTask.id)}
-      onChanged={refresh}
+      onChanged={refreshWorkspace}
       onClose={closeArtifacts}
       onOpenTask={(taskId) => {
         const related = tasks.find((task) => task.id === taskId);
@@ -2269,6 +2210,21 @@ function TeamDashboard({
 }) {
   const nameOf = usePersonName();
   const [query, setQuery] = useState("");
+  const [requirementMatches, setRequirementMatches] = useState<{ query: string; ids: Set<string> }>();
+  const needle = query.trim().toLocaleLowerCase();
+  useEffect(() => {
+    if (!needle) {
+      setRequirementMatches(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void searchRequirementIds(needle, controller.signal).then(ids => {
+        if (!controller.signal.aborted) setRequirementMatches({ query: needle, ids: new Set(ids) });
+      }).catch(() => undefined);
+    }, 200);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [needle, tasks]);
   const [scope, setScope] = useState<TeamScope>("all");
   const [responsible, setResponsible] = useState("");
   const [phase, setPhase] = useState("");
@@ -2297,7 +2253,8 @@ function TeamDashboard({
     const tt = item.teamTask;
     const words = `${tt.id} ${item.task?.title ?? ""} ${tt.requirement} ${responsibleOf(tt) ?? ""} ${nameOf(responsibleOf(tt))}`
       .toLowerCase();
-    if (query.trim() && !words.includes(query.trim().toLowerCase())) return false;
+    if (needle && !words.includes(needle) && !(requirementMatches?.query === needle
+        && requirementMatches.ids.has(tt.id))) return false;
     if (responsible === "__unassigned" && responsibleOf(tt)) return false;
     if (responsible && responsible !== "__unassigned"
         && responsibleOf(tt) !== responsible) return false;
@@ -2306,10 +2263,10 @@ function TeamDashboard({
     if (phase && phase !== "尚未进入阶段"
         && item.task?.progress?.current_phase !== phase) return false;
     if (taskStatus && item.task
-        && teamDeliveryStatusGroup(item.task.status) !== taskStatus) return false;
+        && teamDeliveryTaskStatusGroup(item.task) !== taskStatus) return false;
     return true;
   }).sort((a, b) => byTeamAttention(a.teamTask, b.teamTask)),
-    [currentItems, query, scope, responsible, phase, taskStatus, nameOf]);
+    [currentItems, needle, requirementMatches, scope, responsible, phase, taskStatus, nameOf]);
 
   function selectPhase(next: string) {
     setPhase((current) => current === next ? "" : next);

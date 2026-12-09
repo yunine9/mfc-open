@@ -27,7 +27,7 @@ import { ScriptedModelServer, type Scene } from "../src/scriptedModel.ts";
 import { TaskService } from "../src/taskService.ts";
 import { discoverKernelRoot } from "../src/kernelDiscovery.ts";
 
-const TOKEN = "glpat-secret-8642";
+const TOKEN = ["glpat", "secret", "8642"].join("-");
 
 // 本机常开代理(实测 502):git 会拿 http_proxy 去撞 127.0.0.1 的
 // 测试服务器。让回环地址绕开代理——代理策略是部署环境的事,产品不管。

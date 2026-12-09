@@ -17,6 +17,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
+import { ARCHIVED_DOCUMENTS_DIR, DELIVERY_DOCUMENTS, orderIncludesDocument, readDeliveryOrderEntry } from "./deliveryUnitDocuments.ts";
+import { AGENT_REQUIREMENT_DOCUMENT } from "./requirementDocument.ts";
 
 /** 克隆被删之前,把内核阶段真相抄一份留档。
  *
@@ -27,7 +29,7 @@ import { join, relative, resolve, sep } from "node:path";
 export const KERNEL_STATE_SNAPSHOT = "kernel-state.reclaimed.json";
 
 /** 文档副本保留原单号目录和文件名，现有文档读取与下载入口可以继续使用。 */
-export const ARCHIVED_DOCUMENTS_DIR = "archived-documents";
+export { ARCHIVED_DOCUMENTS_DIR };
 const TEMPORARY_RUNTIME_DIRS = ["pi-agent", "requirement-review-agent"];
 
 /** 失败任务仍可恢复，保留代码和会话；只有完成或明确取消才自动回收。 */
@@ -159,6 +161,23 @@ export function withinDataDir(workspace: string, dataDir: string): boolean {
   }
 }
 
+/** 让归档如实反映已删除的工作稿。原下单文件含宿主凭据，只保留文档入口名。 */
+function archiveMissingDeliveryDocuments(workspace: string, cwd: string, archive: string): void {
+  const missing = DELIVERY_DOCUMENTS.filter(document =>
+    lstatSync(join(workspace, document.seed), { throwIfNoEntry: false })?.isFile()
+    && !lstatSync(join(cwd, document.working), { throwIfNoEntry: false }));
+  if (!missing.length) return;
+  const entry = readDeliveryOrderEntry(cwd);
+  if (!entry) return;
+  const deleted = missing.filter(document => orderIncludesDocument(entry, document));
+  if (!deleted.length) return;
+  mkdirSync(archive, { recursive: true });
+  const order = join(archive, ".mae-flow-order.json");
+  rmSync(order, { force: true });
+  writeFileSync(order, JSON.stringify({ 需求文档: entry.working }), { flag: "wx", mode: 0o600 });
+  for (const document of deleted) rmSync(join(archive, document.working), { force: true });
+}
+
 /** 只回收明确的运行目录，不再删除“不在保留名单”的任意文件。 */
 export function reclaimWorkspace(
   workspace: string,
@@ -208,24 +227,30 @@ export function reclaimWorkspace(
         if (entry.isDirectory() && withinDataDir(path, workspace)) sources.add(path);
       }
     }
+    const workingDocuments = DELIVERY_DOCUMENTS.map(document => document.working);
+    const candidates = [...sources];
     const primary = options.cwd && sources.has(resolve(options.cwd)) ? resolve(options.cwd)
-      : [...sources].find(path => existsSync(join(path, ".mae-flow-work")));
+      : candidates.find(path => existsSync(join(path, ".mae-flow-work")))
+        ?? candidates.find(path => [".mae-flow.json", ".mae-flow-order.json", ...workingDocuments].some(name => existsSync(join(path, name))));
     const archive = join(workspace, ARCHIVED_DOCUMENTS_DIR);
-    const assertNoLinks = (path: string) => {
-      const walk = (path: string) => {
-        const info = lstatSync(path);
-        if (info.isSymbolicLink()) throw new Error(`文档路径包含符号链接：${path}`);
-        if (info.isDirectory()) for (const name of readdirSync(path)) walk(join(path, name));
-      };
-      if (existsSync(path)) walk(path);
+    const assertNoLinks = (path: string, optional = false) => {
+      const info = lstatSync(path, { throwIfNoEntry: !optional });
+      if (!info) return;
+      if (info.isSymbolicLink()) throw new Error(`文档路径包含符号链接：${path}`);
+      if (info.isDirectory()) for (const name of readdirSync(path)) assertNoLinks(join(path, name));
+      return info;
     };
-    if (existsSync(archive)) assertNoLinks(archive);
+    assertNoLinks(archive, true);
+    if (primary) archiveMissingDeliveryDocuments(workspace, primary, archive);
     for (const source of sources) {
       const target = source === primary ? archive : join(archive, "source-materials", relative(workspace, source));
-      for (const name of [".mae-flow-work", ".mae-flow-requirement.md"]) {
+      for (const name of [".mae-flow-work", AGENT_REQUIREMENT_DOCUMENT, ...workingDocuments]) {
         const from = join(source, name);
-        if (!existsSync(from)) continue;
-        assertNoLinks(from);
+        const info = assertNoLinks(from, true);
+        if (!info) continue;
+        if (name !== ".mae-flow-work" && (!info.isFile() || info.nlink !== 1)) {
+          throw new Error(`文档不是独立的普通文件：${from}`);
+        }
         mkdirSync(target, { recursive: true });
         cpSync(from, join(target, name), { recursive: true, preserveTimestamps: true });
       }

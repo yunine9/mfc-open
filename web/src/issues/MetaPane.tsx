@@ -5,7 +5,7 @@ import { issueApiUrl } from "./issueLink";
  * 上半区只读平铺元信息字段,无「登记信息」壳(ADR-0026):标题、
  * 问题描述全文仅无单会话渲染——有单会话(detail.ticket 在场)看
  * 「DTS单据」页签,那是唯一权威出处,DTS 发起时描述只是单据标题的
- * 抄本,陈列它等于同一信息两处且其中一处是错的;业务模块名、网管
+ * 抄本,陈列它等于同一信息两处且其中一处是错的;业务模块名、服务
  * 环境(名称 + IP + 端口 + 形态;形态中文沿用环境域口径「虚拟化/
  * 容器化」,见 EnvironmentEditorDialog 的页面文案)两场景都显,环境
  * 未配置如实示「尚未配置——AI按需配置」(ADR-0026 翻案:拉取钮仅在
@@ -76,11 +76,12 @@ function repoIdentity(value: string): string {
   return value.trim().replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
 }
 
-/** 终态口径:与会话域既有判断同尺(MaterialsPane 的 reviewEnabled、
- * 协作流的 ended 都是 archived/canceled/failed 三值,#239 票面的
- * canceled/archived 是其子集)。终态会话整页只读——本票的面板本来
- * 零写口,这道闸是给 #241 编辑器预立的结构位。 */
-const TERMINAL_STATUSES = ["archived", "canceled", "failed"] as const;
+/** 等待 DTS 接续和已结束的会话只展示原有材料。 */
+const TERMINAL_STATUSES = ["archived", "canceled", "failed", "waiting_dts_continuation"] as const;
+
+/** 拉取日志打包的 4 GiB 格式边界(非 ZIP64;与服务端
+ * LOG_ARCHIVE_MAX_TOTAL_BYTES 同值),点击下载前先按清单合计预检。 */
+const LOG_ARCHIVE_MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024 - 64 * 1024 * 1024;
 
 // 数量上限已废除(ADR-0054):前端不再做同尺预判。
 
@@ -176,16 +177,18 @@ export function IssueMetaPane({ detail, canOperate }: {
   // 的既有节奏重取,失败按无日志降级。计数用三态:undefined = 还没读到
   // ——拉取/下载两钮都不出,避免有日志的会话进页签时拉取钮闪现。 ----
   const [logFileCount, setLogFileCount] = useState<number>();
+  const [logTotalBytes, setLogTotalBytes] = useState(0);
   const [logsTruncated, setLogsTruncated] = useState(false);
-  const [downloadingLogs, setDownloadingLogs] = useState(false);
   const [logDownloadNote, setLogDownloadNote] = useState("");
   useEffect(() => {
     let alive = true;
     getIssueMaterials(detail.id)
       .then((materials) => {
         if (!alive) return;
-        setLogFileCount(materials.logs.entries
-          .filter((entry) => entry.type === "file").length);
+        const files = materials.logs.entries
+          .filter((entry) => entry.type === "file");
+        setLogFileCount(files.length);
+        setLogTotalBytes(files.reduce((sum, entry) => sum + entry.size, 0));
         setLogsTruncated(materials.logs.truncated === true);
       })
       .catch(() => {
@@ -194,32 +197,23 @@ export function IssueMetaPane({ detail, canOperate }: {
     return () => { alive = false; };
   }, [detail.id, detail.updated_at]);
 
-  /** 整包下载拉取日志(zip;与过程文档打包下载同一套浏览器取流法)。
-   * 服务端空/缺给 404 人话——按钮本就不渲染,这里防的是竞态空包。 */
-  async function downloadLogs() {
-    if (downloadingLogs) return;
-    setDownloadingLogs(true);
-    setLogDownloadNote("");
-    try {
-      const response = await fetch(issueApiUrl(`/issues/${encodeURIComponent(detail.id)}/materials/logs/archive`));
-      if (!response.ok) {
-        const body = await response.json().catch(() => ({})) as { error?: unknown };
-        throw new Error(String(body.error ?? `下载失败(${response.status})`));
-      }
-      const blobUrl = URL.createObjectURL(await response.blob());
-      const anchor = document.createElement("a");
-      anchor.href = blobUrl;
-      anchor.download = `${detail.id}-拉取日志-`
-        + `${new Date().toISOString().slice(0, 10)}.zip`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 0);
-    } catch (reason) {
-      setLogDownloadNote(String(reason instanceof Error ? reason.message : reason));
-    } finally {
-      setDownloadingLogs(false);
+  /** 整包下载拉取日志:原生直下——服务端边读边发,浏览器自管下载
+   * 进度,整包不再缓冲进页面内存。超 ZIP 格式边界(4 GiB,与服务端
+   * 413 同口径)点击前先挡下给人话;空包竞态由「按钮只在有日志时
+   * 渲染」兜住,残余失败走浏览器下载错误提示。 */
+  function downloadLogs() {
+    if (logTotalBytes > LOG_ARCHIVE_MAX_TOTAL_BYTES) {
+      setLogDownloadNote("拉取日志合计超过 4 GiB 上限,ZIP 格式不支持再大,无法打包下载");
+      return;
     }
+    setLogDownloadNote("");
+    const anchor = document.createElement("a");
+    anchor.href = issueApiUrl(`/issues/${encodeURIComponent(detail.id)}/materials/logs/archive`);
+    anchor.download = `${detail.id}-拉取日志-`
+      + `${new Date().toISOString().slice(0, 10)}.zip`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
   }
 
   // ---- 主动拉取(#268,ADR-0026):按钮不执行任何事,只把拉取意图
@@ -350,7 +344,7 @@ export function IssueMetaPane({ detail, canOperate }: {
       </span>
     </MetaField>}
     <MetaField label="业务模块">{detail.module || UNFILLED}</MetaField>
-    <MetaField label="网管环境">
+    <MetaField label="服务环境">
       <span className="grid content-start gap-1.5">
         {detail.environment
           ? <span className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
@@ -361,16 +355,15 @@ export function IssueMetaPane({ detail, canOperate }: {
               <span>端口 {detail.environment.port}</span>
               <span>{envTypeText(detail.environment.env_type)}</span>
             </span>
-        : <span className="text-muted-foreground">{detail.scenario === "mr_repair" ? "本次只修复 MR 流水线，无需网管环境" : "尚未配置——AI按需配置"}</span>}
+        : <span className="text-muted-foreground">{detail.scenario === "mr_repair" ? "本次只修复 MR 流水线，无需服务环境" : "尚未配置——AI按需配置"}</span>}
         {/* 日志的人读出口(#267):拉取过(logs 清单有文件)才显示,
             终态会话照常可下(与导出现场记录同口径);下载是纯读,
             查看模式不收闸。清单撞条数帽时如实披露(打包以清单为界)。 */}
         {logFileCount !== undefined && logFileCount > 0
           && <span className="flex flex-wrap items-center gap-2">
             <Button variant="outline" size="xs"
-              disabled={downloadingLogs}
-              onClick={() => void downloadLogs()}>
-              {downloadingLogs ? "打包中…" : "下载日志"}
+              onClick={() => downloadLogs()}>
+              下载日志
             </Button>
             <span className="text-xs text-muted-foreground">
               共 {logFileCount} 个日志文件,整包下载
@@ -392,7 +385,7 @@ export function IssueMetaPane({ detail, canOperate }: {
               {requestingFetch ? "已递交…" : "拉取日志"}
             </Button>
             <span className="text-xs text-muted-foreground">
-              还没有拉取过日志,可请 AI 去网管侧拉取
+              还没有拉取过日志,可请 AI 去服务侧拉取
             </span>
           </span>}
         {fetchNotice && <span className="utility-note" role="status">

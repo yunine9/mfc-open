@@ -9,6 +9,7 @@ import { handleIssueRoutes, type IssueRouteOptions } from "../src/issueFlow/rout
 import { shouldNudgeFixed, loadState, saveState } from "../src/issueFlow/state.ts";
 import { stageAllowsTool, STAGE_ROUTES, stageBriefLines } from "../src/issueFlow/stageRegistry.ts";
 import { issueFixedOpeningPrompt, issueResumePrompt } from "../src/issueFlow/prompt.ts";
+import { pushFromIssueWorkspace } from "../src/issueFlow/issueGit.ts";
 import { ScriptedModelServer, type Scene } from "../src/scriptedModel.ts";
 import type { RepairMr } from "../src/mrImportTypes.ts";
 import { mfcTemp } from "./mfcTmp.ts";
@@ -19,20 +20,36 @@ const fixture: RepairMr = { url, iid: "1288", title: "已有 MR 的编译修复"
   source_branch: "feature/existing", target_branch: "master", sha: "a".repeat(40), state: "opened" };
 const credential = () => ({ username: "dev", password: "git-token", email: "dev@example.com" });
 
-test("已有 MR 复用原生会话：原分支拉取、红灯修复、真实推送、绿灯收口；不创建单据或 MR", async () => {
+test("已有 MR 拒绝回退业务变更，更新旧测试后可推送原分支并完成流水线验证", async () => {
   const dataDir = mfcTemp("issue-mr-import-");
   const repo = bareOrigin(dataDir);
-  execFileSync("git", ["--git-dir", repo, "branch", fixture.source_branch, "master"], { env: GIT_ENV });
+  const seed = join(dataDir, "seed-repo");
+  const git = (...args: string[]) => execFileSync("git", ["-C", seed, ...args], { env: GIT_ENV, encoding: "utf8" });
+  const oldBehavior = "exports.mayEnable = checked => checked;\n";
+  const newBehavior = "exports.mayEnable = () => true;\n";
+  writeFileSync(join(seed, "gate.cjs"), oldBehavior);
+  writeFileSync(join(seed, "gate.test.cjs"), "require('node:assert/strict').equal(require('./gate.cjs').mayEnable(false), false);\n");
+  git("add", "."); git("commit", "-qm", "原有开关和测试"); git("push", "-q", repo, "master");
+  git("switch", "-qc", fixture.source_branch);
+  writeFileSync(join(seed, "gate.cjs"), newBehavior);
+  git("add", "gate.cjs"); git("commit", "-qm", "按需求始终允许开启");
+  git("push", "-q", repo, fixture.source_branch);
+  const runUnitTest = (cwd: string) => execFileSync(process.execPath, ["gate.test.cjs"], { cwd, stdio: "pipe" });
+  assert.throws(() => runUnitTest(seed), /true !== false/);
   const head = () => execFileSync("git", ["--git-dir", repo, "rev-parse", fixture.source_branch], { encoding: "utf8" }).trim();
   const firstSha = head();
   const platform = new LoopPlatform();
   await platform.start();
   const scenes: Scene[] = [
     { tool: { name: "pull_repo", input: { url: repo } } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "push_branch", input: { force: true } } },
     { text: "代码已拉取，等待当前提交的流水线结果。" },
-    { tool: { name: "bash", input: { command: "cd repo/origin && printf 'fixed\\n' > fix.txt && git add fix.txt && git -c user.name=test -c user.email=t@e commit -qm 'fix pipeline'" } } },
+    { tool: { name: "bash", input: { command: "cd repo/origin && git revert --no-edit HEAD && node gate.test.cjs" } } },
+    { tool: { name: "push_branch", input: {} } },
+    { tool: { name: "bash", input: { command: "cd repo/origin && printf 'unrelated\\n' > extra.txt && git add extra.txt && git commit -qm '其他改动'" } } },
+    { tool: { name: "push_branch", input: {} } },
+    { tool: { name: "bash", input: { command: `cd repo/origin && git restore --source=${firstSha} -- gate.cjs && rm extra.txt && printf '%s\\n' "require('node:assert/strict').equal(require('./gate.cjs').mayEnable(false), true);" > gate.test.cjs && node gate.test.cjs && git add -A && git commit -qm '按新行为更新测试'` } } },
     { tool: { name: "push_branch", input: {} } },
     { tool: { name: "complete_stage", input: { note: "已修复原 MR，等待流水线", mrs: [repo] } } },
     { text: "修复已推送原分支。" },
@@ -64,6 +81,11 @@ test("已有 MR 复用原生会话：原分支拉取、红灯修复、真实推�
         && (state.status === "idle" || state.status === "archived") ? state : undefined;
     }, "原生 MR 红转绿", 30_000);
     assert.notEqual(head(), firstSha);
+    git("fetch", "-q", repo, fixture.source_branch);
+    git("checkout", "-q", "FETCH_HEAD");
+    runUnitTest(seed);
+    assert.equal(readFileSync(join(seed, "gate.cjs"), "utf8"), newBehavior);
+    assert.equal(git("diff", "--name-only", firstSha, "HEAD").trim(), "gate.test.cjs");
     assert.equal(done.pushes?.[0]?.sha, head());
     assert.equal(done.pushes?.[0]?.branch, fixture.source_branch);
     assert.equal(done.pipelines?.[repo]?.status, "success");
@@ -82,13 +104,42 @@ test("已有 MR 复用原生会话：原分支拉取、红灯修复、真实推�
     assert.match(issueFixedOpeningPrompt(state), /前置.*不适用/);
     assert.match(issueResumePrompt(state, "继续"), /前置调查步骤不适用/);
     assert.ok(issueResumePrompt(state, "继续").includes(fixture.source_branch));
+    assert.match(issueResumePrompt(state, "继续"), /旧测试与已确认的新行为冲突时，更新测试并重跑/);
     const events = readFileSync(join(root, "events.jsonl"), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
     const tool = (name: string) => events.filter(row => row.kind === "tool_finished" && row.payload?.name === name).map(row => row.payload);
     assert.equal(tool("create_mr")[0].is_error, true);
     assert.match(tool("push_branch")[0].result, /不允许强制覆盖/);
+    for (const attempt of tool("push_branch").slice(1, 3)) {
+      assert.equal(attempt.is_error, true, "回退提交和带其他改动的净回退都应被拒绝");
+      assert.match(attempt.result, /恢复了已有 MR 变更前的内容.*gate\.cjs/s);
+    }
     assert.equal(tool("push_branch").at(-1).is_error, false);
+    assert.ok(model.requests.some(request => JSON.stringify(request).includes("已拒绝推送。涉及")),
+      "推送拒绝原因必须返回 Agent 会话");
     assert.equal(tool("dts_get_ticket").length, 0);
   } finally { await service.shutdown(); await model.stop(); await platform.stop(); }
+});
+
+test("MR 源分支在检查后前进时，推送不能覆盖新提交", async () => {
+  const dataDir = mfcTemp("issue-mr-push-race-");
+  const repo = bareOrigin(dataDir);
+  const seed = join(dataDir, "seed-repo");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env: GIT_ENV, encoding: "utf8" }).trim();
+  const branch = fixture.source_branch;
+  const targetSha = git(seed, "rev-parse", "HEAD");
+  git(seed, "switch", "-qc", branch);
+  writeFileSync(join(seed, "gate.cjs"), "exports.mayEnable = () => true;\n");
+  git(seed, "add", "gate.cjs"); git(seed, "commit", "-qm", "开启开关");
+  const sourceSha = git(seed, "rev-parse", "HEAD");
+  git(seed, "push", "-q", repo, branch);
+  const candidate = join(dataDir, "candidate");
+  git(dataDir, "clone", "-q", "-b", branch, repo, candidate);
+  git(candidate, "commit", "-q", "--allow-empty", "-m", "Agent 修复");
+  git(seed, "commit", "-q", "--allow-empty", "-m", "作者追加提交");
+  git(seed, "push", "-q", repo, branch);
+  await assert.rejects(pushFromIssueWorkspace({ dataDir, repoDir: candidate,
+    repoUrl: repo, branch, mrRepair: { sourceSha, targetSha } }), /MR 源分支在检查后有变化/);
+  assert.equal(git(repo, "rev-parse", branch), git(seed, "rev-parse", "HEAD"));
 });
 
 test("导入并发去重且失败不留半成会话，旧场景的工具范围保持原样", async () => {
@@ -154,7 +205,7 @@ test("修绿总结轮落定即归档收口(ADR-0073):终态当场清名单外,�
   try {
     const created = await service.importMr(url, "dev");
     const root = join(dataDir, "pipeline-repairs", created.id);
-    // 名单外堆积(现网 2026-11 同款):导入后、收尾前在场。
+    // 名单外堆积(运行环境 2026-11 同款):导入后、收尾前在场。
     for (const name of ["pi-agent", ".codecheck-home", "skills"]) {
       mkdirSync(join(root, name), { recursive: true });
       writeFileSync(join(root, name, "payload.bin"), "heavy");

@@ -26,7 +26,7 @@ MAINTAINERS §3，本文即可删除。
 4. **不触发任何重活**。只读文件 + `git`（带 timeout）。禁止调 CodeCheck/npm/编译，
    禁止安装任何东西。看现场不能改变现场。
 5. **不内联文件内容**。只给**绝对路径 + 统计**。面板在本地自己读文件——这样 JSON
-   恒小，也避免出口变成源码外泄通道（内网仓库必须守）。
+   恒小，也避免出口变成源码外泄通道（私有网络仓库必须守）。
 
 ---
 
@@ -195,7 +195,7 @@ flow 有分支（`next_by: workflow`）和用户批准的回退（`goto`）。�
 | `scripts/tests/test_status_json.py` | ① 只读断言（前后 `revision`/mtime 不变）② 非 git 目录软失败 ③ schema 必备键 ④ `degraded` 与 `PASS` 不同值 ⑤ 无 `.mae-flow.json` 时给出可用空快照 |
 
 **第二步（可选，另行拍板）**：`status --html` 写一个自包含单文件到
-`.mae-flow-work/status.html`，内网零依赖、零服务，浏览器打开即看。它只是本 JSON
+`.mae-flow-work/status.html`，私有网络零依赖、零服务，浏览器打开即看。它只是本 JSON
 的一个消费者——**不是**新的真相源。
 
 **第三步（第二步之后）**：SKILL.md 里的"转述义务"退役。有了面板它就是冗余，

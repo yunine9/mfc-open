@@ -1,3 +1,4 @@
+import type { PublicationScope } from "./taskPublicationScope.ts";
 import type { CodecheckResult } from "./codecheckPrepush.ts";
 import type { ComponentKnowledgeCheckReport } from "./componentKnowledgeCheck.ts";
 import type { MrParticipantsResult } from "./mrParticipants.ts";
@@ -5,9 +6,10 @@ import type { PipelineCheck, PipelineDimension } from "./pipelineContract.ts";
 import type { PrePushVerificationState } from "./prePushVerification.ts";
 import type { StallClass } from "./stallPolicy.ts";
 import type { FinalDeliveryMr, InitialDeliveryMr } from "./taskFinalMr.ts";
-import type { PrePushRuntimeState, PushReviewPresentation } from "./taskService.ts";
+import type { PrePushRuntimeState, PushReviewPresentation } from "./taskSummary.ts";
 
 export type TaskDeliverySummary = {
+  mr_reply_sources?: import("./taskHostTools.ts").TaskMrReplySource[];
   component_knowledge?: ComponentKnowledgeCheckReport;
   initial_mr?: InitialDeliveryMr;
   final_mr?: FinalDeliveryMr;
@@ -21,9 +23,15 @@ export type TaskDeliverySummary = {
   mr_state?: string;
   /** 平台合入事实；独立于 sha/git_push，不能覆盖旧验证和推送记录。 */
   merged_sha?: string;
+  /** 接管期间已观察到的 MR 终态，交回后再核对工作区。 */
+  takeover_remote_end?: "merged" | "closed";
   pipeline?: string;
+  /** 平台返回的流水线运行编号。同一提交重新运行时会变化。 */
+  pipeline_run_id?: string;
   /** 当前 SHA 的验证是否只是编码期间的旁路观察，重启时据此续接。 */
   pipeline_background?: boolean;
+  /** 本次提交已申请触发，恢复时先查询实际运行。 */
+  pipeline_trigger?: PublicationScope & { previous_run_id?: string; observe_only?: true };
   /** 平台按质量维度返回的 Job 结果（可选诊断增强）。契约已声明三项
    * 均由该权威流水线覆盖时，总体 success 可聚合核销；若逐项明确
    * failed / pending，内核仍以更精确事实裁决 RED / INCOMPLETE。 */
@@ -99,19 +107,15 @@ export type TaskDeliverySummary = {
     reasons: string[];
     attempts: number;
     failure_log?: string;
+    /** 同次查询看到的其他合入门禁，仅作调查背景。 */
+    gate_facts?: string;
     retry_deadline?: string;
     notified_at?: string;
     human_evidence?: string;
     human_dimensions?: PipelineDimension[];
   };
-  /** 修复环账本(小状态机):MR 合入是最终目标。失败先分类再派单
-   * (检视>冲突>CI,同时多项只修最高优先级那一路——冲突不解 CI
-   * 白跑);round 只数 CI 修复(检视/冲突触发时清零,流程性问题
-   * 不许耗掉代码修复的额度);max 默认 20,数字=可配手刹。
-   * CI 按已配置轮数预算收敛，不用交付 SHA 推断 Agent 已放弃；冲突保留独立恢复规则，
-   * 检视=同一批讨论 id 修过一轮仍未解决即停;加上提示词里的
-   * "原地打转必须换思路或出诊断"。
-   * diagnosis=修复会话停下时留给人的话(缺什么、去哪配)。 */
+  /** 跟踪当前修复工作与 CI 重试预算。代码冲突、流水线和代码质量结果可一起交给同一会话。
+   * round 只计 CI 修复；max 是配置的轮数上限。diagnosis 保存最近一次需要人工处理的原因。 */
   loop?: {
     round: number;
     max?: number;
@@ -138,14 +142,8 @@ export type TaskDeliverySummary = {
      * 意见都答复过了,门禁还红只是检视人没点"已解决"——那是等人,
      * 不是修不动(报告 D3:既有框架刻意不代检视人 resolve)。 */
     replied_ids?: string;
-    /** 同一批本地检视缺回执时，原会话已经自动补交过一次。值绑定
-     * review_ids，防止模型继续漏写时无限催办；换一批意见自然重置。 */
-    workspace_review_receipt_retry_for?: string;
     /** 任意非工作台反馈缺结构化逐条回执时原会话只补交一次。 */
     feedback_receipt_retry_for?: string;
     diagnosis?: string;
   };
-  /** 推送卡前发现检视意见没处理完时,已为哪一批(id:版本 指纹)重新派过
-   * Agent。同一批只派一次:派过仍没完成就如实举卡让人返工,不空转。 */
-  review_processing_dispatched_for?: string;
 };

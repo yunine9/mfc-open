@@ -1,3 +1,4 @@
+import { addDataIntegrityNotice, reportDataIntegrity } from "./dataIntegrity.ts";
 import { resolveBusinessModuleIds } from "./businessModuleIdentity.ts";
 /**
  * 团队 Skill 货架(只读):部署数据目录 skills/ 的资产清单。
@@ -65,14 +66,14 @@ function sha256(content: Buffer): string {
 
 /** 收集根下全部 SKILL.md。软链接整条跳过并出警告——与快照器同纪律,
  * 货架不能展示一个运行时拒绝装载的东西还不说明原因。 */
-function collectSkillFiles(root: string, warnings: string[]): string[] {
+function collectSkillFiles(root: string, unreadable: (path: string, error: unknown) => void): string[] {
   const found: string[] = [];
   const walk = (dir: string, depth: number) => {
     if (depth > MAX_DEPTH) return;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const absolute = join(dir, entry.name);
       if (lstatSync(absolute).isSymbolicLink()) {
-        warnings.push(`跳过软链接: ${relative(root, absolute)}`);
+        unreadable(absolute, "跳过软链接");
         continue;
       }
       if (entry.isDirectory()) walk(absolute, depth + 1);
@@ -115,12 +116,16 @@ function snapshotSourcePath(root: string, file: string): string | undefined {
 }
 
 /** 既能照见实时货架，也能照见任务内已经固定的哈希快照。 */
-export function listHostSkillShelfRoot(inputRoot: string): HostSkillShelf {
+export function listHostSkillShelfRoot(inputRoot: string, dataDir = dirname(resolve(inputRoot))): HostSkillShelf {
   const root = resolve(inputRoot);
   if (!existsSync(root)) {
     return { root_exists: false, skills: [], warnings: [] };
   }
   const warnings: string[] = [];
+  const unreadable = (path: string, error: unknown) => {
+    reportDataIntegrity(dataDir, path, error, { area: "skills", operation: "读取 Skill 目录" });
+    addDataIntegrityNotice(warnings);
+  };
   // 装载性以 pi 的装载器为唯一判据——货架自己不发明第二套认定规则。
   const loadableByPath = new Map<string, { name: string; description: string }>();
   try {
@@ -136,18 +141,17 @@ export function listHostSkillShelfRoot(inputRoot: string): HostSkillShelf {
       });
     }
   } catch (error) {
-    warnings.push(`装载器扫描失败(货架退化为纯文件清单): ${String(error)}`);
+    unreadable(root, error);
   }
   const skills: HostSkillShelfEntry[] = [];
-  for (const file of collectSkillFiles(root, warnings)) {
+  for (const file of collectSkillFiles(root, unreadable)) {
     let content: Buffer;
     let mtime: Date;
     try {
       content = readFileSync(file);
       mtime = lstatSync(file).mtime;
     } catch (error) {
-      warnings.push(
-        `读取失败: ${relative(root, file)} — ${String(error)}`);
+      unreadable(file, error);
       continue;
     }
     const loaded = loadableByPath.get(resolve(file));
@@ -157,12 +161,11 @@ export function listHostSkillShelfRoot(inputRoot: string): HostSkillShelf {
     try {
       wholePackageDigest = packageDigest(dirname(file));
     } catch (error) {
-      warnings.push(`Skill 包指纹失败: ${relative(root, file)} — ${String(error)}`);
+      unreadable(file, error);
       wholePackageDigest = sha256(content);
     }
     if (!loaded) {
-      warnings.push(`不可装载(pi 装载器未接受,检查 frontmatter 的 `
-        + `name/description): ${relative(root, file)}`);
+      unreadable(file, "Skill 装载器未接受，请核对 name 与 description");
     }
     let metadata = {
       nature: "unclassified" as KnowledgeNature,
@@ -174,8 +177,7 @@ export function listHostSkillShelfRoot(inputRoot: string): HostSkillShelf {
     try {
       metadata = { ...readSkillKnowledgeMetadata(text), form: "skill" };
     } catch (error) {
-      warnings.push(`Skill 知识属性无效: ${relative(root, file)} — ${
-        error instanceof Error ? error.message : String(error)}`);
+      unreadable(file, error);
     }
     const sourcePath = snapshotSourcePath(root, file);
     skills.push({
@@ -203,6 +205,6 @@ export function listHostSkillShelfRoot(inputRoot: string): HostSkillShelf {
 }
 
 export function listHostSkillShelf(dataDir: string): HostSkillShelf {
-  const shelf = listHostSkillShelfRoot(resolve(dataDir, "skills"));
+  const shelf = listHostSkillShelfRoot(resolve(dataDir, "skills"), dataDir);
   return { ...shelf, skills: shelf.skills.map(skill => ({ ...skill, business_module_ids: resolveBusinessModuleIds(dataDir, skill.business_module_ids) })) };
 }

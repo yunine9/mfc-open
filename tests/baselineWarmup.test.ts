@@ -12,6 +12,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { discoverKernelRoot } from "../src/kernelDiscovery.ts";
 import { ScriptedModelServer } from "../src/scriptedModel.ts";
 import { CloudSession } from "../src/sessionDriver.ts";
 import { TaskService } from "../src/taskService.ts";
@@ -21,6 +22,7 @@ import {
   WARMUP_NOTES_PATH,
   type WarmupRunRequest,
 } from "../src/warmupAgent.ts";
+import { forceRm, mfcTemp } from "./mfcTmp.ts";
 
 async function until<T>(probe: () => T | undefined, what: string): Promise<T> {
   const deadline = Date.now() + 20_000;
@@ -116,8 +118,47 @@ test("runner 抛错按基础设施故障记账,任务照常", async () => {
   }
 });
 
+test("托管启动生成内核文件后仍预热干净基线，业务改动仍会被识别", async () => {
+  const repo = repository();
+  const kernelRoot = discoverKernelRoot(process.cwd());
+  assert.ok(kernelRoot);
+  const model = new ScriptedModelServer([{ text: "已读取启动指引。" }]);
+  await model.start();
+  const calls: WarmupRunRequest[] = [];
+  const service = new TaskService({
+    dataDir: mfcTemp("mfc-warmup-managed-"),
+    provider: "maeflow",
+    model: "scripted-v1",
+    modelsJson: model.modelsJson(),
+    host: { kernelRoot, repoPath: repo.cwd, python: "python3" },
+    warmup: {
+      runner: async (request) => {
+        calls.push(request);
+        return { status: "passed", message: "基线通过" };
+      },
+    },
+  });
+  try {
+    const created = service.create("在干净仓库开始开发", { ticket: "REQ604" });
+    const internal = (service as any).tasks.get(created.id);
+    await until(() => model.requests.length && internal.warmupActive === false
+      ? true : undefined, "托管启动和基线预热检查完成");
+    assert.ok(readFileSync(join(internal.cwd, ".mae-flow.json.agent-writes"), "utf-8").length > 0);
+    assert.ok(readFileSync(join(internal.cwd, ".mae-flow.json.usermsg"), "utf-8").length > 0);
+    assert.deepEqual(calls.map((call) => call.sha), [repo.git("rev-parse", "HEAD")]);
+    assert.equal(service.get(created.id)?.baseline_build?.status, "passed");
+
+    writeFileSync(join(internal.cwd, "business.txt"), "业务改动");
+    assert.deepEqual(await (service as any).prePushDirtyPaths(internal), ["business.txt"]);
+  } finally {
+    await service.shutdown();
+    await model.stop();
+    forceRm(repo.cwd);
+  }
+});
+
 test("恢复时基线不明或工作区脏，不把半成品当基线", async () => {
-  // 内网实锤:恢复单的预热把 Agent 写了一半的类编了,报"基线缺
+  // 私有网络实锤:恢复单的预热把 Agent 写了一半的类编了,报"基线缺
   // import"——责任切分反向误导。
   const { service, model, id, internal, repo } = await completedTask();
   try {
@@ -176,7 +217,7 @@ test("使命写清三件事与红线;报告解析只认合法结构、后写者�
 
 test("预热与 Build-Fix 的 Java 生命周期同一条:预热要把 package 用的插件拉进缓存", () => {
   // 2026-09-06 跨仓演练:预热只跑 compile/test,Build-Fix 首条是 package -DskipTests,
-  // jar/resources 插件不在缓存、容器没外网,依赖解析空转 14 分钟烧光 30 分钟预算。
+  // jar/resources 插件不在缓存、容器没通用环境,依赖解析空转 14 分钟烧光 30 分钟预算。
   const mission = warmupMission({ taskId: "t2", workspace: "/tmp/repo", sha: "b".repeat(40) });
   assert.match(mission, /mvn package -DskipTests/, "预热样例必须包含 Build-Fix 的那条 package 命令");
   const playbook = readFileSync(new URL("../src/prepushBuildPlaybook.ts", import.meta.url), "utf-8");

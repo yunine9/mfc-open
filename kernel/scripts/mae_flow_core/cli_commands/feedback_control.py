@@ -21,6 +21,13 @@ def scheduled_items(state, batch):
             if item.get("id") not in deferred and not historical_pipeline_item(state, item)]
 
 
+def append_owner_decision(loop, record):
+    loop.setdefault("controls", []).append(record)
+    loop["target"] = record
+    if record.get("feedback_id"):
+        loop.setdefault("deferred_feedback", {})[record["feedback_id"]] = record
+
+
 def control_feedback(state, payload, proof_nonce):
     from .delivery_commands import (
         _capability, _die, _history, _loop, _promote, _text, _head,
@@ -46,7 +53,7 @@ def control_feedback(state, payload, proof_nonce):
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True,
                                       ensure_ascii=False).encode()).hexdigest()
     loop = _loop(state)
-    controls = loop.setdefault("controls", [])
+    controls = loop.get("controls", [])
     previous = next((entry for entry in controls
                      if entry.get("operation_id") == operation_id), None)
     if previous:
@@ -67,12 +74,9 @@ def control_feedback(state, payload, proof_nonce):
               "actor": actor, "request_id": request_id, "reason": reason,
               "feedback_id": feedback_id, "at": now,
               "payload_digest": digest}
-    if feedback_id:
-        loop.setdefault("deferred_feedback", {})[feedback_id] = record
-        if not scheduled_items(state, batch):
-            batch["status"] = "deferred"
-    controls.append(record)
-    loop["target"] = record
+    append_owner_decision(loop, record)
+    if feedback_id and not scheduled_items(state, batch):
+        batch["status"] = "deferred"
     active_id = loop.get("active_batch_id")
     active = next((entry for entry in loop.get("batches", [])
                    if entry.get("batch_id") == active_id), None)

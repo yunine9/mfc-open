@@ -307,7 +307,7 @@ test("#466 合入同步后从正式 Git 版本独立检视，改名保留原任�
   git("init", "-q", "-b", "main"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.test"); git("add", "."); git("commit", "-qm", "initial source");
   const initialRevision = git("rev-parse", "HEAD"), location = { repository: "https://example.test/rename-knowledge.git", branch: "main", docs_path: "docs/business" };
   const prepare = HostGitSandbox.prototype.prepare;
-  // 保持真实 Git 提交、分支和同步；仅将测试 HTTPS 地址映射到本地临时仓，避免外网依赖。
+  // 保持真实 Git 提交、分支和同步；仅将测试 HTTPS 地址映射到本地临时仓，避免通用环境依赖。
   t.mock.method(HostGitSandbox.prototype, "prepare", function(this: HostGitSandbox, credential: Parameters<HostGitSandbox["prepare"]>[0]) { const result = prepare.call(this, credential); result.args.push("-c", `url.${repo}.insteadOf=${location.repository}`); return result; });
   saveKnowledgeRepoConfig(root, location.repository, { branch: location.branch });
   createBusinessModule(root, { id: "transport", name: "传输", owner: "expert", description: "传输规则", repositories: [location.repository], knowledge_path: location.docs_path }, "expert");

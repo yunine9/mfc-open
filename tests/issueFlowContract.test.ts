@@ -304,7 +304,7 @@ test("契约快照:固定流程全链的 IssueSummary/IssueDetail(终点=MR 跑�
     { tool: { name: "report_ut", input: { passed: true, summary: "12/12 通过" } } },
     { tool: { name: "complete_stage", input: { note: "超时回收已实现,UT 12/12 通过" } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "MR 已申报", mrs: [origin] } } },
     { text: "MR 已创建并申报,等流水线跑绿后平台收口。" },
     // 全绿发送回合(#246 绿灯切换):监看器收口只发送全绿事实开回合
@@ -335,7 +335,7 @@ test("契约快照:固定流程全链的 IssueSummary/IssueDetail(终点=MR 跑�
       repoUrl: origin,
       baseline: "br_V100R026C10_release",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -372,6 +372,7 @@ test("契约快照:固定流程全链的 IssueSummary/IssueDetail(终点=MR 跑�
     // 检查与 assertWireShape 的逐键对账都全量生效。
     const summarySample: IssueSummary = {
       id: created.id,
+      token_usage: undefined,
       account: "dev",
       // 网关通道标记(ADR-0039):platform=平台网关,主会话启动即报到;
       // 老会话/未启动缺席。
@@ -385,6 +386,7 @@ test("契约快照:固定流程全链的 IssueSummary/IssueDetail(终点=MR 跑�
       // 附加信息(DTS 列表随单填写):本会话没带,可选不设限。
       remark: undefined,
       source: "dts",
+      registration_source_id: undefined,
       ticket: TICKET,
       repo_url: origin,
       repo_urls: [origin],
@@ -398,8 +400,8 @@ test("契约快照:固定流程全链的 IssueSummary/IssueDetail(终点=MR 跑�
       baseline: "br_V100R026C10_release",
       environment: {
         credential_ref: "vault-ref",
-        name: "192.0.2.8",
-        hosts: ["192.0.2.8"],
+        name: "10.0.0.8",
+        hosts: ["10.0.0.8"],
         port: 22,
       },
       scenario: "ticket",
@@ -534,7 +536,7 @@ test("返工轮全绿再通知:验证卡走等待卡通道,同卡只发一次,�
     { tool: { name: "report_ut", input: { passed: true, summary: "12/12 通过" } } },
     { tool: { name: "complete_stage", input: { note: "UT 12/12 通过" } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "MR 已申报", mrs: [origin] } } },
     { text: "一轮 MR 已申报,等跑绿收口。" },
     ...raiseVerifyCard,
@@ -545,7 +547,7 @@ test("返工轮全绿再通知:验证卡走等待卡通道,同卡只发一次,�
     { tool: { name: "bash", input: { command: commit(`[${TICKET}][fix] 回收竞态保护`) } } },
     { tool: { name: "complete_stage", input: { note: "二轮修复完成" } } },
     { tool: { name: "push_branch", input: {} } },
-    { tool: { name: "create_mr", input: {} } },
+    { tool: { name: "create_mr", input: { description: "说明问题和实际修复" } } },
     { tool: { name: "complete_stage", input: { note: "二轮 MR 已申报", mrs: [origin] } } },
     { text: "二轮 MR 已申报,等跑绿再收口。" },
     ...raiseVerifyCard,
@@ -662,7 +664,7 @@ test("契约快照:无单结论闸带机器可读提案(conclude 卡的 proposal
       account: "dev", title: "列表导出超时", repoUrl: origin,
       moduleId: "pay-core",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -682,7 +684,7 @@ test("契约快照:无单结论闸带机器可读提案(conclude 卡的 proposal
       question: { questions: [{
         question: "分析结论:是问题——是问题:索引缺失",
         options: [
-          { code: "issue", label: "确认是问题,闭环归档出提单模板" },
+          { code: "issue", label: "确认是问题，生成提单模板" },
           { code: "non_issue", label: "确认非问题,闭环归档" },
           { code: "supplement", label: "有补充意见(填写补充说明)" },
         ],
@@ -904,6 +906,7 @@ test("契约快照:取消带终止原因过线,镜像同字段(#541)", async () 
     // 的过线实况):undefined 键=可选可缺席;cancel_reason 在场必须过线。
     const summarySample: IssueSummary = {
       id: "issue-1",
+      token_usage: undefined,
       account: "dev",
       model_lane: undefined,
       reporter: "dev",
@@ -1061,7 +1064,7 @@ test("契约快照:Agent 问题卡 waiting 投影(整卡形状+机械派码+推�
       account: "dev", title: "偶发黑屏",
       moduleId: "pay-core",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -1108,6 +1111,7 @@ test("契约快照:Agent 问题卡 waiting 投影(整卡形状+机械派码+推�
     // 固定流程(无单三节点)的 summary 形状,登记转移账带首阶段。
     const summarySample: IssueSummary = {
       id: created.id,
+      token_usage: undefined,
       account: "dev",
       // 网关通道标记(ADR-0039):platform=平台网关,主会话启动即报到;
       // 老会话/未启动缺席。
@@ -1322,12 +1326,12 @@ test("契约快照:POST /issues 登记新 wire 形(环境过线、密码只进 v
       account: "dev", title: "下单超时", assignee: "dev", module_id: "pay-core",
       product_version: "V100R027C10B005",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backend_password: "",
       },
     }, service);
     assert.equal(noBackend.status, 409);
-    assert.match(noBackend.body.error, /网管后台密码/);
+    assert.match(noBackend.body.error, /服务后台密码/);
 
     // 全量过线:环境回执只有引用与非密元信息,密码本体永不过线;
     // 页面凭据已废弃(2026-09-10)——递了也不收,回执不出。
@@ -1335,7 +1339,7 @@ test("契约快照:POST /issues 登记新 wire 形(环境过线、密码只进 v
       account: "dev", title: "下单超时", assignee: "dev", module_id: "pay-core",
       product_version: "V100R027C10B005",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         page_account: "ops",
         page_password: "page-pw",
         backend_password: "backend-pw",
@@ -1348,8 +1352,8 @@ test("契约快照:POST /issues 登记新 wire 形(环境过线、密码只进 v
       "页面账号不再入回执");
     assertWireShape({
       credential_ref: "vault-ref",
-      name: "192.0.2.8",
-      hosts: ["192.0.2.8"],
+      name: "10.0.0.8",
+      hosts: ["10.0.0.8"],
       port: 22,
     }, created.body.environment, "POST /issues .environment");
     const receipt = JSON.stringify(created.body);
@@ -1378,7 +1382,7 @@ test("契约快照:检视意见投影(意见号 seq 过线;reviews+checks 全形
     const created = await issuePost(["issues"], {
       account: "dev", title: "下单超时", assignee: "dev", module_id: "pay-core",
       product_version: "V100R027C10B005",
-      environment: { hosts: ["192.0.2.8"], backend_password: "backend-pw" },
+      environment: { hosts: ["10.0.0.8"], backend_password: "backend-pw" },
     }, service);
     assert.equal(created.status, 201);
     const id = created.body.id as string;

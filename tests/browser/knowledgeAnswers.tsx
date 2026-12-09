@@ -30,7 +30,7 @@ window.fetch = async (url, options) => {
   const path = String(url), method = options?.method || "GET", input = options?.body ? JSON.parse(String(options.body)) : undefined;
   calls.push({ path, method, input }); let result: unknown;
   if (path === "/auth/me") result = { username: account, role };
-  else if (["/tasks", "/auth/users", "/auth/people", "/reviews/mine"].includes(path)) result = [];
+  else if (["/tasks?view=cards", "/auth/users", "/auth/people", "/reviews/mine"].includes(path)) result = [];
   else if (path.startsWith("/issues")) result = { issues: [] };
   else if (path === "/launch-options") result = { blockers: [] };
   else if (path === "/build-info") result = { build_hash: "UI-DEMO" };

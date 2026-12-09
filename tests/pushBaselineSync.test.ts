@@ -1,19 +1,19 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, chmodSync } from "node:fs";
+import { appendFileSync, unlinkSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TaskService } from "../src/taskService.ts";
 import { KernelHost } from "../src/kernelHost.ts";
 import { openKernelFeedback } from "../src/kernelDelivery.ts";
-import { queueTaskHostOperation, finishTaskHostOperation, recordTaskHostInstruction, TaskHostLedger } from "../src/taskHostTools.ts";
+import { createTaskHostTools, queueTaskHostOperation, finishTaskHostOperation, recordTaskHostInstruction, TaskHostLedger } from "../src/taskHostTools.ts";
 import { sealPipelineLifecycle } from "./kernelHostFixture.ts";
 import { deliveryChangeSnapshot } from "../src/artifacts.ts";
 import { FakeGitPlatform } from "../src/gitPlatform.ts";
 import { createMergeRequest } from "../src/mrClient.ts";
-import { REVIEW_MISSION_END } from "../src/reviewHandoff.ts";
 import { EventLog } from "../src/semanticEvents.ts";
+import type { AnnotationStore } from "../src/annotations.ts";
 
 const kernelRoot = join(process.cwd(), "kernel");
 function git(cwd: string, ...args: string[]) {
@@ -21,13 +21,14 @@ function git(cwd: string, ...args: string[]) {
     GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "test@example.com",
     GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "test@example.com" } }).trim();
 }
-function fixture(t: TestContext) {
+function fixture(t: TestContext, nestedRepository = false) {
   const root = mkdtempSync(join(tmpdir(), "push-baseline-"));
   const service: any = new TaskService({ dataDir: join(root, "data"), provider: "test",
     model: "test", modelsJson: {}, maxConcurrent: 0 });
   const summary = service.create("推送前同步基准分支");
   t.after(async () => { await service.shutdown(); execFileSync("chmod", ["-R", "u+rwX", root]); rmSync(root, { recursive: true, force: true }); });
-  const remote = join(root, "remote.git"), cwd = join(summary.workspace, "repo");
+  const remote = join(root, "remote.git");
+  const cwd = nestedRepository ? join(summary.workspace, "repositories", "1-repo") : join(summary.workspace, "repo");
   git(root, "init", "--bare", "-q", remote);
   git(root, "init", "-q", "-b", "main", cwd);
   writeFileSync(join(cwd, "main.ts"), "export const value = 0;\n");
@@ -60,7 +61,7 @@ function fixture(t: TestContext) {
   const push = async (id: string) => {
     task.summary.status = "running";
     const host = service.taskHostRuntime(task);
-    host.allowPush = async () => true; host.confirmPush = async () => true;
+    host.allowPush = async () => true;
     await queueTaskHostOperation(host, id, { action: "push", reason: "推送当前修改" });
     await finishTaskHostOperation(host);
     return new TaskHostLedger(task.summary).read().operations.find(op => op.id === id)!;
@@ -68,8 +69,77 @@ function fixture(t: TestContext) {
   return { root, cwd, remote, peer, service, task, base, upstream, push };
 }
 
-test("首次及再次 push 都包含最新基准分支；新 SHA 可登记到真实内核", async t => {
+function legacyPushWaiting(task: any, step: string, callId = step) {
+  const waiting = task.humanGate.createWaiting({ taskId: task.summary.id, step, callId,
+    questionInput: { questions: [{ question: "是否推送？", options: ["确认推送", "先调整"] }] } });
+  task.summary.waiting = waiting;
+  task.summary.status = "waiting_for_human";
+  return waiting;
+}
+
+async function waitFor(ready: () => boolean, description: string) {
+  const deadline = Date.now() + 20_000;
+  while (!ready()) {
+    if (Date.now() > deadline) throw new Error(description);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
+for (const scenario of ["直接推送", "先同步再推送", "混有业务修改"]) test(`#680 推送遇到旧 CodeCheck 忽略行（${scenario}）`, async t => {
+  const mixed = scenario === "混有业务修改";
   const f = fixture(t);
+  const initial = f.upstream(".gitignore", "*.old\n");
+  git(f.cwd, "fetch", "-q", f.remote, "main"); git(f.cwd, "merge", "--ff-only", initial);
+  const files = Array.from({ length: 83 }, (_, i) => `build-${i}.log`);
+  for (const file of files) writeFileSync(join(f.cwd, file), "generated");
+  git(f.cwd, "add", ...files); git(f.cwd, "commit", "-qm", "business change");
+  const business = git(f.cwd, "rev-parse", "HEAD");
+  const target = f.upstream(".gitignore", "*.old\n*.upstream\n");
+  for (const file of files) unlinkSync(join(f.cwd, file));
+  mkdirSync(join(f.cwd, ".codecheckcli"));
+  const ignore = join(f.cwd, ".gitignore");
+  appendFileSync(ignore, (mixed ? "personal-rule\n" : "") + ".codecheckcli\n");
+  let scans = 0;
+  const skill = join(f.task.summary.workspace, "host-skill-snapshot", "codecheck-prepush");
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, "SKILL.md"), "---\nname: codecheck-prepush\ndescription: 交付前检查\n---\n运行 CodeCheck");
+  f.task.summary.host_skills_pinned = true;
+  f.service.options.codecheck = { runner: async () => {
+    scans++;
+    appendFileSync(ignore, ".codecheckcli\n"); // 模拟现场 CLI 的文件副作用
+    return "检查完成";
+  } };
+  if (scenario === "先同步再推送") {
+    const host = f.service.taskHostRuntime(f.task);
+    assert.match(await host.syncBranch("feature", "main"), /已同步/);
+  }
+  const op = await f.push("recover-old-codecheck");
+  assert.equal(scans, mixed ? 0 : 1, op.result);
+  if (mixed) {
+    assert.equal(op.state, "failed"); // 仅本次操作结束，任务可恢复。
+    assert.equal(f.task.summary.status, "verifying");
+    assert.match(f.task.summary.delivery.stalled, /\.gitignore/);
+    assert.equal(readFileSync(ignore, "utf8"), "*.old\npersonal-rule\n.codecheckcli\n");
+    assert.equal(git(f.cwd, "rev-parse", "HEAD"), business);
+    assert.equal(git(f.remote, "branch", "--list", "feature"), "");
+    // 人处理后，现有任务重试入口可以接续同一份代码。
+    writeFileSync(ignore, "*.old\n");
+    let resumed = false;
+    f.service.tryDeliver = async () => { resumed = true; };
+    f.service.retry(f.task.summary.id);
+    assert.equal(resumed, true);
+    assert.equal(f.task.summary.delivery.stalled, undefined);
+  } else {
+    assert.equal(op.state, "succeeded", op.result);
+    assert.equal(git(f.remote, "show", "-s", "--format=%P", "feature"), business + " " + target);
+    assert.equal(readFileSync(ignore, "utf8"), "*.old\n*.upstream\n");
+    assert.match(readFileSync(join(f.cwd, ".git/info/exclude"), "utf8"), /^\.codecheckcli\/$/m);
+  }
+  assert.equal(git(f.cwd, "diff", "--name-only", "--diff-filter=D").split("\n").length, 83);
+});
+
+for (const layout of ["单仓目录", "多仓目录"] as const) test(`首次及再次 push 都包含最新基准分支；新 SHA 可登记到真实内核（${layout}）`, async t => {
+  const f = fixture(t, layout === "多仓目录");
   writeFileSync(join(f.cwd, "feature.ts"), "export const feature = true;\n");
   git(f.cwd, "add", "feature.ts"); git(f.cwd, "commit", "-qm", "feature");
   for (const round of [1, 2]) {
@@ -89,7 +159,7 @@ test("首次及再次 push 都包含最新基准分支；新 SHA 可登记到真
   }
 });
 
-test("宿主工具 push 同步后调用上传 CodeCheck，确认与推送使用修复后的提交", async t => {
+test("宿主工具 push 同步后调用 CodeCheck，自动推送修复后的提交", async t => {
   const f = fixture(t);
   const skillDir = join(f.service.options.dataDir, "skills", "codecheck-prepush");
   mkdirSync(skillDir, { recursive: true });
@@ -99,11 +169,14 @@ test("宿主工具 push 同步后调用上传 CodeCheck，确认与推送使用�
   f.service.options.commitConvention = "本部署使用 [T559][fix] 描述";
   writeFileSync(join(f.cwd, "feature.ts"), "export const feature = true;\n");
   git(f.cwd, "add", "feature.ts"); git(f.cwd, "commit", "-qm", "[T559][feat] feature");
-  f.upstream("synced.ts", "export const upstream = true;\n");
+  const synced = f.upstream("synced.ts", "export const upstream = true;\n");
   let calls = 0;
   f.service.options.codecheck = { runner: async (request: any) => {
     calls++;
-    assert.equal(request.base, f.base);
+    assert.match(f.task.summary.detail, /CodeCheck.*已耗时/);
+    request.onScan("started");
+    assert.equal(request.base, synced);
+    assert.equal(git(f.cwd, "diff", "--name-only", request.base, request.head), "feature.ts");
     assert.match(request.prompt, /当前分支：feature/);
     assert.match(request.prompt, /本部署使用 \[T559\]\[fix\] 描述/);
     assert.ok(existsSync(join(request.repo, "synced.ts")), "先同步目标分支再检查");
@@ -113,20 +186,23 @@ test("宿主工具 push 同步后调用上传 CodeCheck，确认与推送使用�
   } };
   const host = f.service.taskHostRuntime(f.task);
   host.allowPush = async () => true;
-  host.confirmPush = async (operation: any) => {
-    assert.equal(calls, 1);
-    assert.equal(operation.sha, git(f.cwd, "rev-parse", "HEAD"));
-    assert.ok(existsSync(join(f.cwd, "checked.ts")), "确认前已完成检查修复");
-    return true;
-  };
+  const tool = createTaskHostTools(host).find(item => item.name === "task_control")!;
+  assert.match(tool.description, /主仓 push 会自动同步远端任务分支和目标分支/);
   await queueTaskHostOperation(host, "checked-push", { action: "push", reason: "推送当前修改" });
   await finishTaskHostOperation(host);
   const operation = new TaskHostLedger(f.task.summary).read().operations.find(op => op.id === "checked-push")!;
   assert.equal(operation.state, "succeeded", operation.result);
+  assert.deepEqual(new TaskHostLedger(f.task.summary).read().operations.map(op => op.input.action), ["push"]);
   assert.equal(git(f.remote, "show", "feature:checked.ts"), "export const checked = true;");
   assert.equal(git(f.remote, "rev-parse", "feature"), operation.sha);
   assert.equal((await f.push("repeat-checked-push")).state, "succeeded");
   assert.equal(calls, 1, "同一提交重推不会重启检查");
+  const progress = new EventLog(f.service.eventLogPath(f.task.summary.id)).replay()
+    .filter(row => row.kind === "codecheck_progress").map(row => String(row.payload.text));
+  assert.equal(progress.length, 3);
+  assert.match(progress[0], /准备检查/);
+  assert.match(progress[1], /第 1 次增量扫描/);
+  assert.match(progress[2], /自查结束.*CodeCheck 通过/);
 });
 
 test("每次真实 push 前留下增量清单：重复修改、删除、重命名和外来提交均按远端起点计算", async t => {
@@ -157,7 +233,7 @@ test("每次真实 push 前留下增量清单：重复修改、删除、重命�
   assert.deepEqual(manifests.at(-1).files, [{ path: "repeat.ts", label: "修改" }]);
   assert.equal(manifests.length, 3);
   const items = f.service.conversation(f.task.summary.id).items.filter((item: any) => item.kind === "push_file_list");
-  assert.equal(items.length, 3, "自动推送和已确认推送也在与 Agent 协作中保留每轮完整清单");
+  assert.equal(items.length, 0, "自动推送照常记录文件范围，协作区无需展示清单");
 });
 
 test("#432 漏选后分批补齐 12→15→16→19 文件，同步和重启后均不删修复或重复确认", async t => {
@@ -199,7 +275,6 @@ test("#432 漏选后分批补齐 12→15→16→19 文件，同步和重启后�
     const expected = i === 0 ? delivered : [...groups[i], `upstream-${i}.ts`];
     assert.deepEqual(manifest.files.map((file: any) => file.path).sort(), [...expected].sort(),
       "重启后增量起点仍是远端已推送提交，不回退任务起点或旧勾选清单");
-    assert.equal(await service.pushConfirmationSatisfied(task, "feature"), true, "自动交付入口复用同一确认");
     if (i === 0) {
       service.persist(task); await service.shutdown();
       service = new TaskService({ ...service.options, maxConcurrent: 0 });
@@ -218,7 +293,6 @@ test("旧的待调整清单不会自动开启审批，正常交付只发布已�
   writeFileSync(join(f.cwd, "build.log"), "local build output\n");
   f.task.summary.delivery_selection = { status: "requested", paths: [], excluded_paths: ["needed.ts"],
     observed_paths: ["needed.ts"], head: f.base, baseline: f.base, waiting_id: "old-selection", updated_at: new Date().toISOString() };
-  assert.equal(await f.service.pushConfirmationSatisfied(f.task, "feature"), true);
   const host = f.service.taskHostRuntime(f.task); host.allowPush = async () => true;
   await queueTaskHostOperation(host, "automatic", { action: "push", reason: "继续交付" });
   await finishTaskHostOperation(host);
@@ -227,19 +301,6 @@ test("旧的待调整清单不会自动开启审批，正常交付只发布已�
   assert.equal(f.task.summary.waiting, undefined);
   assert.equal(git(f.remote, "show", "feature:needed.ts"), "required implementation");
   assert.equal(git(f.remote, "ls-tree", "--name-only", "feature", "build.log"), "");
-  assert.equal(readFileSync(join(f.cwd, "build.log"), "utf8"), "local build output\n");
-  // 旧 ignore 清理后产物重新出现在 status，也不能因此反复唤醒已推送的检视任务。
-  f.task.mission = `MR 上有 1 条意见需要修复\n${REVIEW_MISSION_END}`;
-  f.task.summary.delivery.mr_url = "https://example.test/mr/1";
-  f.task.summary.delivery.loop = { kind: "review", review_source: "platform" };
-  f.service.effectivePlatformUrl = () => "https://example.test";
-  f.service.stageReviewReplies = async () => ({ ok: true });
-  f.service.recordActiveFeedbackResult = () => undefined;
-  f.service.atHostDeliveryWait = () => true;
-  f.service.flushReviewReplyOutbox = async () => true;
-  f.service.ensureMergeWatch = () => {};
-  assert.equal(await host.finishReviewAfterPush(op), true);
-  assert.equal(f.task.summary.status, "verifying");
   assert.equal(readFileSync(join(f.cwd, "build.log"), "utf8"), "local build output\n");
 });
 
@@ -385,6 +446,77 @@ test("自动交付入口遇到并发推送，也在宿主内同步重试且只�
   assert.equal(git(f.remote, "show", "feature:main.ts"), content.replace("first=0", "first=1").replace("last=0", "last=1").trim());
 });
 
+for (const oldWaiting of ["none", "waiting", "paused"] as const) test(`有未闭环意见时自动更新原 MR（历史待办：${oldWaiting}）`, async t => {
+  const f = fixture(t);
+  const platform = new FakeGitPlatform();
+  platform.barePath = f.remote;
+  await platform.start();
+  t.after(() => platform.stop());
+  f.service.options.delivery = { platformUrl: platform.baseUrl, pollIntervalMs: 100_000, repairRounds: 0 };
+  git(f.cwd, "push", "-q", f.remote, "feature");
+  const mr = await createMergeRequest({ platformUrl: platform.baseUrl, repo: f.remote, sourceBranch: "feature",
+    targetBranch: "main", title: "检视待闭环时交付" });
+  f.task.summary.delivery.mr_url = mr.url;
+  f.task.summary.delivery.mr_id = mr.id;
+  f.task.summary.delivery.git_push = { sha: f.base, ref: "refs/heads/feature", remote: "origin" };
+  f.task.summary.status = "verifying";
+  f.task.mission = undefined;
+  f.task.summary.push_confirmation = true; // 旧设置升级后不再产生推送确认。
+  let service = f.service;
+  let task = f.task;
+  writeFileSync(join(f.cwd, "main.ts"), "export const value = 1;\n");
+  git(f.cwd, "commit", "-qam", "feat: implementation");
+  const head = git(f.cwd, "rev-parse", "HEAD");
+  const store: AnnotationStore = f.service.annotations(f.task);
+  const notes = ["暂存意见", "已有答复待核对", "已交办待答复", "随决定等候"].map(note =>
+    store.add({ author: "本地用户", artifact: "__workspace_diff__", file: "main.ts", line: 1,
+      kind: "code", anchor: "export const value = 1;", note }));
+  const [, answered, processing, queued] = notes;
+  store.markSent([answered.id, processing.id], "review_repair", "本地用户");
+  store.respond(answered.id, { outcome: "fixed", summary: "已经更新初始值", evidence: ["main.ts:1"] });
+  store.markSent([queued.id], "queued_decision", "本地用户");
+  f.task.summary.delivery.loop = { kind: "review", state: "repairing", review_source: "workspace",
+    workspace_review_recheck_required: true, workspace_review_annotation_ids: [answered.id, processing.id] };
+  if (oldWaiting === "none") {
+    await service.tryDeliver(task, task.controlEpoch);
+  } else {
+    const waiting = legacyPushWaiting(task, "cloud_push_confirm");
+    if (oldWaiting === "paused") {
+      task.summary.status = "paused";
+      task.summary.control = { last_action: "pause", actor: "本地用户",
+        at: new Date().toISOString(), paused_from: "waiting_for_human" };
+    }
+    service.persist(task);
+    await service.shutdown();
+    service = new TaskService({ ...service.options });
+    t.after(() => service.shutdown());
+    assert.equal(service.recover().restored, 1);
+    task = service.tasks.get(task.summary.id);
+    if (oldWaiting === "paused") {
+      assert.equal(task.summary.status, "paused");
+      assert.equal(git(f.remote, "rev-parse", "feature"), f.base);
+      service.resume(task.summary.id, "本地用户");
+    }
+    await waitFor(() => !task.deliveryActive, "恢复后的推送未结束");
+    assert.equal(task.humanGate.get(waiting.waiting_id).status, "superseded");
+  }
+  const published = git(f.remote, "rev-parse", "feature");
+  assert.notEqual(published, f.base);
+  assert.equal(git(f.remote, "show", "feature:main.ts"), git(f.cwd, "show", `${head}:main.ts`));
+  assert.equal(task.summary.delivery.git_push.sha, published);
+  assert.equal(task.summary.waiting, undefined);
+  assert.equal(platform.mergeRequests.length, 1);
+  assert.equal(task.summary.delivery.mr_id, mr.id);
+  assert.equal(platform.pipelines.length, 1);
+  assert.equal(platform.pipelines[0].sha, published);
+  const noteStates = new Map(store.list().map(item => [item.id, item] as const));
+  const publishedNotes = notes.map(note => noteStates.get(note.id)!);
+  assert.deepEqual(publishedNotes.map(note => [note.status, note.sent_via]),
+    [["draft", undefined], ["sent", "review_repair"], ["sent", "review_repair"],
+      oldWaiting === "none" ? ["sent", "queued_decision"] : ["draft", undefined]]);
+  assert.equal(publishedNotes[1].response?.outcome, "fixed");
+});
+
 test("真实冲突先返回原检视会话；内核允许解决、提交和重新推送，不要求旧 SHA 许可", async t => {
   const f = fixture(t);
   openKernelFeedback({ host: { kernelRoot }, cwd: f.cwd, workspace: f.task.summary.workspace,
@@ -456,48 +588,32 @@ test("同步上游平台目录后仍可带本地编译产物推送，仅 HEAD �
   assert.equal(state.delivery_loop.published.sha, head, "真实内核接受同步后的发布 SHA");
 });
 
-test("旧 delivery.sha 不阻止真实推送：一次人工确认覆盖后续同范围 CI 修复和排队后的重建提交", async t => {
+test("宿主等待推送的旧任务重启后自动推送；连续 CI 修复与排队后的重建提交直接发布", async t => {
   const f = fixture(t);
   f.task.summary.push_confirmation = true;
-  let notifications = 0;
-  f.service.notifyWaiting = () => { notifications++; };
   git(f.cwd, "push", "-q", f.remote, "feature");
   f.task.summary.delivery.git_push = { sha: f.base, ref: "refs/heads/feature", remote: "origin" };
   writeFileSync(join(f.cwd, "feature.ts"), "export const feature = 1;\n");
   git(f.cwd, "add", "feature.ts"); git(f.cwd, "commit", "-qm", "CI repair");
   const first = git(f.cwd, "rev-parse", "HEAD");
-  const runtime = () => {
-    f.task.summary.status = "running";
-    const host = f.service.taskHostRuntime(f.task);
-    host.allowPush = async () => true; // 仅省去 CodeHub HTTP；确认、同步和真实 Git 推送均不替换。
-    return host;
-  };
-  const host = runtime();
-  await queueTaskHostOperation(host, "confirmed-first", { action: "push", reason: "修复后推送" });
-  await finishTaskHostOperation(host);
-  assert.equal(f.task.summary.waiting?.step, "host_push_confirm");
-  assert.equal(f.task.summary.delivery.sha, f.base, "未推送不得提前覆盖远端事实");
-  const waiting = f.task.summary.waiting;
-  assert.deepEqual(waiting.question.delivery_files, [{ path: "feature.ts", label: "新增" }]);
-  assert.match(waiting.context, /feature\.ts.*\[新增\]/);
-  await finishTaskHostOperation(runtime());
-  assert.equal(f.task.summary.waiting.waiting_id, waiting.waiting_id, "恢复同一待办不另举卡");
-  assert.equal(notifications, 1);
-  const question = waiting.question.questions[0].question;
-  // 真实人工入口；包含通知服务备注，确认后宿主实际把对象传到 bare remote。
-  f.service.existingMergeRequestAllowsDelivery = async () => true;
-  await f.service.decide(f.task.summary.id, { state_version: waiting.state_version,
-    selected_options: { [question]: "确认推送" }, notes: "通知服务手机审批" });
-  const deadline = Date.now() + 20000;
-  while (new TaskHostLedger(f.task.summary).read().operations[0].state === "running") {
-    if (Date.now() > deadline) throw new Error("确认后推送未完成");
-    await new Promise(resolve => setTimeout(resolve, 30));
-  }
-  const firstOp = new TaskHostLedger(f.task.summary).read().operations[0];
-  assert.equal(firstOp.state, "succeeded", firstOp.result);
+  await queueTaskHostOperation(f.service.taskHostRuntime(f.task), "first", { action: "push", reason: "修复后推送" });
+  const waiting = legacyPushWaiting(f.task, "host_push_confirm", "first");
+  f.service.persist(f.task);
+  await f.service.shutdown();
+  const service: any = new TaskService({ ...f.service.options });
+  t.after(() => service.shutdown());
+  let notifications = 0;
+  service.notifyWaiting = () => { notifications++; };
+  assert.equal(service.recover().restored, 1);
+  const task = service.tasks.get(f.task.summary.id);
+  await waitFor(() => !task.hostActionActive, "旧宿主推送未完成");
+  assert.equal(task.humanGate.get(waiting.waiting_id).status, "superseded");
+  assert.equal(new TaskHostLedger(task.summary).read().operations[0].state, "succeeded");
   assert.equal(git(f.remote, "rev-parse", "feature"), first);
-  assert.equal(f.task.summary.delivery.sha, first);
-  assert.equal(f.task.summary.delivery_selection, undefined, "确认只记录决定，不再创建文件清单");
+  const runtime = () => {
+    task.summary.status = "running";
+    return service.taskHostRuntime(task);
+  };
   for (const round of [2, 3]) {
     writeFileSync(join(f.cwd, "feature.ts"), `export const feature = ${round};\n`);
     git(f.cwd, "commit", "-qam", "next CI repair");
@@ -506,54 +622,121 @@ test("旧 delivery.sha 不阻止真实推送：一次人工确认覆盖后续同
     // 模拟排队后宿主重建 merge/提交说明；只变提交对象，不再当成授权失效。
     git(f.cwd, "commit", "--amend", "-qm", `compliant repair ${round}`);
     const head = git(f.cwd, "rev-parse", "HEAD");
-    assert.notEqual(f.task.summary.delivery.sha, head);
+    assert.notEqual(task.summary.delivery.sha, head);
     await finishTaskHostOperation(nextHost);
-    const op = new TaskHostLedger(f.task.summary).read().operations.find(row => row.id === `repair-${round}`)!;
+    const op = new TaskHostLedger(task.summary).read().operations.find(row => row.id === `repair-${round}`)!;
     assert.equal(op.state, "succeeded", op.result);
     assert.equal(op.sha, head);
     assert.equal(git(f.remote, "rev-parse", "feature"), head);
-    assert.equal(f.task.summary.delivery.sha, head);
-    assert.equal(f.task.summary.waiting, undefined);
+    assert.equal(task.summary.delivery.sha, head);
+    assert.equal(task.summary.waiting, undefined);
   }
-  assert.equal(notifications, 1, "不是每个新 SHA 再问一次");
+  assert.equal(notifications, 0, "恢复和后续修复均不问推送");
 });
 
-test("确认跨入口复用，新增及漏选文件直接交付；明确先调整仍须处理", async t => {
+test("升级保留旧卡已落盘的明确修改决定，原提交不会自动推送", async t => {
   const f = fixture(t);
-  f.task.summary.push_confirmation = true;
   writeFileSync(join(f.cwd, "feature.ts"), "export const feature = true;\n");
   git(f.cwd, "add", "feature.ts"); git(f.cwd, "commit", "-qm", "feature");
-  f.task.summary.delivery_selection = { paths: ["feature.ts"], excluded_paths: [], observed_paths: ["feature.ts"],
-    head: f.base, baseline: f.base, status: "confirmed", waiting_id: "prior-cloud-card", updated_at: new Date().toISOString() };
-  let notifications = 0; f.service.notifyWaiting = () => notifications++;
-  const run = async (id: string) => {
-    f.task.summary.status = "running";
-    const host = f.service.taskHostRuntime(f.task); host.allowPush = async () => true;
-    await queueTaskHostOperation(host, id, { action: "push", reason: "推送修复" });
-    await finishTaskHostOperation(host);
-    return new TaskHostLedger(f.task.summary).read().operations.find(op => op.id === id)!;
-  };
-  assert.equal((await run("reuse-cloud")).state, "succeeded");
-  assert.equal(notifications, 0);
-  writeFileSync(join(f.cwd, "new.ts"), "new file\n");
-  git(f.cwd, "add", "new.ts"); git(f.cwd, "commit", "-qm", "add new file");
-  assert.equal((await run("scope-expanded")).state, "succeeded");
-  assert.equal(notifications, 0, "新业务文件不重开文件范围确认");
-  f.task.summary.delivery_selection.status = "requested";
-  assert.equal((await run("explicit-adjustment")).state, "running");
-  assert.equal(notifications, 1);
-  let waiting = f.task.summary.waiting;
-  await f.service.decide(f.task.summary.id, { state_version: waiting.state_version,
-    selected_options: { [waiting.question.questions[0].question]: "先调整" }, notes: "保留原文件范围" });
-  assert.equal(f.task.summary.delivery_selection.status, "requested");
-  git(f.cwd, "rm", "-q", "new.ts"); git(f.cwd, "commit", "-qm", "adjust scope");
-  assert.equal((await run("after-rework")).state, "running", "明确打回后即使文件面恢复也要确认");
-  assert.equal(notifications, 2);
-  waiting = f.task.summary.waiting;
-  assert.equal(waiting.step, "host_push_confirm");
+  await queueTaskHostOperation(f.service.taskHostRuntime(f.task), "rework", { action: "push", reason: "推送" });
+  const waiting = legacyPushWaiting(f.task, "host_push_confirm", "rework");
+  f.task.humanGate.resolve(waiting.waiting_id, {
+    stateVersion: waiting.state_version, decision: "先调整", notes: "小协作平台手机审批：保留原行为",
+  });
+  f.service.persist(f.task);
+  await f.service.shutdown();
+  const service: any = new TaskService({ ...f.service.options });
+  t.after(() => service.shutdown());
+  assert.equal(service.recover().restored, 1);
+  const task = service.tasks.get(f.task.summary.id);
+  assert.equal(task.summary.status, "queued");
+  assert.match(task.mission, /保留原行为/);
+  assert.doesNotMatch(task.mission, /小协作平台手机审批/);
+  assert.equal(new TaskHostLedger(task.summary).read().operations[0].state, "failed");
+  assert.equal(git(f.remote, "branch", "--list", "feature"), "");
 });
 
-test("传输失败保留真实旧 SHA，重试沿用确认；切到其他分支不能发布", async t => {
+test("#654 先调整只引用待处理意见，已闭环意见不会唤醒 Agent", async t => {
+  const f = fixture(t);
+  const notes = f.service.annotations(f.task);
+  const draft = notes.add({ author: "本地用户", kind: "code", artifact: "diff", file: "a.txt",
+    line: 1, anchor: "原代码", note: "补齐空输入分支" });
+  const closed = notes.add({ author: "本地用户", kind: "code", artifact: "diff", file: "a.txt",
+    line: 2, anchor: "原代码", note: "已说明的旧意见" });
+  notes.drop(closed.id, "本地用户");
+  await queueTaskHostOperation(f.service.taskHostRuntime(f.task), "draft-adjust", { action: "push", reason: "推送" });
+  const waiting = legacyPushWaiting(f.task, "host_push_confirm", "draft-adjust");
+  const decision = f.task.humanGate.resolve(waiting.waiting_id, {
+    stateVersion: waiting.state_version, decision: "先调整", decidedBy: "本地用户",
+  });
+  f.service.finishHostPushDecision(f.task, decision);
+  assert.match(f.task.mission, /补齐空输入分支/);
+  assert.doesNotMatch(f.task.mission, /已说明的旧意见/);
+  assert.equal(notes.list().find((note: { id: string }) => note.id === draft.id)?.status, "draft");
+  assert.equal(git(f.remote, "branch", "--list", "feature"), "");
+});
+
+for (const [scene, notes] of [
+  ["宿主卡空备注", ""],
+  ["宿主卡只有手机渠道名", "小协作平台手机审批"],
+  ["宿主卡已重复弹出", ""],
+  ["旧宿主空返工已排队", ""],
+  ["普通交付卡空备注", ""],
+] as const) test(`#654 升级保留暂缓推送：${scene}`, async t => {
+  const f = fixture(t);
+  const cloud = scene === "普通交付卡空备注";
+  const id = f.task.summary.id;
+  writeFileSync(join(f.cwd, "feature.ts"), "export const feature = true;\n");
+  git(f.cwd, "add", "feature.ts"); git(f.cwd, "commit", "-qm", "feature");
+  const head = git(f.cwd, "rev-parse", "HEAD");
+  const ledger = new TaskHostLedger(f.task.summary);
+  if (!cloud) await queueTaskHostOperation(f.service.taskHostRuntime(f.task), "original", { action: "push", reason: "推送" });
+  const waiting = legacyPushWaiting(f.task, cloud ? "cloud_push_confirm" : "host_push_confirm", "original");
+  const decision = cloud ? "需要调整代码" : "先调整";
+  f.task.humanGate.resolve(waiting.waiting_id, {
+    stateVersion: waiting.state_version, decision, answers: { "是否推送？": decision }, notes,
+  });
+  if (scene === "宿主卡已重复弹出" || scene === "旧宿主空返工已排队") {
+    ledger.update({ ...ledger.pending()!, state: "failed", result: "用户要求调整本次推送" });
+    f.task.summary.waiting = undefined;
+    f.task.summary.status = "running";
+    f.task.mission = "用户要求调整推送，请整理后重新发起：\n先调整\n先调整\n";
+    if (scene === "宿主卡已重复弹出") {
+      await queueTaskHostOperation(f.service.taskHostRuntime(f.task), "reopened", { action: "push", reason: "重新发起" });
+      legacyPushWaiting(f.task, "host_push_confirm", "reopened");
+    } else {
+      f.task.summary.status = "queued";
+    }
+  }
+  f.service.persist(f.task);
+  await f.service.shutdown();
+
+  let service: any = new TaskService({ ...f.service.options });
+  assert.equal(service.recover().restored, 1);
+  let task = service.tasks.get(id);
+  assert.equal(task.summary.status, "paused");
+  assert.equal(task.summary.detail, "已暂缓推送，请补充调整要求或检视意见后继续");
+  assert.ok(!task.mission?.includes("重新发起"));
+  assert.ok(!service.queue.includes(id));
+  assert.equal(git(f.remote, "branch", "--list", "feature"), "");
+  await service.shutdown();
+
+  service = new TaskService({ ...f.service.options });
+  t.after(() => service.shutdown());
+  assert.equal(service.recover().restored, 1);
+  task = service.tasks.get(id);
+  assert.equal(task.summary.status, "paused", "再次重启仍须人主动恢复");
+  assert.equal(git(f.remote, "branch", "--list", "feature"), "");
+  if (!cloud) {
+    service.resume(id, "本地用户");
+    await waitFor(() => !task.hostActionActive, "恢复后推送未完成");
+    assert.equal(git(f.remote, "rev-parse", "feature"), head);
+    assert.equal(task.summary.waiting, undefined);
+    assert.equal(new TaskHostLedger(task.summary).read().operations.filter(op => op.state === "succeeded").length, 1);
+  }
+});
+
+test("传输失败保留真实旧 SHA，重试自动推送；切到其他分支不能发布", async t => {
   const f = fixture(t);
   f.task.summary.push_confirmation = true;
   writeFileSync(join(f.cwd, "feature.ts"), "export const feature = true;\n");
@@ -590,7 +773,7 @@ test("传输失败保留真实旧 SHA，重试沿用确认；切到其他分支�
   assert.equal(git(f.remote, "rev-parse", "feature"), head);
 });
 
-test("旧客户端携带勾选也不改变提交：推送既有 commit，不加入暂存或未跟踪文件", async t => {
+test("自动推送既有 commit，不加入暂存或未跟踪文件", async t => {
   const f = fixture(t);
   f.task.summary.push_confirmation = true;
   writeFileSync(join(f.cwd, 'feature.ts'), 'export const feature = true;\n');
@@ -603,30 +786,24 @@ test("旧客户端携带勾选也不改变提交：推送既有 commit，不加�
   host.allowPush = async () => true;
   await queueTaskHostOperation(host, 'selected-push', { action: 'push', reason: '交付所选文件' });
   await finishTaskHostOperation(host);
-  const waiting = f.task.summary.waiting;
-  assert.equal(waiting.step, 'host_push_confirm');
-  f.service.existingMergeRequestAllowsDelivery = async () => true;
-  await f.service.decide(f.task.summary.id, {
-    state_version: waiting.state_version, waiting_id: waiting.waiting_id,
-    selected_options: { [waiting.question.questions[0].question]: '确认推送' },
-    delivery_paths: ['feature.ts', 'selected-local.ts'], delivery_compile_action: 'skip',
-  });
-  const deadline = Date.now() + 20000;
-  let op;
-  do {
-    op = new TaskHostLedger(f.task.summary).read().operations[0];
-    if (op.state !== 'running' && op.state !== 'queued') break;
-    if (Date.now() > deadline) throw new Error('所选范围推送超时');
-    await new Promise(resolve => setTimeout(resolve, 30));
-  } while (true);
+  const op = new TaskHostLedger(f.task.summary).read().operations[0];
   assert.equal(op.state, 'succeeded', op.result);
   assert.equal(git(f.remote, 'show', 'feature:local.ts'), 'export const localOnly = true;');
   assert.equal(git(f.remote, 'show', 'feature:feature.ts'), 'export const feature = true;');
   assert.equal(readFileSync(join(f.cwd, 'local.ts'), 'utf8'), 'export const localOnly = true;\n');
   assert.equal(git(f.remote, 'ls-tree', '--name-only', 'feature', 'unrelated.ts'), '');
   assert.equal(git(f.cwd, 'diff', '--cached', '--name-only'), 'unrelated.ts');
-  assert.equal(git(f.remote, 'ls-tree', '--name-only', 'feature', 'selected-local.ts'), '', '即便旧请求勾选，平台也不替 Agent add 文件');
+  assert.equal(git(f.remote, 'ls-tree', '--name-only', 'feature', 'selected-local.ts'), '', '宿主只发布已提交的代码');
   assert.equal(f.task.summary.waiting, undefined);
   assert.equal(f.task.summary.delivery_selection, undefined);
-  assert.deepEqual(op.push_paths, ['feature.ts', 'local.ts']);
+});
+
+test("准备推送时取消单个工具调用，不能留下下一轮会执行的推送", async t => {
+  const f = fixture(t);
+  const controller = new AbortController();
+  const tool = createTaskHostTools(f.service.taskHostRuntime(f.task)).find(item => item.name === "task_control")!;
+  const preparing = (tool.execute as any)("canceled-push", { action: "push", reason: "准备发布" }, controller.signal);
+  controller.abort();
+  assert.equal((await preparing).isError, true);
+  assert.equal(new TaskHostLedger(f.task.summary).pending(), undefined);
 });

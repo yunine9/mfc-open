@@ -5,7 +5,7 @@
  * - 月光模式(免审批):默认关；开启后影响后续节点，当前待办只有在
  *   预览并二次确认后才处理；有检视意见的任务永不自动放行。
  *
- * 假件说假话的教训(2026-08-18 内网实战):这里原来假的卡问"请选择本单
+ * 假件说假话的教训(2026-08-18 私有网络实战):这里原来假的卡问"请选择本单
  * 的工作流车道",选项"快速车道/慢速车道"——内核压根没有这套词。用例
  * 于是只证明了宿主自言自语:预答按"车道"二字匹配,永远命中假卡、永远
  * 命中不了真卡,用户在真跑里被重复问一遍交付方式。现在假卡的选项**从
@@ -28,7 +28,7 @@ import { workflowChoices } from "../src/kernelChoices.ts";
 import { KERNEL_ROOT } from "./kernelFixture.ts";
 
 // 内核的真选项(缺内核则空数组)。模型出卡时惯例在标签后带上代号,
-// 内网实测就是"局部修改(tweak)"这种形状——假件照这个形状造。
+// 私有网络实测就是"局部修改(tweak)"这种形状——假件照这个形状造。
 const LANES = workflowChoices(KERNEL_ROOT);
 // 推荐协议:推荐必须是选项原文之一(校验器逐字核对)。取 tweak 优先,
 // 与各用例对账用的 choice 同源;缺内核(空数组)时不带该键。
@@ -73,7 +73,7 @@ function allSeen(model: ScriptedModelServer): string {
 test("交付方式预答:内核举卡,下单选定的那项自动交卷,不等人", async (t) => {
   if (!LANES.length) {
     t.skip("缺内核 flow.json 的 workflow_select:仓内 kernel/ 快照不完整,"
-      + "这条要停下来查(确认 kernel/ 快照完整)");
+      + "这条要停下来查(harness/sync-kernel.sh 刷新)");
     return;
   }
   const choice = LANES.find((item) => item.key === "tweak") ?? LANES[0];
@@ -93,11 +93,13 @@ test("交付方式预答:内核举卡,下单选定的那项自动交卷,不等�
   // 自造词会被判"没有检测到本步骤的真实选项回答"),且标明非人工答复
   assert.match(allSeen(model), new RegExp(`${lane}\\(${choice.key}\\)`));
   assert.match(allSeen(model), /非人工现场答复/);
+  const decision = (service as any).tasks.get(id).humanGate.resolved()[0];
+  assert.equal(decision.continuation.decision_source, "automatic");
   await model.stop();
 });
 
 test("模型自造是/否确认卡:预答不硬猜,退回等人并写明为什么没接住", async (t) => {
-  // 内网实测:模型从需求原文猜到用户想局部修改,自造了一张
+  // 私有网络实测:模型从需求原文猜到用户想局部修改,自造了一张
   // "是否选择局部修改?"的是/否卡。是/否里没有选项原文,预答对不上号
   // ——这是对的(是/否算不算数归内核判,宿主不替);但"为什么没接住"
   // 必须留明账,否则现场只看到"又在等人",查不出原因。
@@ -128,6 +130,90 @@ test("模型自造是/否确认卡:预答不硬猜,退回等人并写明为什�
   assert.equal(traced.length, 1, `要留明账,日志:\n${logs.join("\n")}`);
   assert.match(traced[0], /是\/否/);
   await model.stop();
+});
+
+test("手动模式只答真实的交付方式菜单，延迟的选择不能答到另一张卡", async t => {
+  const service = new TaskService({ dataDir: mkdtempSync(join(tmpdir(), "mfc-question-owner-")),
+    provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
+  t.after(() => service.shutdown());
+  const id = service.create("处理原需求", { lane: preferredLane!.label, account: "owner" }).id;
+  const api = service as any, task = api.tasks.get(id);
+  const opts = LANES.map(entry => entry.label);
+  const old = task.humanGate.createWaiting({ taskId: id, callId: "old", step: "workflow_select",
+    questionInput: { questions: [{ question: "选择范围", options: opts }] } });
+  task.summary.status = "waiting_for_human"; task.summary.waiting = old;
+  const auto = api.autoAnswerFor(task);
+  assert.equal(auto.answers["选择范围"], preferredLane!.label);
+  const create = (callId: string, step: string, options: string[]) => task.humanGate.createWaiting({
+    taskId: id, callId, step, questionInput: { questions: [{ question: "选择范围", options }] } });
+  const second = create("new", "inspect", opts);
+  task.summary.waiting = second;
+  assert.equal(api.autoAnswerFor(task), undefined, "同一个标签在其他步骤不能取得业务授权");
+  await api.autoDecide(task, auto, old);
+  assert.equal(task.humanGate.get(second.waiting_id).status, "waiting");
+  task.summary.waiting = { ...old, state_version: old.state_version + 1 };
+  await api.autoDecide(task, auto, old);
+  assert.equal(task.humanGate.get(old.waiting_id).status, "waiting");
+  task.summary.waiting = create("negated", "workflow_select", ["不采用" + preferredLane!.label, "保留现有配置"]);
+  assert.equal(api.autoAnswerFor(task), undefined);
+  task.summary.waiting = create("mixed", "workflow_select", [preferredLane!.label, "直接覆盖数据库"]);
+  assert.equal(api.autoAnswerFor(task), undefined);
+  task.summary.approval_mode = "moonlight";
+  for (const [i, options] of [["继续保留 90 天", "改为 30 天"], ["不同意删除", "打回"], ["确认", "改为 30 天"]].entries()) {
+    task.summary.waiting = create("moonlight-domain-" + i, "inspect", options);
+    assert.equal(api.autoAnswerFor(task), undefined, "免审批不替用户选择含去向或保留期的业务选项");
+  }
+});
+
+test("返工时配置问题只重送责任人对同一份材料的真实答复", async t => {
+  const service = new TaskService({ dataDir: mkdtempSync(join(tmpdir(), "mfc-config-review-")),
+    provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 });
+  t.after(() => service.shutdown());
+  const id = service.create("修订交付", { account: "owner" }).id;
+  const api = service as any, task = api.tasks.get(id);
+  task.summary.delivery = { loop: { kind: "review", review_source: "workspace", state: "repairing" } };
+  const key = "上述完整配置是否正确？", affirmative = "确认以上全部配置";
+  const ask = (callId: string, context: string) => task.humanGate.createWaiting({ taskId: id, callId,
+    step: "config_confirm", questionInput: { questions: [{ question: key, options: [affirmative, "需要修改"] }] }, context });
+  const first = ask("owner-decision", "仓库 inventory，交付分支 feature，基线 stable");
+  task.summary.waiting = first; task.summary.status = "waiting_for_human";
+  assert.equal(api.autoAnswerFor(task), undefined);
+  task.humanGate.resolve(first.waiting_id, { stateVersion: first.state_version, decidedBy: "owner",
+    decision: affirmative, answers: { [key]: affirmative }, notes: "保留企业版兼容" });
+  task.summary.waiting = ask("same", first.context);
+  const repeated = api.autoAnswerFor(task);
+  assert.deepEqual(repeated.answers, { [key]: affirmative });
+  assert.match(repeated.notes, /保留企业版兼容/);
+  task.summary.waiting = ask("changed", "仓库 inventory，交付分支 feature，基线 next");
+  assert.equal(api.autoAnswerFor(task), undefined);
+  task.summary.waiting = ask("unseen", "");
+  assert.equal(api.autoAnswerFor(task), undefined);
+});
+
+for (const restart of [false, true]) test(`已确认无开发单元后结束父任务，旧问题保留为撤销（重启 ${restart}）`, async t => {
+  const options = { dataDir: mkdtempSync(join(tmpdir(), "mfc-analysis-retire-")),
+    provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0 };
+  let service = new TaskService(options);
+  t.after(() => service.shutdown());
+  const id = service.create("确认无需修改", { account: "owner" }).id;
+  let api = service as any, task = api.tasks.get(id);
+  task.summary.requirement_analysis_requested = true;
+  task.summary.requirement_graph = { stage: "confirmed", repositories: [] };
+  const waiting = task.humanGate.createWaiting({ taskId: id, callId: "after-confirm", step: "requirement-analysis",
+    questionInput: { purpose: "clarification", questions: [{ question: "是否删除旧资料？", options: ["删除", "保留"] }] } });
+  if (restart) {
+    task.summary.waiting = waiting; task.summary.status = "waiting_for_human"; api.persist(task);
+    await service.shutdown(); service = new TaskService(options); api = service as any;
+    service.recover(); task = api.tasks.get(id);
+  } else {
+    await api.settle(task, Promise.resolve({ status: "waiting_for_human", waiting }));
+  }
+  assert.equal(task.summary.status, "completed");
+  const retired = task.humanGate.get(waiting.waiting_id);
+  assert.equal(retired.status, "superseded");
+  assert.equal(retired.decision, "");
+  assert.equal(retired.answers, undefined);
+  assert.equal(task.summary.waiting, undefined);
 });
 
 test("恢复:老单带着旧版自造的交付方式,清除留痕而不是永远命中不了", async (t) => {
@@ -165,7 +251,7 @@ test("恢复:老单带着旧版自造的交付方式,清除留痕而不是永远
 });
 
 test("选项卡上交自造词:服务端拒绝自由文本冒充流程分支", async () => {
-  // 内网实战:有人绕开界面直接打接口,交了个自造的 "approve",真正的
+  // 私有网络实战:有人绕开界面直接打接口,交了个自造的 "approve",真正的
   // 选择写在备注里 → 内核按选项原文对账,判"没有检测到本步骤的真实选项
   // 回答",报错落在几步之后的 done 上,现场看着像流程卡死。
   // 宿主不替内核判定(界面允许自定义答复,那是合法用法),只把因果记明白。

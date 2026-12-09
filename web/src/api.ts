@@ -1,5 +1,13 @@
+import { storyCopiesToCompare, storyDocumentGroups } from "../../src/storyDocumentList";
+import type { StageReviewReply } from "../../src/reviewDecisionContract";
+import type { ChangePeriod, ReviewChangeFile, ReviewChangesResult } from "../../src/reviewRoundChangeTypes";
+export type { ChangePeriod, ReviewChangeFile } from "../../src/reviewRoundChangeTypes";
 import { issueApiUrl } from "./issues/issueLink";
+import type { IssueListCounts } from "../../src/issueFlow/issueList";
+export { isIssueActive, isIssueWaiting } from "../../src/issueFlow/issueList";
+export type { IssueListCounts };
 import type { CompletionRange } from "../../src/completionRange";
+import type { ThinkingLevel } from "../../src/agentThinking";
 import { invalidateKnowledgeReads } from "./knowledgeReadCache";
 import { resolveTaskDemoAsset } from "./taskDemoSandbox";
 import type { MrParticipantsResult } from "../../src/mrParticipants";
@@ -75,6 +83,8 @@ export interface PersonalModelsView {
   url?: string;
   model?: string;
   api?: string;
+  context_window?: number;
+  max_output_tokens?: number;
   key_hint?: string;
 }
 
@@ -82,6 +92,7 @@ export interface AuthUser {
   username: string;
   display_name?: string;
   role: UserRole;
+  thinking_level?: ThinkingLevel;
   /** 管理员配置的可选检视人；不是角色，也不会自动收到任务通知。 */
   committer?: boolean;
   /** 自动接单开关(ADR-0061,2026-10-10 修订迁入个人设置):true=本人
@@ -98,8 +109,6 @@ export interface AuthUser {
   luban_token_hint?: string;
   /** 月光模式(免审批):开着时本人**需求交付**任务的人工节点自动放行。 */
   moonlight?: boolean;
-  /** push 前清单过目的个人默认。缺省即开:只有显式 false 是关。 */
-  push_confirmation?: boolean;
   /** 问题处理介入档位(ADR-0019 按流剥离):三档缺省二档,与需求侧
    * 两轴互不带动。 */
   issue_intervention_tier?: "1" | "2" | "3";
@@ -244,13 +253,10 @@ export async function putMoonlight(
   return parseJson(response);
 }
 
-/** push 前清单过目的个人默认(缺省即开)。 */
-export async function putPersonalPushConfirmation(
-  on: boolean,
-): Promise<AuthUser> {
-  const response = await fetch("/auth/me/push-confirmation", {
+export async function putPersonalThinkingLevel(thinking_level: ThinkingLevel): Promise<AuthUser> {
+  const response = await fetch("/auth/me/thinking-level", {
     method: "PUT",
-    body: JSON.stringify({ on }),
+    body: JSON.stringify({ thinking_level }),
   });
   if (!response.ok) throw new Error(await errorText(response));
   return parseJson(response);
@@ -266,20 +272,6 @@ export async function putIssueInterventionTier(
     method: "PUT",
     body: JSON.stringify({ tier }),
   });
-  if (!response.ok) throw new Error(await errorText(response));
-  return parseJson(response);
-}
-
-/** push 前人工确认开关。已推送后再开会 409,如实提示。 */
-export async function putPushConfirmation(
-  taskId: string,
-  on: boolean,
-): Promise<TaskSummary> {
-  const response = await fetch(
-    `/tasks/${encodeURIComponent(taskId)}/push-confirmation`, {
-      method: "PUT",
-      body: JSON.stringify({ on }),
-    });
   if (!response.ok) throw new Error(await errorText(response));
   return parseJson(response);
 }
@@ -366,7 +358,7 @@ export async function putLubanToken(
   return parseJson(response);
 }
 
-/** 用已保存的个人 Token 走一遍正式通知服务发送链路。 */
+/** 用已保存的个人 Token 走一遍正式小协作平台发送链路。 */
 export async function testLubanConnection(): Promise<{
   ok: true;
   message: string;
@@ -376,17 +368,17 @@ export async function testLubanConnection(): Promise<{
   return parseJson(response);
 }
 
-/** 模型网关四字段表单(地址/密钥/模型/接口格式):平台网关(管理页)与
- * 个人网关(ADR-0068,个人设置)同一套口径——api_key 留空=沿用已存
- * (界面永远不回填明文),其余字段缺席=沿用已存。 */
+/** 平台和个人模型网关使用同一套表单。 */
 export interface ModelsFormFields {
   url?: string;
   api_key?: string;
   model?: string;
   api?: string;
+  context_window?: number | null;
+  max_output_tokens?: number | null;
 }
 
-/** 保存/更换个人模型网关(ADR-0068):四字段与平台网关同一套合并
+/** 保存/更换个人模型网关(ADR-0068):与平台网关同一套合并
  * 口径。谁登录配谁的;回的只有掩码视图。 */
 export async function putPersonalModels(
   body: ModelsFormFields & {
@@ -435,7 +427,7 @@ export async function listPeople(): Promise<PersonIdentity[]> {
 
 export async function listCollaborationAssignees(
   /** "issue":问题登记指派的固定映射(ADR-0031)——只认 Git 令牌+邮箱,
-   * 不问通知服务令牌;映射在服务端,客户端只点名场景。 */
+   * 不问小协作平台令牌;映射在服务端,客户端只点名场景。 */
   flow?: "issue",
 ): Promise<CollaborationAssignee[]> {
   const response = await fetch(flow
@@ -981,8 +973,8 @@ export interface RequirementSourceMeta {
 
 export interface TaskSummary {
   origin?: "requirement" | "issue";
-  delivery_report?: { status: "running" | "completed" | "partial" | "failed"; available: boolean; message: string; head: string };
-  continuation?: { id: string; text: string; actor: string; at: string; state: "preparing" | "failed" | "active"; error?: string; branch: string; baseline: string };
+  delivery_report?: { review_waiting_id?: string; status: "running" | "completed" | "partial" | "failed"; available: boolean; message: string; head: string };
+  continuation?: { id: string; text: string; actor: string; at: string; state: "preparing" | "failed" | "active"; error?: string; branch: string; baseline: string; review?: { id: string; request: string } };
   delivery_history?: Array<{ id: string; started_at: string; completed_at: string; delivery: TaskSummary["delivery"]; request?: string; archive: string }>;
   delivery_generation?: string;
   delivery_started_at?: string;
@@ -1076,6 +1068,7 @@ export interface TaskSummary {
   approval_mode?: "inherit" | "manual" | "moonlight";
   repo_url?: string;
   repositories?: string[];
+  auxiliary_repositories?: Array<{ url: string; branch: string; target_branch: string; base_sha: string }>;
   repository_profiles?: RepositoryProfile[];
   /** 首次进入 Git 现场后固定的仓库原生 Skill；平台只消费，不管理。 */
   repository_skills?: SelectedRepositorySkill[];
@@ -1099,7 +1092,7 @@ export interface TaskSummary {
   repair_rounds?: number;
   /** 业务需求/问题单号；与平台内部 task-xx 分开显示。 */
   ticket?: string;
-  ticket_correction?: { id: string; old_ticket: string; ticket: string; title: string; actor: string;
+  ticket_correction?: { closed_mr_url?: string; id: string; old_ticket: string; ticket: string; title: string; actor: string;
     state: "running" | "failed" | "completed"; message: string; at: string; can_cancel?: boolean; cleanup_only?: boolean };
   requirement_graph?: {
     stage: "analysis" | "confirmed";
@@ -1194,10 +1187,14 @@ export interface TaskSummary {
     mr_participants?: MrParticipantsResult;
     /** 最近一次推送的起点，仅用于代码增量展示。 */
     last_push_base_sha?: string;
+    mr_id?: string | number;
     mr_url?: string;
     mr_state?: string;
     merged_sha?: string;
+    takeover_remote_end?: "merged" | "closed";
     pipeline?: string;
+    pipeline_run_id?: string;
+    pipeline_trigger?: PublicationScope & { previous_run_id?: string };
     /** 当前 SHA 的验证是否只是编码期间的旁路观察，重启时据此续接。 */
     pipeline_background?: boolean;
     skipped?: string;
@@ -1225,6 +1222,7 @@ export interface TaskSummary {
       available_dimensions: Array<"COMPILE" | "UT" | "CODECHECK">;
       reasons: string[];
       attempts: number;
+      gate_facts?: string;
       notified_at?: string;
     };
     /** 修复环账本(服务端事实镜像,前端不推断只呈现)。 */
@@ -1239,7 +1237,7 @@ export interface TaskSummary {
       workspace_review_annotation_ids?: string[];
       diagnosis?: string;
       /** 流水线失败的平台原文(摘要)。刹车告警必须连它一起亮:诊断是
-       * 会话的收口发言,可能在聊别的事(内网实锤:最后一轮会话在补文档
+       * 会话的收口发言,可能在聊别的事(私有网络实锤:最后一轮会话在补文档
        * 章节,告警正文全是章节标题,流水线到底红在哪谁也看不见)。 */
       failure?: string;
     };
@@ -1257,8 +1255,6 @@ export interface TaskSummary {
     confirmation_reason?: string;
     updated_at: string;
   };
-  /** push 前人工确认(任务级显式开关,缺省继承个人设置)。 */
-  push_confirmation?: boolean;
   progress?: TaskProgress;
   /** 当前阶段采用什么做法的只读说明；状态与完成条件仍以内核为准。 */
   execution_plan?: ExecutionPlan;
@@ -1319,22 +1315,29 @@ export interface SemanticEvent {
   payload: Record<string, unknown>;
 }
 
-export async function listTasks(): Promise<TaskSummary[]> {
-  const response = await fetch("/tasks");
+export async function listTasks(signal?: AbortSignal): Promise<TaskSummary[]> {
+  const response = await fetch("/tasks?view=cards", { signal });
   if (!response.ok) throw new Error(await errorText(response));
   return parseJson(response);
 }
 
-export async function getTask(taskId: string): Promise<TaskSummary> {
-  const response = await fetch(`/tasks/${encodeURIComponent(taskId)}`);
+export async function searchRequirementIds(query: string, signal: AbortSignal): Promise<string[]> {
+  const response = await fetch(`/tasks?view=search&q=${encodeURIComponent(query)}`, { signal });
   if (!response.ok) throw new Error(await errorText(response));
-  return parseJson(response);
+  return (await parseJson<{ task_ids?: string[] }>(response)).task_ids ?? [];
 }
 
-/** 团队知识运营使用独立低频读接口，不扩大任务列表轮询响应。 */
-export async function getKnowledgeInsights(): Promise<TeamKnowledgeInsights> {
-  const response = await fetch("/knowledge-insights");
-  if (!response.ok) throw new Error(await errorText(response));
+export class TaskReadError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+export async function getTask(
+  taskId: string,
+  options: { workspace?: boolean; signal?: AbortSignal } = {},
+): Promise<TaskSummary> {
+  const path = `/tasks/${encodeURIComponent(taskId)}${options.workspace ? "?view=workspace" : ""}`;
+  const response = await fetch(path, { signal: options.signal });
+  if (!response.ok) throw new TaskReadError(response.status, await errorText(response));
   return parseJson(response);
 }
 
@@ -1630,6 +1633,43 @@ export interface BusinessModuleCatalog {
   modules: BusinessModule[];
   warnings: string[];
   operations: BusinessModuleOperation[];
+}
+
+export type { PlGroup, PlGroupInput, RepositoryOwner } from "../../src/teamConfigurationTypes";
+import type { PlGroup, PlGroupInput, RepositoryOwner } from "../../src/teamConfigurationTypes";
+
+export async function getPlGroups(): Promise<PlGroup[]> {
+  const response = await fetch("/pl-groups", { cache: "no-store" });
+  if (!response.ok) throw new Error(await errorText(response));
+  return (await parseJson<{ groups: PlGroup[] }>(response)).groups;
+}
+export async function savePlGroup(input: PlGroupInput, id?: string): Promise<PlGroup> {
+  const response = await fetch(id ? `/pl-groups/${encodeURIComponent(id)}` : "/pl-groups", {
+    method: id ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+  });
+  if (!response.ok) throw new Error(await errorText(response));
+  return parseJson<PlGroup>(response);
+}
+export async function deletePlGroup(id: string): Promise<void> {
+  const response = await fetch(`/pl-groups/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!response.ok) throw new Error(await errorText(response));
+}
+export async function getRepositoryOwners(): Promise<RepositoryOwner[]> {
+  const response = await fetch("/repository-owners", { cache: "no-store" });
+  if (!response.ok) throw new Error(await errorText(response));
+  return (await parseJson<{ owners: RepositoryOwner[] }>(response)).owners;
+}
+export async function saveRepositoryOwner(input: RepositoryOwner): Promise<RepositoryOwner> {
+  const response = await fetch("/repository-owners", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+  });
+  if (!response.ok) throw new Error(await errorText(response));
+  return parseJson<RepositoryOwner>(response);
+}
+export async function downloadPlGroups(): Promise<Blob> {
+  const response = await fetch("/pl-groups/export", { cache: "no-store" });
+  if (!response.ok) throw new Error(await errorText(response));
+  return response.blob();
 }
 
 export interface BusinessModuleMigrationPreview {
@@ -1930,46 +1970,6 @@ export interface TaskKnowledgeUsage {
   }>;
 }
 
-export type KnowledgeRecommendationKind =
-  | "coverage-gap"
-  | "needs-review"
-  | "selected-unused"
-  | "promote";
-
-export interface KnowledgeInsightResource {
-  key: string;
-  kind: KnowledgeKind;
-  name: string;
-  path: string;
-  /** 可读性:选中资源=仓内扫描的描述;自发读取=观测时抽的首标题摘要。 */
-  description?: string;
-  repository?: string;
-  scope?: "task" | "repository" | "team" | "module";
-  module_id?: string;
-  module_name?: string;
-  asset_version?: number;
-  provided_tasks: number;
-  selected_tasks: number;
-  loaded_tasks: number;
-  accessed_tasks: number;
-  access_events: number;
-  completed_tasks: number;
-  repair_tasks: number;
-  attention_tasks: number;
-  last_used_at?: string;
-}
-
-export interface KnowledgeRecommendation {
-  id: string;
-  kind: KnowledgeRecommendationKind;
-  tone: "attention" | "info" | "positive";
-  title: string;
-  evidence: string;
-  action: string;
-  resource_key?: string;
-  task_ids?: string[];
-}
-
 /** 团队 Skill 货架条目:部署数据目录 skills/ 里当前生效的资产身份。
  * 正文不进接口;digest 是版本锚。 */
 /** 货架条目的效果账(飞轮第 3 步):消费率 × prepush 一次过对照。
@@ -2245,23 +2245,6 @@ export async function rollbackSkill(
   return parseJson(response);
 }
 
-export interface TeamKnowledgeInsights {
-  generated_at: string;
-  summary: {
-    tracked_tasks: number;
-    accessed_tasks: number;
-    unique_resources: number;
-    active_resources: number;
-    selected_unused: number;
-    opportunities: number;
-    access_rate: number;
-  };
-  resources: KnowledgeInsightResource[];
-  recommendations: KnowledgeRecommendation[];
-  /** 团队 Skill 货架(旧服务端没有该字段,前端按缺席兼容)。 */
-  host_skills?: HostSkillShelf;
-}
-
 /** 已经由服务端目录令牌验证、记在任务上的仓内 Skill。Chain 检视页
  * 只用它展示/映射当前选择，不接收浏览器自报的正文或绝对路径。 */
 export interface SelectedRepositorySkill extends RepositorySkill {
@@ -2304,14 +2287,11 @@ export async function createTask(
     title?: string;
     repo?: string;
     repos?: string[];
-    /** 普通单仓或旧客户端可在发起时提交；分析主任务延后到拆分确认。 */
-    repositoryTickets?: Record<string, string>;
     /** 旧客户端的逐仓执行人；新入口在拆分确认时按交付单元收集。 */
     repositoryAssignees?: Record<string, string>;
     /** 需求分析主任务的讨论参与人；不与仓库或交付单元绑定。 */
     collaborators?: string[];
     lane?: string;
-    ticket?: string;
     baseline?: string;
     productVersion?: string;
     model?: { provider: string; model: string };
@@ -2342,13 +2322,11 @@ export async function createTask(
       account: account || undefined,
       repo: extras?.repo || undefined,
       repos: extras?.repos?.length ? extras.repos : undefined,
-      repository_tickets: extras?.repositoryTickets,
       repository_assignees: extras?.repositoryAssignees,
       collaborators: extras?.collaborators,
       // 空白等于没选，由服务端使用内核第一项；不要把 "" 伪装成
       // 一个需要校验的交付方式。
       lane: extras?.lane?.trim() || undefined,
-      ticket: extras?.ticket || undefined,
       baseline: extras?.baseline || undefined,
       product_version: extras?.productVersion || undefined,
       model: extras?.model,
@@ -2673,6 +2651,14 @@ export async function returnDeveloperAssistant(
   return parseJson(response);
 }
 
+export async function changeTaskOwner(taskId: string, account: string): Promise<TaskSummary> {
+  const response = await fetch(`/tasks/${encodeURIComponent(taskId)}/owner`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ account }),
+  });
+  if (!response.ok) throw new Error(await errorText(response));
+  return parseJson<TaskSummary>(response);
+}
+
 export async function controlTask(
   taskId: string,
   action: "pause" | "resume" | "cancel",
@@ -2747,8 +2733,21 @@ export async function uploadAnnotationAsset(
   return parseJson(response);
 }
 
+interface PublicationScope {
+  generation: string;
+  repo: string;
+  ref: string;
+  sha: string;
+  mr?: string;
+}
+
+export interface PipelineEvidenceSource extends PublicationScope {
+  run_id?: string;
+}
+
 export interface Annotation {
-  external_review?: { scope: string; discussion_id: string; content_key: string; mr_url?: string };
+  pipeline_source?: PipelineEvidenceSource;
+  external_review?: { scope: string; discussion_id: string; content_key: string; source_revision?: number; mr_url?: string };
   id: string;
   author: string;
   created_at: string;
@@ -2771,6 +2770,7 @@ export interface Annotation {
   assignee?: string;
   status: "draft" | "sent" | "verified" | "dropped";
   agent_assigned?: boolean;
+  previous_attempt?: { requirement?: string; summary?: string; evidence?: string[] };
   agent_context?: { text: string; by: string; at: string; revision: number };
   sent_at?: string;
   sent_via?: "interrupt" | "decision" | "pipeline_evidence" | "review_repair"
@@ -2790,7 +2790,7 @@ export interface Annotation {
     text: string;
     replied_at: string;
   };
-  resolution?: { revision: number; outcome: "fixed" | "not_adopted" | "deferred" | "accepted_risk"; reason: string; by: string; at: string };
+  resolution?: { revision: number; outcome: "fixed" | "answered" | "owner_confirmed" | "not_adopted" | "deferred" | "accepted_risk"; reason: string; by: string; at: string };
   needs_owner_closure?: boolean;
   withdrawal_requested?: { by: string; at: string };
   verified_at?: string;
@@ -2847,6 +2847,7 @@ export interface AnnotationClosure {
   can_verify: boolean;
   owner_controlled?: boolean;
   can_resolve?: boolean;
+  can_mark_closed?: boolean;
   can_delete?: boolean;
   can_edit?: boolean;
   can_reopen?: boolean;
@@ -2858,23 +2859,24 @@ export interface AnnotationClosure {
 }
 
 export async function listAnnotations(
-  taskId: string,
+  taskId: string, signal?: AbortSignal,
 ): Promise<{
   items: Annotation[];
+  mr_feedback?: FeedbackRecord[];
   checks: AnchorCheck[];
   closures: AnnotationClosure[];
   submission?: AnnotationSubmissionView;
   /** 最后一批批注送出后,AI 在主会话说的原话(未做逐条对应)。 */
   reply?: { texts: string[]; truncated: boolean };
 }> {
-  const response = await fetch(`/tasks/${taskId}/annotations`);
-  if (!response.ok) return { items: [], checks: [], closures: [] };
+  const response = await fetch(`/tasks/${taskId}/annotations`, { signal });
+  if (!response.ok) throw new Error(await errorText(response));
   return parseJson(response);
 }
 
 export async function addAnnotation(
   taskId: string,
-  input: Omit<Annotation, "id" | "author" | "created_at" | "status">,
+  input: Omit<Annotation, "id" | "author" | "created_at" | "status"> | { overall_review: StageReviewReply; note: string },
 ): Promise<{ annotation?: Annotation; error?: string }> {
   const response = await fetch(`/tasks/${taskId}/annotations`, {
     method: "POST",
@@ -2990,9 +2992,9 @@ export interface MemoryUsageRow {
   dir?: string;
 }
 
-export async function listTaskMemoryUsage(taskId: string): Promise<MemoryUsageRow[]> {
-  const response = await fetch(`/tasks/${taskId}/memories/usage`);
-  if (!response.ok) return [];
+export async function listTaskMemoryUsage(taskId: string, signal?: AbortSignal): Promise<MemoryUsageRow[]> {
+  const response = await fetch(`/tasks/${taskId}/memories/usage`, { signal });
+  if (!response.ok) throw new Error(await errorText(response));
   return parseJson(response);
 }
 
@@ -3005,9 +3007,9 @@ export async function reviewTaskMemory(taskId: string, record: MemoryRecord,
   return parseJson(response);
 }
 
-export async function listTaskMemories(taskId: string): Promise<MemoryRecord[]> {
-  const response = await fetch(`/tasks/${taskId}/memories`);
-  if (!response.ok) return [];
+export async function listTaskMemories(taskId: string, signal?: AbortSignal): Promise<MemoryRecord[]> {
+  const response = await fetch(`/tasks/${taskId}/memories`, { signal });
+  if (!response.ok) throw new Error(await errorText(response));
   return parseJson(response);
 }
 
@@ -3049,6 +3051,11 @@ export async function dropAnnotation(
   return {};
 }
 
+export async function closeMrFeedback(taskId: string, id: string): Promise<void> {
+  const response = await fetch(`/tasks/${taskId}/feedback/${encodeURIComponent(id)}/close`, { method: "POST" });
+  if (!response.ok) throw new Error(String((await errorBody(response)).error ?? `HTTP ${response.status}`));
+}
+
 export async function supplementAnnotation(taskId: string, annotationId: string, context: string): Promise<{ error?: string }> {
   const response = await fetch(`/tasks/${taskId}/annotations/${encodeURIComponent(annotationId)}`, {
     method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ context }),
@@ -3080,7 +3087,7 @@ export async function judgeAnnotation(
   taskId: string,
   annotationId: string,
   verdict: "verify" | "reopen" | "resolve",
-  decision?: { revision: number; outcome?: string; reason?: string },
+  decision?: { revision: number; outcome?: string; reason?: string; clarification?: { answer: string; responded_at: string }; rework_request?: string },
 ): Promise<{ error?: string }> {
   const response = await fetch(
     `/tasks/${taskId}/annotations/${encodeURIComponent(annotationId)}/${verdict}`,
@@ -3145,7 +3152,7 @@ export type SseConnectionState = "connecting" | "live" | "reconnecting" | "ended
 
 /** SSE 事件流:重放 + 跟进,组件卸载时调用返回的清理函数。
  * error 时不能主动 close：EventSource 自带断线重连，服务端重放再由
- * eventId 去重；主动关闭会把一次内网抖动变成永久断流。 */
+ * eventId 去重；主动关闭会把一次私有网络抖动变成永久断流。 */
 export function tailEvents(
   taskId: string,
   onEvent: (event: SemanticEvent) => void,
@@ -3308,6 +3315,8 @@ export interface ArtifactMeta {
   kind: "doc" | "diff";
   bytes: number;
   modified_at: string;
+  /** 工作包目录名与原单号不同时，用原单号定位本次检视文档。 */
+  work_package_ticket?: string;
   /** 差异产物包含的真实文件数；文档产物不提供。 */
   file_count?: number;
   /** 完整变更目录；正文在点开文件时另取，避免大文件吃掉整个响应。 */
@@ -3318,6 +3327,7 @@ export interface ArtifactMeta {
   purpose?: "pipeline_evidence_gap" | "delivery_unit_brief" | "delivery_plan" | "overall_story";
   /** 此文档来自已发布的 Story 修订，而非工作区分析稿。 */
   story_published?: boolean;
+  story_group?: string;
 }
 
 export interface ArtifactChangeFile {
@@ -3355,26 +3365,9 @@ export interface ArtifactChangeDirectoryPage {
 export async function listArtifacts(
   taskId: string,
   signal?: AbortSignal,
-  onDocuments?: (result: { items?: ArtifactMeta[]; unavailable?: string }) => void,
+  kind?: "doc" | "diff",
 ): Promise<{ items?: ArtifactMeta[]; unavailable?: string }> {
-  if (onDocuments) {
-    // 文档到达即可阅读；耗时的 Git 变更扫描独立返回，不挡住任务入口。
-    const [documents, changes] = await Promise.all([
-      fetchArtifacts(taskId, signal, "doc").then(result => { onDocuments(result); return result; }),
-      fetchArtifacts(taskId, signal, "diff"),
-    ]);
-    return {
-      items: [...(documents.items ?? []), ...(changes.items ?? [])]
-        .sort((a, b) => b.modified_at.localeCompare(a.modified_at)),
-      unavailable: documents.unavailable ?? changes.unavailable,
-    };
-  }
-  return fetchArtifacts(taskId, signal);
-}
-
-async function fetchArtifacts(taskId: string, signal?: AbortSignal, kind?: "doc" | "diff")
-  : Promise<{ items?: ArtifactMeta[]; unavailable?: string }> {
-  const response = await fetch(`/tasks/${taskId}/artifacts${kind ? `?kind=${kind}` : ""}`, { signal });
+  const response = await fetch(`/tasks/${encodeURIComponent(taskId)}/artifacts${kind ? `?kind=${kind}` : ""}`, { signal });
   if (!response.ok) {
     const body = await errorBody(response);
     return {
@@ -3385,6 +3378,22 @@ async function fetchArtifacts(taskId: string, signal?: AbortSignal, kind?: "doc"
   }
   const items: ArtifactMeta[] = await parseJson(response);
   // 前后端滚动升级时旧服务会忽略 kind，客户端仍按请求分类，避免重复条目。
+  if (kind === "doc") {
+    // 旧服务没有内容分组。只有同大小的设计材料才需要取全文比对。
+    const candidates = storyCopiesToCompare(items);
+    if (candidates.length && candidates.every(doc => !doc.story_group)) {
+      const contents = new Map<string, string>();
+      await Promise.all(candidates.map(async doc => {
+        if (doc.bytes > 512 * 1024) return;
+        try {
+          const result = await readArtifact(taskId, doc.name, signal);
+          if (!result.unavailable && result.content !== undefined && !result.truncated) contents.set(doc.name, result.content);
+        } catch (error) { if (signal?.aborted) throw error; }
+      }));
+      const groups = storyDocumentGroups(candidates, contents);
+      for (const doc of candidates) doc.story_group = groups.get(doc.name) ?? doc.name;
+    }
+  }
   return { items: kind ? items.filter(item => item.kind === kind) : items };
 }
 
@@ -3409,6 +3418,7 @@ export interface SettingsView {
     /** 自动接单扫描间隔(秒,ADR-0061);缺省 1800(半小时),0=关闭。 */
     issue_auto_claim_interval_s?: number;
     poll_interval_s?: number;
+    knowledge_index_enabled?: number;
     poll_timeout_s?: number;
     workspace_retention_days?: number;
     build_cache_retention_days?: number;
@@ -3428,6 +3438,8 @@ export interface SettingsView {
     /** 接口格式(openai-completions | anthropic-messages);未配置过时
      * 由表单默认值接手。 */
     api?: string;
+    context_window?: number;
+    max_output_tokens?: number;
     key_hint?: string;
     providers: Array<{ name: string; models: string[]; key_hint?: string }>;
     vision: {
@@ -3452,6 +3464,7 @@ export interface SettingsView {
       env_verify_watchdog_minutes: number;
       issue_auto_claim_interval_s: number;
       poll_interval_s: number;
+      knowledge_index_enabled?: number;
       poll_timeout_s: number;
       workspace_retention_days: number;
       build_cache_retention_days: number;
@@ -3461,6 +3474,8 @@ export interface SettingsView {
       configured: boolean;
       url?: string;
       model?: string;
+      context_window?: number;
+      max_output_tokens?: number;
       /** 部署默认协议;健康检查与真实调用必须同协议(MFC-011)。 */
       api?: "openai-completions" | "anthropic-messages";
       vision: {
@@ -3628,7 +3643,7 @@ export async function readArtifact(
   taskId: string,
   name: string,
   signal?: AbortSignal,
-): Promise<{ content?: string; kind?: string; branch?: string; unavailable?: string }> {
+): Promise<{ content?: string; kind?: string; branch?: string; truncated?: boolean; unavailable?: string; pipeline_source?: PipelineEvidenceSource }> {
   const response = await fetch(
     `/tasks/${taskId}/artifacts/${encodeURIComponent(name)}`, { signal });
   if (!response.ok) {
@@ -3639,6 +3654,8 @@ export async function readArtifact(
   return {
     content: String(body.content ?? ""),
     kind: String(body.kind ?? "doc"),
+    pipeline_source: body.pipeline_source as PipelineEvidenceSource | undefined,
+    truncated: body.truncated === true,
     branch: body.branch ? String(body.branch) : undefined,
   };
 }
@@ -3733,6 +3750,7 @@ export type IssueStatus =
   | "running"
   | "waiting_user"
   | "idle"
+  | "waiting_dts_continuation"
   | "archived"
   | "canceled"
   | "failed";
@@ -3748,6 +3766,7 @@ export const ISSUE_STATUS_TEXT: Record<IssueStatus, string> = {
   running: "AI 处理中",
   waiting_user: "等你答复",
   idle: "等你答复",
+  waiting_dts_continuation: "待 DTS 接续",
   archived: "已归档",
   canceled: "已取消",
   failed: "异常",
@@ -3758,7 +3777,7 @@ export const ISSUE_STATUS_TEXT: Record<IssueStatus, string> = {
  * ISSUE_STATUS_TEXT。列表与详情的 payload 都带 gate,卡面事实现成。 */
 export function issueStatusText(issue: {
   status: IssueStatus;
-  gate?: IssueGateCard;
+  gate?: Pick<IssueGateCard, "kind">;
   scenario?: IssueScenario;
   stage_states?: IssueStageState[];
 }): string {
@@ -3772,12 +3791,6 @@ export function issueStatusText(issue: {
   }
   return ISSUE_STATUS_TEXT[issue.status];
 }
-
-/** 「进行中」口径:未收口(非归档/非取消)。问题处理页默认筛选项与
- * 侧栏「问题处理」父行徽章共用这一份判定,收口状态增减时两处同源,
- * 不许各写各的减法。 */
-export const isIssueActive = (status: IssueStatus): boolean =>
-  status !== "archived" && status !== "canceled";
 
 // ---- 固定流程(2026-08-27 拍板;#98 单路径化:前端不再感知"模式") ----
 
@@ -3848,7 +3861,7 @@ export type IssueGateKind =
   | "conclude"
   | "env_verify"
   // 2026-08-28:代码仓缺口不再走平台闸(pull_repo 工具化);
-  // 网管环境缺配置(拉日志/换库现场补配)仍由工具现场举。
+  // 服务环境缺配置(拉日志/换库现场补配)仍由工具现场举。
   | "env_needed"
   // skill 圈选闸(ADR-0011):分析入口的多选闸,月光关档举起;
   // 勾选清单走 selection 专用口,码表只有「都不用」单码。
@@ -3918,7 +3931,10 @@ export type IssueCancelReason =
   | "unclear_plan"
   | "other";
 
+export type IssueTokenUsage = import("../../src/issueFlow/tokenUsage").IssueTokenUsage;
+
 export interface IssueSummary {
+  token_usage?: IssueTokenUsage;
   imported_mr?: import("../../src/mrImportTypes").RepairMr;
   id: string;
   /** 归属账号=问题责任人(ADR-0031):写操作与闸口通知的唯一对象。 */
@@ -3944,7 +3960,9 @@ export interface IssueSummary {
   /** 自动接单(ADR-0061):发起方式=自动的展示标记;流程语义与人工
    * 发起完全一致,会话页据此挂「自动接单」徽标。缺席=人工发起。 */
   auto_claim?: true;
+  cleancode?: true;
   source: "manual" | "dts";
+  registration_source_id?: string;
   ticket?: string;
   repo_url?: string;
   /** 全部关联仓(彼此平等;与 repo_url 由服务端 dual-write 保持一致)。 */
@@ -3970,7 +3988,7 @@ export interface IssueSummary {
   /** 登记基线(分支/tag 等起点说明;问题流登记表单未暴露)。 */
   baseline?: string;
   product_version?: string;
-  /** 登记时带的网管环境(地址列表与 vault 引用;密码只存服务端,永不上线)。
+  /** 登记时带的服务环境(地址列表与 vault 引用;密码只存服务端,永不上线)。
    * root_credential_ref 只在独立 root 密码显式存在时在场(ADR-0020:继承
    * 后台密码的会话不落独立凭据)。environment_source_ip 在场=本环境来自
    * 环境管理台账的选定时点快照(#150,非密来源展示用);手填环境没有
@@ -4058,7 +4076,7 @@ export interface IssueSummary {
   stage_note: string;
   /** 当前阶段的进入时刻(ISO)。 */
   stage_at: string;
-  /** 网管环境是否已配置(服务端 summarize 派生)。 */
+  /** 服务环境是否已配置(服务端 summarize 派生)。 */
   has_environment: boolean;
   /** 该单已被排除出自动接单(ADR-0070 单级排除;与 DTS 列表行的同名
    *  字段同一口径,稀疏在场,缺席=允许):终止确认框据此抑制「将改为
@@ -4198,22 +4216,22 @@ export interface DtsTicketDetail {
 
 /** env_needed 闸的环境表单 wire 形(POST /issues/:id/environment 请求体,
  * 与服务端 routes 的读取一一对应)。两条作答路(#150,ADR-0020):
- * - 手填:地址 + 端口 + 环境形态 + 网管后台密码,另带可选 root 密码
+ * - 手填:地址 + 端口 + 环境形态 + 服务后台密码,另带可选 root 密码
  *   (留空 = 与后台密码相同)与「存入环境管理」沉淀勾选
  *   (save_to_registry);形态决定日志抓取引擎。
  * - 台账快选:只带 environment_id——值由服务端从台账解密快照进会话
  *   vault,前端永远没有密码;与手填字段互斥,服务端同给 400。
- * 密码只进服务端 vault,不落状态/事件;现场补配的流程碰不到网管页面,
+ * 密码只进服务端 vault,不落状态/事件;现场补配的流程碰不到服务页面,
  * 没有页面凭据的位置。decline 分支复用本形状(hosts/backend_password
  * 占位过类型,服务端不读)。 */
 export interface IssueEnvironmentForm {
-  /** 手填网管环境 IP(单个);快照提交只带 environment_id 时省略。 */
+  /** 手填服务环境 IP(单个);快照提交只带 environment_id 时省略。 */
   hosts?: string[];
   port?: number;
   /** 环境形态(虚拟化/容器化):手填提交必带(表单 ready 门强制);
    * decline 分支不带。 */
   env_type?: "virtualized" | "k8s";
-  /** 手填网管后台密码;快照提交省略。 */
+  /** 手填服务后台密码;快照提交省略。 */
   backend_password?: string;
   /** 台账快选(#150):选中的环境管理条目 id,提交即服务端快照。 */
   environment_id?: string;
@@ -4236,18 +4254,27 @@ async function issueFetch(
   return parseJson(response);
 }
 
-export function listPipelineRepairs(): Promise<IssueSummary[]> {
-  return issueFetch("/pipeline-repairs").then(body => body.issues ?? []);
+export type IssueListRow = Pick<IssueSummary,
+  "id" | "account" | "reporter" | "title" | "source" | "ticket" | "updated_at"
+  | "status" | "scenario" | "stage" | "stage_states" | "round" | "stage_note"
+  | "intervention_tier" | "error" | "module" | "auto_claim_excluded" | "cleancode"> & {
+    gate?: Pick<IssueGateCard, "kind">;
+    conclusion?: Pick<NonNullable<IssueSummary["conclusion"]>, "kind">;
+    mrs?: Array<Pick<NonNullable<IssueSummary["mrs"]>[number], "repo" | "branch" | "title" | "url" | "iid">>;
+    pushes?: Array<Pick<NonNullable<IssueSummary["pushes"]>[number], "branch" | "sha">>;
+  };
+
+export function listIssueCards(
+  scope: "mine" | "team" | "pipeline",
+  signal?: AbortSignal,
+): Promise<IssueListRow[]> {
+  const path = scope === "pipeline" ? "/pipeline-repairs" : "/issues";
+  const query = scope === "team" ? "view=cards&scope=all" : "view=cards";
+  return issueFetch(`${path}?${query}`, { signal }).then(body => body.issues ?? []);
 }
 
-export function listIssues(): Promise<IssueSummary[]> {
-  return issueFetch("/issues").then((body) => body.issues ?? []);
-}
-
-/** 团队看板视角:拉所有人的问题会话(?scope=all)。列表只读,
- * 详情仍按归属校验——只看标题/状态/责任人/阶段,不碰决策与材料。 */
-export function listAllIssues(): Promise<IssueSummary[]> {
-  return issueFetch("/issues?scope=all").then((body) => body.issues ?? []);
+export function getIssueListCounts(signal?: AbortSignal): Promise<IssueListCounts> {
+  return issueFetch("/issues?view=counts", { signal }).then(body => body.counts);
 }
 
 /** 首次生成占比与 90%AI生成达标率(ADR-0045,工单 #342):终态伴生
@@ -4268,6 +4295,7 @@ export interface IssueOnceGeneratedSessionRepoRow {
 export interface IssueOnceGeneratedSessionRow {
   id: string;
   title: string;
+  token_usage?: IssueTokenUsage;
   /** 特性(业务模块名标签;空白归「未分类」)。 */
   module: string;
   concluded_at: string;
@@ -4282,8 +4310,7 @@ export interface IssueOnceGeneratedSessionRow {
   /** 各仓工作行明细(仅 ok 行;ADR-0065 特性树仓行与按会话仓过滤
    *  的数据源,老前端按缺省处理)。 */
   by_repo?: IssueOnceGeneratedSessionRepoRow[];
-  /** 以下工作机器事实仅 ok 行有;canceled 行缺席不设键(#540 复审),
-   *  消费方按缺省处理,不得把 false/0 假值当事实。 */
+  /** 已交付会话保留检视次数和一次率判定，终止会话省略这些字段。 */
   /** 检视批次数(先行能力,呈现用)。 */
   reviews?: number;
   /** 一次定位:分析报告一版过(与一次定位率同源判定)。 */
@@ -4298,6 +4325,35 @@ export interface IssueOnceGeneratedSessionRow {
   cancel_reason?: IssueCancelReason;
   /** 终止补充说明(#542):仅 canceled 行且原因=other 时可能在场。 */
   cancel_reason_text?: string;
+  /** 未一次解决问题单的初步分析报告状态摘要（稀疏在场）。 */
+  improvement?: IssueImprovementSummary;
+}
+
+export type IssueImprovementStatus = "queued" | "running" | "completed" | "failed";
+
+export interface IssueImprovementSummary {
+  status: IssueImprovementStatus;
+  available: boolean;
+  finished_at?: string;
+  code_reclaimed?: boolean;
+  message?: string;
+}
+
+export interface IssueImprovementView extends IssueImprovementSummary {
+  started_at: string;
+  scenario: "human_guided" | "abandoned";
+}
+
+export interface IssueImprovementReport {
+  state?: IssueImprovementView;
+  markdown?: string;
+}
+
+export interface IssueImprovementPolicy {
+  enabled: boolean;
+  backfill_days: number;
+  updated_at?: string;
+  can_configure?: boolean;
 }
 
 /** 一根比率轴:分子、分母与占比(一次定位剔除转正会话后,分母可
@@ -4345,15 +4401,15 @@ export interface IssueOnceGenerated {
   per_session: IssueOnceGeneratedSessionRow[];
 }
 
-function completionStatsQuery(days?: number, range: CompletionRange = {}) {
+function completionStatsQuery(days?: number, range: CompletionRange = {}, fields = ["completed_from", "completed_before"]) {
   const query = new URLSearchParams();
   if (days) query.set("days", String(days));
-  if (range.from) query.set("completed_from", range.from);
-  if (range.before) query.set("completed_before", range.before);
+  if (range.from) query.set(fields[0], range.from);
+  if (range.before) query.set(fields[1], range.before);
   return query.size ? `?${query}` : "";
 }
 export function getIssueOnceGenerated(days?: number, range?: CompletionRange): Promise<IssueOnceGenerated> {
-  return issueFetch(`/issues/once-generated${completionStatsQuery(days, range)}`);
+  return issueFetch(`/issues/once-generated${completionStatsQuery(days, range, ["from", "before"])}`);
 }
 
 /** 登记问题统计(ADR-0048,口径 2026-10-16 由 ADR-0064 收紧):无单
@@ -4363,6 +4419,7 @@ export function getIssueOnceGenerated(days?: number, range?: CompletionRange): P
 export interface IssueRegistrationSessionRow {
   id: string;
   title: string;
+  token_usage?: IssueTokenUsage;
   module: string;
   reporter: string;
   account: string;
@@ -4449,16 +4506,40 @@ export function getIssueCodeOrigin(id: string): Promise<IssueCodeOriginDetail> {
   return issueFetch(`/issues/${encodeURIComponent(id)}/code-origin`);
 }
 
-export function getIssue(id: string): Promise<IssueDetail> {
-  return issueFetch(`/issues/${encodeURIComponent(id)}`);
+export function getIssueImprovement(id: string, signal?: AbortSignal): Promise<IssueImprovementReport> {
+  return issueFetch(`/issues/${encodeURIComponent(id)}/improvement`, { signal });
 }
 
-/** 登记侧网管环境(wire 形,与服务端 service.ts 的 normalizeEnvironmentInput
+export function startIssueImprovement(id: string, signal?: AbortSignal): Promise<IssueImprovementReport> {
+  return issueFetch(`/issues/${encodeURIComponent(id)}/improvement`, { method: "POST", signal });
+}
+
+export function getIssueImprovementEvidence(id: string, ref: string, signal?: AbortSignal): Promise<unknown> {
+  return issueFetch(`/issues/${encodeURIComponent(id)}/improvement/evidence?ref=${encodeURIComponent(ref)}`, { signal });
+}
+
+export function getIssueImprovementPolicy(signal?: AbortSignal): Promise<IssueImprovementPolicy> {
+  return issueFetch("/delivery-analytics/issue-improvement-policy", { signal });
+}
+
+export function putIssueImprovementPolicy(input: { enabled: boolean; backfill_days?: number }): Promise<IssueImprovementPolicy> {
+  return issueFetch("/delivery-analytics/issue-improvement-policy", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export function getIssue(id: string, signal?: AbortSignal): Promise<IssueDetail> {
+  return issueFetch(`/issues/${encodeURIComponent(id)}`, { signal });
+}
+
+/** 登记侧服务环境(wire 形,与服务端 service.ts 的 normalizeEnvironmentInput
  * 同一把尺):密码只进服务端 vault,任何接口不回显。无单登记服务端
  * 强制 module_id + 环境(spec #15 的 wire 无兼容包袱)。
  * 快照语义(#150,ADR-0020):从环境管理选中提交只带 environment_id——
  * 服务端从台账解密快照进会话 vault(前端永远没有密码)。
- * 页面凭据已整体废弃(2026-09-10:流程不登录网管页面)。 */
+ * 页面凭据已整体废弃(2026-09-10:流程不登录服务页面)。 */
 export interface IssueRegistrationEnvironmentSnapshot {
   environment_id: string;
 }
@@ -4482,6 +4563,8 @@ export function createIssue(input: {
    * 与描述同规则提取同步)。不传=没填。 */
   remark?: string;
   source?: "manual" | "dts";
+  cleancode?: boolean;
+  registration_source_id?: string;
   ticket?: string;
   repo_url?: string;
   /** 多仓登记(模块带仓是常态):全部关联仓彼此平等,哪些交付由 AI 裁决。 */
@@ -4653,8 +4736,8 @@ export function resumeIssueTakeover(
   });
 }
 
-/** 网管环境配置(env_needed 闸的作答口):登记时没配环境,拉日志/
- * 换库现场举闸后在这里补地址与网管后台密码。密码只进服务端 vault,不落
+/** 服务环境配置(env_needed 闸的作答口):登记时没配环境,拉日志/
+ * 换库现场举闸后在这里补地址与服务后台密码。密码只进服务端 vault,不落
  * 状态/事件;成功即清闸,平台会开回合让 AI 重试刚才的操作。 */
 export function attachIssueEnvironment(
   id: string,
@@ -4704,6 +4787,10 @@ export function controlIssue(id: string, input: {
   });
 }
 
+export function endIssueRegistrationWait(id: string): Promise<IssueSummary> {
+  return issueFetch(`/issues/${encodeURIComponent(id)}/end-registration-wait`, { method: "POST" });
+}
+
 export async function listDtsTickets(owner?: string): Promise<{
   tickets: DtsTicketBrief[];
   /** 外部开发模式(--dts-mock):单据为模拟数据,页面要挂 DEV 徽标。 */
@@ -4717,6 +4804,21 @@ export async function listDtsTickets(owner?: string): Promise<{
 
 export function getDtsTicketDetail(ticket: string): Promise<DtsTicketDetail> {
   return issueFetch(`/issues/dts/${encodeURIComponent(ticket)}`);
+}
+
+export interface DtsRegistrationCandidate {
+  id: string;
+  title: string;
+  concluded_at: string;
+}
+
+export function getDtsRegistrationCandidates(
+  ticket: string, account: string, signal: AbortSignal,
+): Promise<{ registrations: DtsRegistrationCandidate[] }> {
+  return issueFetch(
+    `/issues/dts/${encodeURIComponent(ticket)}/registration-candidates?account=${encodeURIComponent(account)}`,
+    { signal },
+  );
 }
 
 // ---- 会话材料(交付材料页签;全部旁路,失败给空态) ----
@@ -5107,13 +5209,13 @@ export type ConversationItem =
     }
   | {
       kind: "annotations_sent"; id: string; ts: string; by?: string;
-      via: string; items: ConversationAnnotationRef[];
+      via: string; items: Array<ConversationAnnotationRef & { returned?: number; context?: string }>;
     }
   | {
       kind: "receipts"; id: string; ts: string;
       items: Array<ConversationAnnotationRef & {
         outcome: string; summary: string; revision: number;
-        current: boolean; fixed_sha?: string;
+        current: boolean; returned?: number; evidence?: string[]; responded_at?: string; fixed_sha?: string;
       }>;
     }
   | {
@@ -5131,7 +5233,7 @@ export type ConversationItem =
     }
   | {
       kind: "reopened"; id: string; ts: string;
-      annotation: ConversationAnnotationRef; note?: string; returned: number; by?: string;
+      annotation: ConversationAnnotationRef; note?: string; request?: string; returned: number; by?: string;
     }
   | { kind: "withdrawal_requested"; id: string; ts: string; annotation: ConversationAnnotationRef; by: string }
   | { kind: "revised"; id: string; ts: string; annotation: ConversationAnnotationRef }
@@ -5157,14 +5259,19 @@ export interface ConversationView {
   items: ConversationItem[];
   events_seen: number;
   problems: string[];
+  review_activity?: {
+    edit?: string;
+    validation?: { command: string; running: boolean };
+  };
 }
 
 /** 会话流。旧进程没有这条路由时把原因带回,页面如实说"读不到",
  * 不假装这单没发生过任何往来。 */
 export async function getConversation(
   taskId: string,
+  signal?: AbortSignal,
 ): Promise<{ view?: ConversationView; unavailable?: string }> {
-  const response = await fetch(`/tasks/${encodeURIComponent(taskId)}/conversation`);
+  const response = await fetch(`/tasks/${encodeURIComponent(taskId)}/conversation`, { signal });
   if (!response.ok) {
     const body = await errorBody(response);
     return {
@@ -5273,11 +5380,12 @@ export interface IssueConversationView {
 /** 问题会话协作流(右栏「与 Agent 协作」消费)。 */
 export function getIssueConversation(
   id: string,
+  signal?: AbortSignal,
 ): Promise<IssueConversationView> {
-  return issueFetch(`/issues/${encodeURIComponent(id)}/conversation`);
+  return issueFetch(`/issues/${encodeURIComponent(id)}/conversation`, { signal });
 }
 
-// ---- 环境管理(ADR-0020;票 #149 前端半边):网管环境台账的类型化镜像。
+// ---- 环境管理(ADR-0020;票 #149 前端半边):服务环境台账的类型化镜像。
 // 台账是全局团队资源,四条路由都只要登录;这里只镜像 wire 形状,不做推断。
 
 export type EnvironmentForm = "virtualized" | "k8s";
@@ -5517,4 +5625,32 @@ export async function generateDeliveryReport(taskId: string): Promise<TaskSummar
   const response = await fetch(`/tasks/${encodeURIComponent(taskId)}/delivery-report`, { method: "POST" });
   if (!response.ok) throw new Error(await errorText(response));
   return parseJson(response);
+}
+
+export async function readReviewChanges(taskId: string, id: string, at: string, signal: AbortSignal, file?: ReviewChangeFile) {
+  const query = new URLSearchParams({ at });
+  if (file) { query.set("kind", file.kind); query.set("path", file.path); }
+  const response = await fetch(`/tasks/${encodeURIComponent(taskId)}/annotations/${encodeURIComponent(id)}/changes?${query}`, { signal });
+  if (!response.ok) throw Error("读取轮次改动失败");
+  return parseJson<ReviewChangesResult>(response);
+}
+
+export async function listChangePeriods(taskId: string, signal: AbortSignal) {
+  const response = await fetch(`/tasks/${encodeURIComponent(taskId)}/change-rounds`, { signal });
+  if (!response.ok) throw Error("轮次列表未能加载");
+  return parseJson<ChangePeriod[]>(response);
+}
+
+export async function readRoundTitle(task: string, round: string, signal: AbortSignal): Promise<string | undefined> {
+  const response = await fetch(`/tasks/${encodeURIComponent(task)}/change-rounds/${encodeURIComponent(round)}/title`, { signal });
+  if (response.ok) return (await parseJson<{ title?: string }>(response)).title;
+}
+
+export async function readChangePeriod(task: string, scope: ChangePeriod, signal: AbortSignal, file?: ReviewChangeFile) {
+  if (scope.kind === "review") return readReviewChanges(task, scope.id, scope.at, signal, file);
+  const query = new URLSearchParams();
+  if (file) { query.set("kind", file.kind); query.set("path", file.path); }
+  const response = await fetch(`/tasks/${encodeURIComponent(task)}/change-rounds/${encodeURIComponent(scope.id)}?${query}`, { signal });
+  if (!response.ok) throw Error("任务执行记录未能加载");
+  return parseJson<ReviewChangesResult>(response);
 }

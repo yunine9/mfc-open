@@ -62,6 +62,7 @@ export async function runDeliveryExperienceAgent(input: DeliverySummaryInput, si
     const source = deliverySourceTool(input);
     driver = await CloudSession.create({
       taskId: input.taskId, workspace: input.root, agentDir, ...options.model.choice,
+      agentEngine: options.agentEngine ?? "pi", failClosedShell: true, guardNativeRead: true,
       eventLog: new EventLog(join(input.root, "events.jsonl")),
       transcript: new TranscriptStore(join(input.root, "transcript.jsonl"), "delivery-experience"),
       gate: new GateService({ workspace: input.root, cwd: input.root, failClosed: true }),

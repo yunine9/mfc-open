@@ -2,21 +2,45 @@
 import contextvars
 import itertools
 import heapq
+import hashlib
 import math
 import json
 import queue
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from memory_limits import MAX_ACTIVE_SECONDS
 
 CURRENT = contextvars.ContextVar("memory_request", default=None)
+INDEX_FAILURE_CACHE_LIMIT = 1024
+
+
+def index_path(path):
+    try:
+        return str(Path(str(path)).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        return str(path)
+
+
+def index_version(path):
+    try:
+        info = Path(path).stat()
+        return info.st_mtime_ns, info.st_size
+    except (OSError, ValueError):
+        return None
 
 
 class Request:
-    def __init__(self, payload):
+    def __init__(self, payload, guard=None, log=None):
         self.payload = payload
         self.started = time.monotonic()
-        self.deadline = float(payload.get("deadline_ms", time.time() * 1000 + 60_000)) / 1000
+        budget = 600 if payload.get('op') in ('ingest', 'reindex') else MAX_ACTIVE_SECONDS
+        self.deadline = min(float(payload.get("deadline_ms", (time.time() + budget) * 1000)) / 1000,
+                            time.time() + budget)
+        self.guard, self.log = guard, log
+        self.progress_at, self.progress_count = self.started, 0
         self.timings = {}
 
     def remaining(self):
@@ -41,6 +65,30 @@ def check_deadline():
     request = CURRENT.get()
     if request:
         request.remaining()
+
+
+@contextmanager
+def work_window():
+    """整文件期限持续计时；每次实际工作另受最多60秒保护。"""
+    request = CURRENT.get()
+    seconds = min(request.remaining(), MAX_ACTIVE_SECONDS) if request else MAX_ACTIVE_SECONDS
+    with request.guard.active(seconds) if request and request.guard else nullcontext():
+        yield
+    check_deadline()
+
+
+def index_progress(processed, written, batches):
+    request = CURRENT.get()
+    if not request:
+        return
+    metrics = {'index_chunks': processed, 'index_chunks_written': written, 'index_batches': batches}
+    request.timings.update(metrics)
+    now = time.monotonic()
+    # 只随实际工作汇报，不新增定时器；长文件最多32条，每条至少间隔15秒。
+    if request.log and request.progress_count < 32 and now - request.progress_at >= 15:
+        request.log(json.dumps({'event': 'memory_index_progress', 'id': request.payload.get('id'),
+                                'source_key': request.timings.get('source_key'), **metrics}))
+        request.progress_at, request.progress_count = now, request.progress_count + 1
 
 
 class BoundedClient:
@@ -93,6 +141,7 @@ class Scheduler:
         self.queue = queue.PriorityQueue(maxsize=capacity)
         self.sequence = itertools.count()
         self.indexing = set()
+        self.index_failures = OrderedDict()
         self.closed = False
         sidecar.schedule_index = self.schedule_index
         sidecar.yield_reads = self.yield_reads
@@ -109,14 +158,29 @@ class Scheduler:
             self.reply({"id": req.get("id"), "error": "检索队列繁忙，请稍后重试"})
 
     def schedule_index(self, path):
-        key = str(path)
+        key = index_path(path)
         if key in self.indexing:
+            return
+        failed = self.index_failures.get(key)
+        if failed and failed['version'] == index_version(key) and time.monotonic() < failed['retry_at']:
             return
         try:
             self.queue.put_nowait((2, next(self.sequence), {"op": "ingest", "path": key, "background": True}))
             self.indexing.add(key)
         except queue.Full:
             pass  # A later search retries missing sources; never claim indexed.
+
+    def record_index_result(self, key, version, succeeded):
+        previous = self.index_failures.pop(key, None)
+        if succeeded:
+            return
+        failures = previous['failures'] + 1 if previous and previous['version'] == version else 1
+        self.index_failures[key] = {
+            'version': version, 'failures': failures,
+            'retry_at': time.monotonic() + min(3600, 600 * 2 ** min(failures - 1, 3)),
+        }
+        while len(self.index_failures) > INDEX_FAILURE_CACHE_LIMIT:
+            self.index_failures.popitem(last=False)
 
     async def yield_reads(self):
         check_deadline()
@@ -133,30 +197,44 @@ class Scheduler:
         check_deadline()
 
     async def execute(self, req):
-        request = Request(req)
+        request = Request(req, self.guard, self.log)
         request.timings["queue_ms"] = max(0, round(time.time() * 1000 - req.get("sent_at_ms", time.time() * 1000), 2))
         token = CURRENT.set(request)
         outcome = "ok"
+        key, version = None, None
+        index_succeeded = False
         try:
             check_deadline()
             op = req.get("op")
             if op not in ("search", "ingest", "reindex", "health", "expand", "remove"):
                 raise ValueError("unknown operation")
-            with self.guard.active(request.remaining()) if self.guard else nullcontext():
+            if op == 'ingest' and req.get('path') is not None:
+                with work_window():
+                    key = index_path(req['path'])
+                    request.timings['source_key'] = hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]
+                    # 保留开始索引时的版本，执行中改过的文件可以立即按新版本重试。
+                    version = index_version(key)
+            # 索引会在解析、分段、推理及数据库调用处开工作窗口，读请求仍整次保护。
+            with nullcontext() if op in ('ingest', 'reindex') else work_window():
                 result = await getattr(self.sidecar, op)(req)
             check_deadline()
+            if op == 'ingest' and isinstance(result.get('chunks'), int):
+                request.timings['chunks'] = result['chunks']
             if result.get("pending_sources"):
                 request.timings["pending_sources"] = result["pending_sources"]
             if not req.get("background"):
                 self.reply({"id": req.get("id"), **result})
             outcome = "error" if result.get("error") else "partial" if result.get("pending_sources") else "ok"
+            index_succeeded = not result.get("error")
         except Exception as error:
             outcome = type(error).__name__
             if not req.get("background"):
                 self.reply({"id": req.get("id"), "error": f"{type(error).__name__}: {error}"})
         finally:
+            if key is not None:
+                self.record_index_result(key, version, index_succeeded)
             if req.get("background"):
-                self.indexing.discard(req["path"])
+                self.indexing.discard(key)
             # No query, content, source path or credentials in timing logs.
             work_ms = round((time.monotonic() - request.started) * 1000, 2)
             if self.guard:

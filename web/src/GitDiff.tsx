@@ -1,7 +1,7 @@
 import { ChangeFileTree } from "./ChangeFileTree";
 import { VirtualDiffRows } from "./VirtualDiffRows";
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, Dispatch, ReactNode, SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import {
   diffReviewRows,
@@ -28,6 +28,15 @@ import {
 } from "./gitDiffLayout";
 import { Button } from "@/components/ui/button";
 import { cn } from "cn";
+
+type ViewSetting = [boolean, Dispatch<SetStateAction<boolean>>];
+const ReaderLayout = createContext<{ treeHidden: ViewSetting; unified: ViewSetting } | undefined>(undefined);
+
+export function DiffReaderLayout({ active, children }: { active: boolean; children: ReactNode }) {
+  const treeHidden = useState(false);
+  const unified = useState(true);
+  return <ReaderLayout.Provider value={active ? { treeHidden, unified } : undefined}>{children}</ReaderLayout.Provider>;
+}
 
 /** #232 换装:周边控件词典(汇总条/交付条/文件树/详情头),原 style.css
  * 的 git-diff 周边家族直译成令牌工具类,明暗自适应;#254 起周边裸 button
@@ -131,6 +140,7 @@ const GIT_KIND_TONE: Record<string, string> = {
 };
 
 const stageName: Record<ChangeStage, string> = {
+  snapshot: "已归档",
   committed: "已提交",
   committed_working: "已提交后又修改",
   staged: "已暂存",
@@ -258,7 +268,7 @@ function foldedRows(
       const key = `${foldStart}:${foldEnd}`;
       entries.push(...rows.slice(cursor, foldStart));
       if (expanded.has(key)) {
-        entries.push(...rows.slice(foldStart, foldEnd));
+        for (let index = foldStart; index < foldEnd; index++) entries.push(rows[index]);
       } else {
         const folded = foldEnd - foldStart;
         hidden += folded;
@@ -271,16 +281,29 @@ function foldedRows(
   return { entries, hidden };
 }
 
-function DiffCellView({ cell, side }: { cell?: DiffCell; side: "old" | "new" }) {
+// 只为可见的源码行着色，DOM 中保留原文供圈选批注。
+function colorSource(text: string) {
+  if (!text || text.length > 2000) return text;
+  const tokens = text.split(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\/\/.*$|\b(?:export|import|from|function|return|class|def|const|let|if|else|await|async|true|false|null|None|new)\b|[a-zA-Z_$][\w$]*(?=\s*\())/g);
+  return tokens.map((token, i) => {
+    if (!(i % 2)) return token;
+    const tone = /^["'`]/.test(token) ? "string" : token.startsWith("//") ? "comment"
+      : /^\s*\(/.test(tokens[i + 1] ?? "") ? "call" : "keyword";
+    return <span key={i} className={`diff-token-${tone}`}>{token}</span>;
+  });
+}
+
+function DiffCellView({ cell, side, syntax }: { cell?: DiffCell; side: "old" | "new"; syntax: boolean }) {
   const mark = cell?.kind === "added" ? "+"
     : cell?.kind === "removed" ? "−" : "";
   const text = cell?.text ?? "";
   const [from, to] = cell?.emphasis ?? [0, 0];
   // 词级高亮:mark 元素不改变 textContent,批注取 [data-code] 原文
   // 与整行文本完全一致,锚定比对不受影响。
+  const display = (value: string) => syntax ? colorSource(value) : value;
   const body = to > from
-    ? <span data-code data-code-side={side}>{text.slice(0, from)}<mark>{text.slice(from, to)}</mark>{text.slice(to)}</span>
-    : <span data-code data-code-side={side}>{text}</span>;
+    ? <span data-code data-code-side={side}>{display(text.slice(0, from))}<mark>{display(text.slice(from, to))}</mark>{display(text.slice(to))}</span>
+    : <span data-code data-code-side={side}>{display(text)}</span>;
   return (
     <div className={`diff-cell ${cell?.kind ?? "empty"}`}>
       <span className="diff-line-number">{cell?.number ?? ""}</span>
@@ -297,6 +320,8 @@ export function GitDiff({
   text,
   branch,
   manifest,
+  archivedFiles,
+  onArchiveFileSelect,
   untrackedDirectories,
   onFileSelect,
   onDirectoryLoad,
@@ -305,6 +330,7 @@ export function GitDiff({
   onRetry,
   hideKey,
   scopeLabel,
+  roundTitle,
   focusRequest = 0,
   embeddedBrowser = false,
   annotationLocation,
@@ -313,6 +339,8 @@ export function GitDiff({
   branch?: string;
   /** 完整文件目录；正文 text 可以只包含当前点开的一个文件。 */
   manifest?: readonly GitDiffFileManifest[];
+  archivedFiles?: ChangedFile[];
+  onArchiveFileSelect?: (key: string) => void;
   /** 未跟踪目录只给根节点，避免一次编译把数万文件灌进 React。 */
   untrackedDirectories?: readonly GitDiffDirectoryManifest[];
   onFileSelect?: (path: string) => void;
@@ -330,6 +358,7 @@ export function GitDiff({
    * 沿用工作区语义。曾经硬编码"任务基线至当前工作区",HEAD→HEAD
    * 的增量也顶着这行标题(MFC-007)。 */
   scopeLabel?: string;
+  roundTitle?: string;
   /** 外部明确请求进入专注审阅；递增即可重复打开。 */
   focusRequest?: number;
   /** Keep the full file tree and diff in the workspace instead of opening a modal. */
@@ -337,7 +366,7 @@ export function GitDiff({
   /** 从检视意见进入时显式选择文件，并展开被折叠的目标行。 */
   annotationLocation?: { file: string; request: number };
 }) {
-  const baseFiles = useMemo(() => filesForDiff(text, manifest), [text, manifest]);
+  const baseFiles = useMemo(() => archivedFiles ?? filesForDiff(text, manifest), [text, manifest, archivedFiles]);
   const directoryRoots = useMemo(() => [...new Map(
     (untrackedDirectories ?? []).map((directory) =>
       [directory.path, directory] as const)).values()], [untrackedDirectories]);
@@ -367,9 +396,11 @@ export function GitDiff({
   useEffect(() => {
     if (focusRequest > 0 && !embeddedBrowser) setFocused(true);
   }, [focusRequest, embeddedBrowser]);
+  const treeWidthKey = embeddedBrowser ? "mae-flow:embedded-git-tree-width" : "mae-flow:git-tree-width";
+  const defaultTreeWidth = embeddedBrowser ? 240 : DEFAULT_TREE_PANEL_WIDTH;
   const [treePanelWidth, setTreePanelWidth] = useState(() =>
-    clampTreePanelWidth(storedNumber("mae-flow:git-tree-width",
-      DEFAULT_TREE_PANEL_WIDTH), 2000));
+    clampTreePanelWidth(storedNumber(treeWidthKey,
+      defaultTreeWidth), 2000));
   const [diffSplit, setDiffSplit] = useState(() =>
     clampDiffSplit(storedNumber("mae-flow:git-diff-split", DEFAULT_DIFF_SPLIT)));
   const [diffFontSize, setDiffFontSize] = useState(() =>
@@ -381,8 +412,11 @@ export function GitDiff({
   const gitBrowser = useRef<HTMLDivElement>(null);
   const diffCanvas = useRef<HTMLDivElement>(null);
   const diffScroll = useRef<HTMLDivElement>(null);
-  const [unified, setUnified] = useState(true);
-  const [treeHidden, setTreeHidden] = useState(false);
+  const readerLayout = useContext(ReaderLayout);
+  const localUnified = useState(true);
+  const localTree = useState(false);
+  const [unified, setUnified] = readerLayout?.unified ?? localUnified;
+  const [treeHidden, setTreeHidden] = readerLayout?.treeHidden ?? localTree;
   // 分栏把手是否真被拖动过:拖动收尾的 click 不算"点了一行"(MFC-034)。
   const resizerDragged = useRef(false);
   const [pathTip, setPathTip] = useState<{
@@ -460,13 +494,13 @@ export function GitDiff({
   useEffect(() => {
     if (typeof window === "undefined") return;
     try {
-      localStorage.setItem("mae-flow:git-tree-width", String(treePanelWidth));
+      localStorage.setItem(treeWidthKey, String(treePanelWidth));
       localStorage.setItem("mae-flow:git-diff-split", String(diffSplit));
       localStorage.setItem("mae-flow:git-diff-font-size", String(diffFontSize));
     } catch {
       // 阅读偏好写不进去不影响代码检视。
     }
-  }, [treePanelWidth, diffSplit, diffFontSize]);
+  }, [treeWidthKey, treePanelWidth, diffSplit, diffFontSize]);
 
   useEffect(() => {
     if (!focused || typeof window === "undefined") return;
@@ -507,19 +541,23 @@ export function GitDiff({
   useEffect(() => {
     if (active?.path) onFileSelect?.(active.path);
   }, [active?.path, onFileSelect]);
+  useEffect(() => { if (active) onArchiveFileSelect?.(active.key); }, [active?.key, onArchiveFileSelect]);
   useEffect(() => {
     setExpanded(new Set());
     setShowAll(false);
     setPathTip(undefined);
   }, [active?.key]);
+  const highlightSource = embeddedBrowser && /\.(?:[cm]?[tj]sx?|py|go|java|kt|rs|c|h|cpp|cs)$/i.test(active?.path ?? "");
   const reviewRows = useMemo(
     () => diffReviewRows(active?.lines ?? []),
     [active],
   );
   const displayRows = useMemo(() => unified ? unifiedDiffRows(reviewRows) : reviewRows, [reviewRows, unified]);
+  const lineCount = useMemo(() => reviewRows.reduce((largest, row) => row.type === "line"
+    ? Math.max(largest, row.old?.number ?? 0, row.next?.number ?? 0) : largest, 0), [reviewRows]);
   const folded = useMemo(
-    () => foldedRows(displayRows, expanded, showAll || Boolean(requestedFile)),
-    [displayRows, expanded, showAll, requestedFile],
+    () => foldedRows(displayRows, expanded, lineCount <= 32 || showAll || Boolean(requestedFile)),
+    [displayRows, expanded, lineCount, showAll, requestedFile],
   );
   useEffect(() => {
     if (requestedFile) {
@@ -529,9 +567,6 @@ export function GitDiff({
         .filter((path) => !requestedFile.path.startsWith(`${path}/`))));
     }
   }, [requestedFile?.key, annotationLocation?.request]);
-  const lineCount = reviewRows.reduce((largest, row) => row.type === "line"
-    ? Math.max(largest, row.next?.number ?? row.old?.number ?? 0)
-    : largest, 0);
   const hasTextRows = reviewRows.some((row) => row.type === "line");
   const canFold = showAll || folded.hidden > 0 || expanded.size > 0;
   const countedFiles = files;
@@ -658,7 +693,7 @@ export function GitDiff({
           <span className={cn(GIT.fileKind, GIT_KIND_TONE[file.kind]
             ?? "bg-surface-muted text-muted-foreground")}>{file.kind.slice(0, 1)}</span>
           <span className={GIT.fileName}><strong className={GIT.fileNameStrong}>{file.path.split("/").at(-1)}</strong>
-            <small className={GIT.fileSub}><span className={GIT.fileSubPath}>{stageName[file.stage]} · {file.kind}</span>
+            <small className={GIT.fileSub}><span className={GIT.fileSubPath}>{file.sourceLabel ?? stageName[file.stage]} · {file.kind}</span>
               {file.stats_status ? <span title="尚未取得完整行数统计">{file.stats_status === "binary" ? "二进制" : "—"}</span> : (file.additions > 0 || file.deletions > 0) && (
                 <i className={GIT.fileStats}><em className={GIT.fileStatsAdd}>+{file.additions}</em>
                   <del className={GIT.fileStatsDel}>−{file.deletions}</del></i>
@@ -765,7 +800,7 @@ export function GitDiff({
 
   function renderTree(overview: boolean) {
     return <div className={`change-tree-content${overview ? " is-overview" : ""}`}>
-      <ChangeFileTree files={treeFiles} activePath={active?.path}
+      <ChangeFileTree files={treeFiles} activePath={active?.path} activeKey={active?.key}
         onSelect={file => { setSelected(file.key); if (!embeddedBrowser) setFocused(true); }} />
       {visibleDirectoryRoots.length > 0 && <div className="change-lazy-directories">
         <div className="change-tree-tools">未跟踪目录 · 按需展开</div>{renderUntrackedDirectories(overview)}
@@ -809,20 +844,20 @@ export function GitDiff({
             <b className={GIT.totalPlus}>+{additions}</b><i className={cn("not-italic", GIT.totalMinus)}>−{deletions}</i>
           </div>
         </header>
-      ) : (
+      ) : !readerLayout && (
         <header className={cn("change-summary", GIT.summary, embeddedBrowser && GIT.summaryEmbedded)}>
           <div className={cn("change-summary-lead", GIT.summaryLead)}>
             <span className={cn(GIT.summaryKicker, embeddedBrowser && "hidden")}>代码改动</span>
             <strong className={cn(GIT.summaryTitle, embeddedBrowser && GIT.summaryTitleEmbedded)}>{baseFiles.length} 个文件发生变化{directoryRoots.length
               ? ` · ${directoryRoots.length} 个未跟踪目录` : ""}</strong>
-            <small className={GIT.summaryMeta}><code className={GIT.branchChip}
+            <small className={GIT.summaryMeta}>{!archivedFiles && <><code className={GIT.branchChip}
               title={`当前分支：${branchLabel}`}>{branchLabel}</code>
-              <i className={GIT.metaDot}>·</i>{scopeLabel ?? "任务基线至当前工作区"}</small>
+              <i className={GIT.metaDot}>·</i></>}{scopeLabel ?? "任务基线至当前工作区"}</small>
           </div>
           <div className={GIT.summaryActions}>
-            <div className={GIT.totals} aria-label="变更统计">
+            {(!archivedFiles || archivedFiles.every(file => !file.stats_status)) && <div className={GIT.totals} aria-label="变更统计">
               <b className={GIT.totalPlus}>+{additions}</b><b className={GIT.totalMinus}>−{deletions}</b>
-            </div>
+            </div>}
             {!embeddedBrowser && <Button type="button" variant="outline" size="sm"
               onClick={() => setFocused(true)}>
               <svg viewBox="0 0 18 18" aria-hidden className="size-3.5 fill-none stroke-current stroke-[1.35]"><path d="M6.5 3H3v3.5M11.5 3H15v3.5M6.5 15H3v-3.5M11.5 15H15v-3.5" /></svg>
@@ -855,6 +890,7 @@ export function GitDiff({
       <div className={`git-change-browser${treeHidden ? " is-tree-hidden" : ""}`} ref={gitBrowser}
         style={{ "--change-tree-width": `${treePanelWidth}px` } as CSSProperties}>
         <nav className="change-files" aria-label="变更文件">
+          {embeddedBrowser && <div className="diff-frame-label"><span>改动文件</span><i/></div>}
           {renderTree(false)}
         </nav>
 
@@ -862,7 +898,7 @@ export function GitDiff({
           aria-label="调整目录树宽度" aria-orientation="vertical"
           aria-valuemin={240} aria-valuemax={560} aria-valuenow={treePanelWidth}
           title="左右拖动调整目录树；双击恢复默认"
-          onDoubleClick={() => setTreePanelWidth(DEFAULT_TREE_PANEL_WIDTH)}
+          onDoubleClick={() => setTreePanelWidth(defaultTreeWidth)}
           onKeyDown={(event) => {
             if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
             event.preventDefault();
@@ -887,13 +923,19 @@ export function GitDiff({
         <section className="change-file-detail">
           <header className={cn("change-detail-header", GIT.detailHead, focused && GIT.detailHeadFocused,
             embeddedBrowser && GIT.detailHeadWrap)}>
-            <div className={GIT.detailHeadLead}><strong title={active?.path}
+            {roundTitle ? <div className="round-file-heading">
+              <strong title={roundTitle}>{roundTitle}</strong>
+              <span title={[active?.path, active?.sourceLabel, scopeLabel].filter(Boolean).join(" · ")}>{active?.path}</span>
+            </div> : <div className={cn(GIT.detailHeadLead, readerLayout && "reader-file-heading")}><strong title={active?.path}
               className={cn(GIT.detailHeadPath, focused && GIT.detailHeadPathFocused,
                 embeddedBrowser && GIT.detailHeadPathWrap)}>{active?.path}</strong>
-              <span className={GIT.detailHeadSub}>{active && `${stageName[active.stage]} · ${active.kind}${lineCount ? ` · ${lineCount} 行` : ""}`}</span></div>
+              <span className={GIT.detailHeadSub}>{active && `${active.sourceLabel ?? stageName[active.stage]}${readerLayout ? "" : ` · ${active.kind}`}${lineCount ? ` · ${lineCount} 行` : ""}`}{active?.tool && <span className="archive-tool-proof"
+                title={`执行记录 #${active.tool.eventId} · ${active.tool.session} · ${active.tool.name}`}>
+                {` · ${active.tool.session === "main" ? "主 Agent" : "子 Agent"} ${active.tool.name}`}</span>}
+                {readerLayout && <span> · {scopeLabel ?? branchLabel}</span>}</span></div>}
             <div className={GIT.detailActions}>
               <Button type="button" variant="outline" size="sm" aria-expanded={!treeHidden}
-                onClick={() => setTreeHidden(value => !value)}>{treeHidden ? "展开目录" : "收起目录"}</Button>
+                onClick={() => setTreeHidden(value => !value)}>{treeHidden ? "展开目录" : "收起目录"}{readerLayout && treeHidden && baseFiles.length > 1 ? ` (${baseFiles.length})` : ""}</Button>
               <div className="diff-view-toggle" aria-label="差异显示方式">
                 <Button type="button" variant="ghost" size="xs" className="h-auto" aria-pressed={!unified} onClick={() => setUnified(false)}>左右对比</Button>
                 <Button type="button" variant="ghost" size="xs" className="h-auto" aria-pressed={unified} onClick={() => setUnified(true)}>上下对比</Button>
@@ -939,7 +981,7 @@ export function GitDiff({
           ) : !active && directoryRoots.length ? (
             <div className={GIT.untrackedNote}>
               <strong className={GIT.untrackedNoteTitle}>未跟踪目录已折叠</strong>
-              <span>从左侧展开需要查看的目录，再选择具体文件；目录内容不会一次性灌入页面。</span>
+              <span>{treeHidden ? "点「展开目录」选择文件。" : "展开需要查看的目录，再选择文件。"}</span>
             </div>
           ) : !hasTextRows ? (
             <div className={GIT.untrackedNote}><strong className={GIT.untrackedNoteTitle}>没有可展示的文本内容</strong><span>文件可能为空、不可读或属于无法逐行比较的类型。</span></div>
@@ -950,7 +992,7 @@ export function GitDiff({
               style={{ "--git-diff-font-size": `${diffFontSize}px` } as CSSProperties}>
               <div className="diff-review-canvas" ref={diffCanvas}
                 style={{ "--diff-before-width": `${diffSplit}%` } as CSSProperties}>
-                <div className="diff-review-head"><span>{unified ? "代码差异" : "变更前"}</span>{!unified && <span>变更后</span>}</div>
+                <div className="diff-review-head"><span>{unified ? active?.kind === "文档" ? "文档差异" : "代码差异" : "变更前"}</span>{!unified && <span>变更后</span>}</div>
                 <VirtualDiffRows rows={folded.entries} scrollElement={() => diffScroll.current}
                   enabled={!requestedFile} rowHeight={Math.max(28, diffFontSize * 1.5)} render={(row, index) => {
                   if (row.type === "fold") {
@@ -968,8 +1010,8 @@ export function GitDiff({
                   return (
                     <div className="diff-review-row" key={`line:${index}`}
                       {...(at ? { "data-l": at } : {})}>
-                      {(!unified || row.old?.kind === "removed") && <DiffCellView cell={row.old} side="old" />}
-                      {(!unified || row.next) && <DiffCellView cell={row.next} side="new" />}
+                      {(!unified || row.old?.kind === "removed") && <DiffCellView cell={row.old} side="old" syntax={highlightSource} />}
+                      {(!unified || row.next) && <DiffCellView cell={row.next} side="new" syntax={highlightSource} />}
                     </div>
                   );
                 }} />

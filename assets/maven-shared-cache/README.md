@@ -30,4 +30,4 @@ MFC_REAL_BUILD_IMAGE=mae-flow-task-builder:dev npx tsx --test --test-timeout=180
 构建镜像需包含 Maven 3.9.9（/usr/share/maven）、JDK 21 和 Python 3。
 已验证 Compiler 3.13.0 的直接 goal、compile/testCompile、显式关闭增量、
 失败后重试与跳过编译。更新 Maven/Compiler 大版本时须重新运行验证；真实
-内网业务仓和私有 SDK 插件的验收与本机模拟业务依赖验证分开记录。
+私有网络业务仓和私有 SDK 插件的验收与本机模拟业务依赖验证分开记录。

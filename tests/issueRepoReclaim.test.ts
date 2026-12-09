@@ -58,7 +58,7 @@ function fabricateIssue(
   return dir;
 }
 
-/** 在会话现场造一份 2026-11 现网同款的名单外堆积(codecheck 变体、
+/** 在会话现场造一份 2026-11 运行环境同款的名单外堆积(codecheck 变体、
  * 技能物化、AI 倾倒、Agent 运行时),供存量清理用例使用。 */
 function fabricateLooseHeavy(root: string): void {
   for (const name of [".codecheck-home", ".codecheck-tmp", "cc-home",
@@ -466,4 +466,47 @@ test("幂等:已回收(repo/ 不在场)的单子重扫不炸、不重复记账",
     .split("\n").filter(Boolean)
     .filter((line) => JSON.parse(line).kind === "workspace_reclaimed");
   assert.equal(events.length, 1, "事件只记一次");
+});
+
+test("#677 自动归档必须等容器停止成功，再回收仓库和其他工作文件", async t => {
+  const { service, issuesRoot } = makeService();
+  const id = "issue-677";
+  const root = fabricateIssue(issuesRoot, id, "idle");
+  const repoFile = join(root, "repo/demo/src/a.ts");
+  const looseFile = join(root, "uncommitted-notes.txt");
+  writeFileSync(looseFile, "notes");
+  const state = JSON.parse(readFileSync(join(root, "issue.json"), "utf8"));
+  Object.assign(state, { scenario: "ticket", mrs: [{ repo: "demo", merged_at: state.updated_at }] });
+  let rejectStop!: (error: Error) => void;
+  const firstStop = new Promise<void>((_, reject) => { rejectStop = reject; });
+  let stops = 0;
+  const live = { root, id, state, humanGate: { pending: () => [] },
+    container: { stop: async () => { if (++stops === 1) await firstStop; } } };
+  const internals = service as any;
+  internals.live.set(id, live);
+  t.after(() => { internals.live.delete(id); return service.shutdown(); });
+  internals.autoArchiveDelivered(live);
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await tick();
+  await tick();
+  const preserved = () => {
+    assert.equal(readFileSync(repoFile, "utf8"), "export {}");
+    assert.equal(readFileSync(looseFile, "utf8"), "notes");
+    assert.equal(state.repo_reclaimed_at, undefined);
+  };
+  assert.equal(state.status, "archived");
+  preserved();
+  const concurrentSweep = service.sweepTerminalRepos();
+  await tick();
+  assert.equal(stops, 1, "归档和同时开始的清扫共用一次停止操作");
+  rejectStop(new Error("模拟 Docker 停止失败"));
+  await concurrentSweep;
+  preserved();
+  assert.equal(service.hasRunningContainer(id), true);
+  await service.sweepTerminalRepos();
+  assert.equal(stops, 2);
+  assert.equal(service.hasRunningContainer(id), false);
+  assert.equal(existsSync(repoFile), false);
+  assert.equal(existsSync(looseFile), false);
+  assert.ok(state.repo_reclaimed_at);
 });

@@ -31,6 +31,7 @@ import {
   publishCrossRepositoryUpdate,
 } from "./api";
 import { startVisiblePolling } from "./visiblePolling";
+import { requirementRevisionActive } from "../../src/requirementRevisionState";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Alert } from "@/components/Alert";
 import { Button } from "@/components/ui/button";
@@ -106,7 +107,7 @@ export function Composer({
   /** 提交区上方那一句"这里写的会怎么送"。 */
   dockContext?: string;
   dockRef: (node: HTMLDivElement | null) => void;
-  onChanged?: () => void;
+  onChanged?: (acceptedAction?: string) => void;
   /** 开发助手快照(状态/工具/可用性)提升给父级:流里要渲它的往来与步骤。 */
   onAssistant?: (view: DeveloperAssistantView) => void;
 }) {
@@ -184,7 +185,7 @@ export function Composer({
   // 已进入宿主验证、等待合入或失败现场时，只允许责任人恢复主 Agent。
   const resumesMainTask = isOwner
     && ["verifying", "await_merge", "failed"].includes(task.status);
-  const canSteer = (task.status === "running" || resumesMainTask)
+  const canSteer = (task.status === "queued" || task.status === "running" || resumesMainTask)
     && !takeoverActive;
   useEffect(() => { setDecisionToolsOpen(false); }, [task.waiting?.waiting_id]);
   useEffect(() => {
@@ -239,7 +240,7 @@ export function Composer({
       setRefs([]);
       setRefPickerOpen(false);
       setSent(true);
-      onChangedRef.current?.();
+      onChangedRef.current?.(task.status === "queued" ? "留言已保存，任务启动时送达" : "已发送给 Agent");
     } catch (cause) {
       setError(errorMessage(cause));
     } finally { setSteerBusy(false); }
@@ -290,7 +291,7 @@ export function Composer({
       setAssistant(view);
       onAssistantRef.current?.(view);
       setAssistantText("");
-      onChangedRef.current?.();
+      onChangedRef.current?.("接手请求已提交");
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -319,7 +320,7 @@ export function Composer({
     setError("");
     try {
       await returnDeveloperAssistant(task.id);
-      onChangedRef.current?.();
+      onChangedRef.current?.("已交回主任务");
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -329,15 +330,14 @@ export function Composer({
 
   const assistantWorking = ["acquiring", "working", "returning", "running"]
     .includes(assistant.state);
-  // @ 引用比纯文字宽:等人决定/排队时引用也有明确送达路径(决定
-  // continuation / 并入使命),纯文字仍按原契约走决定卡。
+  // 等人时可以把引用附在下一次答复上。
   const canSteerKnowledge = !takeoverActive
     && (["running", "queued", "waiting_for_human"].includes(task.status)
       || resumesMainTask);
   const refDeliveryHint = task.status === "running"
     ? "本轮工具调用结束后送达"
-    : task.status === "queued" ? "任务启动时并入使命"
-    : resumesMainTask ? "恢复任务时并入使命"
+    : task.status === "queued" ? "任务启动时送达"
+    : resumesMainTask ? "恢复任务时送达"
     : "随下一次决定一起送达";
   const steerEnabledCopy = resumesMainTask ? {
     title: "让 Agent 继续处理",
@@ -347,6 +347,10 @@ export function Composer({
         ? "发送后停止当前验证并恢复 Agent，按新要求继续处理。"
         : "发送后从当前现场恢复 Agent，继续处理你的新要求。",
     placeholder: "说明需要继续处理什么，也可以说“帮我沉淀这条经验”",
+  } : task.status === "queued" ? {
+    title: "给排队中的 Agent 留言",
+    detail: "任务启动时读取。",
+    placeholder: "补充开发要求",
   } : {
     title: "捎一句给正在跑的 Agent",
     detail: "现在就能交办；当前工具结束后读取，结合正在做的工作处理",
@@ -356,6 +360,10 @@ export function Composer({
     : takeoverActive ? {
         title: "现在由你操作中",
         detail: "先交回给 Agent；它恢复运行后才能继续补充。",
+      }
+    : requirementRevisionActive(task) ? {
+        title: "Agent 正在修改需求文档",
+        detail: "处理完成后可以继续确认需求。",
       }
     : task.status === "waiting_for_human" ? {
         title: "主任务正在等待人工决定",
@@ -382,10 +390,6 @@ export function Composer({
     : task.status === "failed" ? {
         title: "当前任务已停下",
         detail: "只有任务责任人可以从当前现场恢复 Agent 继续处理。",
-      }
-    : task.status === "queued" ? {
-        title: "主任务还在排队",
-        detail: "Agent 尚未开始运行,任务启动后才能发送补充。",
       }
     : {
         title: "当前没有运行中的主 Agent",
@@ -560,7 +564,7 @@ export function Composer({
                 </span>
               ))}
               <span className="steer-hint">
-                {sent && !steerText ? "已捎过去,读取状态在上面的流里更新" : "⌘/Ctrl + Enter 发送"}
+                {sent && !steerText ? task.status === "queued" ? "留言已保存" : "读取状态在上面的会话里更新" : "⌘/Ctrl + Enter 发送"}
               </span>
             </div>
             <Button type="button" size="lg"

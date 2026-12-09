@@ -28,9 +28,11 @@ import {
 import {
   jsonProviders,
   mergeModelsForm,
+  modelTokenLimits,
   type ModelsFormPatch,
   type ModelsSettings,
 } from "./settings.ts";
+import { DEFAULT_THINKING_LEVEL, isThinkingLevel, resolveThinkingLevel, type ThinkingLevel } from "./agentThinking.ts";
 
 export type UserRole = "admin" | "developer";
 
@@ -67,6 +69,8 @@ export interface PersonalModelsView {
   url?: string;
   model?: string;
   api?: string;
+  context_window?: number;
+  max_output_tokens?: number;
   key_hint?: string;
 }
 
@@ -77,11 +81,11 @@ export interface AuthSessionUser extends AuthUser {
   git_email?: string;
   luban_token_hint?: string;
   moonlight: boolean;
-  push_confirmation: boolean;
   /** 问题处理介入档位(按流剥离):与需求侧两轴互不带动。 */
   issue_intervention_tier: IssueInterventionTier;
   /** 自动接单开关(ADR-0061 修订):本人当前态,个人设置显示与翻转。 */
   issue_auto_claim: boolean;
+  thinking_level: ThinkingLevel;
   /** 个人模型网关(ADR-0068)的掩码形态。 */
   personal_models: PersonalModelsView;
 }
@@ -102,10 +106,12 @@ interface StoredUser extends AuthUser {
   session_version?: number;
   created_at: string;
   disabled: boolean;
+  /** 本人任务 Agent 的思考强度。缺省使用中档。 */
+  thinking_level?: ThinkingLevel;
   /** 个人 Git 平台令牌(PAT)。密码是哈希,这个必须明文存——git 要用
    * 原文;所以只许住在 0600 的本文件里,永不进公开视图/日志/URL。 */
   git_token?: string;
-  /** 个人通知令牌(通知服务):该接口以令牌对应的人的身份发消息,
+  /** 个人通知令牌(小协作平台):该接口以令牌对应的人的身份发消息,
    * 所以按人存,不是服务级配一个。 */
   luban_token?: string;
   /** 平台侧的 git 用户名,PAT 的搭档;不填默认用登录账号名。 */
@@ -118,12 +124,6 @@ interface StoredUser extends AuthUser {
    * 代答放行,事后复盘。随时可开可关,是持续状态不是下单时的一次性
    * 选择。问题处理不走这两根轴——那里是独立的介入档位(ADR-0019)。 */
   moonlight?: boolean;
-  /** push 前人工确认(交付清单过目):与 moonlight 合成**需求交付**
-   * "人工介入程度"的两个正交轴——月光管过程节点停不停,这个管交付
-   * 内容出门前给不给人看。个人级默认、**缺省即开**(用户 2026-08-26
-   * 拍板:默认开启、不做任务粒度),所以只落盘显式的 false。问题处理
-   * 侧没有独立开关——过目并进介入档位定义(ADR-0019)。 */
-  push_confirmation?: boolean;
   /** 问题处理的介入档位(v2 按流剥离,2026-09-09 拍板):三档,缺省
    * 二档「优先报告」,全员从二档起步不继承需求侧。稀疏存储:二档
    * 即缺省不落盘,只落显式的 1/3。 */
@@ -140,8 +140,8 @@ interface StoredUser extends AuthUser {
 }
 
 interface UserFile {
-  /** v2(2026-09-09):人工介入程度按流剥离——需求侧沿用 moonlight/
-   * push_confirmation,问题侧换成单一介入档位 issue_intervention_tier
+  /** v2(2026-09-09):人工介入程度按流剥离——需求侧沿用
+   * moonlight,问题侧换成单一介入档位 issue_intervention_tier
    * (缺省二档,不继承,v1 升级只改文件格式)。 */
   version: 2;
   users: StoredUser[];
@@ -203,7 +203,7 @@ export class LocalAuth {
         const missing: string[] = [];
         if (needs.git_token && !user.git_token) missing.push("CodeHub Token");
         if (needs.git_token && !user.git_email) missing.push("提交邮箱");
-        if (needs.luban_token && !user.luban_token) missing.push("通知服务 Token");
+        if (needs.luban_token && !user.luban_token) missing.push("小协作平台 Token");
         return {
           username: user.username,
           ...(user.display_name ? { display_name: user.display_name } : {}),
@@ -335,7 +335,7 @@ export class LocalAuth {
   /** 设置/更换/删除个人 Git 令牌 + 署名邮箱。只写不读:调用方拿不回
    * 明文,想看只有掩码(gitTokenHint)。空令牌=删除(连邮箱一起清)。
    *
-   * **邮箱必填**(用户 2026-08-19 拍板):commit 署名要它,内网平台还
+   * **邮箱必填**(用户 2026-08-19 拍板):commit 署名要它,私有网络平台还
    * 按邮箱对人——没有它推上去的提交是无主的。**用户名不另配**:git
    * 用户名就是登录账号名(同一次拍板)——账号由管理员按平台用户名建,
    * 再开一个"平台用户名"字段只会造出两个可以互相不一致的真相。 */
@@ -375,7 +375,7 @@ export class LocalAuth {
     return maskToken(this.users.get(username)?.git_token);
   }
 
-  /** 设置/删除个人通知令牌(通知服务)。与 Git 令牌同样是"只写不读"。
+  /** 设置/删除个人通知令牌(小协作平台)。与 Git 令牌同样是"只写不读"。
    *
    * 为什么按人存而不是全服务配一个:那个接口是**以令牌对应的人的
    * 身份发消息**——用服务号统一发,所有人收到的都是同一个机器人;
@@ -401,10 +401,9 @@ export class LocalAuth {
     return maskToken(this.users.get(username)?.luban_token);
   }
 
-  /** 设置/更换/清空个人模型网关(ADR-0068)。表单四字段与平台网关共用
-   *  同一套合并口径(mergeModelsForm:api_key 留空=沿用已存,其余缺席
-   *  沿用已存值);四字段全空或显式 clear=删除配置,名下任务回落平台
-   *  网关。只写不读:明文只住本文件,界面拿到的只有掩码视图。 */
+  /** 设置/更换/清空个人模型网关。api_key 留空沿用已存，其他缺席的
+   *  字段保持不变；连接字段全空且未提交容量，或显式 clear 时删除配置。
+   *  明文只住本文件，界面拿到的只有掩码视图。 */
   setPersonalModels(
     username: string,
     patch: ModelsFormPatch & { clear?: unknown },
@@ -415,7 +414,8 @@ export class LocalAuth {
       value === undefined || value === null || String(value).trim() === "";
     if (patch.clear === true
         || (blank(patch.url) && blank(patch.api_key)
-          && blank(patch.model) && blank(patch.api))) {
+          && blank(patch.model) && blank(patch.api)
+          && patch.context_window === undefined && patch.max_output_tokens === undefined)) {
       delete stored.personal_models;
       this.persist();
       return;
@@ -445,6 +445,7 @@ export class LocalAuth {
       ...(spec?.baseUrl ? { url: String(spec.baseUrl) } : {}),
       ...(config?.model ? { model: config.model } : {}),
       ...(spec?.api ? { api: String(spec.api) } : {}),
+      ...modelTokenLimits(spec?.models, config?.model),
       ...(spec?.apiKey
         ? { key_hint: maskToken(String(spec.apiKey)) } : {}),
     };
@@ -535,24 +536,20 @@ export class LocalAuth {
     return stored.issue_intervention_tier ?? DEFAULT_ISSUE_INTERVENTION_TIER;
   }
 
-  /** push 前人工确认默认值(缺省即开,只落盘显式的关)。改动即时
-   * 生效于本人后续到达推送点的任务;已经在等确认的卡不撤——那张卡
-   * 是按当时的意愿举的,点一下"确认按清单推送"就走,不存在悬死。 */
-  setPushConfirmation(username: string, on: boolean): void {
+  setThinkingLevel(username: string, level: ThinkingLevel): void {
+    if (!isThinkingLevel(level)) throw new Error("思考强度只能选低、中或高");
     const stored = this.users.get(username);
-    if (!stored) throw new Error(`账号 ${username} 不存在`);
-    if (on) delete stored.push_confirmation;
-    else stored.push_confirmation = false;
-    this.persist();
+    if (!stored || stored.disabled) throw new Error(`账号 ${username} 不可用`);
+    const updated = { ...stored };
+    if (level === DEFAULT_THINKING_LEVEL) delete updated.thinking_level;
+    else updated.thinking_level = level;
+    this.persist([...this.users.values()].map(user => user === stored ? updated : user));
+    this.users.set(username, updated);
   }
 
-  /** 无账号(未接登录的部署、probe/pilot 演练链)不默认举卡——
-   * 那些链路没有"人"在场,默认开只会卡死自动化;默认开只对真人。 */
-  pushConfirmationEnabled(username: string | undefined): boolean {
-    if (!username) return false;
-    const stored = this.users.get(username);
-    if (!stored || stored.disabled) return false;
-    return stored.push_confirmation !== false;
+  thinkingLevel(username?: string): ThinkingLevel {
+    const stored = username ? this.users.get(username) : undefined;
+    return resolveThinkingLevel(stored?.disabled ? undefined : stored?.thinking_level);
   }
 
   /** 登录与 /auth/me 共用同一份本人视图，避免登录响应漏字段后让前端
@@ -565,9 +562,9 @@ export class LocalAuth {
       ...this.gitProfile(username),
       luban_token_hint: this.lubanTokenHint(username),
       moonlight: this.moonlightEnabled(username),
-      push_confirmation: this.pushConfirmationEnabled(username),
       issue_intervention_tier: this.issueInterventionTier(username),
       issue_auto_claim: this.issueAutoClaimEnabled(username),
+      thinking_level: this.thinkingLevel(username),
       personal_models: this.personalModelsView(username),
     };
   }
@@ -659,12 +656,12 @@ export class LocalAuth {
     if (parsed.version === 1) this.persist();
   }
 
-  private persist(): void {
+  private persist(users = [...this.users.values()]): void {
     mkdirSync(dirname(this.file), { recursive: true });
     const temp = `${this.file}.tmp`;
     const body: UserFile = {
       version: 2,
-      users: [...this.users.values()],
+      users,
       ...(this.retiredUsernames.size
         ? { retired_usernames: [...this.retiredUsernames].sort() } : {}),
     };
@@ -672,8 +669,8 @@ export class LocalAuth {
       encoding: "utf-8",
       mode: 0o600,
     });
+    chmodSync(temp, 0o600);
     renameSync(temp, this.file);
-    chmodSync(this.file, 0o600);
   }
 
   /** 会话缓存是旁路:读坏了丢掉重登,写失败静默——绝不反噬认证请求。 */

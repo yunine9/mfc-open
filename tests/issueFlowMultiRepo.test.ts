@@ -168,7 +168,7 @@ test("登记校验:无单必须带模块与环境;模块存在/在架/非零仓;
       }, null, 2)}\n`,
     );
 
-    // 登记门禁(#17):无单号必须指名业务模块并带网管环境;三种模块
+    // 登记门禁(#17):无单号必须指名业务模块并带服务环境;三种模块
     // 失败各有其文案。
     assert.throws(
       () => service.create({ account: "dev", title: "t" }),
@@ -178,7 +178,7 @@ test("登记校验:无单必须带模块与环境;模块存在/在架/非零仓;
       () => service.create({
         account: "dev", title: "t", moduleId: "pay-core",
       }),
-      /必须配置网管环境/,
+      /必须配置服务环境/,
     );
     assert.throws(
       () => service.create({ account: "dev", title: "t", moduleId: "nope" }),
@@ -193,7 +193,7 @@ test("登记校验:无单必须带模块与环境;模块存在/在架/非零仓;
     assert.throws(
       () => service.create({
         account: "dev", title: "t", moduleId: "empty-mod",
-        environment: { hosts: ["192.0.2.8"], backendPassword: "b" },
+        environment: { hosts: ["10.0.0.8"], backendPassword: "b" },
       }),
       /先补绑定/,
     );
@@ -209,7 +209,7 @@ test("登记校验:无单必须带模块与环境;模块存在/在架/非零仓;
     assert.throws(
       () => service.create({
         account: "dev", title: "t", moduleId: "pay-core",
-        environment: { hosts: ["192.0.2.8"], backendPassword: "" },
+        environment: { hosts: ["10.0.0.8"], backendPassword: "" },
       }),
       /后台密码/,
     );
@@ -237,7 +237,7 @@ test("登记校验:无单必须带模块与环境;模块存在/在架/非零仓;
   }
 });
 
-test("无单多仓端到端:模块带仓,AI 逐仓 pull_repo 落到 repo/<仓名>/ 平铺,确认是问题即闭环出模板", async () => {
+test("无单多仓端到端：确认是问题后保留原代码检出并生成提单模板", async () => {
   const dataDir = mfcTemp("mfc-issue-mr-e2e-");
   // 三个裸仓名相同,钉死 repo/ 平铺命名的去重序号。
   const originA = bareOriginAt(join(dataDir, "a"), "origin.git");
@@ -280,7 +280,7 @@ test("无单多仓端到端:模块带仓,AI 逐仓 pull_repo 落到 repo/<仓名
       account: "dev", title: "下单超时",
       moduleId: "pay-core",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -322,12 +322,8 @@ test("无单多仓端到端:模块带仓,AI 逐仓 pull_repo 落到 repo/<仓名
       state_version: gate.gate!.state_version,
       code: "issue",
     });
-    // ADR-0048:确认是问题直接闭环归档——不再挂起/转正,多仓工作区
-    // 原地保留,当场产出提单模板。
-    const closed = await until(() => {
-      const issue = service.get(created.id);
-      return issue.status === "archived" ? issue : undefined;
-    }, "确认是问题直接归档");
+    const closed = service.get(created.id);
+    assert.equal(closed.status, "waiting_dts_continuation");
     assert.equal(closed.conclusion?.kind, "issue",
       "确认是问题按 issue 结论闭环(ADR-0048)");
     assert.equal(closed.module, "支付核心", "模块留痕留在本会话");
@@ -409,7 +405,7 @@ test("确认是问题多仓闭环:账留原地,归档会话详情全量可读(#3
       account: "dev", title: "下单扣款重复",
       moduleId: "pay-core",
       environment: {
-        hosts: ["192.0.2.8"],
+        hosts: ["10.0.0.8"],
         backendPassword: "env-shared-secret",
       },
     });
@@ -445,9 +441,7 @@ test("确认是问题多仓闭环:账留原地,归档会话详情全量可读(#3
       state_version: gate.gate!.state_version,
       code: "issue",
     });
-    // ADR-0048:确认是问题直接闭环归档,账留原地不迁移。
-    await until(() =>
-      service.get(created.id).status === "archived" ? 1 : undefined, "直接归档");
+    await service.endRegistrationWait(created.id);
     const oldOnDisk = loadState(join(dataDir, "issues", created.id))!;
     assert.equal(oldOnDisk.status, "archived");
     assert.equal(oldOnDisk.conclusion?.kind, "issue");

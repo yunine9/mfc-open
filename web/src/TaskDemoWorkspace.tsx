@@ -61,7 +61,7 @@ export default function TaskDemoWorkspace({ sourceTaskId, preview }: {
   const [notice, setNotice] = useState("");
   const [stageFocus, setStageFocus] = useState(0);
   const [retryTask, setRetryTask] = useState<string>();
-  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memorySearch, setMemorySearch] = useState("");
   const initial = useRef({ sourceTaskId, preview });
   const originals = useRef<OriginalTransport | null>(null);
   const navigate = useRef<(taskId: string) => void>(() => {});
@@ -143,7 +143,7 @@ export default function TaskDemoWorkspace({ sourceTaskId, preview }: {
       visited = previous >= 0 ? visited.slice(0, previous + 1) : [...visited, id];
       setSession({ ...entry, actor: actor.username, actorName: actor.display_name ?? actor.username,
         backLabel: visited.length > 1 ? "返回上一任务" : "退出演示" });
-      setMemoryOpen(false); setNotice(""); setRetryTask(undefined); setError("");
+      setMemorySearch(""); setNotice(""); setRetryTask(undefined); setError("");
     }
 
     async function load(taskId: string): Promise<DemoEntry> {
@@ -256,7 +256,7 @@ export default function TaskDemoWorkspace({ sourceTaskId, preview }: {
           && (input.preview ? url.searchParams.get("taskDemoPreview") === "1" : !url.searchParams.has("taskDemoPreview"))) return;
       event.preventDefault();
       if (url.origin === location.origin && url.searchParams.get("kbPage") === "experience") {
-        setMemoryOpen(true); return;
+        setMemorySearch(url.search); return;
       }
       if (url.origin === location.origin) {
         const match = /^\/work\/([^/]+)(?:\/|$)/.exec(url.pathname);
@@ -315,14 +315,14 @@ export default function TaskDemoWorkspace({ sourceTaskId, preview }: {
         suggestedCardId: taskDemoPhaseCard(snapshot, phase)?.id, focusKey: stageFocus }}
       demoRevision={revision} />
     <ConfirmDialogHost />
-    <Dialog open={memoryOpen} onOpenChange={open => {
-      setMemoryOpen(open);
+    <Dialog open={!!memorySearch} onOpenChange={open => {
+      if (!open) setMemorySearch("");
       if (!open) { const url = new URL(location.href); url.searchParams.delete("memory_id"); history.replaceState(null, "", url); }
     }}>
       <DialogContent className="!w-[min(1500px,94vw)] !max-w-none max-h-[90vh] overflow-auto">
         <DialogTitle>演示副本 · 经验审查与复用</DialogTitle>
         <p className="text-sm text-muted-foreground">采纳、修订和停用仅保存在演示副本，不会进入团队知识库。</p>
-        <MemoryBoard onOpenTask={taskId => { setMemoryOpen(false); navigate.current(taskId); }} />
+        <MemoryBoard initialSearch={memorySearch} onOpenTask={taskId => { setMemorySearch(""); navigate.current(taskId); }} />
       </DialogContent>
     </Dialog>
     {notice && <div className="task-demo-toast" role="status">{notice}

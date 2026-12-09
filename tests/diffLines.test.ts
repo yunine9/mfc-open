@@ -141,3 +141,9 @@ test('patch trailing newline does not create a phantom source line', () => {
  assert.deepEqual(rows.filter(row => row.type === 'line').map(row => [row.old?.text ?? row.next?.text, row.old?.number ?? row.next?.number]),
    [['oldA',2],['oldB',3],['newA',2],['newB',3],['newC',4]]);
  });
+
+test("变更块内长得像文件头的加减行保留正文与行号", () => {
+  const rows = unifiedDiffRows(diffReviewRows(["--- a/x", "+++ b/x", "@@ -10 +10 @@", "--- old", "+++ next"]));
+  assert.deepEqual(rows.flatMap(r => r.type === "line" ? [r.old ?? r.next] : [])
+    .map(cell => [cell?.text, cell?.number]), [["-- old", 10], ["++ next", 10]]);
+});

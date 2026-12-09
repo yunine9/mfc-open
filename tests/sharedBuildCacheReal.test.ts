@@ -12,7 +12,7 @@ import { reclaimBuildCaches } from "../src/buildCache.ts";
 const exec = promisify(execFile);
 const image = process.env.MFC_REAL_BUILD_IMAGE;
 
-// 真 Maven/Resolver、javac 和 C++ 编译器；私有 SDK 插件不在外网镜像内。
+// 真 Maven/Resolver、javac 和 C++ 编译器；私有 SDK 插件不在通用环境镜像内。
 test("#586 双容器共享下载：增量编译、install 隔离、SDK 编译、快照更新与回收重建", {
   skip: !image && "设置 MFC_REAL_BUILD_IMAGE 为含 Maven 3.9.9、JDK、C++、Python 的镜像",
   timeout: 180_000,
@@ -44,7 +44,7 @@ test("#586 双容器共享下载：增量编译、install 隔离、SDK 编译、
     mkdirSync(join(path, ".."), { recursive: true });
     writeFileSync(path, body);
   };
-  // 构造真实 jar / 原生 SDK，避免把外网业务依赖冒充内网插件验收。
+  // 构造真实 jar / 原生 SDK，避免把通用环境业务依赖冒充私有网络插件验收。
   write(join(fixture, "prepare.sh"), `set -eu
 cd /fixture
 for value in 7 8 9 11 22; do

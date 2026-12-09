@@ -75,8 +75,6 @@ export interface KnowledgeTaskSources {
 /** 只读投影：各自的研究记录仍是状态来源，中心不保存第二份任务。 */
 export function listKnowledgeTasks(sources: KnowledgeTaskSources): KnowledgeTaskCenterData {
   const tasks: KnowledgeTaskRow[] = [], warnings: string[] = [];
-  warnings.push(...sources.warnings?.() ?? []);
-  warnings.push(...sources.domain.warnings?.() ?? [], ...sources.component.warnings?.() ?? []);
   listKnowledgeDocumentFacts(sources.dataDir, warnings);
   const collect = (label: string, read: () => void) => {
     try { read(); } catch { warnings.push(`${label}暂时无法读取，请在原任务入口查看`); }
@@ -111,7 +109,7 @@ export function listKnowledgeTasks(sources: KnowledgeTaskSources): KnowledgeTask
   });
   collect("Skill 导入", () => tasks.push(...listSkillSubmissions(sources.dataDir, warnings).map(record => skillSubmissionTask({ ...record, business_module_ids: resolveBusinessModuleIds(sources.dataDir, record.business_module_ids) }))));
   // get() 可能在读取精确正式ID时发现坏文件，中心须在本次响应就给出告警。
-  warnings.push(...sources.domain.warnings?.() ?? [], ...sources.component.warnings?.() ?? []);
+  warnings.push(...sources.warnings?.() ?? [], ...sources.domain.warnings?.() ?? [], ...sources.component.warnings?.() ?? []);
   warnings.splice(0, warnings.length, ...new Set(warnings));
   tasks.sort((a, b) => Date.parse(b.created_at ?? b.started_at ?? "") - Date.parse(a.created_at ?? a.started_at ?? "") || a.id.localeCompare(b.id));
   // 文稿与建设状态必须来自同一次萃取，不能被更早的在途任务覆盖。

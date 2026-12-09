@@ -94,12 +94,11 @@ def _result_text(content):
     )
 
 
-def parse_transcript(lines: Iterable[dict]) -> Transcript:
-    """Join JSONL transcript calls/results without consulting runtime state."""
-    rows = tuple(lines)
+def parse_tool_calls(lines: Iterable[dict]) -> Tuple[ToolCall, ...]:
+    """Join transcript calls/results without collecting conversation text."""
     calls = []
     by_id = {}
-    for entry in rows:
+    for entry in lines:
         content = _message_content(entry)
         if not isinstance(content, list):
             continue
@@ -130,10 +129,16 @@ def parse_transcript(lines: Iterable[dict]) -> Transcript:
                 call["is_error"] = bool(
                     block.get("is_error") or block.get("isError"))
                 call["result"] = _result_text(block.get("content", ""))
+    return tuple(ToolCall(**call) for call in calls)
+
+
+def parse_transcript(lines: Iterable[dict]) -> Transcript:
+    """Join JSONL transcript calls/results without consulting runtime state."""
+    rows = tuple(lines)
     return Transcript(
         user_texts=_role_texts(rows, "user"),
         assistant_texts=_role_texts(rows, "assistant"),
-        tool_calls=tuple(ToolCall(**call) for call in calls),
+        tool_calls=parse_tool_calls(rows),
     )
 
 

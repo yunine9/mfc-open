@@ -1,3 +1,7 @@
+import { hasCurrentReviewReport, isFinalCodeReview, REQUIREMENT_OVERALL_ANCHOR, STAGE_REVIEW_PREFIX } from "../../src/reviewDecisionContract";
+import { TASK_REQUIREMENT_ARTIFACT } from "./api";
+import { isBoardReviewAnswer } from "./taskWaiting";
+import { permitsOwnerReviewClosure } from "../../src/mrReviewFeedback";
 import type {
   Annotation, AnnotationClosure, ArtifactMeta, ConversationItem,
   BusinessModule, DeveloperAssistantView, EarlyStartPreview, MemoryRecord, MemoryUsageRow,
@@ -134,7 +138,11 @@ export function createTaskDemoSandbox(input: TaskDemoSandboxInput): TaskDemoSand
     delete task.continuation;
     delete task.ticket_correction;
     if (task.requirement_graph) task.requirement_graph.repositories.forEach(row => { row.assignee = input.actor; });
-    if (task.waiting) task.waiting.waiting_id = id("waiting");
+    if (task.waiting) {
+      task.waiting.waiting_id = id("waiting");
+      if (task.delivery_report && hasCurrentReviewReport(task.delivery_report, original.waiting?.waiting_id))
+        task.delivery_report.review_waiting_id = task.waiting.waiting_id;
+    }
     conversation = isolated(copy(sourceConversation)).map(row => {
       if (row.kind === "card" || row.kind === "decision") row.waiting_id = `${taskId}-source-${row.waiting_id}`;
       return row;
@@ -246,8 +254,10 @@ export function createTaskDemoSandbox(input: TaskDemoSandboxInput): TaskDemoSand
       context: originalContext?.context,
       preface: originalContext?.preface,
       recommended_view: sourceWaiting?.recommended_view,
-      choice_effects: [{ key: "demo-adjust", answers: ["需要调整", "需要调整代码"], allows_source_edit: true,
-        handles_feedback: true, closes_feedback: false }] };
+      choice_effects: sourceWaiting?.choice_effects };
+    if (isFinalCodeReview(task.waiting) && original.delivery_report && hasCurrentReviewReport(original.delivery_report, card?.waiting_id)) {
+      task.delivery_report = { ...original.delivery_report, review_waiting_id: task.waiting.waiting_id };
+    }
     conversation.push({ kind: "card", id: id("card"), ts: now(), waiting_id: task.waiting.waiting_id,
       step, purpose: task.waiting.question?.purpose ?? "confirmation", annotation_ids: [],
       questions: questions.map(q => ({ ...q, options: q.options ?? [] })), status: "waiting" });
@@ -265,8 +275,9 @@ export function createTaskDemoSandbox(input: TaskDemoSandboxInput): TaskDemoSand
         hint: "演示副本：管理员以任务责任人身份操作，原任务保持不变。",
         delivery_text: "仅在演示副本内处理", owner_controlled: true,
         verdict_ready: answered, actionable: !closed, can_verify: !closed && answered,
+        can_mark_closed: pending && task.status !== "canceled" && permitsOwnerReviewClosure(row),
         can_resolve: !closed && answered, can_delete: pending, can_edit: pending,
-        can_reopen: closed || answered, can_override_verify: false, can_override_drop: false,
+        can_reopen: !closed && answered, can_override_verify: false, can_override_drop: false,
         can_route: pending, needs_clarification: false, receipt_missing: false };
     });
   }
@@ -280,7 +291,7 @@ export function createTaskDemoSandbox(input: TaskDemoSandboxInput): TaskDemoSand
       row.route = "agent"; row.status = "sent"; row.sent_at = now(); row.sent_by = input.actor;
       row.sent_via = "interrupt"; row.agent_assigned = false;
       row.response = { revision: row.rework ?? 0, outcome: "fixed", responded_at: now(), evidence: ["演示示例，不是实际代码或验证证据。"],
-        summary: feedback("已模拟意见提交与回复，接下来可以体验确认闭环或重新处理") };
+        summary: feedback("已模拟意见提交与回复，接下来可以确认闭环或退回返工") };
     }
   }
   async function bodyOf(request: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Record<string, unknown>> {
@@ -522,6 +533,18 @@ export function createTaskDemoSandbox(input: TaskDemoSandboxInput): TaskDemoSand
     }
 
     if (route === "/annotations" && method === "POST") {
+      if (body.overall_review && typeof body.overall_review === "object") {
+        const stage = body.overall_review as Record<string, unknown>;
+        const waiting = task.waiting;
+        if (!waiting || task.status !== "waiting_for_human" || stage.waiting_id !== waiting.waiting_id
+            || stage.state_version !== waiting.state_version) return error("阶段已变化，请刷新后核对检视意见", 409);
+        const source = waiting.step === "cloud_requirement_analysis_confirm";
+        if (!source && !isBoardReviewAnswer(waiting, String(stage.answer ?? ""))) return error("当前阶段无法记录这条整体意见", 409);
+        body.artifact = source ? TASK_REQUIREMENT_ARTIFACT : STAGE_REVIEW_PREFIX + waiting.waiting_id;
+        body.file = source ? "需求原文" : "阶段整体意见";
+        body.anchor = source ? REQUIREMENT_OVERALL_ANCHOR : waiting.question?.questions?.[0]?.question;
+        body.route = "owner_reply";
+      }
       if (!String(body.note ?? "").trim() || !String(body.artifact ?? "").trim()) return error("请填写批注内容和文档位置。");
       const row: Annotation = { ...copy(body) as unknown as Annotation, id: id("annotation"), author: input.actor,
         created_at: now(), status: body.route === "memory" ? "verified" : "draft", kind: body.kind === "code" ? "code" : "doc",
@@ -548,11 +571,18 @@ export function createTaskDemoSandbox(input: TaskDemoSandboxInput): TaskDemoSand
         row.owner_reply = { author: input.actor, text: String(body.text ?? ""), replied_at: now() };
         row.status = "sent"; row.route = "owner_reply"; row.sent_via = "owner_pending"; row.response = undefined;
       } else if ((action === "resolve" || action === "verify") && method === "POST") {
+        const outcome = action === "verify" ? "fixed" : body.outcome;
+        if (outcome === "owner_confirmed" && !permitsOwnerReviewClosure(row)) return error("这条意见需先核对处理答复。");
+        if (outcome !== "fixed" && outcome !== "answered" && outcome !== "owner_confirmed" && outcome !== "not_adopted"
+            && outcome !== "deferred" && outcome !== "accepted_risk") return error("请选择处理结论。");
+        if (outcome === "fixed" && row.response?.outcome !== "fixed") return error("这条意见没有修复答复。");
+        if (outcome === "answered" && !row.owner_reply && row.response?.outcome !== "not_fixed") return error("这条意见没有可确认的处理说明。");
+        if (!["fixed", "answered", "owner_confirmed"].includes(outcome) && !String(body.reason ?? "").trim()) return error("请填写处理理由。");
         row.status = "verified"; row.verified_at = now(); row.verified_by = input.actor;
-        const outcomes = ["fixed", "not_adopted", "deferred", "accepted_risk"];
-        row.resolution = { revision: row.rework ?? 0, outcome: (outcomes.includes(String(body.outcome)) ? body.outcome : "fixed") as "fixed",
+        row.resolution = { revision: row.rework ?? 0, outcome,
           reason: String(body.reason ?? "演示：已核对处理结果"), by: input.actor, at: now() };
       } else if (action === "reopen" && method === "POST") {
+        if (row.status === "verified" || row.status === "dropped") return error("这条检视意见已结束", 409);
         row.status = "draft"; row.rework = (row.rework ?? 0) + 1; row.returned = (row.returned ?? 0) + 1;
         row.response = undefined; row.owner_reply = undefined; row.resolution = undefined; row.sent_via = undefined; row.agent_assigned = false;
       } else return error("演示暂不支持这个批注操作。", 501);
@@ -610,7 +640,7 @@ export function createTaskDemoSandbox(input: TaskDemoSandboxInput): TaskDemoSand
       localDocuments.set(name, "# 演示交付报告\n\n> 演示示例，不是实际代码、测试或交付证明。\n\n本页展示交付报告入口。实际演示应打开原任务的报告，核对代码变化、已有验证和未验证项。\n");
       artifacts = artifacts.filter(row => row.name !== name);
       artifacts.push({ name, label: "演示示例 · 交付报告", kind: "doc", bytes: localDocuments.get(name)!.length, modified_at: now() });
-      task.delivery_report = { status: "completed", available: true, head: "demo", message: "演示示例已生成，未运行分析或测试。" };
+      task.delivery_report = { status: "completed", available: true, review_waiting_id: task.waiting?.waiting_id, head: "demo", message: "演示示例已生成，未运行分析或测试。" };
       addFeedback("已创建带有演示标记的报告示例"); return json(task);
     }
     if (route === "/correct-ticket" && method === "POST") {
@@ -620,7 +650,6 @@ export function createTaskDemoSandbox(input: TaskDemoSandboxInput): TaskDemoSand
     if (route === "/continue-delivery" && method === "POST") {
       task.status = "running"; delete task.completed_at; addFeedback(`已记录后续修改：${String(body.text ?? "")}`); return json(task);
     }
-    if (route === "/push-confirmation" && method === "PUT") { task.push_confirmation = body.on === true; return json(task); }
     if (route === "/moonlight" && method === "PUT") {
       if (!["inherit", "manual", "moonlight"].includes(String(body.mode))) return error("无效的演示审批方式。");
       task.approval_mode = body.mode as TaskSummary["approval_mode"]; return json({ task, swept: 0, blocked_annotations: 0 });

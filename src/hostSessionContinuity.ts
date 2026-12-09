@@ -1,5 +1,4 @@
 import { renderDecision, type WaitingRecord } from "./humanGate.ts";
-import type { HostAction } from "./taskHostTools.ts";
 import type { CloudSession, Outcome } from "./sessionDriver.ts";
 
 /** 只保留进程内空闲会话，持久恢复仍由原生 Pi 检查点负责。 */
@@ -51,19 +50,14 @@ export async function continueRetainedSession(task: SessionTask, epoch: number, 
   }
   task.retainedSession = undefined;
   task.driver = saved.driver;
-  const message = [saved.message ?? task.mission ?? "继续当前尚未完成的工作。",
+  const message = [saved.message,
     task.pendingResume ? renderDecision(task.pendingResume) : "",
     task.pendingAssistantHandoff, ...(task.pendingMainSteers ?? [])].filter(Boolean).join("\n\n");
-  const turn = saved.driver.continueWith(message);
+  const turn = saved.driver.continueWith(message || task.mission || "继续当前尚未完成的工作。");
   task.resume = false;
   task.pendingResume = undefined;
   task.pendingAssistantHandoff = undefined;
   task.pendingMainSteers = undefined;
   host.persist();
   await host.settle(turn);
-}
-
-/** 改工作树前停净旧容器，避免后台命令写入；目标登记、关联仓和 API 操作保留环境。 */
-export function hostActionStopsContainer(action?: HostAction, replace = false): boolean {
-  return replace || !action || ["push", "sync_branch", "retry_verification"].includes(action);
 }

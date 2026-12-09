@@ -6,6 +6,7 @@ import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Textarea } from "../components/ui/textarea";
 import { cn } from "cn";
+import { isVisibleIssueMrReview } from "./mrReviewVisibility";
 
 /**
  * MR 检视批注(2026-09-17 收编为「MR 检视」页签,ADR-0027 修订):
@@ -44,7 +45,7 @@ export function useIssueReviews(id: string): {
   const refresh = useCallback(async () => {
     try {
       const result = await getIssueReviews(id);
-      setItems(result.reviews.filter(item => item.external_review));
+      setItems(result.reviews.filter(isVisibleIssueMrReview));
       setPollError("");
     } catch {
       setPollError("检视批注暂时读不到，稍后自动重试。");

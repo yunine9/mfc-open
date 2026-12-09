@@ -45,7 +45,8 @@ function timeoutNote(timeoutSeconds: number): string {
  * Abort 语义不变。 */
 export function createContainerBashOperations(
   getContainer: () => Pick<TaskContainer, "exec"> | undefined,
-  options: { forwardAbort?: boolean; buildBudget?: PrePushExecutionBudget } = {},
+  options: { forwardAbort?: boolean; buildBudget?: PrePushExecutionBudget;
+    timeoutMessage?: (seconds: number) => string } = {},
 ): BashOperations {
   const forwardAbort = options.forwardAbort ?? true;
   return {
@@ -69,7 +70,7 @@ export function createContainerBashOperations(
         })
         .then((result) => {
           if (result.exitCode === TIMEOUT_EXIT_CODE) {
-            execOptions.onData(Buffer.from(timeoutNote(timeoutSeconds)));
+            execOptions.onData(Buffer.from((options.timeoutMessage ?? timeoutNote)(timeoutSeconds)));
           }
           return result;
         });

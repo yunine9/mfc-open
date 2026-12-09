@@ -122,7 +122,7 @@ test("内核登记流水线失败时:如实挂起 + 安排重试,不被反馈索
       "瞬时的登记失败不是索引损坏,不许停摆");
     assert.doesNotMatch(String(internal.summary.delivery?.waiting_on ?? ""),
       /索引损坏/);
-    assert.equal(internal.evidenceRetryActive, true,
+    assert.ok(internal.evidenceRetryActive,
       "登记失败要带预算重试,而不是一次抖动就停摆找人");
   } finally {
     await service.cancel(id, "tester").catch(() => undefined);

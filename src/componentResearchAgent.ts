@@ -68,7 +68,9 @@ export async function runComponentResearch(input: ResearchExecution, options: {
     const interfaces = await scanComponentInterfaces(snapshots, signal);
     const methodDigest = createHash("sha256").update(JSON.stringify([analysisSkill.digest, skill.digest])).digest("hex");
     const pipeline = input.review ? undefined : new ComponentResearchPipeline(join(root, "state.json"), methodDigest, components.map(c => c.id), skill.digest);
-    const session = async (task: ComponentWork, reviewResult?: ComponentWorkResult) => {
+    const session = async (task: ComponentWork, reviewResult?: ComponentWorkResult,
+      checkDraft?: (draft: ComponentWorkResult) => Promise<string[]>,
+    ): Promise<{ result?: ComponentWorkResult; verdict?: { pass: boolean; feedback: string } }> => {
       signal.throwIfAborted();
       const reviewing = !!reviewResult, discussing = input.review?.mode === "discuss" || !!input.record.challenge;
       const sessionSkill = !input.review && !input.record.challenge && ["inventory", "plan"].includes(task.phase) ? analysisSkill : skill;
@@ -237,14 +239,55 @@ export async function runComponentResearch(input: ResearchExecution, options: {
       let expired = false; const sessionTimer = setTimeout(() => { expired = true; abort(); }, 45 * 60_000); sessionTimer.unref();
       try {
         signal.throwIfAborted(); let outcome = await driver.start(prompt);
-        for (let i = 0; i < 2 && !result && !verdict && outcome.status === "turn_finished"; i++) outcome = await driver.startResume("请继续完成当前任务，使用 component_work_result 提交结构化结果。");
-        signal.throwIfAborted();
-        if (expired) throw new Error("本项研究超过 45 分钟，已停止；已通过的任务保留，可重试接续");
-        if (outcome.status !== "turn_finished") throw new Error(`本项研究会话中断：${outcome.detail || outcome.reason || outcome.status}；已通过的任务保留，可重试接续`);
-        if (!result && !verdict) throw new Error("模型结束了回复，但未提交研究结果；已通过的任务保留，可重试接续");
+        for (let correction = 0; ; correction++) {
+          for (let i = 0; i < 2 && !result && !verdict && outcome.status === "turn_finished"; i++) {
+            outcome = await driver.startResume("请继续完成当前任务，使用 component_work_result 提交结构化结果。");
+          }
+          signal.throwIfAborted();
+          if (expired) throw new Error("本项研究超过 45 分钟，已停止；已通过的任务保留，可重试接续");
+          if (outcome.status !== "turn_finished") throw new Error(`本项研究会话中断：${outcome.detail || outcome.reason || outcome.status}；已通过的任务保留，可重试接续`);
+          if (!result && !verdict) throw new Error("模型结束了回复，但未提交研究结果；已通过的任务保留，可重试接续");
+          if (!checkDraft || !result) break;
+          const failures = await checkDraft(result);
+          signal.throwIfAborted();
+          if (expired) throw new Error("本项研究超过 45 分钟，已停止；已通过的任务保留，可重试接续");
+          if (!failures.length) break;
+          if (correction === 1) throw new Error(failures.join("\n"));
+          input.update({ stage: "正在按独立评审意见修订草稿" });
+          result = undefined;
+          saved = false;
+          outcome = await driver.continueWith([
+            "候选文稿尚未通过独立评审。请在当前草稿上按下列意见修正，保留已通过的内容。",
+            ...failures,
+            "保存修订后重新调用 component_work_result，再结束本轮。",
+          ].join("\n"));
+        }
         writeFileSync(join(dir, "result.json"), JSON.stringify(verdict ?? result), { mode: 0o600 });
         return { result, verdict };
       } finally { clearTimeout(sessionTimer); signal.removeEventListener("abort", abort); driver.dispose(); }
+    };
+    type ReviewTarget = { task: ComponentWork; draft: ResearchSection | string | undefined };
+    const reviseWithReview = async (work: ComponentWork,
+      targets: () => ReviewTarget[],
+    ) => {
+      const reviewed = new Map<string, { version: string; problem?: string }>();
+      const response = await session(work, undefined, async draft => {
+        const problems: string[] = [];
+        for (const target of targets()) {
+          const version = JSON.stringify(typeof target.draft === "string" || !target.draft
+            ? target.draft : { ...target.draft, revision: undefined });
+          let previous = reviewed.get(target.task.id);
+          if (!previous || previous.version !== version) {
+            const review = await session(target.task, draft);
+            previous = { version, problem: review.verdict?.pass ? undefined
+              : `「${target.task.title}」独立评审未通过：${review.verdict?.feedback}` };
+            reviewed.set(target.task.id, previous);
+          }
+          if (previous.problem) problems.push(previous.problem);
+        }
+        return problems;
+      });
+      return response.result!.findings;
     };
     if (input.record.challenge) {
       input.update({ stage: "独立核对原生用法与组件边界" });
@@ -256,18 +299,17 @@ export async function runComponentResearch(input: ResearchExecution, options: {
       const before = input.readDocument!();
       const work: ComponentWork = { id: "whole-review", title: "按整体意见修订文稿", phase: "inventory", dependencies: [], status: "running", attempts: 1,
         spec: "先读取全部文稿，结合用户整体意见处理遗漏、重复与不准确的内容。可更新概述、修订已有能力或新增有依据的能力；没有被要求改动的内容保持原样。新增与修改内容都要核对代码与调用证据。" };
-      const response = await session(work);
-      const after = input.readDocument!();
-      for (const section of after.sections.filter(item => JSON.stringify(item) !== JSON.stringify(before.sections.find(old => old.id === item.id)))) {
-        const review = await session({ id: section.id, title: section.title, phase: section.paradigm!.kind, component: section.paradigm!.component,
-          dependencies: [], status: "running", attempts: 1, spec: "核对整体意见对应的修订是否成立，并检查来源、接口与示例。" }, response.result!);
-        if (!review.verdict?.pass) throw new Error(`能力「${section.title}」独立评审未通过：${review.verdict?.feedback}`);
-      }
-      if (after.overview !== before.overview) {
-        const review = await session({ ...work, id: "whole-review-overview", phase: "synthesis", title: "核对修订后的概述" }, response.result!);
-        if (!review.verdict?.pass) throw new Error(`概述独立评审未通过：${review.verdict?.feedback}`);
-      }
-      return response.result!.findings;
+      return await reviseWithReview(work, () => {
+        const after = input.readDocument!();
+        const targets: ReviewTarget[] = after.sections
+          .filter(item => JSON.stringify(item) !== JSON.stringify(before.sections.find(old => old.id === item.id)))
+          .map(section => ({ draft: section, task: { id: section.id, title: section.title,
+            phase: section.paradigm!.kind, component: section.paradigm!.component, dependencies: [],
+            status: "running", attempts: 1, spec: "核对整体意见对应的修订是否成立，并检查来源、接口与示例。" } }));
+        if (after.overview !== before.overview) targets.push({ draft: after.overview,
+          task: { ...work, id: "whole-review-overview", phase: "synthesis", title: "核对修订后的概述" } });
+        return targets;
+      });
     }
     if (input.review?.mode === "supplement") {
       const before = new Set(input.readDocument!().sections.map(s => s.id));
@@ -275,26 +317,20 @@ export async function runComponentResearch(input: ResearchExecution, options: {
         spec: "专家指出文稿遗漏了能力。先 research_document read 看清已有能力，不要重复已有项；在本次研究范围的组件仓内核对用户所说的遗漏，"
           + "每个确有依据的新能力用新编号保存为 contracts、paradigm、pitfalls 或 index 章节（按对应 phase 文件要求写，含接口、集成依赖、完整示例与证据）。"
           + "已有能力不改；查无依据就如实说明，不要硬凑。" };
-      const response = await session(work);
-      // 每个新增项都独立评审，与全量研究同一道门槛；任一不过整轮不并入。
-      for (const added of input.readDocument!().sections.filter(s => !before.has(s.id))) {
-        const check: ComponentWork = { id: added.id, title: added.title, phase: added.paradigm!.kind, component: added.paradigm!.component, dependencies: [], status: "running", attempts: 1,
-          spec: "评审本轮补充的新能力项：是否确为文稿遗漏、证据与示例是否成立。" };
-        const review = await session(check, response.result!);
-        if (!review.verdict?.pass) throw new Error(`新增能力「${added.title}」独立评审未通过：${review.verdict?.feedback}`);
-      }
-      return response.result!.findings;
+      return await reviseWithReview(work, () => input.readDocument!().sections.filter(s => !before.has(s.id))
+        .map(added => ({ draft: added, task: { id: added.id, title: added.title, phase: added.paradigm!.kind,
+          component: added.paradigm!.component, dependencies: [], status: "running", attempts: 1,
+          spec: "评审本轮补充的新能力项：是否确为文稿遗漏、证据与示例是否成立。" } })));
     }
     if (input.review) {
       const section = input.readDocument!().sections.find(s => s.id === input.review!.section_id)!;
       if (!section.paradigm) throw new Error("历史章节没有结构化范式，请新建研究；原稿保留可读");
       const work: ComponentWork = { id: section.id, title: section.title, phase: section.paradigm.kind, component: section.paradigm.component,
         spec: "围绕用户反馈核对当前章节，保留已有人工内容。先 research_document read，再提出局部修订。", dependencies: [], status: "running", attempts: 1 };
-      const response = await session(work);
       if (input.review.mode !== "discuss") {
-        const review = await session(work, response.result!); if (!review.verdict?.pass) throw new Error(`独立评审未通过：${review.verdict?.feedback}`);
+        return await reviseWithReview(work, () => [{ task: work, draft: input.readDocument!().sections.find(item => item.id === work.id) }]);
       }
-      return response.result!.findings;
+      return (await session(work)).result!.findings;
     }
     await pipeline!.run({ signal, concurrency: options.concurrency, execute: async t => (await session(t)).result!,
       review: async (t, r) => { const v = (await session(t, r)).verdict!; return v.pass ? undefined : v.feedback; },

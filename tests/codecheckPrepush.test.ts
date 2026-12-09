@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runCodecheckPrepush, rememberCodecheckBase } from "../src/codecheckPrepush.ts";
+import { withCodecheckProgress } from "../src/codecheckProgress.ts";
 import { assertNoCodecheckCommits, excludeCodecheckArtifacts } from "../src/codecheckArtifacts.ts";
 import { deliveryChangeSnapshot } from "../src/artifacts.ts";
 import { listWorkspaceChanges, workspaceDiffAll, workspaceFileDiff } from "../src/issueFlow/materials.ts";
@@ -35,6 +36,36 @@ function fixture(t: any) {
   };
   return { root, repo, base, sourceRoot, recordRoot, options, change };
 }
+
+for (const mode of ["success", "failure", "mixed", "staged", "created"] as const) test(`#680 扫描结束时保留原有工作区和暂存规则（${mode}）`, async t => {
+  const f = fixture(t);
+  const file = join(f.repo, ".gitignore");
+  const original = "业务规则\r\nlocal-only";
+  if (mode !== "created") {
+    writeFileSync(file, "committed\n"); git(f.repo, "add", ".gitignore"); git(f.repo, "commit", "-qm", "rules");
+    writeFileSync(file, "staged\n"); git(f.repo, "add", ".gitignore"); writeFileSync(file, original);
+  }
+  let stagedOid: string | undefined;
+  const check = runCodecheckPrepush({ ...f.options, run: async () => {
+    appendFileSync(file, (mode === "created" ? "" : "\r\n") + ".codecheckcli\r\n");
+    if (mode === "success") appendFileSync(file, "/.codecheckcli/\r\n");
+    if (mode === "mixed") appendFileSync(file, "new user rule\n");
+    if (mode === "staged") { git(f.repo, "add", ".gitignore"); stagedOid = git(f.repo, "rev-parse", ":.gitignore"); }
+    if (mode === "failure") throw Error("模拟 CLI 中断");
+    return "ok";
+  } });
+  if (mode === "failure") await assert.rejects(check, /模拟 CLI 中断/);
+  else await check;
+  if (mode === "created") assert.equal(existsSync(file), false);
+  else {
+    const expected = mode === "mixed" ? original + "\r\n.codecheckcli\r\nnew user rule\n"
+      : mode === "staged" ? original + "\r\n.codecheckcli\r\n" : original;
+    assert.equal(readFileSync(file, "utf8"), expected);
+    if (stagedOid) assert.equal(git(f.repo, "rev-parse", ":.gitignore"), stagedOid);
+    else assert.equal(git(f.repo, "show", ":.gitignore"), "staged");
+  }
+  assert.match(readFileSync(join(f.repo, ".git/info/exclude"), "utf8"), /^\.codecheckcli\/$/m);
+});
 
 test("修复 B→C 后复用最终结果；重试、重启与仅改提交信息不会反复修码", async t => {
   const f = fixture(t); f.change(2);
@@ -82,9 +113,98 @@ test("开工记录固定 base；无记录旧仓按实际目标恢复，缺技能
   const result = await runCodecheckPrepush({ ...f.options, recordRoot: otherRoot, base: undefined, target: "main", run: async r => { assert.equal(r.base, f.base); return "已检查"; } });
   assert.equal(result.base, f.base);
   await assert.rejects(runCodecheckPrepush({ ...f.options, recordRoot: join(f.root, "no-base"), base: undefined, run: async () => { assert.fail(); } }), /无法确定修改前/);
-  await assert.rejects(runCodecheckPrepush({ ...f.options, recordRoot: join(f.root, "invalid-base"), base: "a".repeat(40), run: async () => { assert.fail(); } }), /不在当前提交历史/);
+  await assert.rejects(runCodecheckPrepush({ ...f.options, recordRoot: join(f.root, "invalid-base"), base: "a".repeat(40), run: async () => { assert.fail(); } }), /无法读取.*提交历史/);
   const missing = await runCodecheckPrepush({ ...f.options, sourceRoot: undefined, run: async () => { assert.fail(); } });
   assert.match(missing.summary, /没有可用/);
+  const unavailable = await runCodecheckPrepush({ ...f.options, recordRoot: otherRoot + "-unavailable",
+    sourceRoot: undefined, base: undefined, target: "main", run: async () => assert.fail() });
+  assert.equal(unavailable.base, f.base);
+});
+
+test("中途合入上游的 810 个文件：首次只查两个任务文件，修复只复查其中一个", async t => {
+  const f = fixture(t);
+  const branch = git(f.repo, "branch", "--show-current");
+  await rememberCodecheckBase(f.recordRoot, f.repo);
+  f.change(2);
+  git(f.repo, "checkout", "-q", "main");
+  mkdirSync(join(f.repo, "upstream"));
+  for (let i = 0; i < 810; i++) writeFileSync(join(f.repo, "upstream", i + ".ts"), "export {};\n");
+  writeFileSync(join(f.repo, "code.ts"), "export const value = 10;\n");
+  git(f.repo, "add", "upstream", "code.ts"); git(f.repo, "commit", "-qm", "更新上游文件");
+  const upstream = git(f.repo, "rev-parse", "HEAD");
+  git(f.repo, "checkout", "-q", branch);
+  assert.throws(() => git(f.repo, "merge", "-q", "--no-edit", "main"));
+  writeFileSync(join(f.repo, "code.ts"), "export const value = 12;\n");
+  git(f.repo, "add", "code.ts"); git(f.repo, "commit", "-qm", "解决双方对同一文件的修改");
+  writeFileSync(join(f.repo, "after.ts"), "export {};\n");
+  git(f.repo, "add", "after.ts"); git(f.repo, "commit", "-qm", "合并后的任务改动");
+  const head = git(f.repo, "rev-parse", "HEAD");
+  assert.equal(git(f.repo, "diff", "--name-only", f.base, head).split("\n").length, 812);
+
+  // 运行交给技能的命令，以真实 Git 差异观测 CLI 收到的范围。
+  const bin = join(f.root, "bin"); mkdirSync(bin);
+  const cli = join(bin, "codecheck");
+  writeFileSync(cli, '#!/bin/sh\nset -eu\ntest "$1 $2 $4 $5" = "increcheck --range --mode json"\ngit diff --name-only "${3%,*}" "${3#*,}" --\n', { mode: 0o755 });
+  const result = await runCodecheckPrepush({ ...f.options, target: "main", run: async request => {
+    assert.equal(request.base, upstream);
+    const commands = request.prompt.split("\n").filter(line => line.startsWith("codecheck increcheck "));
+    assert.equal(commands.length, 2);
+    const scan = (command: string, previous?: string) => execFileSync("sh", ["-ec", command], {
+      cwd: f.repo, encoding: "utf8", env: { ...env, PATH: bin + ":" + process.env.PATH, last_checked_head: previous },
+    }).trim().split("\n");
+    assert.deepEqual(scan(commands[0]), ["after.ts", "code.ts"]);
+    f.change(3);
+    assert.deepEqual(scan(commands[1], head), ["code.ts"]);
+    return "已核对两轮结果";
+  } });
+  assert.equal(result.base, upstream);
+  assert.equal(result.head, git(f.repo, "rev-parse", "HEAD"));
+  assert.ok((await runCodecheckPrepush({ ...f.options, target: "main", run: async () => assert.fail("同一结果应复用") })).reused);
+});
+
+test("CodeCheck 每分钟更新耗时，十五分钟提醒，失败结束后停止更新", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+  const updates: { text: string; recorded: boolean }[] = [];
+  let stop!: (reason: Error) => void;
+  const pending = withCodecheckProgress((text, recorded) => updates.push({ text, recorded }), async scan => {
+    scan!("started");
+    await new Promise<void>((_, reject) => { stop = reject; });
+    return { summary: "" };
+  });
+  try {
+    assert.match(updates[0].text, /准备检查/);
+    assert.match(updates[1].text, /第 1 次增量扫描/);
+    for (let i = 0; i < 15; i++) t.mock.timers.tick(60_000);
+    assert.ok(updates.some(row => !row.recorded && row.text.includes("已耗时 1 分钟")));
+    assert.match(updates.at(-1)!.text, /已耗时 15 分钟，近 15 分钟没有新的扫描输出，检查时间较长/);
+    assert.equal(updates.at(-1)!.recorded, true);
+    stop(new Error("扫描中断"));
+    await assert.rejects(pending, /扫描中断/);
+    assert.match(updates.at(-1)!.text, /自查中断/);
+    const count = updates.length;
+    t.mock.timers.tick(60_000);
+    assert.equal(updates.length, count);
+  } finally { t.mock.timers.reset(); }
+});
+
+test("CodeCheck 遇到缺失的历史对象时报告读取失败，不误判基点不在历史中", async t => {
+  const f = fixture(t); f.change(2);
+  const missing = git(f.repo, "rev-parse", "HEAD");
+  f.change(3);
+  unlinkSync(join(f.repo, ".git", "objects", missing.slice(0, 2), missing.slice(2)));
+  await assert.rejects(runCodecheckPrepush({ ...f.options, run: async () => { assert.fail(); } }),
+    /无法读取.*提交历史/);
+});
+
+test("CodeCheck 基点确实不在当前提交历史时保留范围提示", async t => {
+  const f = fixture(t);
+  git(f.repo, "checkout", "--orphan", "unrelated");
+  git(f.repo, "rm", "-q", "-rf", ".");
+  writeFileSync(join(f.repo, "other.ts"), "export const other = 1;\n");
+  git(f.repo, "add", "other.ts");
+  git(f.repo, "commit", "-qm", "unrelated history");
+  await assert.rejects(runCodecheckPrepush({ ...f.options, run: async () => { assert.fail(); } }),
+    /基点不在当前提交历史/);
 });
 
 test("CodeCheck 目录不被 add -A 纳入；两类变更视图过滤未跟踪/暂存/提交与嵌套路径", async t => {
@@ -140,6 +260,7 @@ test("需求交付实际接线：上传技能先修复，再人工确认/宿主 
   (service as any).options.codecheck = { runner: async (request: any) => {
     calls++;
     assert.match(request.prompt, /单号：REQ9/);
+    assert.match(request.prompt, /跨仓检索.*no_proxy='\*' ec kw/);
     assert.match(request.prompt, /当前任务提交规范：/);
     const stateBefore = readFileSync(join(request.repo, ".mae-flow.json"), "utf8");
     writeFileSync(join(request.repo, "checked.txt"), "fixed by uploaded skill");
@@ -256,6 +377,7 @@ test("检查不受固定墙钟时限或命令时限压缩；用户取消仍停�
   let finish: (value: any) => void = () => {};
   let onStart: () => void = () => {};
   const started = new Promise<void>(resolve => { onStart = resolve; });
+  const scanPhases: string[] = [];
   const commandTimeouts: (number | undefined)[] = [];
   let sessionOptions: any;
   const mock = t.mock.method(CloudSession, "create", async options => { sessionOptions = options; return {
@@ -266,7 +388,7 @@ test("检查不受固定墙钟时限或命令时限压缩；用户取消仍停�
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   try {
     const owner = {};
-    const work = runCodecheckSkillSession(owner, { repo: f.repo, base: f.base, head: f.base, skillPath: join(f.sourceRoot, "codecheck-prepush", "SKILL.md"), prompt: "run" }, {
+    const work = runCodecheckSkillSession(owner, { repo: f.repo, base: f.base, head: f.base, skillPath: join(f.sourceRoot, "codecheck-prepush", "SKILL.md"), prompt: "run", onScan: phase => { scanPhases.push(phase); } }, {
       workspace: f.root, bashOperations: { exec: async (_command: string, _dir: string, options: { timeout?: number }) => { commandTimeouts.push(options.timeout); return { exitCode: 0 }; } },
     } as any);
     const cancelled = assert.rejects(work, /会话已停止/);
@@ -274,9 +396,10 @@ test("检查不受固定墙钟时限或命令时限压缩；用户取消仍停�
     t.mock.timers.tick(60 * 60_000);
     await Promise.resolve();
     assert.equal(aborts, 0); assert.equal(disposed, 0);
-    await sessionOptions.bashOperations.exec("codecheck", f.repo, { timeout: 7200 });
+    await sessionOptions.bashOperations.exec("codecheck increcheck --range base,head", f.repo, { timeout: 7200 });
     await sessionOptions.bashOperations.exec("codecheck", f.repo, {});
     assert.deepEqual(commandTimeouts, [7200, undefined]);
+    assert.deepEqual(scanPhases, ["started", "finished"]);
     await abortAuxiliarySessions(owner);
     await cancelled;
     assert.equal(launches, 1); assert.equal(aborts, 1); assert.equal(disposed, 1);

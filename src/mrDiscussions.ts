@@ -9,6 +9,7 @@ export interface DiscussionItem {
   id: string;
   /** CodeHub discussion revision when available; content hash fallback below. */
   revision?: number;
+  resolved?: boolean;
   updated_at?: string;
   file?: string;
   line?: number;
@@ -47,16 +48,16 @@ export function discussionKey(item: DiscussionItem): string {
 export async function fetchMrDiscussions(input: {
   platformUrl?: string; repo: string;
   delivery?: { mr_id?: number | string; mr_url?: string };
-  headers?: Record<string, string>; timeoutMs?: number;
+  headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal;
 }): Promise<DiscussionFetch> {
   try {
     const mr = input.delivery?.mr_id ?? input.delivery?.mr_url?.match(/merge_requests\/(\d+)/)?.[1];
     if (!input.platformUrl || !mr) throw new Error("平台地址或 MR 标识缺失");
     const params = new URLSearchParams({ repo: input.repo, mr: String(mr) });
     const response = await fetch(`${input.platformUrl}/mr/discussions?${params}`, {
-      // 内网 CLI 预算为 30 秒（--limit 100 拉全量检视意见后加倍，
+      // 私有网络 CLI 预算为 30 秒（--limit 100 拉全量检视意见后加倍，
       // ab5b1da），宿主须留出适配器返回结果的时间，不能先于命令预算中断。
-      headers: input.headers, signal: AbortSignal.timeout(input.timeoutMs ?? 40_000),
+      headers: input.headers, signal: input.signal ?? AbortSignal.timeout(input.timeoutMs ?? 40_000),
     });
     if (!response.ok) {
       // 适配层 502 正文含 CLI stderr；带上摘要才能归因限流/超时/5xx。
@@ -85,13 +86,14 @@ export async function fetchMrDiscussions(input: {
 /** 观察不派单：在原有反馈索引展示外部意见，不改动已在处理的批次/回执。
  * observed 批次与内核正式批次分开，后续派单仍必须由 openFeedbackBatch 登记。
  */
-export function observeMrDiscussions(workspace: string, sha: string | undefined, items: DiscussionItem[]): void {
+export function observeMrDiscussions(workspace: string, sha: string | undefined, items: DiscussionItem[]): boolean {
   const dir = join(workspace, "reviews");
   mkdirSync(dir, { recursive: true });
   // 另存观察快照，避免覆盖在途 Agent 正在消费的 discussions.json。
   writeFileSync(join(dir, "observed-discussions.json"), JSON.stringify(items, null, 2));
-  if (!sha) return; // 没有版本事实不能造一个 observed_sha。
+  if (!sha) return false; // 没有版本事实不能造一个 observed_sha。
   const store = new FeedbackStore(join(workspace, "feedback", "index.jsonl"));
+  let changed = false;
   const current = store.list();
   for (const item of items) {
     const revision = discussionRevision(item);
@@ -102,5 +104,7 @@ export function observeMrDiscussions(workspace: string, sha: string | undefined,
       file: item.file, line: item.line, author: item.author,
       material: join(dir, "observed-discussions.json"), verification: "reviewer",
       status: "open", updated_at: new Date().toISOString() }]);
+    changed = true;
   }
+  return changed;
 }

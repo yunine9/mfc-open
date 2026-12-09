@@ -1,3 +1,4 @@
+import { deliveryMrIid } from "./mrImportTypes.ts";
 import { withRemoteReadTimeout } from "./remoteReadTimeout.ts";
 import { readJson } from "./jsonBody.ts";
 import type { GateItem, GateView } from "./mergeWatch.ts";
@@ -64,26 +65,18 @@ export async function fetchMrGates(options: {
     const params = new URLSearchParams({ repo: options.repo,
       source_branch: delivery.source_branch ?? "",
       target_branch: delivery.target_branch ?? "" });
-    // 旧现场 mr_create 曾保存全局 id，而 gate 需要项目内 iid。
-    // 标准 MR 链接中的 iid 是公开定位键，优先修正这些历史记录。
-    let urlIid: string | undefined;
-    if (delivery.mr_url) {
-      try {
-        urlIid = new URL(delivery.mr_url).pathname
-          .match(/\/merge_requests\/(\d+)\/?$/)?.[1];
-      } catch { /* 非标准链接沿用原标识。 */ }
-    }
-    if (urlIid) params.set("mr", urlIid);
-    else if (delivery.mr_id !== undefined) params.set("mr", String(delivery.mr_id));
-    else if (delivery.mr_url) params.set("mr", delivery.mr_url);
+    const mr = deliveryMrIid(delivery) ?? delivery.mr_url;
+    if (mr) params.set("mr", mr);
     let body;
     try {
       body = await withRemoteReadTimeout(async signal => {
         const response = await fetch(`${platformUrl}/mr/gates?${params}`, { headers: options.headers, signal });
         if (!response.ok) {
           // 502 正文里有适配层带回的 CLI stderr，丢掉只剩状态码无法归因。
-          const text = await response.text().catch(() => "");
-          throw new Error(`HTTP ${response.status}${text.trim() ? `: ${text.trim().slice(0, 300)}` : ""}`);
+          const text = (await readMrFailureBody(response, signal).catch(() => "")).trim();
+          signal.throwIfAborted();
+          const detail = /\bTimeoutExpired\b|MR 查询超时/.test(text) ? "适配器执行门禁查询超时" : text;
+          throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
         }
         return await readJson(response);
       }, 40_000, options.signal);
@@ -110,6 +103,8 @@ export async function fetchMrGates(options: {
       ? body.sha.trim() : undefined;
     return { mrState, gates, ...(sourceSha ? { sourceSha } : {}) };
   } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") return failed("宿主等待门禁响应超时（TimeoutError）");
+    if (error instanceof TypeError && error.message === "fetch failed") return failed("宿主连接交付适配器失败（fetch failed）");
     return failed(error instanceof Error ? error.message : String(error));
   }
 }

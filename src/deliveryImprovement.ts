@@ -62,6 +62,7 @@ async function runAnalysisPass(input: RunInput, signal: AbortSignal, options: An
   const abort = () => { void driver?.abort().catch(() => {}); }; signal.addEventListener("abort", abort, { once: true });
   try {
     driver = await CloudSession.create({ taskId: input.task.id, workspace: input.root, agentDir, ...options.model.choice,
+      agentEngine: options.agentEngine ?? "pi", guardNativeRead: true, failClosedShell: true,
       eventLog: new EventLog(join(input.root, `${role}.events.jsonl`)), transcript: new TranscriptStore(join(input.root, `${role}.transcript.jsonl`), role),
       gate: new GateService({ workspace: input.root, cwd: input.root, failClosed: true }), humanGate: new HumanGate(join(input.root, "waiting.json")),
       allowHumanQuestions: false, allowSubagents: false, excludeAgentFiles: true,

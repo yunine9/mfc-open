@@ -53,6 +53,20 @@ test("ledgerPushes:同(仓,分支,提交号)回放推送只留首笔(#506);换�
   ]);
 });
 
+test("同一提交先无变化重推、后实际更新，取首次实际更新的时刻", () => {
+  const sha = "a".repeat(40);
+  const note = `分支已推送 https://git/web.git fix/101 @ ${sha.slice(0, 12)}`;
+  const update = { at: "2026-09-20T03:00:00.000Z", note, remote_push: { sha, updated: true } };
+  const pushes = ledgerPushes([
+    { at: "2026-09-20T01:00:00.000Z", note, remote_push: { sha, updated: false } },
+    { at: "2026-09-20T02:00:00.000Z", note: "分支已推送 https://git/api.git fix/101 @ 789abcdef012" },
+    update,
+    { at: "2026-09-20T04:00:00.000Z", note, remote_push: { sha, updated: false } },
+  ]);
+  assert.deepEqual(pushes.map((push) => push.at), ["2026-09-20T02:00:00.000Z", update.at]);
+  assert.deepEqual(pushes.at(-1)?.remote_push, update.remote_push);
+});
+
 test("红灯三结局互斥:各文案只命中自己的档", () => {
   const repaired = "流水线失败(web)@ abc123def456";
   const canceled = "MR 已合入,旧提交 abc123def456 的红灯随合入取消,不作失败处理";

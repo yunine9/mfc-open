@@ -1,3 +1,4 @@
+import { dataIntegrityDiagnostics } from "../src/dataIntegrity.ts";
 import { KnowledgeTaskCapacity } from "../src/knowledgeTaskCapacity.ts";
 // repros/r1 实测：停止后的执行体可能忽略 abort，状态不能代替并发槽位释放。
 import assert from "node:assert/strict";
@@ -104,9 +105,9 @@ for (const action of ["stop", "shutdown"] as const) {
       assert.doesNotThrow(() => t.mock.timers.tick(1), "状态保存抛错不能冒泡或阻断预算收尾");
       await flush();
       assert.equal(failures, 1); assert.equal(service.get(first.id).status, "failed");
-      assert.match(service.get(first.id).error ?? "", /停止超时.*60 秒内未退出.*已强制释放.*状态记录保存失败.*EIO/);
-      assert.match(service.get(first.id).turns.at(-1)!.error ?? "", /状态记录保存失败.*EIO/);
-      assert.ok(service.warnings().some(warning => warning.includes(`domain-extraction/${first.id}/job.json`) && warning.includes("EIO")));
+      assert.match(service.get(first.id).error ?? "", /停止超时.*60 秒内未退出.*已强制释放.*状态记录保存失败/);
+      assert.match(service.get(first.id).turns.at(-1)!.error ?? "", /状态记录保存失败/);
+      assert.ok(dataIntegrityDiagnostics(dir).some(record => record.path === `domain-extraction/${first.id}/job.json` && record.reason.includes("EIO")));
       assert.equal(fs.readFileSync(path, "utf8"), before, "失败的原子提交保持上一份权威记录字节不变");
       if (action === "stop") assert.ok(started.includes(queued.id), "写盘失败也释放槽位给其他人");
       else { assert.equal(returned, true); assert.ok(!started.includes(queued.id), "关停不启动排队工作"); }

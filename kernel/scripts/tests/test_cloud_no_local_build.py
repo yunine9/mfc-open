@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """云端形态:本地不编译、不跑 UT,机器把关移交流水线。
 
-为什么有这一档:云端宿主(mae-flow-cloud)没有构建链——内网的 mcde/mvn
+为什么有这一档:云端宿主(mae-flow-cloud)没有构建链——私有网络的 mcde/mvn
 装在流水线那边,宿主机上没有,也不打算为此供养镜像。而 COMPILE/UT 契约
 要的是"本地真跑过"的证据:transcript 里的编译命令、AutoUT/build-fix
 Skill 调用、EXECUTED_UT 的真实执行。云端一样都给不出——pi 会话根本没有

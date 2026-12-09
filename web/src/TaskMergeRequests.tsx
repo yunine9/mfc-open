@@ -11,8 +11,11 @@ export function TaskMergeRequests({ task, canOperate, onChanged }: {
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const initial = task.delivery?.initial_mr?.url || task.delivery?.mr_url;
-  const final = task.delivery?.final_mr;
+  const delivery = task.delivery;
+  const final = delivery?.final_mr;
+  const recorded = delivery?.initial_mr?.url;
+  const initial = final ? recorded || delivery?.mr_url : delivery?.mr_url || recorded;
+  const initialState = !final && initial === delivery?.mr_url ? delivery?.mr_state : undefined;
   const correction = task.ticket_correction;
   const analysisTask = !task.parent_task_id && (task.requirement_analysis_requested || (task.repositories?.length ?? 0) > 1);
   const canLink = canOperate && task.origin !== "issue" && !analysisTask && final?.state !== "merged"
@@ -36,7 +39,7 @@ export function TaskMergeRequests({ task, canOperate, onChanged }: {
       <div className="flex flex-wrap items-center gap-2 empty:hidden">
         {!initial && !final && !canLink && <span>尚未记录合入请求</span>}
         {initial && <Button variant="outline" size="sm" render={<a href={initial} target="_blank" rel="noreferrer" />}>
-          初版 MR{!final && task.delivery?.mr_state ? ` · ${task.delivery.mr_state}` : ""} <ExternalLink aria-hidden /></Button>}
+          初版 MR{initialState ? ` · ${initialState}` : ""} <ExternalLink aria-hidden /></Button>}
         {final && <Button variant="outline" size="sm" render={<a href={final.url} target="_blank" rel="noreferrer" />}>
           最终 MR · {{ opened: "待合入", closed: "已关闭", merged: "已合入" }[final.state]} <ExternalLink aria-hidden /></Button>}
         {final?.state === "merged" && <a className="inline-flex items-center gap-1 px-1 text-sm text-ink underline-offset-2 hover:underline"
@@ -46,6 +49,11 @@ export function TaskMergeRequests({ task, canOperate, onChanged }: {
           setError(""); setUrl(final?.url ?? ""); setEditing(true);
         }}>{final ? "更换最终 MR" : "关联最终 MR"}</Button>}
       </div>
+      {correction?.closed_mr_url && correction.closed_mr_url !== initial && <a
+        className="inline-flex w-fit items-center gap-1 text-xs text-muted-foreground hover:underline"
+        href={correction.closed_mr_url} target="_blank" rel="noreferrer">
+        旧单 {correction.old_ticket} 的 MR（已废弃）<ExternalLink size={12} aria-hidden />
+      </a>}
       {canLink && editing && <form className="grid gap-3 rounded-lg border border-line bg-surface-2 p-3" onSubmit={event => { event.preventDefault(); void submit(); }}>
         <label className="grid gap-1.5 text-sm font-medium">最终 MR 链接
           <Input type="url" required autoFocus maxLength={2048} value={url} disabled={busy}

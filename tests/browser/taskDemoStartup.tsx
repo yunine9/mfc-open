@@ -166,6 +166,14 @@ async function openSource(snapshot: TaskDemoSnapshot) {
   assertReady();
 }
 
+async function assertDesignDocument(snapshot: TaskDemoSnapshot) {
+  const story = `${snapshot.task.ticket ?? snapshot.task.id}/story.md`;
+  await until(() => document.querySelector(`.ws-doc[data-artifact="${story}"]`)?.textContent?.includes("模块职责"),
+    `${snapshot.source_task_id} 的设计卡没有显示已有的 ${story}`);
+  check(requests.some(row => row.path === `/tasks/${snapshot.source_task_id}/artifacts/${encodeURIComponent(story)}`),
+    "设计文档须从当前源任务读取");
+}
+
 async function run() {
   check([fixture.snapshot, boundaryChild].every(snapshot => !snapshot.conversation.items.some(item => item.kind === "card"
     && (snapshot.phase_steps?.[designPhase] ?? []).map(step => titles[step] ?? step).includes(item.step))),
@@ -190,8 +198,7 @@ async function run() {
   for (const phase of phaseNames) await selectPhase(phase, false);
   await selectPhase(designPhase, false);
   await assertFocusedCard("card-design-current", roundText.newQuestion, roundText.newReply, "reply-design-current");
-  await until(() => document.querySelector('.ws-doc[data-artifact="DEMO-001/story.md"]')?.textContent?.includes("模块职责"),
-    "当前设计卡没有配合展示已有设计文档");
+  await assertDesignDocument(child);
   const returnButton = [...document.querySelectorAll<HTMLButtonElement>("button")]
     .find(element => visible(element) && element.textContent?.includes("返回主任务"));
   check(returnButton, "子任务缺少返回主任务操作");
@@ -202,6 +209,7 @@ async function run() {
   await openSource(historicalChild);
   await selectPhase(designPhase, false);
   await assertFocusedCard("card-design-archived-new", roundText.archivedQuestion, roundText.archivedReply, "reply-design-archived-new");
+  await assertDesignDocument(historicalChild);
   check(!document.getElementById("conv-card-design-archived-old")?.classList.contains("task-demo-message-highlight"), "多轮历史选中了旧轮");
   await openSource(boundaryChild);
   await selectPhase(designPhase, false);

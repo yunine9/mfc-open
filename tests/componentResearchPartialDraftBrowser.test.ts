@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { build, stop } from "../web/node_modules/esbuild/lib/main.js";
+import { componentWorkDocuments } from "../src/componentResearchPreview.ts";
+import type { ComponentPipelineState } from "../src/componentResearchPipeline.ts";
 import type { ResearchRecord } from "../src/componentResearch.ts";
 import { projectKnowledgeProduction } from "../src/knowledgeProductionState.ts";
 import { browserResultDump } from "./fixtures/browserResultDump.ts";
@@ -16,9 +18,10 @@ function partialDraftFixtures() {
     id: "cr-partial-draft", format: "joint-document", topic: "C++ 组件知识", language: "cpp",
     status: "running", stage: "分项研究与独立评审", operator: "专家", created_at: "2026-10-10T00:00:00Z",
     source_repositories: [{ id: "source-core", name: "基础能力源码", repository: "https://code.example/core.git", branch: "main", path: "", languages: ["cpp"], description: "", enabled: true }],
-    evidence: [], review_turns: [], pipeline: { tasks: [{ id: "files", title: "文件操作", status: "running" }, { id: "database", title: "数据库操作", status: "pending" }] },
+    evidence: [], review_turns: [],
   };
-  const inventory = { id: "work-inventory", title: "组件能力分析", content: "# 组件能力分析\n\n初步识别文件操作和数据库操作两个功能组件。\n\n过程文稿第一版：独立研究仍在进行。", status_label: "已生成 · 后续内容仍在研究" };
+  const findings = "初步识别文件操作和数据库操作两个功能组件。\n\n过程文稿第一版：独立研究仍在进行。";
+  const updatedFindings = `${findings}\n\n分析目录已更新：发现 P2P 心跳能力。`;
   const file = { ...componentGuideSection("file-open", ["source-core"], { title: "文件打开与关闭", component: "file-operations" }), selected: true, revision: 1 };
   const partialFile = {
     ...componentGuideSection("file-atomic", ["source-core"], { title: "文件原子替换", component: "file-operations" }),
@@ -40,20 +43,31 @@ function partialDraftFixtures() {
   };
   p2p.paradigm!.status = "unverified";
   const records = [
-    { ...base, work_documents: [inventory] },
+    { ...base, findings },
     {
       ...base,
-      work_documents: [{ ...inventory, content: `${inventory.content}\n\n分析目录已更新：发现 P2P 心跳能力。` }],
+      findings: updatedFindings,
       document: { overview: "", sections: [file, partialFile, database] },
     },
     {
       ...base,
-      work_documents: [{ ...inventory, content: `${inventory.content}\n\n分析目录已更新：发现 P2P 心跳能力。` }],
+      findings: updatedFindings,
       document: { overview: "", sections: [file, partialFile, { ...database, revision: 2, content: "数据库草稿第二版：重试耗尽后返回错误，避免无限循环。" }, p2p] },
     },
   ];
   records.push({ ...records[2], status: "cancelled", stage: "本轮已停止，草稿保留" });
-  return records.map(record => ({ ...record, production: projectKnowledgeProduction({ kind: "component", record: record as unknown as ResearchRecord }) }));
+  return records.map(({ findings, ...record }) => {
+    const pipeline: ComponentPipelineState = { version: 1, skill: "fixture", tasks: [{
+      id: "work-inventory", phase: "inventory", title: "盘点组件能力", status: "done", attempts: 1,
+      spec: "", dependencies: [], result: { findings, open_questions: [] },
+    }] };
+    const work_documents = componentWorkDocuments(pipeline, true);
+    const reader = { ...record, deferred_details: true, work_documents, section_history: [], pipeline: {
+      ...pipeline, tasks: pipeline.tasks.map(({ result, ...metadata }) => metadata),
+    } };
+    return { reader: { ...reader, production: projectKnowledgeProduction({ kind: "component", record: reader as unknown as ResearchRecord }) },
+      work: componentWorkDocuments(pipeline)[0] };
+  });
 }
 
 test("过程文稿及未完成能力草稿可读，真实四秒详情轮询保留选择，停止后草稿仍可读", {
@@ -74,15 +88,16 @@ test("过程文稿及未完成能力草稿可读，真实四秒详情轮询保�
     for (const [width, height] of [[1920, 1080], [1366, 768]]) {
       const dump = join(dir, `${width}.html`);
       const dom = await browserResultDump(chrome, ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
-        `--user-data-dir=${join(dir, `profile-${width}`)}`, `--window-size=${width},${height}`, "--virtual-time-budget=20000", "--dump-dom",
+        `--user-data-dir=${join(dir, `profile-${width}`)}`, `--window-size=${width},${height}`, "--virtual-time-budget=24000", "--dump-dom",
         `file://${html}?kbPage=task&kbKind=component&kbTask=cr-partial-draft`], dump);
       const result = dom.match(/<pre[^>]*id="result"[^>]*>([^<]+)<\/pre>/)?.[1];
       assert.ok(result, `${width}: browser did not finish`);
       const value = JSON.parse(result);
       assert.equal(value.error, undefined, `${width}: ${value.error}`);
       assert.equal(value.passed, true);
-      assert.ok(value.detailRequests >= 4, `${width}: must use selected-record detail polling through task cancellation`);
-      assert.ok(value.pollIntervals.every((ms: number) => ms >= 3900), `${width}: detail updates must come from the real four-second interval`);
+      assert.ok(value.workRequests >= 3, `${width}: process manuscript body loads, refreshes, and reopens after cancellation`);
+      assert.ok(value.detailRequests >= 5, `${width}: must use selected-record detail polling through task cancellation`);
+      assert.ok(value.pollIntervals.every((ms: number) => ms >= 3900), `${width}: detail updates must come from the real four-second interval: ${JSON.stringify(value.pollIntervals)}`);
     }
   } finally { stop(); rmSync(dir, { recursive: true, force: true }); }
 });

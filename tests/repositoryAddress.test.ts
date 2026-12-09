@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { before, after, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -12,11 +12,17 @@ import { createBusinessModule, updateBusinessModule, readBusinessModule } from "
 import { saveComponentRepository, componentRepositories } from "../src/componentRepositories.ts";
 import { seedTechnologyStacks } from "./fixtures/technologyStacks.ts";
 
-const web = "https://codehub-y.example.com/MAE-M/FMEMate/FMEMateService/";
-const clone = "https://codehub.example.com/MAE-M/FMEMate/FMEMateService.git";
+const web = "https://web.example.test/team/project/";
+const clone = "https://git.example.test/team/project.git";
+const previousWebHosts = process.env.MFC_GIT_WEB_HOSTS;
+before(() => { process.env.MFC_GIT_WEB_HOSTS = "web.example.test"; });
+after(() => {
+  if (previousWebHosts === undefined) delete process.env.MFC_GIT_WEB_HOSTS;
+  else process.env.MFC_GIT_WEB_HOSTS = previousWebHosts;
+});
 
 test("Git 地址拒绝已知网页/API 域名；不把缺 .git 或尾斜杠当作普遍错误", () => {
-  for (const address of [web, web.slice(0, -1), web.slice(0, -1) + ".git", web.replace("codehub-y", "CODEHUB-Y"), web.replace(".com/", ".com.:443/")]) {
+  for (const address of [web, web.slice(0, -1), web.slice(0, -1) + ".git", web.replace("web.example.test", "WEB.example.test"), web.replace(".test/", ".test.:443/")]) {
     assert.throws(() => assertRepositoryCloneAddress(address), /克隆\/下载.*HTTPS/);
   }
   for (const address of [clone, clone + "/", clone.replace(/\.git$/, ""), "https://git.example/team/repo/", "/local/repo"]) {

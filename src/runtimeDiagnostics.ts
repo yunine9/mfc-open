@@ -20,6 +20,13 @@ export function sanitizeBrowserTimings(value: unknown) {
 }
 
 const requests = new Map<string, { route: string; method: string; started: number }>();
+export function knowledgeIndexHasForegroundRequests(): boolean {
+  for (const { route } of requests.values()) {
+    if (/^\/(?:tasks|issues|knowledge-answers|knowledge-search)(?:\/|$)/.test(route)) return true;
+  }
+  return false;
+}
+
 export function pendingHttpRequests() {
   return [...requests].sort((a, b) => a[1].started - b[1].started).slice(0, 12)
     .map(([id, entry]) => ({ id, route: entry.route, method: entry.method,

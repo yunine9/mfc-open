@@ -1,4 +1,5 @@
 import { taskProgressTimestamp } from "../../src/taskProgressTime";
+import { requirementRevisionActive, taskAwaitingDecision } from "../../src/requirementRevisionState";
 import { instantMs } from "./time";
 
 /** 问题会话摘要的"自包含投影":只取适配所需的稳定字符串字段,与
@@ -14,6 +15,8 @@ export interface TeamTask {
   requirement: string;
   parent_task_id?: string;
   status: string;
+  waiting?: { step?: string; created_at?: string } | null;
+  requirement_revision?: { state?: string } | null;
   created_at: string;
   updated_at?: string;
   last_progress_at?: string;
@@ -84,6 +87,10 @@ export function teamDeliveryStatusGroup(status: string): string {
     (group.statuses as readonly string[]).includes(status))?.key ?? "other";
 }
 
+export function teamDeliveryTaskStatusGroup(task: TeamTask): string {
+  return teamDeliveryStatusGroup(requirementRevisionActive(task) ? "running" : task.status);
+}
+
 /** 团队统计只计算仍有交付意义的任务：已取消留在档案，但不伪装成
  * “交付中”。阶段和状态都必须覆盖同一批交付中任务，各自加总严格
  * 等于 delivering，避免一组算 8 条、另一组只算有 progress 的 6 条。 */
@@ -111,18 +118,18 @@ export function teamDeliveryBreakdown(
   if (untracked) stages.push({ key: "尚未进入阶段", count: untracked });
 
   const hasOtherStatus = delivering.some((task) =>
-    teamDeliveryStatusGroup(task.status) === "other");
+    teamDeliveryTaskStatusGroup(task) === "other");
   const statuses: TeamDeliveryBreakdown["statuses"] = DELIVERY_STATUS_GROUPS.map((group) => ({
     key: group.key,
     label: group.label,
     count: delivering.filter((task) =>
-      teamDeliveryStatusGroup(task.status) === group.key).length,
+      teamDeliveryTaskStatusGroup(task) === group.key).length,
   }));
   if (hasOtherStatus) statuses.push({
     key: "other",
     label: "其他",
     count: delivering.filter((task) =>
-      teamDeliveryStatusGroup(task.status) === "other").length,
+      teamDeliveryTaskStatusGroup(task) === "other").length,
   });
   return {
     requirements: tasks.filter((task) => !task.parent_task_id && task.status !== "canceled").length,
@@ -153,7 +160,7 @@ export function isBlocked(task: TeamTask): boolean {
 }
 
 export function needsAction(task: TeamTask): boolean {
-  return task.focus?.needs_attention ?? (task.status === "waiting_for_human"
+  return task.focus?.needs_attention ?? (taskAwaitingDecision(task)
     || task.status === "paused" || isBlocked(task));
 }
 
@@ -180,7 +187,7 @@ export function matchesTeamScope(
   if (scope === "action") return needsAction(task);
   if (scope === "stale") return isStale(task, now);
   if (scope === "wip") return WIP_STATUSES.includes(task.status);
-  if (scope === "waiting") return task.status === "waiting_for_human";
+  if (scope === "waiting") return taskAwaitingDecision(task);
   if (scope === "delivered") return DELIVERED_STATUSES.includes(task.status);
   if (scope === "week") {
     if (!task.completed_at) return false;
@@ -454,6 +461,8 @@ export function onceGeneratedFeatureRows(
 export interface FeatureRepoRow {
   repo: string;
   sessions: number;
+  /** 改过此仓的会话总用量。一个会话可以出现在多个仓。 */
+  tokenTotal?: number;
   /** 一次解决的会话数(定位与验证双一次)。 */
   solved: number;
   /** 一次定位过(报告一版过)的会话数。 */
@@ -481,6 +490,7 @@ export function featureRepoTree(
     localization_pass?: boolean;
     verify_pass?: boolean;
     solved_pass?: boolean;
+    token_usage?: { total?: { total_tokens: number } };
     lines?: { first: number; rework: number; external: number };
     by_repo?: ReadonlyArray<{
       repo: string; first: number; rework: number; external: number;
@@ -497,6 +507,8 @@ export function featureRepoTree(
     if (row.share === undefined || !row.lines) continue; // 非 ok 行不进聚合
     const feature = row.module?.trim() || "未分类";
     const buckets = repoBuckets.get(feature) ?? new Map<string, FeatureRepoRow>();
+    const tokens = row.token_usage?.total?.total_tokens;
+    const reposWithTokens = new Set<string>();
     for (const entry of row.by_repo ?? []) {
       const bucket = buckets.get(entry.repo) ?? {
         repo: entry.repo, sessions: 0, solved: 0,
@@ -504,6 +516,11 @@ export function featureRepoTree(
         first: 0, rework: 0, external: 0, total: 0, share: null,
       };
       bucket.sessions += 1;
+      // 同一次会话可能在一个仓里改过多个分支。
+      if (tokens !== undefined && !reposWithTokens.has(entry.repo)) {
+        bucket.tokenTotal = (bucket.tokenTotal ?? 0) + tokens;
+        reposWithTokens.add(entry.repo);
+      }
       if (row.solved_pass) bucket.solved += 1;
       if (row.localization_pass) bucket.localization_passed += 1;
       if (row.verify_pass) bucket.verify_passed += 1;

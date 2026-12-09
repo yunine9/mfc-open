@@ -17,8 +17,8 @@
  * 铺其余三类卡):
  * - 卡座挂载点:当前等待卡永远钉在消息流末尾的 Agent 气泡内
  *   (conv-card current,任务侧同款),不随时间线被新条目埋掉;流内
- *   同卡(同 waiting_id)的投影副本按 id 去重防双卡,其余历史卡
- *   (含更早已决定/作废的 waiting 投影)照常只读回放。卡上只留
+ *   同卡(同 waiting_id)的投影副本按 id 去重防双卡,已决定或作废的
+ *   历史卡照常只读回放。卡上只留
  *   题面/表单/选项。
  * - dock 目标:输入区在等卡分支预留 ws-reply-dock 容器(dockRef 回调
  *   把节点交给会话视图,会话视图把它作为 footerTarget 发给当前卡),
@@ -36,7 +36,7 @@
  * 终态给原因说明,查看者(canOperate=false)只见只读提示——写口语义
  * 与拆栏前(#126 及更早)的 canOperate 门零变化。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   getIssueConversation,
   type IssueConversationItem,
@@ -49,7 +49,7 @@ import { conversationCardTitle } from "../ConversationStream";
 import { ClampedText } from "../ClampedText";
 import { Markdown } from "../markdown";
 import { formatLocalClock, formatLocalDate, formatLocalDateTime } from "../time";
-import { startVisiblePolling } from "../visiblePolling";
+import { startVisibleRequestPolling } from "../visiblePolling";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Alert } from "@/components/Alert";
 import { Empty, EmptyDescription } from "@/components/Empty";
@@ -149,6 +149,7 @@ function stepsLine(steps: IssueConversationSteps): string {
 
 export function IssueConversationStream({
   issueId,
+  revision = 0,
   status,
   waiting,
   waitingId,
@@ -169,6 +170,7 @@ export function IssueConversationStream({
   onOpenEvents,
 }: {
   issueId: string;
+  revision?: number;
   /** 会话状态:输入区的插话/续聊/禁用分派只看它和 waiting。 */
   status: IssueStatus;
   /** 当前有等归属人的卡:真卡钉在流末尾的 Agent 气泡内(#125 卡座)。 */
@@ -220,29 +222,29 @@ export function IssueConversationStream({
   const box = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const lastKey = useRef("");
-  const sequence = useRef(0);
+  const conversationPolling = useRef<ReturnType<typeof startVisibleRequestPolling> | undefined>(undefined);
 
-  const load = useCallback((id: string) => {
-    const ticket = ++sequence.current;
-    getIssueConversation(id).then((next) => {
-      if (ticket !== sequence.current) return;
-      setView({ items: next.items, truncated: next.truncated, loaded: true });
-    }).catch(() => {
-      if (ticket !== sequence.current) return;
-      // 轮询断连多半偶发(休眠唤醒的死连接、服务重启半拍),下一拍自愈;
-      // 给状态不给浏览器原文——「Failed to fetch」是噪声不是信息。
-      setView((current) => ({ ...current, loaded: true,
-        unavailable: "协作流暂时读不到，稍后自动重试。" }));
-    });
-  }, []);
-
-  // 换会话重置:半拍旧响应按序号作废,流从空开始;可见才轮询,4 秒一拍。
   useEffect(() => {
-    sequence.current += 1;
     setView({ items: [], truncated: false, loaded: false });
-    const stop = startVisiblePolling(() => load(issueId), 4000, document);
-    return () => { stop(); sequence.current += 1; };
-  }, [issueId, load]);
+    const polling = startVisibleRequestPolling(async signal => {
+      try {
+        const next = await getIssueConversation(issueId, signal);
+        if (!signal.aborted) setView({ items: next.items, truncated: next.truncated, loaded: true });
+      } catch (error) {
+        if (!signal.aborted) setView(current => ({ ...current, loaded: true,
+          unavailable: "协作流暂时读不到，稍后自动重试。" }));
+        throw error;
+      }
+    }, 4000, document);
+    conversationPolling.current = polling;
+    return () => {
+      polling.stop();
+      conversationPolling.current = undefined;
+    };
+  }, [issueId]);
+  useEffect(() => {
+    if (revision) void conversationPolling.current?.refresh();
+  }, [revision]);
 
   useEffect(() => {
     setLimit(INITIAL_LIMIT);
@@ -250,19 +252,19 @@ export function IssueConversationStream({
     setHasNew(false);
   }, [issueId]);
 
-  // 卡座(#125):当前等待卡钉在流末尾的 Agent 气泡内;流内同卡(同
-  // waiting_id)的投影副本按 id 摘除防双卡——不再整类过滤 waiting 投影,
-  // 历史卡(已决定/作废)照常只读回放。等待说明(详情轮询)与协作流
-  // (聚合轮询)节奏不同步的半拍,两源按 waiting_id 对齐。
+  // 当前等待卡在流末尾显示，流内同卡按 id 去重。详情与协作流的轮询
+  // 可能错开：详情显示无需等待时，先隐藏流里尚未刷新的等待卡。
+  // 已决定或作废的历史卡照常保留。
   const projectedCurrent = useMemo(() => (waitingId
     ? view.items.find((item) =>
         item.kind === "card" && item.waiting_id === waitingId)
     : undefined), [view.items, waitingId]);
   const pinnedCard = Boolean(waiting && currentCard);
-  const chronological = pinnedCard && waitingId
-    ? view.items.filter((item) =>
-        !(item.kind === "card" && item.waiting_id === waitingId))
-    : view.items;
+  const chronological = view.items.filter((item) => {
+    if (item.kind !== "card") return true;
+    if (pinnedCard && item.waiting_id === waitingId) return false;
+    return waiting || item.status !== "waiting";
+  });
   const hidden = Math.max(0, chronological.length - limit);
   const limited = hidden ? chronological.slice(hidden) : chronological;
   // 「需要我的」= 此刻还等我动手的事(口径与任务侧 concernsViewer 一致):
@@ -592,7 +594,6 @@ export function IssueConversationStream({
       onTakeover={onTakeover}
       onTakeoverNote={onTakeoverNote}
       onResumeTakeover={onResumeTakeover}
-      onSent={() => load(issueId)}
     />
   </>;
 }
@@ -618,7 +619,6 @@ function IssueCollaborationComposer({
   onTakeover,
   onTakeoverNote,
   onResumeTakeover,
-  onSent,
 }: {
   status: IssueStatus;
   waiting: boolean;
@@ -643,7 +643,6 @@ function IssueCollaborationComposer({
   onTakeoverNote: (text: string) => Promise<void>;
   onResumeTakeover: (note?: string) => Promise<boolean>;
   /** 发送成功后立即刷新协作流(不等下一拍轮询)。 */
-  onSent: () => void;
 }) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
@@ -653,6 +652,8 @@ function IssueCollaborationComposer({
   // 进工作区,AI 用 inspect_image 识图。
   const textRef = useRef<HTMLTextAreaElement | null>(null);
   const imagePaste = useIssueImagePaste(setError);
+
+  if (status === "waiting_dts_continuation") return null;
 
   type Mode =
     | { kind: "readonly" }
@@ -709,7 +710,6 @@ function IssueCollaborationComposer({
         await onTakeoverNote(body);
         setText("");
         setSent(true);
-        onSent();
       } catch (reason) {
         setError(String(reason instanceof Error ? reason.message : reason));
       } finally {
@@ -726,7 +726,6 @@ function IssueCollaborationComposer({
         const ok = await onResumeTakeover(text.trim() || undefined);
         if (ok) {
           setText("");
-          onSent();
         } else {
           setError("交还未成功,请稍后重试");
         }
@@ -816,7 +815,6 @@ function IssueCollaborationComposer({
       if (ok) {
         setText("");
         setSent(true);
-        onSent();
       } else {
         setError("发送未成功,请稍后重试");
       }
@@ -855,7 +853,7 @@ function IssueCollaborationComposer({
       })}
       disabled={sending || busy}
       placeholder={steer
-        ? "例如:日志先只拉网管侧,先别动库…"
+        ? "例如:日志先只拉服务侧,先别动库…"
         : "继续对话:补充信息、调整方向,或让 AI 继续…"}
       onChange={(event) => { setText(event.target.value); if (sent) setSent(false); }}
       onKeyDown={(event) => {

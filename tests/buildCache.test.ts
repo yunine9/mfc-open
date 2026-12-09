@@ -285,6 +285,9 @@ test("TaskService 用非终态任务作缓存租约，任务取消后才允许�
     summary: { id: "task-1", repo_url: repository },
   }, []);
   const base = join(cacheRoot, buildCacheKey(repository));
+  const codecheck = join(base, "codecheck-cli");
+  assert.ok(existsSync(join(codecheck, "logs")));
+  writeFileSync(join(codecheck, "server.jar"), "downloaded server");
 
   const protectedResult = await service.reclaimIdleBuildCaches({
     allUnused: true,
@@ -293,9 +296,11 @@ test("TaskService 用非终态任务作缓存租约，任务取消后才允许�
   assert.equal(protectedResult.reclaimed, 1, "尚无容器挂载的共享下载区可安全重建");
   assert.equal(protectedResult.status.active, 1);
   assert.ok(existsSync(base));
+  assert.ok(existsSync(join(codecheck, "server.jar")), "活跃任务的 CodeCheck 缓存不能回收");
 
   state.summary.status = "canceled";
   const cleared = await service.reclaimIdleBuildCaches({ allUnused: true });
   assert.equal(cleared.reclaimed, 1);
   assert.equal(existsSync(base), false);
+  assert.equal(existsSync(codecheck), false);
 });

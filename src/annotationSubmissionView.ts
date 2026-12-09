@@ -1,5 +1,5 @@
 /** 提交入口的即时展示，只读取现有任务事实，不新增流程状态。 */
-export interface AnnotationSubmissionAction { enabled: boolean; hint: string }
+export interface AnnotationSubmissionAction { enabled: boolean; hint: string; requirementOnly?: boolean; resumeQueued?: boolean }
 export interface AnnotationSubmissionView {
   ordinary: AnnotationSubmissionAction;
   story: AnnotationSubmissionAction;
@@ -18,10 +18,10 @@ export function annotationSubmissionView(input: {
   } else if (["paused", "pausing"].includes(status)) {
     ordinary = { enabled: true, hint: "提交后保存排队，恢复任务后处理；不会自动恢复任务。" };
   } else if (status === "waiting_for_human") {
-    ordinary = { enabled: true, hint: input.requirementReview
+    ordinary = { enabled: true, ...(input.reviewDecision ? { resumeQueued: true } : {}), ...(input.requirementReview ? { requirementOnly: true } : {}), hint: input.requirementReview
       ? "提交后 Agent 修改需求文档，完成后再由你确认。"
       : input.reviewDecision
-        ? "提交即要求按意见修改，无需再点卡片上的“需要调整”；不会确认通过或推送。"
+        ? "交办后 Agent 会按意见修改并逐条答复。"
         : "提交后保存排队；请先回答当前问题，意见会随答复一起交给 Agent。" };
   } else if (status === "running") {
     ordinary = { enabled: true, hint: "提交后加入当前工作，Agent 在可接收补充时处理，无需等整轮结束。" };

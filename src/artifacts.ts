@@ -1,6 +1,10 @@
+import { createHash } from "node:crypto";
+import { storyCopiesToCompare, storyDocumentGroups } from "./storyDocumentList.ts";
 import { isCodecheckPath } from "./codecheckArtifacts.ts";
+import type { PublicationScope } from "./taskPublicationScope.ts";
 import { decodeGitQuotedPath, gitNullPaths, gitStatusPaths } from "./gitPaths.ts";
 import { currentStoryFile, OVERALL_STORY_ARTIFACT } from "./overallStoryStore.ts";
+import { ARCHIVED_DOCUMENTS_DIR, DELIVERY_DOCUMENTS, locateDeliveryDocument } from "./deliveryUnitDocuments.ts";
 /**
  * 检视产物(只读旁路):把内核留在工作区里的检视材料列出来、读出来,
  * 让"决策"和"证据"能同屏——审批卡问"本地 Spec 确认吗",spec.md 就
@@ -20,6 +24,8 @@ import { currentStoryFile, OVERALL_STORY_ARTIFACT } from "./overallStoryStore.ts
 import {
   closeSync,
   existsSync,
+  fstatSync,
+  lstatSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -27,9 +33,10 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { open as openAsync, realpath as realpathAsync } from "node:fs/promises";
+import { mkdtemp, open as openAsync, realpath as realpathAsync, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { constants as fsConstants } from "node:fs";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 import { runSafeWorktreeGit, runSafeWorktreeGitAsync } from "./safeGit.ts";
 import {
   AGENT_PLATFORM_ROOTS,
@@ -38,6 +45,7 @@ import {
 import { createZipArchive } from "./zipArchive.ts";
 
 const WORK_DIR = ".mae-flow-work";
+const deliveryWorkingFiles = new Set<string>(DELIVERY_DOCUMENTS.map(doc => doc.working));
 /** 单个产物最多回传这么多字节:一个巨型 diff 不能把页面拖死。 */
 const MAX_BYTES = 512 * 1024;
 const MAX_UNTRACKED_DIFF_FILES = 50;
@@ -58,6 +66,23 @@ export const PIPELINE_EVIDENCE_GAP_FILE = "流水线证据缺口.md";
 export const PIPELINE_EVIDENCE_GAP_ARTIFACT =
   `pipeline/${PIPELINE_EVIDENCE_GAP_FILE}`;
 
+export type PipelineEvidenceSource = PublicationScope & { run_id?: string };
+
+export function readPipelineEvidenceSource(value: unknown): PipelineEvidenceSource | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { generation, repo, ref, sha, mr, run_id } = value as Record<string, unknown>;
+  if (typeof generation !== "string" || typeof repo !== "string"
+      || typeof ref !== "string" || typeof sha !== "string" || !sha) return undefined;
+  return { generation, repo, ref, sha, ...(typeof mr === "string" ? { mr } : {}),
+    ...(typeof run_id === "string" ? { run_id } : {}) };
+}
+
+const PIPELINE_SOURCE_PREFIX = "\n<!-- pipeline-source ";
+const PIPELINE_SOURCE_SUFFIX = " -->\n";
+export function pipelineEvidenceMaterial(content: string, source: PipelineEvidenceSource): string {
+  return content + PIPELINE_SOURCE_PREFIX + JSON.stringify(source) + PIPELINE_SOURCE_SUFFIX;
+}
+
 export interface ArtifactSources {
   /** 任务级流水线材料目录。调用方必须显式传入，不能从代码仓路径猜。 */
   pipelineRoot?: string;
@@ -65,9 +90,10 @@ export interface ArtifactSources {
   analysisStory?: string;
   /** 发布后不能在版本库损坏时偷偷退回分析旧稿。 */
   publishedStory?: boolean;
-  /** 拆分子任务的只读材料保存在任务根，不属于业务仓过程产物。只读取
-   * 平台固定文件名，不能把任务根开放成任意文件浏览器。 */
+  /** 任务级材料目录，只允许读取登记的文档。 */
   taskMaterialRoot?: string;
+  /** 单单元主任务交付时，省去用于父子拆单的任务说明和交付计划。 */
+  singleUnitDelivery?: boolean;
 }
 
 /** Mae-Flow 自己的流程状态不是代码交付内容。Git 本地排除规则是第一道
@@ -88,8 +114,7 @@ function isFlowControlPath(path: string): boolean {
     // 平台自己写的现场文件(下单事实/跨仓方案/仓库预设):正常路在
     // .git/info/exclude 里挡着,这里兜"exclude 没登记上的旧克隆"。
     || normalized === ".mae-flow-order.json"
-    || normalized === ".mae-flow-chain.md"
-    || normalized === ".mae-flow-unit.md"
+    || deliveryWorkingFiles.has(normalized)
     || normalized === ".mae-flow-requirement.md"
     || normalized === ".mae-flow-defaults.json";
 }
@@ -102,6 +127,8 @@ export interface ArtifactMeta {
   kind: "doc" | "diff";
   bytes: number;
   modified_at: string;
+  /** 工作包目录名与原单号不同时，用原单号定位本次检视文档。 */
+  work_package_ticket?: string;
   /** 差异产物包含的真实文件数；文档产物不提供。 */
   file_count?: number;
   /**
@@ -119,6 +146,8 @@ export interface ArtifactMeta {
   purpose?: "pipeline_evidence_gap" | "delivery_unit_brief" | "delivery_plan" | "overall_story";
   /** 此文档来自已发布的 Story 修订，而非工作区分析稿。 */
   story_published?: boolean;
+  /** 内容相同的 Story 在文档列表共用的入口，读取和批注仍使用原有 name。 */
+  story_group?: string;
 }
 
 export type ArtifactChangeStage = "committed" | "committed_working"
@@ -164,6 +193,7 @@ export interface ArtifactFileDiff {
 }
 
 export interface ArtifactContent extends ArtifactMeta {
+  pipeline_source?: PipelineEvidenceSource;
   content: string;
   /** Git 差异所属的当前分支；文档产物没有此字段。 */
   branch?: string;
@@ -200,10 +230,17 @@ export interface DeliveryRevisionComparison {
 
 interface DocEntry {
   meta: ArtifactMeta;
+  workingFile?: string;
   /** 集合内部保存的绝对路径:读取只走这里,不由 name 拼。 */
   path: string;
   /** 允许读取的真实根目录；最终读取还会用 realpath 再守一次边界。 */
   root: string;
+}
+
+function documentReadPath(doc: DocEntry): string | undefined {
+  const root = realpathSync(doc.root);
+  const expected = resolve(root, relative(doc.root, doc.path));
+  return expected.startsWith(root + sep) && realpathSync(doc.path) === expected ? expected : undefined;
 }
 
 const ARTIFACT_ARCHIVE_MAX_FILES = 1000;
@@ -227,61 +264,96 @@ export function resolveArtifactRoot(
   if (cwd && existsSync(join(cwd, WORK_DIR))) return cwd;
   if (cwd && existsSync(join(cwd, ".mae-flow.json"))) return cwd;
   try {
-    for (const name of readdirSync(workspace)) {
-      const candidate = join(workspace, name);
-      if (!statSync(candidate).isDirectory()) continue;
+    for (const entry of readdirSync(workspace, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === ARCHIVED_DOCUMENTS_DIR) continue;
+      const candidate = join(workspace, entry.name);
       if (existsSync(join(candidate, WORK_DIR))) return candidate;
       if (existsSync(join(candidate, ".mae-flow.json"))) return candidate;
     }
+    const archive = join(workspace, ARCHIVED_DOCUMENTS_DIR);
+    if (lstatSync(archive, { throwIfNoEntry: false })?.isDirectory()
+        && [WORK_DIR, ".mae-flow-order.json", ...deliveryWorkingFiles]
+          .some(name => existsSync(join(archive, name)))) return archive;
   } catch {
     // 工作区不可读:当作没有现场。
   }
   return undefined;
 }
 
-/** 扫单号目录下的 markdown。
- *
- * 怎么认单号目录:内核自己在里面放了 `.ticket-id` 标记,用它最稳
- * (不是我们发明的语义,是读它的标记)。一个都没有时退化成扫所有
- * 直接子目录——宁可多列几份,也好过页面空着。 */
-function collectDocs(cwd: string): DocEntry[] {
+/** 平台在 .mae-flow-work/ 下生成的运行期/知识索引目录，绝不作为任务产出文档展示。 */
+const INTERNAL_WORK_DIRS = new Set([
+  "business-modules",
+  "plugin-resources",
+  "repository-skills",
+  "bin",
+  "requirement-assets",
+  "role-tasks",
+  "spec",
+]);
+
+/** 老任务只有顶层文档。带内核标记的工作包还包含领域归档候选稿和迁入的旧设计。 */
+function collectDocs(cwd: string, onIncomplete?: () => void): DocEntry[] {
   const workRoot = join(cwd, WORK_DIR);
-  let dirs: string[] = [];
+  const docs: DocEntry[] = [];
+  const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+  function entries(dir: string) {
+    try { return readdirSync(dir, { withFileTypes: true }); }
+    catch (error) {
+      if (!missing(error)) onIncomplete?.();
+      return [];
+    }
+  }
   try {
-    dirs = readdirSync(workRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => join(workRoot, entry.name));
-  } catch {
+    if (!lstatSync(workRoot).isDirectory()) { onIncomplete?.(); return []; }
+  } catch (error) {
+    if (!missing(error)) onIncomplete?.();
     return [];
   }
-  const tickets = dirs.filter((dir) => existsSync(join(dir, ".ticket-id")));
-  const docs: DocEntry[] = [];
-  for (const dir of tickets.length ? tickets : dirs) {
-    let names: string[] = [];
+  const directories = entries(workRoot).filter(
+    entry => entry.isDirectory() && !entry.name.startsWith(".") && !INTERNAL_WORK_DIRS.has(entry.name),
+  );
+  const marked = new Map<string, string>();
+  for (const directory of directories) {
+    const marker = join(workRoot, directory.name, ".ticket-id");
     try {
-      names = readdirSync(dir).filter((name) =>
-        name.toLowerCase().endsWith(".md"));
-    } catch {
-      continue;
-    }
-    for (const fileName of names) {
-      const path = join(dir, fileName);
-      try {
-        const info = statSync(path);
-        if (!info.isFile()) continue;
-        docs.push({
-          path,
-          root: workRoot,
-          meta: {
-            name: `${basename(dir)}/${fileName}`,
-            label: fileName,
-            kind: "doc",
-            bytes: info.size,
-            modified_at: info.mtime.toISOString(),
-          },
-        });
-      } catch {
-        // 文件在扫描途中消失:跳过这一项,别的照列。
+      const info = lstatSync(marker);
+      if (info.isFile()) {
+        marked.set(directory.name, "");
+        if (info.size <= 4096) {
+          const fd = openSync(marker, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+          try {
+            const buffer = Buffer.alloc(info.size);
+            const bytes = readSync(fd, buffer, 0, buffer.length, 0);
+            marked.set(directory.name, buffer.toString("utf-8", 0, bytes).trim());
+          }
+          finally { closeSync(fd); }
+        }
+      }
+    } catch (error) { if (!missing(error)) onIncomplete?.(); }
+  }
+  for (const ticket of directories) {
+    if (marked.size && !marked.has(ticket.name)) continue;
+    const originalTicket = marked.get(ticket.name);
+    const root = join(workRoot, ticket.name);
+    const folders = [""];
+    for (const folder of folders) {
+      for (const entry of entries(join(root, folder))) {
+        if (entry.name.startsWith(".")) continue;
+        const name = folder ? folder + "/" + entry.name : entry.name;
+        if (entry.isDirectory() && marked.size &&
+            (folder || name === "legacy" || name === "domain-archive")) {
+          folders.push(name);
+        }
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
+        const path = join(root, name);
+        try {
+          const info = lstatSync(path);
+          if (info.isFile()) docs.push({ root: cwd, path, meta: {
+            name: ticket.name + "/" + name, label: name, kind: "doc",
+            ...(originalTicket && originalTicket !== ticket.name ? { work_package_ticket: originalTicket } : {}),
+            bytes: info.size, modified_at: info.mtime.toISOString(),
+          } });
+        } catch (error) { if (!missing(error)) onIncomplete?.(); }
       }
     }
   }
@@ -317,32 +389,29 @@ function collectPipelineDocs(pipelineRoot?: string): DocEntry[] {
   }
 }
 
-/** 子任务两份平台材料：自己的任务书是主入口，整体方案只作上下游参考。
- * 文件在 Agent 启动前就已定格，因此即使还在排队，页面也应看得到。 */
-function collectTaskMaterialDocs(taskMaterialRoot?: string): DocEntry[] {
+function collectTaskMaterialDocs(taskMaterialRoot?: string, cwd?: string, onIncomplete?: () => void): DocEntry[] {
   if (!taskMaterialRoot) return [];
-  const definitions: Array<{ file: string; name: string; label: string; purpose: ArtifactMeta["purpose"] }> = [
-    {
-      file: "unit-brief.md",
-      name: "task-materials/unit-brief.md",
-      label: "当前单元任务书",
-      purpose: "delivery_unit_brief" as const,
-    },
-    {
-      file: "chain-plan.md",
-      name: "task-materials/chain-plan.md",
-      label: "整体拆分方案",
-      purpose: "delivery_plan" as const,
-    },
+  const docs: DocEntry[] = [];
+  for (const document of DELIVERY_DOCUMENTS) {
+    try {
+      const current = locateDeliveryDocument(document, taskMaterialRoot, cwd);
+      if (!current) continue;
+      const { root, path, workingFile, info } = current;
+      docs.push({ root, path, workingFile, meta: {
+        name: document.artifact, label: document.label, purpose: document.purpose,
+        kind: "doc", bytes: info.size, modified_at: info.mtime.toISOString(),
+      } });
+    } catch { onIncomplete?.(); }
+  }
+  const definitions: Array<{ file: string; name: string; label: string; purpose?: ArtifactMeta["purpose"] }> = [
+    { file: "交付经验复盘.md", name: "task-materials/交付经验复盘.md", label: "交付经验复盘.md" },
+    { file: "交付报告.md", name: "task-materials/交付报告.md", label: "交付报告.md" },
   ];
-  definitions.push({ file: "交付经验复盘.md", name: "task-materials/交付经验复盘.md", label: "交付经验复盘.md", purpose: undefined });
-  definitions.push({ file: "交付报告.md", name: "task-materials/交付报告.md", label: "交付报告.md", purpose: undefined });
   try {
     const overall = currentStoryFile(taskMaterialRoot);
     if (overall) definitions.push({ file: overall, name: OVERALL_STORY_ARTIFACT,
       label: basename(overall), purpose: "overall_story" });
   } catch { /* 独立文档损坏不能让其他任务材料消失，错误由整体 Story 状态接口报告。 */ }
-  const docs: DocEntry[] = [];
   for (const definition of definitions) {
     try {
       const root = realpathSync(taskMaterialRoot);
@@ -370,23 +439,33 @@ function collectTaskMaterialDocs(taskMaterialRoot?: string): DocEntry[] {
   return docs;
 }
 
-function collectReadableDocs(
-  cwd: string | undefined,
-  sources: ArtifactSources,
-): DocEntry[] {
-  const workspace = cwd ? collectDocs(cwd) : [];
-  const materials = collectTaskMaterialDocs(sources.taskMaterialRoot);
-  if (sources.analysisStory) {
-    const draft = workspace.find((doc) => doc.meta.name === sources.analysisStory);
-    if (draft) {
-      workspace.splice(workspace.indexOf(draft), 1);
-      if (!sources.publishedStory && !materials.some((doc) => doc.meta.name === OVERALL_STORY_ARTIFACT)) {
-        materials.push({ ...draft, meta: { ...draft.meta, name: OVERALL_STORY_ARTIFACT,
-          label: draft.meta.label, purpose: "overall_story" } });
-      }
-    }
+function documentEntries(cwd: string | undefined, sources: ArtifactSources, onIncomplete?: () => void) {
+  return [
+    ...(cwd ? collectDocs(cwd, onIncomplete) : []),
+    ...collectTaskMaterialDocs(sources.taskMaterialRoot, cwd, onIncomplete),
+    ...collectPipelineDocs(sources.pipelineRoot),
+  ];
+}
+
+function collectReadableDocs(cwd: string | undefined, sources: ArtifactSources): DocEntry[] {
+  let docs = documentEntries(cwd, sources);
+  if (sources.singleUnitDelivery) {
+    const hasLiveStory = docs.some(doc => !doc.meta.purpose && /^[^/]+\/story\.md$/i.test(doc.meta.name));
+    const hasOverall = docs.some(doc => doc.meta.purpose === "overall_story");
+    docs = docs.filter(doc => {
+      if (doc.meta.purpose === "delivery_unit_brief") return false;
+      if (doc.meta.purpose === "delivery_plan" && (hasLiveStory || hasOverall)) return false;
+      return true;
+    });
   }
-  return [...workspace, ...materials, ...collectPipelineDocs(sources.pipelineRoot)];
+  if (!sources.analysisStory) return docs;
+  const draft = docs.find(doc => doc.meta.name === sources.analysisStory);
+  if (!draft) return docs;
+  if (sources.publishedStory || docs.some(doc => doc.meta.name === OVERALL_STORY_ARTIFACT)) {
+    return docs.filter(doc => doc !== draft);
+  }
+  return docs.map(doc => doc === draft
+    ? { ...draft, meta: { ...draft.meta, name: OVERALL_STORY_ARTIFACT, purpose: "overall_story" } } : doc);
 }
 
 /** 打包主任务工作台“过程文档”。集合与列表/单篇读取共用同一白名单，
@@ -407,20 +486,14 @@ export function bundleArtifactDocuments(
   let sourceBytes = 0;
   for (const doc of docs) {
     try {
-      // 扫描后文件可能被替换成符号链接；与 readArtifact 一样，打包前
-      // 再用真实路径核对白名单根，不能让 ZIP 成为越界读取旁路。
-      const root = realpathSync(doc.root);
-      const target = realpathSync(doc.path);
-      if (target !== root && !target.startsWith(root + sep)) continue;
-      const info = statSync(target);
-      if (!info.isFile()) continue;
-      const content = readFileSync(target);
-      sourceBytes += content.length;
-      if (sourceBytes > ARTIFACT_ARCHIVE_MAX_BYTES) {
+      const read = readDocumentBytes(doc, ARTIFACT_ARCHIVE_MAX_BYTES - sourceBytes, "complete");
+      if (!read) continue;
+      if (read.truncated) {
         throw new ArtifactArchiveTooLargeError(
           "过程文档合计超过 64 MiB,请先整理后再打包");
       }
-      entries.push({ name: doc.meta.name, content, modifiedAt: info.mtime });
+      sourceBytes += read.bytes.length;
+      entries.push({ name: doc.meta.name, content: read.bytes, modifiedAt: read.modifiedAt });
     } catch (reason) {
       if (reason instanceof ArtifactArchiveTooLargeError) throw reason;
       // 文件扫描后消失/暂时不可读：旁路 fail-open，别的文档照常下载。
@@ -642,6 +715,7 @@ function uniqueBusinessPaths(paths: string[]): string[] {
  * 本任务，因此 committed_paths 保守返回空数组。 */
 export async function deliveryChangeSnapshot(
   cwd: string,
+  baseSha?: string,
 ): Promise<DeliveryChangeSnapshot | undefined> {
   const toplevel = (await gitAsync(cwd, ["rev-parse", "--show-toplevel"]))?.trim();
   let sameRoot = false;
@@ -654,7 +728,7 @@ export async function deliveryChangeSnapshot(
   const [headText, status, baseline, untrackedText] = await Promise.all([
     gitAsync(cwd, ["rev-parse", "--verify", "HEAD"]),
     gitAsync(cwd, ["status", "--porcelain", "-z", "--untracked-files=no"]),
-    taskBaselineAsync(cwd),
+    baseSha ?? taskBaselineAsync(cwd),
     gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "-z",
       ...DELIVERY_UNTRACKED_EXCLUDES.map((pattern) => `--exclude=${pattern}`)]),
   ]);
@@ -687,6 +761,48 @@ export async function deliveryChangeSnapshot(
     committed_paths: committed,
     added_agent_platform_paths: addedAgentPaths,
   };
+}
+
+/** 固定送审源码，包括尚未提交的业务改动。临时索引不改变分支或用户暂存区。 */
+export async function deliveryReviewSource(cwd: string, target?: string): Promise<{ head: string; base: string }> {
+  const [commit, baseline, untracked] = await Promise.all([
+    gitAsync(cwd, ["rev-parse", "--verify", "HEAD"]), taskBaselineAsync(cwd),
+    gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "-z",
+      ...DELIVERY_UNTRACKED_EXCLUDES.map(pattern => `--exclude=${pattern}`)]),
+  ]);
+  const head = commit?.trim();
+  const base = baseline || (target && (await gitAsync(cwd, ["merge-base", "HEAD", `refs/remotes/origin/${target}`]))?.trim());
+  if (!head || !base || untracked === undefined) throw new Error("无法读取本次交付的代码或基线");
+  const tracked = await gitAsync(cwd, ["diff", "--no-renames", "--name-status", "-z", head, "--"]);
+  if (tracked === undefined) throw new Error("无法读取待检视的代码改动");
+  const added = new Set(gitNullPaths(untracked).filter(path => !isAgentPlatformPath(path) && !isFlowControlPath(path)));
+  const removed: string[] = [];
+  const changes = gitNullPaths(tracked);
+  for (let i = 0; i < changes.length; i += 2) {
+    const path = changes[i + 1]!;
+    if (isFlowControlPath(path)) continue;
+    if (changes[i] === "D") removed.push(path);
+    else added.add(path);
+  }
+  if (!added.size && !removed.length) return { head, base };
+  const temp = await mkdtemp(join(tmpdir(), "delivery-review-"));
+  try {
+    const git = async (args: string[]) => {
+      const result = await runSafeWorktreeGitAsync(cwd, args, { indexFile: join(temp, "index"), timeoutMs: 60_000 });
+      if (result.status !== 0) throw new Error(`读取送审源码失败：${result.stderr || result.error}`);
+      return result.stdout.trim();
+    };
+    await git(["read-tree", head]);
+    // 文件被目录替换时先移除旧文件，只逐项加入上面列出的新文件。
+    for (let i = 0; i < removed.length; i += 100) {
+      await git(["update-index", "--force-remove", "--", ...removed.slice(i, i + 100)]);
+    }
+    const paths = [...added];
+    for (let i = 0; i < paths.length; i += 100) {
+      await git(["--literal-pathspecs", "add", "-f", "-A", "--", ...paths.slice(i, i + 100)]);
+    }
+    return { head: await git(["write-tree"]), base };
+  } finally { await rm(temp, { recursive: true, force: true }); }
 }
 
 function exactCommitId(value: string): boolean {
@@ -965,7 +1081,7 @@ function collectDiff(
   // cwd 必须**就是**仓库顶层才谈变更:git -C 会向上爬认包住它的任何
   // 仓——分析单的 cwd(repositories/ 聚合目录)不是 git 仓,部署形态
   // 里它上层往往就是部署仓自己,于是 .tasks 现场全被当"未提交改动"
-  // 端给用户看(内网实锤:一堆莫名其妙的未渲染文本)。不是仓顶层=
+  // 端给用户看(私有网络实锤:一堆莫名其妙的未渲染文本)。不是仓顶层=
   // 本任务没有可谈的工作区变更,如实返回空。
   const toplevel = git(cwd, ["rev-parse", "--show-toplevel"])?.trim();
   let sameRoot = false;
@@ -1020,7 +1136,7 @@ function collectDiff(
     trackedPaths = worktreeChanged.filter((path) => !untracked.includes(path));
   }
   if (untracked.length) {
-    // 上限与异步侧同一口径(内网实锤:5014 个未跟踪编译产物 × 每个
+    // 上限与异步侧同一口径(私有网络实锤:5014 个未跟踪编译产物 × 每个
     // 一次同步 git diff = 主线程连堵 20 秒,全站 HTTP 全部超时)。
     // 超限的只列 `?? 路径` 不展开内容——列表完整,细节有帽。
     const snapshots = untracked.map((path, index) =>
@@ -1179,25 +1295,27 @@ function cap(text: string): { content: string; truncated: boolean } {
   return { content: clipped + TRUNCATED_NOTE, truncated: true };
 }
 
-function readCapped(path: string): { content: string; truncated: boolean } | undefined {
+/** 从白名单中选出的文件打开一次，确认身份后按上限读取；全文超限时不返回片段。 */
+function readDocumentBytes(doc: DocEntry, limit: number, mode: "preview" | "complete") {
+  const path = documentReadPath(doc);
+  if (!path) return undefined;
+  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   try {
-    const info = statSync(path);
-    if (info.size <= MAX_BYTES) {
-      return { content: readFileSync(path, "utf-8"), truncated: false };
+    const info = fstatSync(fd), current = lstatSync(path);
+    if (!info.isFile() || (doc.workingFile && info.nlink !== 1)
+        || current.dev !== info.dev || current.ino !== info.ino || documentReadPath(doc) !== path) return undefined;
+    const truncated = info.size > limit;
+    const size = truncated && mode === "complete" ? 0 : Math.min(info.size, limit);
+    const bytes = Buffer.allocUnsafe(size);
+    for (let offset = 0; offset < size;) {
+      const length = readSync(fd, bytes, offset, size - offset, offset);
+      if (!length) return undefined;
+      offset += length;
     }
-    const handle = openSync(path, "r");
-    try {
-      const buffer = Buffer.alloc(MAX_BYTES);
-      const read = readSync(handle, buffer, 0, MAX_BYTES, 0);
-      const content = buffer.subarray(0, read).toString("utf-8")
-        .replace(/�+$/, "");
-      return { content: content + TRUNCATED_NOTE, truncated: true };
-    } finally {
-      closeSync(handle);
-    }
-  } catch {
-    return undefined;
-  }
+    const after = fstatSync(fd);
+    if (after.ctimeMs !== info.ctimeMs || after.size !== info.size) return undefined;
+    return { bytes, truncated, modifiedAt: info.mtime };
+  } finally { closeSync(fd); }
 }
 
 /**
@@ -1234,7 +1352,28 @@ export async function listArtifactsAsync(
 ): Promise<ArtifactMeta[]> {
   const items: ArtifactMeta[] = [];
   try {
-    if (kind !== "diff") items.push(...collectReadableDocs(cwd, sources).map((doc) => doc.meta));
+    if (kind !== "diff") {
+      const docs = collectReadableDocs(cwd, sources);
+      const metadata = docs.map(doc => doc.meta);
+      const candidates = storyCopiesToCompare(metadata);
+      const digests = new Map<string, string>();
+      await Promise.all(docs.filter(doc => candidates.includes(doc.meta)).map(async doc => {
+        try {
+          const path = documentReadPath(doc);
+          if (!path) return;
+          const handle = await openAsync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+          try {
+            if (!(await handle.stat()).isFile()) return;
+            const digest = createHash("sha256");
+            for await (const chunk of handle.createReadStream({ autoClose: false })) digest.update(chunk);
+            digests.set(doc.meta.name, digest.digest("hex"));
+          } finally { await handle.close(); }
+        } catch { /* 读取失败时保留独立入口。 */ }
+      }));
+      const groups = storyDocumentGroups(candidates, digests);
+      for (const doc of candidates) doc.story_group = groups.get(doc.name) ?? doc.name;
+      items.push(...metadata);
+    }
   } catch {
     // 文档一路塌了，Git 一路仍可返回。
   }
@@ -1258,6 +1397,7 @@ export function readArtifact(
   cwd: string | undefined,
   name: string,
   sources: ArtifactSources = {},
+  mode: "preview" | "complete" = "preview",
 ): ArtifactContent | undefined {
   const wanted = String(name ?? "").trim();
   if (!wanted) return undefined;
@@ -1273,16 +1413,26 @@ export function readArtifact(
       return { ...meta, content, truncated, branch: currentBranch(cwd) };
     }
     const doc = collectReadableDocs(cwd, sources)
-      .find((entry) => entry.meta.name === wanted);
+      .find((entry) => entry.meta.name === wanted)
+      ?? documentEntries(cwd, sources).find((entry) => entry.meta.name === wanted);
     if (!doc) return undefined;
-    // 双保险：扫描后文件可能被替换成符号链接；读取前重新 realpath，
-    // 且必须仍在它所属的白名单根目录内。
-    const root = realpathSync(doc.root);
-    const target = realpathSync(doc.path);
-    if (target !== root && !target.startsWith(root + sep)) return undefined;
-    const read = readCapped(target);
+    const read = readDocumentBytes(doc, mode === "complete" ? ARTIFACT_ARCHIVE_MAX_BYTES : MAX_BYTES, mode);
     if (!read) return undefined;
-    return { ...doc.meta, content: read.content, truncated: read.truncated };
+    let content = read.bytes.toString("utf8");
+    if (read.truncated && mode === "preview") content = content.replace(/�+$/, "") + TRUNCATED_NOTE;
+    if (doc.meta.purpose === "pipeline_evidence_gap") {
+      const start = content.lastIndexOf(PIPELINE_SOURCE_PREFIX);
+      if (start >= 0 && content.endsWith(PIPELINE_SOURCE_SUFFIX)) {
+        const body = content.slice(0, start);
+        try {
+          const json = content.slice(start + PIPELINE_SOURCE_PREFIX.length, -PIPELINE_SOURCE_SUFFIX.length);
+          const source = readPipelineEvidenceSource(JSON.parse(json));
+          if (source) return { ...doc.meta, content: body, truncated: read.truncated, pipeline_source: source };
+        } catch { /* 无法识别来源时正文仍可供翻阅 */ }
+        return { ...doc.meta, content: body, truncated: read.truncated };
+      }
+    }
+    return { ...doc.meta, content, truncated: read.truncated };
   } catch {
     return undefined;
   }
@@ -1313,7 +1463,7 @@ export async function readArtifactAsync(
   }
 }
 
-function safeArtifactRelativePath(cwd: string, input: string): string | undefined {
+export function safeArtifactRelativePath(cwd: string, input: string): string | undefined {
   const wanted = String(input ?? "").trim().replace(/\\/g, "/")
     .replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
   if (!wanted || wanted.includes("\0") || wanted.startsWith("/")
@@ -1473,7 +1623,16 @@ export async function readArtifactFileDiffAsync(
   }
 }
 
-/** 子任务 Story 汇总只读文档，不触发 Git diff 采集。 */
+/** 轮次按工作文件留版本。整体 Story 发布时，工作稿和发布稿各有自己的历史。 */
+export function reviewDocumentFiles(cwd: string | undefined, sources: ArtifactSources, onIncomplete?: () => void) {
+  const docs = documentEntries(cwd, sources, onIncomplete);
+  const published = sources.publishedStory || docs.some(doc => doc.meta.name === OVERALL_STORY_ARTIFACT);
+  return docs.map(({ root, path, workingFile, meta }) => ({
+    root, path, workingFile, name: meta.name, label: meta.label,
+    annotationName: !published && meta.name === sources.analysisStory ? OVERALL_STORY_ARTIFACT : undefined,
+  }));
+}
+
 export function listArtifactDocuments(cwd: string | undefined, sources: ArtifactSources = {}): ArtifactMeta[] {
   return collectReadableDocs(cwd, sources).map((doc) => doc.meta);
 }

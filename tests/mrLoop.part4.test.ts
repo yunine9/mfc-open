@@ -54,7 +54,7 @@ test("单 writer 竞态：steer 与派单相撞时并入当前 Agent，不启动
     await until(() => service.get(id)!.status === "running"
       && service.get(id)!.delivery?.loop?.kind === "ci", "CI Agent 已开跑");
     const note = service.addAnnotation(id, {
-      author: "developer", artifact: "未提交改动", file: "a.txt", line: 1,
+      author: "demo-owner", artifact: "未提交改动", file: "a.txt", line: 1,
       anchor: "change", note: "同时把空值返回改成明确错误", kind: "code",
     });
     await service.sendAnnotations(id, [note.id]);
@@ -93,6 +93,7 @@ test("单 writer 竞态：Build-Fix 中收到人工意见会停净旧执行权�
     const abort = new AbortController();
     internal.summary.status = "running";
     internal.summary.detail = "Build-Fix 正在验证";
+    internal.summary.delivery.loop = { kind: "ci", round: 1, state: "repairing", failure: "上一版 OrderTest 超时" };
     internal.prepushAbort = abort;
     internal.prepushActive = new Promise<boolean>((resolve) => {
       abort.signal.addEventListener("abort", () => resolve(false), { once: true });
@@ -100,7 +101,7 @@ test("单 writer 竞态：Build-Fix 中收到人工意见会停净旧执行权�
     // 聚焦竞态：让新修复留在队列，不真的消费下一幕模型剧本。
     (service as any).runningCount = 99;
     const note = service.addAnnotation(id, {
-      author: "developer", artifact: "未提交改动", file: "a.txt", line: 1,
+      author: "demo-owner", artifact: "未提交改动", file: "a.txt", line: 1,
       anchor: "change", note: "人工意见必须先处理", kind: "code",
     });
     await service.sendAnnotations(id, [note.id]);
@@ -108,6 +109,9 @@ test("单 writer 竞态：Build-Fix 中收到人工意见会停净旧执行权�
     assert.equal(abort.signal.aborted, true, "旧 Build-Fix 必须先收到中止信号");
     assert.equal(internal.prepushActive, undefined, "确认旧执行权释放后才能派新轮");
     assert.equal(service.get(id)!.status, "queued");
+    assert.match(internal.mission, /上一版 OrderTest 超时/);
+    assert.match(internal.mission, /人工意见必须先处理/);
+    assert.doesNotMatch(internal.mission, /两类修改合进同一次提交/);
     // 会话交接(46ce8ad7 起保留 Pi 会话)会把"无未送达 steer"归一成 []，
     // 竞态前就已是 []；守的是"没有意见被停在无人消费的队列里"，不是字段形状。
     assert.deepEqual(internal.pendingMainSteers ?? [], [],
@@ -140,7 +144,7 @@ test("单 writer 竞态：反馈批次排队后重启只恢复一轮且不重复
     await until(() => first.get(id)!.status === "await_merge", "先形成原 MR");
     (first as any).runningCount = 99;
     const note = first.addAnnotation(id, {
-      author: "developer", artifact: "未提交改动", file: "a.txt", line: 1,
+      author: "demo-owner", artifact: "未提交改动", file: "a.txt", line: 1,
       anchor: "change", note: "重启后也不能丢的意见", kind: "code",
     });
     await first.sendAnnotations(id, [note.id]);

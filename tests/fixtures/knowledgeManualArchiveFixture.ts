@@ -45,14 +45,18 @@ export async function knowledgeManualArchiveFixtures() {
     const componentUnpublished = { ...componentNextUnpublished, production: projectKnowledgeProduction({ kind: "component", record: componentNextUnpublished }) };
     const unconfigured = await project({ ...componentJob, knowledge_target: { ...target, repository: "" }, archive_configured: false });
     const domainJob: DomainKnowledgeJob = { ...base, documents: [doc(business, "rules", "domain", "docs/rules.md"), doc(local, "local", "source", "docs/business/local.md")], repositories: [sourceTarget] };
+    for (const document of domainJob.documents) {
+      document.selected = true;
+      document.content = `# ${document.title}\n待合入的模块知识`;
+    }
     const domainReady = await project(domainJob);
     const domainNext = await project({ ...domainJob, id: "dkx-00000000-0000-4000-8000-000000000002", title: "另一个任务的正式知识" });
     const receipts: DomainPublication[] = [target, sourceTarget].map((repository, index) => ({ target_id: repository.id, state: index ? "opened" as const : "failed" as const,
       branch: `codex/manual-${repository.id}`, ...(index ? { url: "https://example.test/mr/business", mr_id: 2 } : { error: "Git 网络暂时中断，请重试此仓归档。" }),
       documents: domainJob.documents.filter(document => document.target_id === repository.id).map(document => ({ id: document.id, path: document.path,
-        content: document.target_id === "domain" ? business.content : local.content, revision: 1, knowledge_document_id: document.knowledge_document_id, knowledge_revision: document.published_revision })) }));
+        content: document.content, revision: document.revision, knowledge_document_id: document.knowledge_document_id, knowledge_revision: document.published_revision })) }));
     const partialJob = { ...domainJob, publications: receipts, archive_batches: [{ id: "batch-manual", created_at: base.created_at, operator: "alice", state: "failed" as const,
-      documents: domainJob.documents.map(document => ({ ...document, content: document.target_id === "domain" ? business.content : local.content, revision: 1 })), targets: [target, sourceTarget], issue_no: base.issue_no, issue_description: base.issue_description, publications: receipts }] };
+      documents: structuredClone(domainJob.documents), targets: [target, sourceTarget], issue_no: base.issue_no, issue_description: base.issue_description, publications: receipts }] };
     const partial = await project(partialJob);
     const doneReceipts = receipts.map(receipt => ({ ...receipt, state: "opened" as const, error: undefined, url: receipt.url ?? "https://example.test/mr/knowledge", mr_id: receipt.mr_id ?? 1 }));
     const completed = await project({ ...partialJob, publications: doneReceipts, archive_batches: [{ ...partialJob.archive_batches[0], state: "done", publications: doneReceipts }] });

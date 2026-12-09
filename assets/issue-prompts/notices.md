@@ -92,11 +92,11 @@ review.triage.mr / pipeline.green.others_red 与 receipts 的 mrgate.red
 
 ## env.configured
 
-平台通知: 网管环境已配置(凭据已入 vault;调 get_issue_meta 可查登记元信息全量)。请重试刚才的操作——按技能 fetch-logs 抓取日志。
+平台通知: 服务环境已配置(凭据已入 vault;调 get_issue_meta 可查登记元信息全量)。请重试刚才的操作——按技能 fetch-logs 抓取日志。
 
 ## env.refused
 
-平台通知: 用户已确认无需{{scope}}(拒绝了网管环境配置请求)。请基于现有证据继续,不要再次请求网管环境;如证据不足,在分析报告里如实说明证据局限。{{note}}
+平台通知: 用户已确认无需{{scope}}(拒绝了服务环境配置请求)。请基于现有证据继续,不要再次请求服务环境;如证据不足,在分析报告里如实说明证据局限。{{note}}
 
 ## parked.replay
 
@@ -114,7 +114,7 @@ review.triage.mr / pipeline.green.others_red 与 receipts 的 mrgate.red
 
 ## logs.fetch
 
-平台通知: 用户请求为本会话拉取网管侧日志(元信息页签「拉取日志」按钮递交的意图,平台不代拉,执行者是你)。请按技能 fetch-logs 抓取日志——先 get_issue_meta 取网管环境与凭据;缺环境就按技能调 request_env 举卡请求配置,不要猜地址或两种形态都试。若本会话此前已拉取过日志、用户又没说明要拉哪些新日志,先向用户确认再动手,避免无谓的重复拉取。
+平台通知: 用户请求为本会话拉取服务侧日志(元信息页签「拉取日志」按钮递交的意图,平台不代拉,执行者是你)。请按技能 fetch-logs 抓取日志——先 get_issue_meta 取服务环境与凭据;缺环境就按技能调 request_env 举卡请求配置,不要猜地址或两种形态都试。若本会话此前已拉取过日志、用户又没说明要拉哪些新日志,先向用户确认再动手,避免无谓的重复拉取。
 
 ## green.deliver
 
@@ -152,6 +152,8 @@ review.triage.mr / pipeline.green.others_red 与 receipts 的 mrgate.red
 平台通知: 流水线未通过(仓 {{repo}},第 {{reds}}/{{max}} 轮红灯)。失败事实如下,怎么处置由你判断——平台不再替你分诊。
 
 ## red.deliver.guidance
+
+流水线未通过时不要发起环境验证；修复并推送后，等最新提交的流水线全部通过再发起验证。
 
 处置三选一,按证据判断:
 - 报错可定位:直接修复,修完同分支 push_branch——已有 MR 自动跟新提交,平台按新提交重新监看流水线;尚未建过 MR 的仓先 create_mr;

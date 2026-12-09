@@ -1,6 +1,6 @@
 /**
  * 环境快选(票 #150,ADR-0020;2026-09-10 走查重铸;票 #212 shadcn 化):
- * 从环境管理选一条网管环境的共用选择器——登记页「网管环境」与
+ * 从环境管理选一条服务环境的共用选择器——登记页「服务环境」与
  * env_needed 闸卡共用。
  *
  * 交互口径(走查裁定):只选不手填。可搜索下拉最适合作「选择」这件事:
@@ -128,7 +128,7 @@ export function EnvironmentPicker({ selectedId, onPick }: {
           <button type="button"
             className={`${envControlClass} flex items-center justify-between gap-2 text-left`}
             aria-expanded={open}
-            aria-label={selected ? `已选环境 ${selected.ip}` : "选择网管环境"}>
+            aria-label={selected ? `已选环境 ${selected.ip}` : "选择服务环境"}>
             {selected
               ? <span className="flex min-w-0 items-center gap-2">
                 <span className="font-mono text-sm font-medium text-foreground">
@@ -190,7 +190,7 @@ export function EnvironmentPicker({ selectedId, onPick }: {
                 </span>
                 <span className="text-xs text-muted-foreground">
                   {environments.length === 0
-                    ? "在「环境管理」里登记一台网管环境,以后在这里直接选。"
+                    ? "在「环境管理」里登记一台服务环境,以后在这里直接选。"
                     : "换个关键词,或者直接新增一台。"}
                 </span>
               </span>

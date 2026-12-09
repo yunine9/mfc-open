@@ -97,3 +97,74 @@ test("默认召回预算覆盖正常的秒级语义检索，不提前丢弃有�
   assert.match((await hook([user])).at(-1).content, /首次编译执行 UT/);
   assert.deepEqual(usage, ["ready"]);
 });
+
+test("需求会话只在阶段、用户决定或失败变化时后台搜索，空结果和异常都不随读取重试", async () => {
+  let ready = false;
+  let step = "当前步骤 build";
+  const queries: string[] = [];
+  const hook = createMemoryContext({
+    mode: "on-change", canSearch: () => ready, context: () => step, refreshMs: 0,
+    search: async query => {
+      queries.push(query);
+      if (query.includes("编译失败")) throw Error("检索暂不可用");
+      return [];
+    },
+    resolve: () => assert.fail("空结果不读经验库"),
+  });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const messages = [user, result("读到无关代码")];
+  await hook(messages);
+  await tick();
+  assert.equal(queries.length, 0, "检索服务准备好之后才发请求");
+  ready = true;
+  await hook(messages);
+  await tick();
+  await hook([...messages, result("又一次成功读取")]);
+  await tick();
+  assert.deepEqual(queries, ["user: 实现功能\n当前步骤 build"]);
+  const failed = [...messages, { ...result("编译失败"), isError: true }];
+  await hook(failed);
+  await tick();
+  await hook([...failed, result("编译输出以外的文件")]);
+  await tick();
+  await hook([...failed, { ...result("编译失败"), toolCallId: "retry", isError: true }]);
+  await tick();
+  assert.equal(queries.length, 2, "失败会检索一次，同一失败不重复等待");
+  assert.match(queries[1], /编译失败/);
+  step = "当前步骤 review";
+  await hook([...failed, { ...result("按责任人决定改用本地验证"), toolName: "AskUserQuestion" }]);
+  await tick();
+  assert.equal(queries.length, 3);
+  assert.match(queries[2], /按责任人决定改用本地验证/);
+  assert.match(queries[2], /当前步骤 review/);
+});
+
+test("需求会话在途搜索只接续最新输入，不注入迟到的旧目标结果", async () => {
+  const queries: string[] = [];
+  const observations: string[] = [];
+  let finish!: (ids: string[]) => void;
+  const oldResult = new Promise<string[]>(resolve => { finish = resolve; });
+  const hook = createMemoryContext({
+    mode: "on-change", context: () => "",
+    search: async query => {
+      queries.push(query);
+      return queries.length === 1 ? oldResult : ["最新结果"];
+    },
+    resolve: ids => ids.map(id => ({ id, text: id })),
+    onUse: event => observations.push(event.status),
+  });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(await hook([user]), [user]);
+  await tick();
+  await hook([{ role: "user", content: "中间目标" }]);
+  const latest = [{ role: "user", content: "最新目标" }];
+  assert.deepEqual(await hook(latest), latest);
+  finish(["旧结果"]);
+  await tick();
+  assert.deepEqual(await hook(latest), latest, "旧目标的结果不带入新目标");
+  assert.deepEqual(observations, [], "后台搜索进行中不记录为不可用");
+  await tick();
+  assert.deepEqual(queries, ["user: 实现功能", "user: 最新目标"]);
+  assert.match((await hook(latest)).at(-1).content, /最新结果/);
+  assert.deepEqual(observations, ["ready"]);
+});

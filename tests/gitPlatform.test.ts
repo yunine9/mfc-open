@@ -92,6 +92,21 @@ test("裸仓灌历史 → 克隆 → 推分支 → MR 幂等 → 流水线绑 SH
       `${platform.baseUrl}/pipeline/status?sha=${newSha}`)
       .then((r) => readJson(r));
     assert.equal(stale.runs.length, 0);
+    const gates = () => fetch(`${platform.baseUrl}/mr/gates?source_branch=master_bot_REQ1&target_branch=master&mr=${mr.id}`)
+      .then(r => readJson(r));
+    git(work, "push", "--quiet", "origin", "HEAD:refs/heads/other");
+    assert.equal((await gates()).sha, sha);
+    git(work, "push", "--quiet", "origin", "master_bot_REQ1");
+    const updated = await gates();
+    assert.equal(updated.sha, newSha);
+    assert.equal(updated.gates.find((gate: { name: string }) => gate.name === "ci_state_passed").passed, false);
+    assert.equal(platform.mergeRequests.length, 1);
+    git(work, "push", "--quiet", "--force", "origin", `${sha}:refs/heads/master_bot_REQ1`);
+    assert.equal((await gates()).sha, sha, "真实的远端回退也要如实返回");
+    const merged = await fetch(`${platform.baseUrl}/mr/${mr.id}/merge`, { method: "POST", redirect: "manual" });
+    assert.equal(merged.status, 303);
+    git(work, "push", "--quiet", "origin", "master_bot_REQ1");
+    assert.equal((await gates()).sha, sha, "合入后的分支推进不改写已合入版本");
   } finally {
     await platform.stop();
   }

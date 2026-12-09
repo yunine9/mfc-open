@@ -5,14 +5,14 @@
  * 登记元信息(描述本身已按提单版式预填,模块/环境等表单单独采集项
  * 在此补栏)、分析报告全文、末尾「参考:问题根因/修改方案」两节——
  * 标题即声明、正文附防采信说明(未经修复验证,接单的 AI 与评审不得
- * 直接采信),说明随单据进入 DTS,正是给拉单阶段的 AI 读的。
+ * 直接采信),说明随单据进入 DTS。选择接续登记时也会带入原报告。
  *
- * 模板在 conclude=issue 归档时写盘一次(fail-open,写失败不挡归档,
- * 读侧 404 如实),是过程记录,永不回收。
+ * 模板在确认是问题时生成，等待 DTS 接续和归档后都可读取。
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { durableWriteFileSync } from "../durableWrite.ts";
 import type { IssueSessionState } from "./state.ts";
 
 export const TICKET_TEMPLATE_FILE = "issue-ticket-template.md";
@@ -49,12 +49,12 @@ export function composeTicketTemplate(input: {
 }): string {
   const meta = [
     input.module ? `业务模块:${input.module}` : undefined,
-    input.environmentName ? `网管环境:${input.environmentName}` : undefined,
+    input.environmentName ? `服务环境:${input.environmentName}` : undefined,
     input.reporter ? `登记人:${input.reporter}` : undefined,
     input.account ? `责任人:${input.account}` : undefined,
   ].filter(Boolean).join("\n");
-  const referenceNote = "说明:以上「参考」两节来自登记阶段的一次研究,未经修复验证,"
-    + "实际根因与方案以有单会话的重新分析为准——接单的 AI 与评审不应直接采信本节内容。";
+  const referenceNote = "以上「参考」两节来自登记阶段的初步分析，尚未经过修复验证，不应直接采信。"
+    + "请以 DTS 会话中确认的分析报告和验证结果为准。";
   return [
     `单据标题:${input.title}`,
     "",
@@ -81,9 +81,7 @@ export function composeTicketTemplate(input: {
   ].join("\n");
 }
 
-/** conclude=issue 归档路径调用:读当场报告、拼模板、写进会话根。
- *  报告缺席按占位符处理(结论在场比模板完整更要紧);写失败向上抛,
- *  由调用方 fail-open。 */
+/** 读取当前报告并生成提单模板。报告缺失时保留登记信息和占位符。 */
 export function writeTicketTemplate(root: string, state: IssueSessionState): void {
   const reportFile = join(root, ANALYSIS_REPORT_FILE);
   const report = existsSync(reportFile)
@@ -98,5 +96,5 @@ export function writeTicketTemplate(root: string, state: IssueSessionState): voi
     environmentName: state.environment?.name,
     report,
   });
-  writeFileSync(join(root, TICKET_TEMPLATE_FILE), template, "utf8");
+  durableWriteFileSync(join(root, TICKET_TEMPLATE_FILE), template);
 }

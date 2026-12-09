@@ -4,7 +4,7 @@
  *   台账落账;月光开档照样定格(地图不分介入档);未绑定模块静默缺席;
  * - 仓内 docs/ 不再平台扫描注入(ADR-0021):发现权归仓,提示词只
  *   承载全局置信度分层段(全阶段在场,不随 analyze 门控);
- * - 注入点:开场词在 analyze 阶段注入业务知识地图(只剩资产库一源)。
+ * - 进入分析、开场和续聊只提示知识目录路径，条目与正文按需读取。
  *
  * 范式与 issueInterventionTiers.test.ts 同款:ScriptedModelServer 剧本,只走
  * 公开 API 断言;地图渲染为纯函数单元断言。
@@ -14,12 +14,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
-  existsSync,
   mkdirSync,
-  mkdtempSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ScriptedModelServer, type Scene } from "../src/scriptedModel.ts";
 import { IssueFlowService } from "../src/issueFlow/service.ts";
@@ -28,7 +25,7 @@ import { createBusinessModule, publishBusinessKnowledgeAsset } from "../src/busi
 import {
   businessKnowledgeLines,
 } from "../src/issueFlow/businessKnowledge.ts";
-import { issueFixedOpeningPrompt } from "../src/issueFlow/prompt.ts";
+import { issueFixedOpeningPrompt, issueResumePrompt } from "../src/issueFlow/prompt.ts";
 import type { IssueSessionState } from "../src/issueFlow/state.ts";
 import { mfcTemp } from "./mfcTmp.ts";
 
@@ -78,7 +75,7 @@ function seedModuleWithAsset(
 }
 
 const NO_TICKET_ENV = {
-  hosts: ["192.0.2.8"],
+  hosts: ["10.0.0.8"],
   pagePassword: "page-secret",
   backendPassword: "env-shared-secret",
 };
@@ -119,6 +116,8 @@ test("绑定模块+仓内 docs:进 analyze 定格资产并投影,台账/文件/�
   const script: Scene[] = [
     { tool: { name: "pull_repo", input: { url: origin } } },
     { tool: { name: "complete_stage", input: { note: "仓已拉齐" } } },
+    { tool: { name: "read", input: { path: ".mae-flow-work/business-modules/INDEX.md" } } },
+    { tool: { name: "read", input: { path: ".mae-flow-work/business-modules/pay-core/settlement-faq.md" } } },
     { tool: { name: "bash", input: { command: REPORT } } },
     { tool: { name: "submit_analysis",
       input: { conclusion: "non_issue", confidence: "high",
@@ -151,12 +150,13 @@ test("绑定模块+仓内 docs:进 analyze 定格资产并投影,台账/文件/�
     assert.equal(entry.module_name, "支付核心");
     assert.equal(entry.relative_path,
       ".mae-flow-work/business-modules/pay-core/settlement-faq.md");
-    // 投影:正文与 INDEX.md 只读落盘。
-    assert.ok(existsSync(join(dataDir, "issues", created.id,
-      entry.relative_path)), "知识正文只读投影在工作区");
-    assert.ok(existsSync(join(dataDir, "issues", created.id,
-      ".mae-flow-work", "business-modules", "INDEX.md")),
-      "INDEX.md 目录在工作区");
+    // 归档会清理工作区，在分析回合验证 Agent 实际读到了目录和正文。
+    const beforeReading = JSON.stringify(model.requests[2]);
+    assert.match(beforeReading, /business-modules\/INDEX\.md/, "分析时提供目录入口");
+    assert.doesNotMatch(beforeReading, /清结算 FAQ|settlement-faq\.md|对账差异先查时窗/,
+      "阶段提示不自动列出知识条目或正文");
+    assert.match(JSON.stringify(model.requests[3]), /清结算 FAQ/, "读取目录后收到知识条目");
+    assert.match(JSON.stringify(model.requests[4]), /对账差异先查时窗/, "读取文件后收到正文");
     const transitions = archived.transitions ?? [];
     assert.ok(
       transitions.some((entry) => entry.note.includes("业务知识资产已定格")),
@@ -209,7 +209,7 @@ test("模块没有已发布资产:台账为空,流程照走(旁路不卡会话)"
   }
 });
 
-test("docs 不再进地图(ADR-0021):平台不扫描仓内 docs/,资产是唯一注入源", () => {
+test("平台不扫描仓内 docs，业务知识只提供目录入口", () => {
   const workspace = mfcTemp("mfc-issue-biz-docs-");
   const repoDir = join(workspace, "repo", "origin");
   mkdirSync(join(repoDir, "docs", "手册"), { recursive: true });
@@ -222,7 +222,7 @@ test("docs 不再进地图(ADR-0021):平台不扫描仓内 docs/,资产是唯一
   // 只有 docs、没有资产台账 → 整段缺席:docs 的存在性靠 AGENTS.md
   // 标准句声明,不靠平台扫描。
   assert.deepEqual(businessKnowledgeLines(state), []);
-  // 有资产台账 → 只出资产条目,不混入任何 docs/ 路径。
+  // 有已固定的业务知识时只提供目录入口。
   const withAssets = {
     ...state,
     business_knowledge: {
@@ -236,13 +236,20 @@ test("docs 不再进地图(ADR-0021):平台不扫描仓内 docs/,资产是唯一
     },
   } as unknown as IssueSessionState;
   const lines = businessKnowledgeLines(withAssets);
-  assert.ok(lines.some((line) => line.includes("业务知识地图")));
-  assert.ok(lines.some((line) => line.includes("清结算 FAQ")));
+  assert.ok(lines.some((line) => line.includes("business-modules/INDEX.md")));
+  assert.doesNotMatch(lines.join("\n"), /清结算 FAQ|settlement-faq\.md/);
+  const manyAssets = {
+    ...withAssets,
+    business_knowledge: { ...withAssets.business_knowledge!,
+      entries: Array.from({ length: 120 }, () => withAssets.business_knowledge!.entries[0]) },
+  };
+  assert.deepEqual(businessKnowledgeLines(manyAssets), lines,
+    "知识条目增加不应增加常驻提示长度");
   assert.doesNotMatch(lines.join("\n"), /docs\//,
     "仓内 docs/ 路径不得出现在地图里(ADR-0021)");
 });
 
-test("提示层:开场词 analyze 只注入资产地图，repo-docs 规则不再重复注入", () => {
+test("问题分析的开场与续聊只提示目录路径，其他阶段不注入", () => {
   const base = {
     id: "issue-1", scenario: "no_ticket", stage: "analyze",
     title: "对账差异", description: "", account: "dev",
@@ -258,8 +265,11 @@ test("提示层:开场词 analyze 只注入资产地图，repo-docs 规则不再
     },
   } as unknown as IssueSessionState;
   const prompt = issueFixedOpeningPrompt(base, {}, { tier: "3" });
-  assert.match(prompt, /业务知识地图/);
-  assert.match(prompt, /清结算 FAQ/);
+  assert.match(prompt, /business-modules\/INDEX\.md/);
+  assert.doesNotMatch(prompt, /清结算 FAQ|settlement-faq\.md/);
+  const resumed = issueResumePrompt(base, "继续分析");
+  assert.match(resumed, /business-modules\/INDEX\.md/);
+  assert.doesNotMatch(resumed, /清结算 FAQ|settlement-faq\.md/);
   assert.doesNotMatch(prompt, /置信度中等/,
     "docs 分层已收口到 repo-docs skill，避免每回合重复注入");
   assert.doesNotMatch(prompt, /repo\/origin\/docs\//,
@@ -268,6 +278,6 @@ test("提示层:开场词 analyze 只注入资产地图，repo-docs 规则不再
   // repo-docs skill 承担，不在开场词常驻。
   const prep = { ...base, stage: "prep_repo" } as IssueSessionState;
   const prepPrompt = issueFixedOpeningPrompt(prep, {}, { tier: "3" });
-  assert.doesNotMatch(prepPrompt, /业务知识地图/);
+  assert.doesNotMatch(prepPrompt, /business-modules\/INDEX\.md/);
   assert.doesNotMatch(prepPrompt, /置信度中等/);
 });

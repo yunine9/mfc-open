@@ -9,14 +9,14 @@ import { Input } from "./components/ui/input";
 import { confirmDialog } from "./ConfirmDialog";
 
 const scopes = { local: "本仓相关位置", general: "本仓通用", platform: "跨仓通用", one_off: "仅检索参考" };
-export function MemoryBoard({ onOpenTask }: { onOpenTask?: (taskId: string) => void }) {
+export function MemoryBoard({ onOpenTask, initialSearch = location.search }: { onOpenTask?: (taskId: string) => void; initialSearch?: string }) {
   const [insights, setInsights] = useState<MemoryInsights>();
   const [error, setError] = useState("");
   const [focusError, setFocusError] = useState("");
-  const [tab, setTab] = useState("pending");
+  const [tab, setTab] = useState(() => new URLSearchParams(initialSearch).get("kbReview") === "all" ? "all" : "pending");
   const [scopeFilter, setScopeFilter] = useState("all");
   const [query, setQuery] = useState("");
-  const [sourceTask, setSourceTask] = useState(() => new URLSearchParams(location.search).get("source_task") ?? "");
+  const [sourceTask, setSourceTask] = useState(() => new URLSearchParams(initialSearch).get("source_task") ?? "");
   const [selected, setSelected] = useState<{ record: MemoryRecord; content: string }>();
   const [dirty, setDirty] = useState(false);
   const [opening, setOpening] = useState(false);
@@ -60,7 +60,7 @@ export function MemoryBoard({ onOpenTask }: { onOpenTask?: (taskId: string) => v
     && (tab === "all" || (tab === "rejected" ? row.archived || row.withdrawn || row.superseded_by || row.review?.status === "rejected" : (row.review?.status ?? "pending") === tab))
     && (tab !== "pending" || row.can_review)
     && (!query.trim() || `${row.trigger} ${row.conclusion} ${row.repo}`.includes(query.trim()))), [insights, sourceTask, tab, query, scopeFilter]);
-  const { pending } = memoryCounts(insights?.memories ?? []);
+  const { pending } = memoryCounts((insights?.memories ?? []).filter(row => !sourceTask || row.task === sourceTask));
   const currentPage = Math.min(page, Math.max(0, Math.ceil(rows.length / 10) - 1));
   async function dismiss() { if (dirty && !await confirmDialog({ title: "尚未保存的编辑将被放弃，继续吗？", danger: true })) return; clearFocus(); }
   async function open(id: string) {

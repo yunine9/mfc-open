@@ -18,6 +18,7 @@ import { gzipSync } from "node:zlib";
 import { randomUUID } from "node:crypto";
 
 export type AuditLevel = "debug" | "info" | "warn" | "error";
+export const ISSUE_AUDIT_DIR = "audit";
 
 export interface AuditEntry {
   /** 稳定事件标识(代码协议,命名 <域>.<动作>)。 */
@@ -92,7 +93,7 @@ export function sessionAudit(
   name: string,
   entry: AuditEntry,
 ): void {
-  appendAudit(join(issueRoot, "audit", `${name}.jsonl`), {
+  appendAudit(join(issueRoot, ISSUE_AUDIT_DIR, `${name}.jsonl`), {
     issue_id: issueId, ...entry,
   });
 }
