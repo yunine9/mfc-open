@@ -8,6 +8,7 @@
 | 编译后的 `web/dist/`、浏览器 | `server.ts`、`humanGate.ts` | 缺少前端构建产物时，浏览器显示构建命令。服务运行时若无人答卡，任务停在当前审批，重启后可以继续处理。 |
 | OpenAI 兼容的流式 Chat Completions、工具调用，`OPENAI_MODEL`、`OPENAI_API_KEY`、`OPENAI_BASE_URL` | `executionRuntime.ts`、`sessionDriver.ts` | URL 默认 `https://api.openai.com/v1`。模型名或密钥为空时启动报错。服务商不可用或拒绝密钥时，任务无法完成编码。 |
 | Git CLI、本地 shell 和目标仓的读写权限 | `repositoryAddress.ts`、`kernelDelivery.ts`、`hostGitSandbox.ts`、`taskService.ts` | 下单先探测仓库。没有可访问的仓不会创建任务。基线留空使用远端默认分支。推送遭拒保留本地提交和审批记录，远端恢复后可重试。 |
+| 可选的本地搜索工具 `rg`、`fd` | `executionRuntime.ts`、`sessionDriver.ts` | SDK 只使用已安装的工具。缺少工具时，编码会话仍可用 `git grep` 搜索内容、用 `git ls-files` 列出已跟踪文件。 |
 | HTTPS 私有仓凭据 | `auth.ts`、`hostGitSandbox.ts` | 本地仓和可匿名访问的操作可直接运行。需要鉴权时使用「个人设置」中的 Git 凭据。 |
 | `GIT_AUTHOR_NAME`、`GIT_AUTHOR_EMAIL`、全局 Git 身份 | `executionRuntime.ts` | 两项分别回退到全局 `user.name`、`user.email`，最后使用 `dev`、`dev@localhost`。 |
 | `MFC_WEB_PASSWORD`、监听地址和可写的数据目录 | `executionRuntime.ts`、`auth.ts`、`instanceLock.ts` | 首次启动生成并打印密码。默认监听 `127.0.0.1:8787`，数据放在仓根 `.tasks/`。可用 `--port`、`--data` 覆盖。重启沿用账号和审批账本。 |

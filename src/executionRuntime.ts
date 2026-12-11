@@ -19,6 +19,8 @@ import {
   TaskService,
 } from "./taskService.ts";
 
+// 使用本机搜索工具，跳过 SDK 的工具下载和在线目录刷新。配置的模型 API 仍正常调用。
+process.env.PI_OFFLINE = "1";
 muzzleBrokenPipes();
 const { values } = parseArgs({ options: { data: { type: "string" }, port: { type: "string" } } });
 const port = Number(values.port ?? 8787);

@@ -19,14 +19,20 @@ flowchart LR
 
 ### 安装与配置
 
+从团队 Git 服务或本地仓库克隆工作台。已有源码包可直接进入解压目录。
+
 ```sh
-git clone https://github.com/yunine9/mfc-open.git
-cd mfc-open
+printf '工作台仓库地址：'; IFS= read -r source_repo && git clone -- "$source_repo" mfc-open && cd mfc-open
+```
+
+在源码根目录安装依赖并构建：
+
+```sh
 cp .env.example .env
 npm ci && npm ci --prefix web && npm run build --prefix web
 ```
 
-`.env` 的 DeepSeek 配置示例
+在 `.env` 填写可访问的模型网关，以下为 DeepSeek 示例。
 
 ```dotenv
 OPENAI_BASE_URL=https://api.deepseek.com
@@ -41,7 +47,7 @@ npm run serve
 ```
 
 1. 登录[本地工作台](http://127.0.0.1:8787)。账号 `dev`，初始密码见终端。
-2. 点 **发起新任务**，填写名称、需求和仓库（本地绝对路径或可推送的 HTTPS 地址）。基线留空即用默认分支。
+2. 点 **发起新任务**，填写名称、需求和仓库（本地绝对路径或团队 Git 服务的 HTTPS 克隆地址）。基线留空即用默认分支。
 3. 在右侧依次批准规格和设计。编码完成后，核对分支与 SHA，选 **确认推送**，点 **提交决定**。
 
 <details>

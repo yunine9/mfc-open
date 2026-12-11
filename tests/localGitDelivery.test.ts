@@ -175,3 +175,31 @@ test("新安装通过 Web 下单和审批，OpenAI 工具调用修改代码，�
   assert.equal(task.delivery.mr_url, undefined);
   await stop(); await start(); assert.equal((await api(path)).status, "completed");
 });
+
+test("缺少本地搜索工具时，服务不会向外部仓库请求下载", t => {
+  const dir = mkdtempSync(join(tmpdir(), "mfc-local-search-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // 在独立进程启动真实入口，让 SDK 使用空 HOME 和 PATH。记录下载尝试，即使请求失败也能发现。
+  const probe = `
+    import assert from "node:assert/strict";
+    let requests = 0;
+    globalThis.fetch = async () => {
+      requests++;
+      throw new Error("网络不可用");
+    };
+    await import("./src/serve.ts");
+    const { createGrepTool, createFindTool } = await import("@earendil-works/pi-coding-agent");
+    for (const tool of [createGrepTool(process.cwd()), createFindTool(process.cwd())]) {
+      await assert.rejects(tool.execute("probe", { pattern: "example" }), /not available/);
+    }
+    assert.equal(requests, 0, "缺少可选工具时不应访问网络");
+    process.kill(process.pid, "SIGTERM");
+  `;
+  execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", probe,
+    "--", "--data", dir, "--port", "0"], {
+    env: { HOME: dir, PATH: dir, OPENAI_API_KEY: "fixture", OPENAI_MODEL: "fixture",
+      OPENAI_BASE_URL: "http://127.0.0.1:1/v1", MFC_WEB_PASSWORD: "fixture-password" },
+    timeout: 30_000,
+    stdio: "pipe",
+  });
+});
