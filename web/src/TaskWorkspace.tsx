@@ -550,9 +550,10 @@ export function TaskWorkspace({
 }) {
   // 旧任务、纯会话和非内核提问没有 approval_subject 元数据；此时需求
   // 原文是唯一保证存在的证据，不能默认打开一个空的产出文档面板。
-  const recommendedMaterialView = task.waiting?.recommended_view
+  const published = task.status === "completed" ? task.delivery?.git_push : undefined;
+  const recommendedMaterialView = published ? "source" : task.waiting?.recommended_view
     ?? (task.parent_task_id ? "doc"
-      : task.requirement_graph?.stage === "confirmed" ? "chain" : "source");
+      : demo && task.requirement_graph?.stage === "confirmed" ? "chain" : "source");
   const [items, setItems] = useState<ArtifactMeta[]>();
   const overallStoryPublished = !task.parent_task_id && !!items?.some(item => item.name === OVERALL_STORY_ARTIFACT && item.story_published);
   const [unavailable, setUnavailable] = useState("");
@@ -850,6 +851,10 @@ export function TaskWorkspace({
   }
 
   function openMaterial(view: MaterialView, diagram: "decomposition" | "architecture" = "architecture") {
+    if (view === "chain" && diagram === "architecture" && !demo && !overallStoryPublished && !task.parent_task_id) {
+      view = architectureStoryName ? "doc" : "source";
+      if (architectureStoryName) setActive(architectureStoryName);
+    }
     if (view !== "diff" && changePeriod) selectChangePeriod();
     if (view === "chain") setDemoDiagram(diagram);
     if (view !== "doc") {
@@ -936,9 +941,7 @@ export function TaskWorkspace({
     loadedMaterialKey.current = "";
     setDiffFileLoading(false);
     setDiffFileError("");
-    setMaterialView(task.waiting?.recommended_view
-      ?? (task.parent_task_id ? "doc"
-        : task.requirement_graph?.stage === "confirmed" ? "chain" : "source"));
+    setMaterialView(recommendedMaterialView);
     setWorkspaceView(defaultWorkspaceView(task));
     setMaterialsFullscreen(false);
     setMaterialSearchOpen(false);
@@ -2245,7 +2248,7 @@ export function TaskWorkspace({
                     className={`h-auto flex-none task-demo-artifact${materialTabOn("chain") && demoShowsDecomposition ? " on" : ""}`}>
                     <span>需求拆分</span>
                   </TabsTrigger>}
-                  {(hasRequirementGraph || hasArchitectureStory) && <TabsTrigger value="chain"
+                  {(overallStoryPublished || (!!task.parent_task_id && hasArchitectureStory) || (demo && (hasRequirementGraph || hasArchitectureStory))) && <TabsTrigger value="chain"
                     className={`h-auto flex-none${materialTabOn("chain") && !demoShowsDecomposition ? " on" : ""}${demo?.phase === "写设计" ? " task-demo-artifact" : ""}`}>
                     <span>架构图</span>
                   </TabsTrigger>}
@@ -2424,6 +2427,13 @@ export function TaskWorkspace({
               ? <div className="utility-note">当前工作区没有代码改动。</div>
               : materialView === "source" ? (
               <>
+              {published && <section aria-label="Git 推送回执" className="mb-4 rounded-lg border border-(--line) bg-(--surface-soft) p-4">
+                <h3 className="mb-2 font-semibold">已推送到工作分支</h3>
+                <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+                  <dt>分支</dt><dd><code>{published.ref?.replace(/^refs\/heads\//, "") ?? task.delivery?.source_branch}</code></dd>
+                  <dt>提交</dt><dd><code className="break-all">{published.sha}</code></dd>
+                </dl>
+              </section>}
               {!!task.requirement_document?.sources?.length && <section aria-label="需求原始文件" className="mb-4 rounded-lg border border-line bg-surface-2 p-3 text-sm">
                 <strong>{task.requirement_document.sources.length} 份原始文件</strong>
                 <p className="mt-1 text-xs text-muted-foreground">全部资料共同构成下方当前需求；批注修改保留在当前需求中，原文件可下载核对。</p>

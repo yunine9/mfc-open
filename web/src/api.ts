@@ -1175,7 +1175,7 @@ export interface TaskSummary {
     last_error?: string;
   };
   delivery?: {
-    git_push?: { sha: string };
+    git_push?: { sha: string; ref?: string };
     source_branch?: string;
     target_branch?: string;
     initial_mr?: { url: string; head?: string; base?: string };
