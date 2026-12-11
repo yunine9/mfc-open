@@ -4,7 +4,7 @@ import { KNOWLEDGE_WRITING_GUIDANCE } from "./knowledgeWritingGuidance.ts";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { memoryAccessible, type MemoryRecord, type MemoryScope } from "./taskMemory.ts";
-import type { MemorySearchHit } from "./memorySidecar.ts";
+import type { MemorySearchHit } from "./knowledgeIndex.ts";
 
 export interface MemoryToolBackend {
   repo: string;

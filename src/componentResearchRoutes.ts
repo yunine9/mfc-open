@@ -100,7 +100,7 @@ export async function componentResearchRoute(
       }
       if (request.method === "POST" && parts[1] && parts[2] === "publish" && !parts[3]) {
         const published = research.publish(parts[1], await readBody(request, 24 * 1024 * 1024), operator);
-        service.prepareKnowledgeIndex();
+
         return json(response, 200, published);
       }
       if (request.method === "POST" && parts[1] && ["stop", "delete", "retry", "reextract"].includes(parts[2])) {

@@ -4,28 +4,18 @@ import { resolveICodeModelBinding } from "./icodeModelBinding.ts";
 import {
   availableUtGenerationMethod, DEFAULT_BUILD_CACHE_MAX_GB, DEFAULT_BUILD_CACHE_RETENTION_DAYS,
   DEFAULT_REPAIR_ROUNDS, DEFAULT_WORKSPACE_RETENTION_DAYS, discussionKeyFromParts, latestBuildMilestone, personalTaskLink, removeTaskTree,
-  reviewTaskLink, taskHostSkillsDir, taskTitle, undeliveredInterrupts, userFacingDeliveryFailure, waitingTaskDetail,
-} from "./taskServiceHelpers.ts";
-export {
-  availableUtGenerationMethod, DEFAULT_BUILD_CACHE_MAX_GB, DEFAULT_BUILD_CACHE_RETENTION_DAYS,
-  DEFAULT_REPAIR_ROUNDS, DEFAULT_WORKSPACE_RETENTION_DAYS, userFacingDeliveryFailure,
+  reviewTaskLink, taskHostSkillsDir, taskTitle, undeliveredInterrupts, waitingTaskDetail,
 } from "./taskServiceHelpers.ts";
 import { deliveryUnitBrief } from "./deliveryUnitBrief.ts";
 import { dataIntegrityNotices } from "./dataIntegrity.ts";
 import type {
   TaskServiceOptions, TaskCommandContainer, TaskContainerFactoryInput, SystemCheckResult,
 } from "./taskHostOptions.ts";
-export type {
-  TaskServiceOptions, TaskCommandContainer, TaskContainerFactoryInput, TaskContainerFactory,
-  SystemCheckStatus, SystemCheckItem, SystemCheckResult,
-} from "./taskHostOptions.ts";
 import type {
   TaskState, PrePushBuildWaiter, PipelineAttestation, UserInterventionReconciliation, GitPushReceipt,
 } from "./taskRuntimeState.ts";
-export type { TaskState } from "./taskRuntimeState.ts";
 import { normalizeDecisionSubmission, type DecisionSubmission } from "./taskDecisionSubmission.ts";
 import { finishOwnerMessages, markOwnerFeedbackForUnreviewedHead, ownerFeedbackSource, ownerMessagesForRecovery, rememberOwnerMessage, removeLegacyOwnerMessage, restorePendingMainSteers, savePendingMainSteers } from "./taskOwnerMessages.ts";
-export type { DeliveryCompileAction, DecisionSubmission } from "./taskDecisionSubmission.ts";
 import { REPAIR_CROSS_REPO_SEARCH } from "./repairCrossRepoSearch.ts";
 import { PRESERVE_PIPELINE_REPAIR_BEHAVIOR } from "./pipelineRepairGuidance.ts";
 import { fixedDocumentReceipt, taskDiagramTool, verifyDiagramReceipts } from "./taskDiagramCheck.ts";
@@ -48,21 +38,16 @@ import {
 import { parseRequirementProjectionSources, validateRequirementProjection,
   REQUIREMENT_ASSESSMENT_EXAMPLE, REQUIREMENT_UNIT_EXAMPLE,
 } from "./requirementProjection.ts";
-export type { RequirementRepositoryAssessment, RequirementDependency } from "./requirementProjection.ts";
 import type {
   CrossRepositoryUpdate, PrePushRuntimeState, PushReviewPresentation, RequirementGraph,
   RequirementRepository, SplitEscalation, TaskDeletionResult, TaskProgress, TaskStatus, TaskSummary,
 } from "./taskSummary.ts";
-export type {
-  CrossRepositoryUpdate, PrePushRuntimeState, PushReviewPresentation, RequirementGraph,
-  RequirementRepository, SplitEscalation, TaskDeletionResult, TaskProgress, TaskStatus, TaskSummary,
-};
 import { runCodecheckPrepush } from "./codecheckPrepush.ts";
 import { resolveThinkingLevel, type ThinkingLevel } from "./agentThinking.ts";
 import { isReviewTaskEnded } from "./reviewParticipation.ts";
 import { runCodecheckSkillSession } from "./codecheckSkillSession.ts";
 import { createContainerBashOperations } from "./issueFlow/containerBash.ts";
-import { assertNoCodecheckCommits, CodecheckArtifactCommitError } from "./codecheckArtifacts.ts";
+import { assertNoCodecheckCommits } from "./codecheckArtifacts.ts";
 import { storeTaskAttachment, taskAttachment, taskAttachmentContext, materializeTaskAttachments } from "./taskAttachments.ts";
 import type { IncomingMessage } from "node:http";
 import { resolveBusinessModuleId, resolveBusinessModuleRef } from "./businessModuleIdentity.ts";
@@ -86,18 +71,17 @@ import { validateRepositoryAddress } from "./repositoryAddress.ts";
 import { applyGitCommitIdentity, gitCommitIdentityConfigs } from "./gitCommitIdentity.ts";
 import { DeliveryExperiences } from "./deliveryExperience.ts";
 import { DeliverySummaries, deliveryReportView } from "./deliverySummary.ts";
-import { DeliveryImprovements, initializeImprovementPolicy, readImprovementPolicy, updateImprovementPolicy } from "./deliveryImprovement.ts";
+import { DeliveryImprovements, readImprovementPolicy, updateImprovementPolicy } from "./deliveryImprovement.ts";
 import { memoryFeedbackEvidence } from "./memoryFeedback.ts";
 import { progressAdvanced, taskProgressTimestamp } from "./taskProgressTime.ts";
 import type { ComponentRepository } from "./componentRepositories.ts";
 import { distinctReviewNotes, importStoredExternalReviews, mrFeedbackNote, notifyExternalReviews, unmatchedMrFeedback } from "./externalReviewInbox.ts";
 import { awaitTaskDeliveryAnalytics, buildDeliveryAnalysis, observeDeliveryCode, recordDeliveryPublication } from "./deliveryAnalytics.ts";
 import { resolveProductBranch } from "./configurationCenter.ts";
-import { createMemoryContext, type MemoryContextMode } from "./memoryContext.ts";
 import { repositoryIdentity } from "./knowledgeAssetModel.ts";
 import { applyEarlyStart, previewEarlyStart, refreshDependencyQueue, createTicketConflictLookup, scheduledGraphDependencies, runnableQueuePositions, dependencyScheduleContext, type EarlyStartInput } from "./dependencyScheduling.ts";
 import { resumePrePushVerification } from "./prepushRecovery.ts";
-import { fetchMrDiscussions, observeMrDiscussions, discussionRevision, discussionKey, type DiscussionItem, type DiscussionFetch } from "./mrDiscussions.ts";
+import { fetchMrDiscussions, observeMrDiscussions, discussionRevision, type DiscussionItem, type DiscussionFetch } from "./mrDiscussions.ts";
 import { MrReplyNeedsReview, postMrDiscussionReply } from "./mrDiscussionReply.ts";
 import { reconcileRemoteDelivery, remoteDeliveryAllowsProceed, observePublishedBranch, mergedIncludesLocalHead, needsRemoteRecovery, type RemoteReconcileHost } from "./remoteDeliveryReconcile.ts";
 import { confirmsRequirementGraph, REQUIREMENT_GRAPH_APPROVE, isMainTaskDelivery, isRequirementGraphConfirmation } from "./requirementDecisionContract.ts";
@@ -112,11 +96,9 @@ import { historicalPipelineFeedback, readTaskPipelineRun, recordedPipelineRun, p
 import { deliveryMrIid } from "./mrImportTypes.ts";
 import { verificationIsObservationOnly, verificationOwner } from "./taskVerificationControl.ts";
 import { taskTestHandoff } from "./taskTestGuidance.ts";
-import { previousPublicationRunId, publicationScope, receiptTargetsRepository, reconcilePublicationRun, sameBranchCommit, samePublication } from "./taskPublicationScope.ts";
+import { previousPublicationRunId, publicationScope, reconcilePublicationRun, sameBranchCommit, samePublication } from "./taskPublicationScope.ts";
 import { watchTaskPipeline } from "./taskPipelineWatch.ts";
 import { deliveryQueryRetryNotice, nextDeliveryQueryRetry } from "./deliveryQueryRetry.ts";
-import { requestPublishedPipeline, StaleTaskPublicationError } from "./taskPipelinePublication.ts";
-import { type PipelineRun } from "./pipelineClient.ts";
 import { readResourceBlocks } from "./repositoryResourcePolicy.ts";
 import { orderedRecord, decisionRequestDigest } from "./decisionRequestDigest.ts";
 import { HOST_PUSH_CHOICE_EFFECTS, HOST_PUSH_CONFIRM_STEP, LEGACY_HOST_PUSH_REPAIR, legacyPushAdjustmentSelected, legacyPushAdjustmentText } from "./taskPushConfirmation.ts";
@@ -136,6 +118,21 @@ import { OverallStoryCoordinator } from "./overallStory.ts";
 import { OVERALL_STORY_ARTIFACT, currentStoryFile, readCurrentStory, readStoryState, syncPublishedStoryCopy } from "./overallStoryStore.ts";
 import { readStoryOutput, runOverallStorySession } from "./overallStoryAgent.ts";
 import { auxiliarySessionEpoch, hasAuxiliarySessions, trackAuxiliarySession, untrackAuxiliarySession, abortAuxiliarySessions, interruptWarmupReceipt } from "./auxiliarySessions.ts";
+export {
+  availableUtGenerationMethod, DEFAULT_BUILD_CACHE_MAX_GB, DEFAULT_BUILD_CACHE_RETENTION_DAYS,
+  DEFAULT_REPAIR_ROUNDS, DEFAULT_WORKSPACE_RETENTION_DAYS, userFacingDeliveryFailure,
+} from "./taskServiceHelpers.ts";
+export type {
+  TaskServiceOptions, TaskCommandContainer, TaskContainerFactoryInput, TaskContainerFactory,
+  SystemCheckStatus, SystemCheckItem, SystemCheckResult,
+} from "./taskHostOptions.ts";
+export type { TaskState } from "./taskRuntimeState.ts";
+export type { DeliveryCompileAction, DecisionSubmission } from "./taskDecisionSubmission.ts";
+export type { RequirementRepositoryAssessment, RequirementDependency } from "./requirementProjection.ts";
+export type {
+  CrossRepositoryUpdate, PrePushRuntimeState, PushReviewPresentation, RequirementGraph,
+  RequirementRepository, SplitEscalation, TaskDeletionResult, TaskProgress, TaskStatus, TaskSummary,
+};
 /**
  * 任务编排(主 spec §5.2 的任务 API + 流程编排两个模块的骨架)。
  *
@@ -149,12 +146,8 @@ import { auxiliarySessionEpoch, hasAuxiliarySessions, trackAuxiliarySession, unt
 
 import { taskAgentMaterialInstructions, prepareReviewReplyFile, repairTaskAgentFileOwnership } from "./taskAgentFiles.ts";
 import { createRequirementAnalysisGateContract } from "./requirementAnalysisGate.ts";
-export { createRequirementAnalysisGateContract } from "./requirementAnalysisGate.ts";
 import {
-  accessSync,
-  appendFileSync,
   chmodSync,
-  constants,
   cpSync,
   existsSync,
   lstatSync,
@@ -165,12 +158,10 @@ import {
   renameSync,
   rmSync,
   writeFileSync,
-  openSync, fsyncSync, closeSync,} from "node:fs";
-import { rm as removeDirectory } from "node:fs/promises";
-import { readAppendOnlyJsonl } from "./jsonlTailRepair.ts";
+  openSync, fsyncSync, closeSync,
+} from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { tmpdir } from "node:os";
 import { listTaskSkills, type TaskSkillsResult } from "./taskSkills.ts";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { hostSkillNames } from "./hostSkillRuntime.ts";
@@ -190,26 +181,20 @@ import {
   type AnnotationOperation,
   type AnchorCheck,
   type AnnotationInput,
-  type SentVia,
 } from "./annotations.ts";
 import {
   MemoryError,
   MemoryStore,
-  memoryAccessible,
   repoSlug,
   type MemoryInput,
   type MemoryRecord,
   type MemoryInsights,
   type MemoryRepoInsight,
-  type MemoryStats,
   EMPTY_STATS,
   memoryWeight,
 } from "./taskMemory.ts";
-import { MemorySidecar, DEFAULT_MEMORY_BUDGETS, type MemorySearchHit } from "./memorySidecar.ts";
-import { createMemoryTools, memoryContextQuery, resolveMemoryHits } from "./memoryTools.ts";
 import { KnowledgeSearch, resolveKnowledgeModules, type KnowledgeContext } from "./knowledgeSearch.ts";
 import { withKnowledgeIndexHealth } from "./knowledgeIndexHealth.ts";
-import { createKnowledgeTool } from "./knowledgeTools.ts";
 import { ComponentKnowledgeConsumption } from "./componentKnowledgeConsumption.ts";
 import { ComponentPlan } from "./componentPlan.ts";
 import type { TaskDeliverySummary } from "./taskDeliverySummary.ts";
@@ -223,12 +208,6 @@ import { deliveryCommitTree } from "./deliveryCommitTree.ts";
 import { prepareMainTaskDelivery, mainTaskDeliveryContext } from "./requirementSingleDelivery.ts";
 import { ANALYSIS_REPOSITORY_CHOICES, ANALYSIS_REPOSITORY_STEP, analysisRepositoryDecision, analysisRepositoryName,
   appendAnalysisRepositories, createAnalysisRepositoryTool, pendingAnalysisRepositories, prepareAnalysisRepositories } from "./requirementAnalysisRepositories.ts";
-import {
-  dirname as pathDirname,
-  isAbsolute as pathIsAbsolute,
-  relative as pathRelative,
-  sep as pathSep,
-} from "node:path";
 import {
   annotationClosure,
   annotationClosures,
@@ -249,7 +228,7 @@ import {
   type WorkspaceReviewReceipt,
 } from "./feedbackPolicy.ts";
 import {
-  describeDirtyPaths, listedPaths, normalizedDeliveryPaths, samePaths,
+  describeDirtyPaths, normalizedDeliveryPaths, samePaths,
 } from "./pushReviewPolicy.ts";
 import {
   DeliveryOutbox,
@@ -271,13 +250,26 @@ import {
   reviewDocumentFiles,
   type DeliveryRevisionComparison,
 } from "./artifacts.ts";
-import { KernelHost } from "./kernelHost.ts";
 import {
   bootstrapTsRequirementFlow,
-  createRequirementFlowTools, checkTsStageConfirmation, prepareTsStageQuestion, projectTsRequirementProgress, requirementQuestionForDisplay,
-  tsStageChoiceEffects, tsStageConfirmationContext, tsStageDecision, TS_REQUIREMENT_PHASE_NAMES,
-  isTsRequirementFlowEnabled,
-  assertSafeTicketSegment, createTsAnalysisOutputTool, inferTaskFlowEngine, initializeNextTsDelivery, tsBranchCheckoutArgs, tsContinuationHasStarted,
+  writeTsFlowState,
+  recordTsPublishedPush,
+  createRequirementFlowTools,
+  checkTsStageConfirmation,
+  prepareTsStageQuestion,
+  projectTsRequirementProgress,
+  requirementQuestionForDisplay,
+  tsStageChoiceEffects,
+  tsStageConfirmationContext,
+  tsStageDecision,
+  TS_REQUIREMENT_PHASE_NAMES,
+  deriveTsDeliveryBranch,
+  assertSafeTicketSegment,
+  createTsAnalysisOutputTool,
+  inferTaskFlowEngine,
+  initializeNextTsDelivery,
+  tsBranchCheckoutArgs,
+  tsContinuationHasStarted,
   tsWorkspaceReviewBatches,
   readTsFlowState,
   recordTsPipelineEvidence,
@@ -295,16 +287,13 @@ import {
   stepReviewSurface,
   preselectedWorkflow,
   workflowChoices,
-  workflowLabel,
   type StepChoiceEffect,
-  kernelSpecsTruth,
 } from "./kernelChoices.ts";
 import {
   hasStructuralWorkflowProjectionMismatch,
   readCurrentExecutionPlanReading,
   readCurrentExecutionPlanReadingAsync,
   type ExecutionPlanReading,
-  readExecutionPlaybookOptions,
   type ExecutionPlaybookOption,
 } from "./executionPlan.ts";
 import {
@@ -335,6 +324,7 @@ import {
   probeDeliveryPlatform,
   type DeliveryPlatformCheck,
 } from "./deliveryPlatformProbe.ts";
+export { createRequirementAnalysisGateContract } from "./requirementAnalysisGate.ts";
 
 import {
   AGENT_REQUIREMENT_DOCUMENT,
@@ -363,7 +353,6 @@ import {
   storeRequirementSources,
   type RequirementSource,
 } from "./requirementMaterials.ts";
-import { readJson } from "./jsonBody.ts";
 import { withRemoteReadTimeout } from "./remoteReadTimeout.ts";
 import { fetchMrGates } from "./mrGateClient.ts";
 import {
@@ -376,7 +365,7 @@ import type {
 } from "./notifier.ts";
 import { EventLog, type SemanticEvent } from "./semanticEvents.ts";
 import { DisplayEventReader, annotationReply } from "./displayEvents.ts";
-import { pushWithFreshBranch, rejectedByBranchAdvance, RemoteBranchAdvancedError, RemoteBranchBusyError } from "./pushRace.ts";
+import { rejectedByBranchAdvance, RemoteBranchAdvancedError } from "./pushRace.ts";
 import {
   buildActivity, readActivityEvents, type ActivityView,
 } from "./activity.ts";
@@ -412,7 +401,6 @@ import {
   repairContainerTaskGitOwnership,
 } from "./containerOwnership.ts";
 import { prepareContainerHostPathsAsync } from "./containerOwnershipBackground.ts";
-import type { ExternalAction } from "./projection.ts";
 import { knowledgeIndexHasForegroundRequests, SystemCheckTrace } from "./runtimeDiagnostics.ts";
 import { runDeploymentCheck } from "./deploymentSystemCheck.ts";
 import { personalLaneChoice, resolveModelConfig, type ResolvedModelConfig } from "./modelResolution.ts";
@@ -448,7 +436,6 @@ import {
   type KernelFeedbackBatch,
 } from "./kernelDelivery.ts";
 import { kernelPhases, type KernelPhaseVocabulary } from "./kernelPhases.ts";
-import { discoverKernelRoot } from "./kernelDiscovery.ts";
 import {
   ContinuousReviewMigrationError,
   migrateContinuousReviewTask,
@@ -469,8 +456,6 @@ import {
 import { listBusinessModules, readBusinessModule, readBusinessKnowledgeAsset } from "./businessModuleLibrary.ts";
 import {
   materializeBusinessModuleKnowledge,
-  copyBusinessModuleSnapshots,
-  snapshotBusinessModules,
   type MaterializedBusinessModuleKnowledge,
   type SelectedBusinessModule,
 } from "./businessModuleRuntime.ts";
@@ -480,7 +465,6 @@ import {
   type RepositoryProfile,
 } from "./repositoryProfiles.ts";
 import {
-  effectiveLaunchKnowledgeSelections,
   previewLaunchKnowledge,
   type LaunchKnowledgePreview,
   type LaunchKnowledgePreviewInput,
@@ -489,7 +473,6 @@ import {
   TaskRepositoryLaunch, type RepositoryProbeInput, type RepositoryProbeResponse,
   type RepositorySkillCatalogInput, type RepositorySkillCatalogResponse,
 } from "./taskRepositoryLaunch.ts";
-export type { RepositoryProbeResponse, RepositoryProbeResult, RepositorySkillCatalogResponse } from "./taskRepositoryLaunch.ts";
 import {
   KnowledgeTrace,
   knowledgeUsageSnapshot,
@@ -509,7 +492,7 @@ import {
   type HostSkillShelfEntry,
 } from "./hostSkillShelf.ts";
 import { materializeHostSkills } from "./hostSkillRuntime.ts";
-import { readHostSkillDocument, scanForSecrets, recoverSkillSubmissions, readSkillSubmissionPackage, SkillLibraryError } from "./hostSkillLibrary.ts";
+import { readHostSkillDocument, scanForSecrets, readSkillSubmissionPackage, SkillLibraryError } from "./hostSkillLibrary.ts";
 import {
   EXTRACTION_TIMEOUT_MS,
   buildExtractionMission,
@@ -526,15 +509,9 @@ import {
   requirementAnnotationInstructions,
   requirementReviewMission,
 } from "./requirementReviewAgent.ts";
+export type { RepositoryProbeResponse, RepositoryProbeResult, RepositorySkillCatalogResponse } from "./taskRepositoryLaunch.ts";
 
 import { GIT_TRANSFER_TIMEOUT_MS } from "./gitTransferBudget.ts";
-const MAX_REQUIREMENT_RECEIPTS_BYTES = 128 * 1024;
-
-/** 货架条目在读侧的完整形态:资产事实+效果账。 */
-export type DecoratedHostSkillShelf = HostSkillShelf & {
-  skills: Array<HostSkillShelfEntry
-    & { effect?: HostSkillEffect }>;
-};
 import {
   PrePushCommands,
   unfinishedPrePushTools,
@@ -573,7 +550,6 @@ import {
   PRE_PUSH_EXECUTION_SCHEMA,
   attestPrePushExecution,
   beginPrePushAttempt,
-  createPrePushVerification,
   failPrePushEnvironment,
   getReusablePushReceipt,
   observePrePushRevision,
@@ -596,7 +572,7 @@ import {
 } from "./commitPolicy.ts";
 import { continuationTarget, finalMrContinuationBlock } from "./finalMrContinuationPolicy.ts";
 import { applyFinalMrLink, refreshLinkedFinalMr } from "./taskFinalMrTracking.ts";
-import { captureOriginalMr, type FinalDeliveryMr } from "./taskFinalMr.ts";
+import { type FinalDeliveryMr } from "./taskFinalMr.ts";
 import { FinalMrSamples } from "./finalMrSamples.ts";
 import { readFinalDeliveryMr, normalizeRepairMrUrl } from "./mrImport.ts";
 import { HostGitSandbox, runGitProcess } from "./hostGitSandbox.ts";
@@ -607,7 +583,6 @@ import { rewriteTaskCommitGraph } from "./taskCommitRewrite.ts";
 import { TaskBranchSync, type BranchSyncRequest } from "./taskBranchSync.ts";
 import {
   classifyDeliveryFailure,
-  deliveryFailureMessage,
   FEEDBACK_RESULT_INVALID,
   FEEDBACK_RESULT_MISSING,
   heldForKernelUnavailable,
@@ -661,14 +636,12 @@ import {
 } from "./buildCache.ts";
 import { perRepoBuildCacheMounts } from "./buildCacheMounts.ts";
 import {
-  IssueEnvironmentVault,
-  type IssueEnvironmentInput,
   type IssueEnvironmentRef,
 } from "./issueEnvironment.ts";
 import {
   deliveryStopped, projectRepairStopped, projectStatusLabel, projectTaskFocus,
 } from "./taskFocus.ts";
-import { MergeWorktreeBlockedError, NotFoundError, TaskControlError } from "./errors.ts";
+import { NotFoundError, TaskControlError } from "./errors.ts";
 import { createMergeRequest } from "./mrClient.ts";
 import { resolveModuleMrParticipants } from "./moduleMrParticipants.ts";
 import { MR_DESCRIPTION_STEP, askMrDescription, savedMrDescription } from "./mrDescription.ts";
@@ -698,6 +671,13 @@ import {
   type DeveloperAssistantAvailability,
   type DeveloperAssistantHandoff,
 } from "./developerAssistantHandoff.ts";
+const MAX_REQUIREMENT_RECEIPTS_BYTES = 128 * 1024;
+
+/** 货架条目在读侧的完整形态:资产事实+效果账。 */
+export type DecoratedHostSkillShelf = HostSkillShelf & {
+  skills: Array<HostSkillShelfEntry
+    & { effect?: HostSkillEffect }>;
+};
 
 const FINAL_MR_ASSISTANT_READ_ONLY = "已关联最终 MR，请在本地修改代码。任务完成后可按任务详情中的提示开始下一轮修改。";
 
@@ -709,10 +689,10 @@ const HARD_DELETE_STATUSES: readonly TaskStatus[] = [
 const CLOUD_EXECUTION_CONTRACT = {
   schema: "mae-flow-execution/1",
   host: "cloud",
-  compile: "pipeline",
+  compile: "local",
   ut_write: "agent",
-  ut_run: "pipeline",
-  codecheck: "pipeline",
+  ut_run: "local",
+  codecheck: "local",
   git_push: "host",
 } as const;
 
@@ -720,6 +700,10 @@ const MERGE_CONTAINER_IDLE_MS = 5 * 60_000;
 
 /** push 前确认卡的云端原生步骤名与选项原文。步骤不在内核流程里,
  * stepReviewSurface 对未知步骤默认给 "diff"，只读展示实际改动。 */
+const GIT_PUBLISH_STEP = "cloud_git_publish";
+const GIT_PUBLISH_QUESTION = "将本次提交推送到工作分支？";
+const PUBLISH_APPROVE = "确认推送";
+const PUBLISH_REWORK = "退回修改";
 const CLOUD_PUSH_CONFIRM_STEP = "cloud_push_confirm";
 const PUSH_CONFIRM_ACCEPT = "确认推送";
 const PUSH_CONFIRM_REWORK = "需要调整代码";
@@ -861,6 +845,7 @@ export class TaskService {
         }
       },
       run: (task, job) => {
+        if (!this.options.host?.kernelRoot) throw new TaskControlError("未配置独立整体 Story 模板");
         const modelBundle = this.sessionModels(task, "auto");
         return runOverallStorySession(task, job, {
           taskId: task.summary.id, workspace: task.summary.workspace,
@@ -871,20 +856,8 @@ export class TaskService {
         });
       },
     });
-    // 只从本次启用之后的完成交付开始自动分析，不批量补跑旧任务。
-    try { initializeImprovementPolicy(options.dataDir); } catch (error) { options.log?.(`自动交付分析设置未保存：${String(error)}`); }
-    this.knowledgeTaskCapacity.register(() => this.extractionRunning.size, () => this.pumpSkillExtraction());
     this.reviews = new ReviewStore(join(options.dataDir, "reviews.jsonl"),
       (id) => isReviewTaskEnded(this.tasks.get(id)?.summary.status));
-    this.refreshKnowledgeIndexSetting();
-    // 沉底扫描(§6):起服务后稍等一会儿做一次,之后每天一次。旁路,
-    // 失败只记日志;只碰一年以上从未用过、或失锚半年以上的记录。
-    this.memorySweepTimer = setTimeout(() => {
-      this.sweepMemoryArchive();
-      this.memorySweepTimer = setInterval(() => this.sweepMemoryArchive(), 24 * 3_600_000);
-      this.memorySweepTimer.unref?.();
-    }, 30_000);
-    this.memorySweepTimer.unref?.();
     // 被彻底删除的最高编号不能在重启后复用；否则旧通知/浏览器收藏会
     // 悄悄指向一张毫不相关的新任务。水位单独留在 dataDir，不属于任
     // 何任务历史，因此硬删除不会碰它。
@@ -895,23 +868,7 @@ export class TaskService {
     } catch {
       // 旧部署没有水位文件；recover 会从仍在盘上的 task-N 补出起点。
     }
-    // 桌面通知只有 serve --desktop-notify 显式要了才开(它会设
-    // MAE_FLOW_DESKTOP_NOTIFY);其余一切宿主进程——测试、probe、pilot——
-    // 一律静音。少了这道闸,npm test 拉起真内核当裁判时会把用户的 mac
-    // 弹一串"需要你确认"(实锤弹过);环境变量随子进程继承,一处设置全链生效。
-    if (!process.env.MAE_FLOW_DESKTOP_NOTIFY) {
-      process.env.MAE_FLOW_NO_NOTIFY ??= "1";
-    }
-    // 服务启动即接续研究与平台发布，不等待用户首次打开知识页面。
-    this.getDomainKnowledgeExtraction();
-    this.getComponentResearch().recoverPublications();
-    this.bypass(undefined, "Skill 审核恢复", recoverSkillSubmissions(options.dataDir));
-    this.knowledgeRepositoryTimer = setTimeout(() => {
-      this.refreshKnowledgeRepositories();
-      this.knowledgeRepositoryTimer = setInterval(() => this.refreshKnowledgeRepositories(), 60_000);
-      this.knowledgeRepositoryTimer.unref?.();
-    }, 5_000);
-    this.knowledgeRepositoryTimer.unref?.();
+
   }
 
   async refreshDeliveryPlatformCheck(): Promise<DeliveryPlatformCheck | undefined> {
@@ -1264,11 +1221,7 @@ export class TaskService {
    * 业务状态；下次启动仍由 recover 按原来的 task.json 续跑。
    */
   async shutdown(): Promise<void> {
-    clearTimeout(this.knowledgePrepareTimer);
-    clearTimeout(this.knowledgeRepositoryTimer);
     this.knowledgeSearch?.stop();
-    this.memorySidecar?.stop();
-    if (this.memorySweepTimer) clearTimeout(this.memorySweepTimer);
     if (this.shutdownPromise) return this.shutdownPromise;
     this.shuttingDown = true;
     for (const task of this.tasks.values()) {
@@ -2551,7 +2504,7 @@ export class TaskService {
     if (this.activeSystemCheck) return this.activeSystemCheck;
     const trace = this.systemCheckTrace = new SystemCheckTrace(this.options.log);
     this.activeSystemCheck = Promise.resolve().then(() => this.runSystemCheck(trace)).then(check => {
-      const result = withKnowledgeIndexHealth(check, this.getKnowledgeSearch().indexHealth(), this.memorySidecar);
+      const result = withKnowledgeIndexHealth(check, this.getKnowledgeSearch().indexHealth());
       trace.finish({ overall: result.overall, checks: result.items.map(item => ({ key: item.key, status: item.status })) });
       return result;
     }, error => { trace.finish({ error: true }); throw error; }).finally(() => {
@@ -3052,8 +3005,7 @@ export class TaskService {
   /** 进度条的阶段词表:内核 flow/phases.json,随 kernel/ 快照发布;
    * 没配 host 时用本仓随发布的快照(serve 的内核发现规则同源)。 */
   private phaseVocabulary(): KernelPhaseVocabulary | undefined {
-    return kernelPhases(this.options.host?.kernelRoot
-      ?? discoverKernelRoot(resolve(process.cwd())));
+    return kernelPhases(this.options.host?.kernelRoot);
   }
 
   /** 需求流程读取当前阶段，旧流程继续读取内核面板脉冲。 */
@@ -3487,8 +3439,6 @@ export class TaskService {
   }
 
   private memoryStore?: MemoryStore;
-  private memorySidecar?: MemorySidecar;
-  private memorySweepTimer?: NodeJS.Timeout;
 
   private memories(): MemoryStore {
     return this.memoryStore ??= new MemoryStore(this.options.dataDir);
@@ -4320,51 +4270,6 @@ export class TaskService {
     };
   }
 
-  private taskMemoryContext(task: TaskState, mode: MemoryContextMode = "per-request"): (messages: any[]) => Promise<any[]> {
-    const onChange = mode === "on-change";
-    return createMemoryContext({
-      mode,
-      budgetMs: (this.memorySidecar?.searchBudgetMs ?? DEFAULT_MEMORY_BUDGETS.searchMs) + 500,
-      canSearch: () => Boolean(this.memorySidecar?.available) && !this.shuttingDown,
-      context: () => {
-        if (!onChange) return memoryContextQuery(task);
-        const context = memoryContextQuery({ summary: task.summary, mission: task.mission });
-        const step = this.memorySidecar ? this.taskProgress(task)?.step_id : undefined;
-        return step ? `当前步骤 ${step}\n${context}` : context;
-      },
-      search: async query => {
-        // 侧车在服务启动时预热；模型前台不等待最长 60 秒的冷启动。
-        const sidecar = this.memorySidecar;
-        if (!sidecar?.available || this.shuttingDown) return undefined;
-        const candidates = this.memoryCandidates(task);
-        const eligible = new Set(candidates.map(row => row.id));
-        if (onChange) {
-          if (!candidates.length) return [];
-          const root = this.memories().root;
-          const sources = candidates.map(row => ({ id: row.id, path: join(root, row.file) }));
-          const hits = await this.searchMemorySources(sidecar, { query, limit: 8, repo: this.memoryRepo(task), sources });
-          return hits?.filter(hit => eligible.has(hit.id)).map(hit => hit.id);
-        }
-        return (await this.memorySearch(task, { query, limit: 8 }))?.filter(hit => eligible.has(hit.id)).map(hit => hit.id);
-      },
-      resolve: ids => {
-        const rows = new Map(this.memories().list().map(row => [row.id, row]));
-        const repo = this.memoryRepo(task), modules = this.memoryModules(task), version = task.summary.product_version;
-        return ids.flatMap(id => {
-          const row = rows.get(id);
-          if (!row || !memoryAccessible(row, repo, modules, version)) return [];
-          if (onChange && (row.scope === "one_off" || (row.task === task.summary.id && row.scope !== "platform")
-              || (row.scope === "local" && task.cwd && row.paths[0] && !existsSync(join(task.cwd, row.paths[0]))))) return [];
-          const who = row.judged_by === "human" ? "人确认" : row.judged_by === "agent" ? "Agent 记录" : "流水线";
-          return [{ id, revision: String(row.revision ?? 1),
-            text: `[${row.scope === "platform" ? "平台通用" : "本仓"} · ${who} · ${row.at.slice(0, 10)}] ${row.trigger}: ${row.conclusion}${row.product_versions?.length ? `（适用版本：${row.product_versions.join("、")}）` : ""}`,
-          }];
-        });
-      },
-      onUse: event => this.logMemoryUsage(task, { moment: "context", ...event }),
-    });
-  }
-
   private memoryRepo(task: TaskState): string {
     return repoSlug(task.summary.repo_url ?? task.summary.repositories?.[0]);
   }
@@ -4414,67 +4319,6 @@ export class TaskService {
           check: { trigger: report.trigger, head: report.head, findings: report.findings.length,
             hints: report.findings.filter(f => f.level === "warning" && !f.exempt_reason).length, rules_digest: report.rules_digest } }); },
     });
-  }
-
-  private componentAnalysisContext(task: TaskState) {
-    const directory = this.getKnowledgeSearch().componentContext(this.taskKnowledgeContext(task));
-    this.logMemoryUsage(task, { moment: "context", phase: "component_analysis",
-      ids: directory.hits.map(hit => hit.id), assets: directory.hits,
-      status: directory.warnings.length ? "unavailable" : directory.hits.length ? "ready" : "empty" });
-    return directory;
-  }
-
-  /** 平台与本仓有效记忆；仅仓库记忆检查路径是否仍存在。 */
-  private memoryCandidates(task: TaskState): MemoryRecord[] {
-    const repo = this.memoryRepo(task);
-    const modules = this.memoryModules(task);
-    const store = this.memories();
-    const stats = store.ledger.stats();
-    // 失锚只在真现场(有 .git)里记台账:假 cwd 会把好记忆记成失锚,半年后误沉底。
-    const realCheckout = !!task.cwd && existsSync(join(task.cwd, ".git"));
-    const rows = store.list().filter((row) => {
-      if (!memoryAccessible(row, repo, modules, task.summary.product_version)
-          || row.scope === "one_off" || (row.task === task.summary.id && row.scope !== "platform")) return false;
-      if (row.scope === "local" && task.cwd && row.paths[0] && !existsSync(join(task.cwd, row.paths[0]))) {
-        if (realCheckout && !stats.get(row.id)?.unanchored_since) {
-          store.ledger.append({ kind: "unanchored", id: row.id,
-            task: task.summary.id, note: row.paths[0] });
-        }
-        return false;
-      }
-      return true;
-    });
-    return this.rankMemories(rows, stats);
-  }
-
-  /** §5 排序:权重高的在前,同权重新的在前。 */
-  private rankMemories(rows: MemoryRecord[], stats: Map<string, MemoryStats>): MemoryRecord[] {
-    const now = Date.now();
-    return [...rows].sort((a, b) =>
-      memoryWeight(b, stats.get(b.id) ?? EMPTY_STATS, now)
-        - memoryWeight(a, stats.get(a.id) ?? EMPTY_STATS, now)
-      || b.at.localeCompare(a.at));
-  }
-
-  private async memorySearch(
-    task: TaskState,
-    input: { query: string; pathPrefix?: string; limit?: number },
-  ): Promise<MemorySearchHit[] | undefined> {
-    if (!this.memorySidecar) return undefined;
-    const store = this.memories(), repo = this.memoryRepo(task);
-    const sources = store.list().filter(row => memoryAccessible(row, repo, this.memoryModules(task), task.summary.product_version)
-      && (!input.pathPrefix || row.scope === "platform" || row.paths.some(path => path.startsWith(input.pathPrefix!))))
-      .map(row => ({ id: row.id, path: join(store.root, row.file) }));
-    const hits = await this.searchMemorySources(this.memorySidecar, { ...input, repo, sources });
-    if (!hits) return undefined;
-    return resolveMemoryHits(hits, id => this.memories().find(id), this.memoryRepo(task), this.memoryModules(task), task.summary.product_version);
-  }
-
-  private searchMemorySources(sidecar: MemorySidecar, input: Parameters<MemorySidecar["search"]>[0]) {
-    if (input.sources?.some(source => sidecar.indexedKey?.(source.path) === "")) {
-      this.prepareKnowledgeIndex();
-    }
-    return sidecar.search(input);
   }
 
   /** 拆分提议工具:只有单仓直接开发的主任务才挂;分析单、子任务不挂。 */
@@ -4667,7 +4511,7 @@ export class TaskService {
     return this.domainKnowledgeExtraction ??= createDomainKnowledgeExtraction({
       capacity: this.knowledgeTaskCapacity,
       dataDir: this.options.dataDir, platformUrl: () => this.effectivePlatformUrl(),
-      credential: operator => this.options.gitCredential?.(operator), onIndexed: () => this.prepareKnowledgeIndex(),
+      credential: operator => this.options.gitCredential?.(operator),
       model: () => { const active = this.activeModelChoice(); return active ? { ...active, json: this.resolvedModels().json } : undefined; },
       source: (repository, operator, signal, baselineRevisions) => this.componentResearchSource({ ...repository, languages: ["agnostic"], description: "业务知识研究", enabled: true }, operator, signal, baselineRevisions),
     });
@@ -4676,7 +4520,7 @@ export class TaskService {
   getComponentResearch(): ComponentResearch {
     return this.componentResearch ??= createComponentKnowledgeExtraction({
       capacity: this.knowledgeTaskCapacity,
-      dataDir: this.options.dataDir, onIndexed: () => this.prepareKnowledgeIndex(),
+      dataDir: this.options.dataDir,
       model: () => { const active = this.activeModelChoice(); return active ? { ...active, json: this.resolvedModels().json } : undefined; },
       source: (component, operator, signal, baselineRevisions) => this.componentResearchSource(component, operator, signal, baselineRevisions),
       archiveFor: (id, summaryOnly) => this.getDomainKnowledgeExtraction().componentArchive(id, summaryOnly),
@@ -4700,31 +4544,8 @@ export class TaskService {
 
   private knowledgeSearch?: KnowledgeSearch;
 
-  refreshKnowledgeIndexSetting(): void {
-    const enabled = this.options.settings?.runtime().knowledge_index_enabled !== 0;
-    if (!enabled) {
-      clearTimeout(this.knowledgePrepareTimer);
-      this.knowledgeSearch?.stop();
-      this.knowledgeSearch = undefined;
-      this.memorySidecar?.stop();
-      this.memorySidecar = undefined;
-      return;
-    }
-    const memory = this.options.memory;
-    if (this.shuttingDown || !memory || this.memorySidecar) return;
-    const sidecar = new MemorySidecar({
-      ...memory, corpusDir: join(this.options.dataDir, "corpus"), log: this.options.log,
-    });
-    this.knowledgeSearch?.stop();
-    this.knowledgeSearch = undefined;
-    this.memorySidecar = sidecar;
-    void sidecar.start().then(() => {
-      if (this.memorySidecar === sidecar) this.prepareKnowledgeIndex();
-    });
-  }
-
   getKnowledgeSearch(): KnowledgeSearch {
-    return this.knowledgeSearch ??= new KnowledgeSearch(this.options.dataDir, this.memorySidecar,
+    return this.knowledgeSearch ??= new KnowledgeSearch(this.options.dataDir, undefined,
       knowledgeIndexHasForegroundRequests);
   }
 
@@ -4747,8 +4568,6 @@ export class TaskService {
     }));
   }
 
-  private knowledgePrepareTimer?: ReturnType<typeof setTimeout>;
-  private knowledgeRepositoryTimer?: ReturnType<typeof setTimeout>;
   private knowledgePublicationCheckedAt = 0;
   private knowledgeRepositorySyncs = new Map<string, { abort: AbortController; work: Promise<unknown> }>();
   private knowledgeRepositoryCompletedAt = new Map<string, number>();
@@ -4767,7 +4586,6 @@ export class TaskService {
       signal: abort.signal,
       credential: this.options.platformGitCredential?.() ?? this.options.gitCredential?.(operator),
     }).then(() => {
-      if (readModuleKnowledgeContentRevision(this.options.dataDir, module.id) !== previousContent) this.prepareKnowledgeIndex();
     }).catch(error => {
       this.options.log?.(`模块 ${module.name} 知识同步失败：${String(error)}`);
     }).finally(() => {
@@ -4809,44 +4627,6 @@ export class TaskService {
         } catch (error) { this.options.log?.(`模块 ${module.name} 知识同步调度失败：${String(error)}`); }
       }
     } catch (error) { this.options.log?.(`知识仓同步调度失败：${String(error)}`); }
-  }
-
-  prepareKnowledgeIndex(): void {
-    if (!this.memorySidecar || this.shuttingDown) return;
-    clearTimeout(this.knowledgePrepareTimer);
-    this.knowledgePrepareTimer = setTimeout(() => {
-      const search = this.getKnowledgeSearch();
-      void search.prepare().catch(error => this.options.log?.(`知识预索引失败：${String(error)}`));
-    }, 250);
-    this.knowledgePrepareTimer.unref?.();
-  }
-
-  private memoryTools(task: TaskState): unknown[] | undefined {
-    const memoryTools = createMemoryTools({
-      repo: this.memoryRepo(task),
-      search: (input) => this.memorySearch(task, input),
-      expand: async (id) => {
-        const row = this.memories().find(id);
-        return row && memoryAccessible(row, this.memoryRepo(task), this.memoryModules(task), task.summary.product_version) ? this.memories().read(id) : undefined;
-      },
-      write: (input, callId) => this.recordMemory(task, { ...input,
-        source: "agent_note", judged_by: "agent", repo: this.memoryRepo(task),
-        task: task.summary.id, evidence: `agent:${callId}`, author: "Agent" }),
-      onUse: (event) => this.logMemoryUsage(task, event),
-    });
-    // Persisted sessions may still contain calls to the old tool names. Keep
-    // aliases there, without advertising them as a second search workflow.
-    const legacy = task.resume ? memoryTools.filter(tool => tool.name !== "corpus_write")
-      .map(tool => ({ ...tool, promptSnippet: undefined, promptGuidelines: [],
-        description: `历史会话兼容入口；新的检索和展开请使用 knowledge。${tool.description}` })) : [];
-    return [...legacy, ...memoryTools.filter(tool => tool.name === "corpus_write"), createKnowledgeTool({
-      service: () => this.getKnowledgeSearch(),
-      context: () => this.taskKnowledgeContext(task),
-      onUse: event => this.logMemoryUsage(task, event),
-      plan: () => this.componentPlan(task),
-      research: () => this.getComponentResearch(),
-      researchOperator: () => task.summary.luban_account ?? "本地部署",
-    })];
   }
 
   private logMemoryUsage(task: TaskState, event: MemoryUsageEvent): void {
@@ -4906,10 +4686,7 @@ export class TaskService {
     if (this.memories().find(memoryId)?.task !== id) throw new NotFoundError("记忆不属于本任务");
     try {
       const record = this.memories().review(memoryId, by, input);
-      if (record.review?.status === "accepted" && this.memorySidecar) {
-        void this.getKnowledgeSearch().queueMemory(join(this.memories().root, record.file), record.id)
-          .catch(error => this.options.log?.(`经验索引更新失败，采纳记录已保存：${String(error)}`));
-      }
+
       return record;
     } catch (error) { throw error instanceof MemoryError ? new TaskControlError(error.message) : error; }
   }
@@ -4971,9 +4748,7 @@ export class TaskService {
       if (archived.length) {
         this.options.log?.(`任务记忆沉底 ${archived.length} 条:`
           + archived.map((row) => `${row.id}(${row.reason})`).join("; "));
-        if (this.memorySidecar) void this.getKnowledgeSearch().prepare()
-          .then(() => this.options.log?.("沉底后索引已核对"))
-          .catch(error => this.options.log?.(`沉底后索引暂未核对：${String(error)}`));
+
       }
       return archived;
     } catch (error) {
@@ -5023,8 +4798,7 @@ export class TaskService {
     return {
       generated_at: new Date(now).toISOString(),
       drafting: this.deliveryExperiences.activeCount,
-      sidecar: this.memorySidecar
-        ? (this.memorySidecar.available ? "ready" : "unavailable") : "absent",
+      sidecar: "absent",
       repos: [...repos.values()].sort((a, b) => b.total - a.total),
       memories,
     };
@@ -6116,87 +5890,10 @@ export class TaskService {
       ?? this.activeModelChoice();
     const blockers: Array<
       { key: string; label: string; where: "admin" | "me" }> = [];
-    let businessModules: Array<{
-      id: string; name: string; description: string; owner: string;
-      repositories: string[]; revision: number; assets: number;
-      knowledge: Array<{
-        id: string; title: string; summary: string; when_to_use: string;
-        form: "document" | "skill" | "rule" | "example";
-        repositories: string[]; version: number;
-      }>;
-      updated_at: string;
-    }> = [];
-    let teamSkills: HostSkillShelfEntry[] = [];
-    const workflowCatalogRoot = this.options.host?.kernelRoot
-      ?? this.options.workflowCatalogRoot;
-    const executionPlaybooks = readExecutionPlaybookOptions(
-      workflowCatalogRoot);
-    const workflowStandard = readWorkflowStandardSnapshot(
-      workflowCatalogRoot);
-    try {
-      businessModules = listBusinessModules(this.options.dataDir).modules
-        .filter((module) => module.status === "active")
-        .map((module) => {
-          const knowledge = module.assets
-            .filter((asset) => asset.status === "published")
-            .map((asset) => ({
-              id: asset.id,
-              title: asset.title,
-              summary: asset.summary,
-              when_to_use: asset.when_to_use,
-              form: asset.form,
-              repositories: [...asset.repositories],
-              version: asset.version,
-            }));
-          return {
-            id: module.id,
-            name: module.name,
-            description: module.description,
-            owner: module.owner,
-            repositories: module.repositories,
-            revision: module.revision,
-            assets: knowledge.length,
-            knowledge,
-            updated_at: module.updated_at,
-          };
-        });
-    } catch (error) {
-      // 模块知识是可选上下文；目录损坏要告警，但不能让所有人无法下单。
-      this.options.log?.(`[business-modules] 下单目录读取失败(fail-open): ${error}`);
-    }
-    if (this.options.requirementDisabled) {
-      blockers.push({ key: "requirement_disabled", where: "admin",
-        label: "本部署为问题流专用(--issue-only),需求流程未启用;"
-          + "处理问题请前往「问题处理」页" });
-    }
-    try {
-      teamSkills = listHostSkillShelf(this.options.dataDir).skills
-        .filter((skill) => skill.loadable
-          && skill.nature !== "unclassified");
-    } catch (error) {
-      this.options.log?.(
-        `[team-skills] 下单目录读取失败(fail-open): ${String(error)}`);
-    }
-    // 每条缺项**只在它真会咬人时才拦**:纯会话形态(不接代码仓)拦
-    // Git 令牌毫无道理,没接通知端点拦通知令牌也一样——一刀切的门禁
-    // 会把用不上那件东西的部署一起挡在门外。
     if (!active) {
       blockers.push({ key: "model", where: "admin",
         label: "模型网关未配置(管理页 → 模型网关,填写地址、API Key 和模型名称)"
           + ";没有它任何任务都跑不起来" });
-    }
-    if (this.options.host && !this.effectivePlatformUrl()) {
-      blockers.push({ key: "platform", where: "admin",
-        label: "交付基础设施未就绪；代码暂时无法交付，请联系部署维护人员检查 MR / 流水线服务" });
-    }
-    if (this.options.host && this.deliveryPlatformCheck
-        && !this.deliveryPlatformCheck.ready) {
-      blockers.push({ key: "platform_unhealthy", where: "admin",
-        label: `交付平台预检未通过：${this.deliveryPlatformCheck.detail}` });
-    }
-    if (this.options.host && this.options.deploymentRuntime?.status === "error") {
-      blockers.push({ key: "deployment_runtime", where: "admin",
-        label: `部署自检未通过：${this.options.deploymentRuntime.detail}` });
     }
     return {
       model: active,
@@ -6205,21 +5902,10 @@ export class TaskService {
         ?? DEFAULT_REPAIR_ROUNDS,
       repo: launchRepositoryOptions(this.options.host, this.options.requirementDisabled),
       ticket: { enabled: false, required: false },
-      baseline: { enabled: !!this.options.host, default: "master" },
-      workflows: workflowChoices(workflowCatalogRoot),
-      execution_playbooks: executionPlaybooks,
-      workflow_standard: workflowStandard,
-      business_modules: businessModules,
-      team_skills: teamSkills,
+      baseline: { enabled: !!this.options.host, default: "" },
+      workflows: [], execution_playbooks: [], business_modules: [], team_skills: [],
       blockers,
-      needs: {
-        // 个人令牌该不该要,由部署形态决定(同上:只拦真会咬人的)。
-        git_token: !!this.options.host,
-        // 假小协作平台不索令牌(没人消费它);切了真端点要求立刻恢复。
-        // 判定在 Notifier 里,跟着生效端点走——私有网络 agent 实测在演示
-        // 形态被"先配令牌"挡住,那是一道谁也过不去也不必过的假门。
-        luban_token: this.options.notifier?.needsPersonalToken() ?? false,
-      },
+      needs: { git_token: false, luban_token: false },
     };
   }
 
@@ -6463,7 +6149,7 @@ export class TaskService {
       throw new Error("单号不能含空白字符");
     }
     const baseline = (resolveProductBranch(this.options.dataDir, options.productVersion, options.baseline) ?? "").trim()
-      || (this.options.host ? "master" : undefined);
+      || undefined;
     if (baseline && /\s/.test(baseline)) {
       throw new Error("基线分支不能含空白字符");
     }
@@ -6474,8 +6160,7 @@ export class TaskService {
       .filter((item, index, all) => all.indexOf(item) === index);
     if (!repositories.length && requestedRepo) repositories.push(requestedRepo);
     const analysisParent = !options.parentTaskId
-      && (repositories.length > 1 || options.requirementAnalysis === true
-        || (options.requirementAnalysisConfirmation === true && repositories.length === 1));
+      && (repositories.length > 1 || options.requirementAnalysis === true);
     const repositoryTickets = new Map<string, string>();
     if (options.repositoryTickets !== undefined) {
       for (const [rawRepository, rawTicket] of Object.entries(
@@ -6505,9 +6190,6 @@ export class TaskService {
     }
     const ticket = (repositories.length && repositoryTickets.size === repositories.length
       ? repositoryTickets.get(repositories[0]) : undefined) ?? legacyTicket;
-    if (!ticket && repositories.length && !analysisParent && this.options.host && !this.options.host.repoPath) {
-      throw new Error("请填写每个代码仓对应的 AR 单号——分支名和提交信息都要用它");
-    }
     const repositoryAssignees = new Map<string, string>();
     if (options.repositoryAssignees !== undefined) {
       for (const [rawRepository, rawAccount] of Object.entries(
@@ -6667,24 +6349,7 @@ export class TaskService {
     if ((repositorySkills?.length ?? 0) > 20) {
       throw new Error("每个任务最多选择 20 个仓内 Skill");
     }
-    // 画像必须在知识预览和 task id 分配前定格：同一份输入同时决定
-    // 团队 Skill 和任务台账；被拒的新单也不应留下空现场。
     let repositoryProfiles = options.repositoryProfiles ?? [];
-    if (options.repositoryProfiles === undefined && repositories.length) {
-      try {
-        repositoryProfiles = resolveRepositoryProfiles(
-          this.options.dataDir, repositories)
-          .flatMap((item) => item.profile ? [{ ...item.profile }] : []);
-      } catch (error) {
-        if (options.requireRepositoryProfiles) {
-          throw new Error(
-            "仓库技术画像暂时无法读取，请在发起页重新选择：" + String(error));
-        }
-        this.options.log?.(
-          "[repository-profiles] 读取失败，已退化为按仓库匹配"
-          + "（不影响旧流程）：" + String(error));
-      }
-    }
     if (options.requireRepositoryProfiles && repositories.length) {
       repositoryProfiles = requireRepositoryProfiles(
         repositories, repositoryProfiles, this.options.dataDir);
@@ -6699,33 +6364,6 @@ export class TaskService {
     }
     const profileTechnologies = [...new Set(repositoryProfiles
       .flatMap((profile) => profile.technologies))];
-    const effectiveKnowledgeSelections = effectiveLaunchKnowledgeSelections({
-      selectedBusinessModuleIds: options.selectedBusinessModuleIds,
-      workflowDefinition: !options.workflowProfile
-        ? options.workflowDefinition : undefined,
-    });
-    const workflowSelections = effectiveKnowledgeSelections.workflow;
-    const selectedBusinessModuleIds =
-      effectiveKnowledgeSelections.businessModuleIds;
-    let expectedKnowledgePreview:
-      ReturnType<typeof previewLaunchKnowledge> | undefined;
-    if (options.knowledgePreviewDigest) {
-      const currentPreview = previewLaunchKnowledge(this.options.dataDir, {
-        repositories,
-        selectedBusinessModuleIds: options.selectedBusinessModuleIds,
-        selectedHostSkillPaths: options.selectedHostSkillPaths,
-        repositoryProfiles,
-        workflowDefinition: !options.workflowProfile
-          ? options.workflowDefinition : undefined,
-      });
-      if (!currentPreview.complete) {
-        throw new Error("发起前知识清单暂时无法完整核对，请稍后重试");
-      }
-      if (currentPreview.selection_digest !== options.knowledgePreviewDigest) {
-        throw new Error("发起前知识清单已变化，请核对更新后的清单再发起");
-      }
-      expectedKnowledgePreview = currentPreview;
-    }
     const id = options.reuseTaskId ?? this.allocateTaskId();
     if (options.reuseTaskId && (!/^task-\d+$/.test(id)
         || this.tasks.has(id) || existsSync(join(this.options.dataDir, id)))) {
@@ -6755,112 +6393,6 @@ export class TaskService {
         }
         publishDeliveryDocument(workspace, DELIVERY_CHAIN, options.deliveryUnitMaterials.chain);
         publishDeliveryDocument(workspace, DELIVERY_UNIT, options.deliveryUnitMaterials.unit);
-      }
-      if (options.businessModules !== undefined) {
-        if (!options.businessModuleSourceWorkspace) {
-          throw new Error("复制业务模块快照时缺少父任务现场");
-        }
-        businessModules = copyBusinessModuleSnapshots({
-          selected: options.businessModules,
-          sourceTaskWorkspace: options.businessModuleSourceWorkspace,
-          targetTaskWorkspace: workspace,
-          repositories,
-        });
-      } else {
-        businessModules = snapshotBusinessModules({
-          dataDir: this.options.dataDir,
-          taskWorkspace: workspace,
-          moduleIds: selectedBusinessModuleIds,
-          repositories,
-        });
-      }
-      const hostSkillSnapshotRoot = join(workspace, "host-skill-snapshot");
-      mkdirSync(hostSkillSnapshotRoot, { recursive: true, mode: 0o750 });
-      const hostSkillSourceRoot = options.hostSkillSnapshotSourceWorkspace
-        ? join(options.hostSkillSnapshotSourceWorkspace, "host-skill-snapshot")
-        : join(this.options.dataDir, "skills");
-      let selectedHostSkillPaths = options.selectedHostSkillPaths === undefined
-          && workflowSelections.teamSkillIds.length === 0
-        ? undefined : [...new Set((options.selectedHostSkillPaths ?? [])
-          .map((item) => String(item).trim()).filter(Boolean))];
-      // 专业工作流是用户明确编排，引用的团队 Skill 不能被普通清单里的
-      // 一次取消勾选悄悄拿掉；核心流程仍不依赖任何知识资产。
-      if (selectedHostSkillPaths && workflowSelections.teamSkillIds.length
-          && !options.hostSkillSnapshotSourceWorkspace) {
-        try {
-          const shelf = listHostSkillShelf(this.options.dataDir);
-          const required = shelf.skills.filter((skill) =>
-            workflowSelections.teamSkillIds.includes(
-              (skill.source_path ?? skill.path).split("/")[0]))
-            .map((skill) => skill.path);
-          selectedHostSkillPaths = [...new Set([
-            ...selectedHostSkillPaths, ...required,
-          ])];
-        } catch (error) {
-          this.options.log?.(
-            `[host-skill-snapshot] 工作流团队 Skill 目录解析失败(fail-open): ${String(error)}`);
-        }
-      }
-      const hostSkillSnapshot = materializeHostSkills({ moduleDataDir: this.options.dataDir,
-        sourceRoot: hostSkillSourceRoot,
-        workspaceRoot: workspace,
-        snapshotRoot: hostSkillSnapshotRoot,
-        selectedSourcePaths: options.hostSkillSnapshotSourceWorkspace
-          ? undefined : selectedHostSkillPaths,
-        // 新任务自动匹配并固定版本。新跨仓子任务复制父快照时仍按该
-        // 子仓画像收窄，避免 C++ 单元带入 Java Skill；无画像的旧任务
-        // 保留原来的整份复制语义。
-        context: !options.hostSkillSnapshotSourceWorkspace
-            || profileTechnologies.length > 0 ? {
-          repositories, technologies: profileTechnologies,
-          businessModuleIds: businessModules.map((module) => module.id),
-        } : undefined,
-      });
-      hostSkillSnapshotWarnings = hostSkillSnapshot.warnings;
-      try {
-        teamSkills = listHostSkillShelfRoot(hostSkillSnapshotRoot).skills;
-      } catch (error) {
-        hostSkillSnapshotWarnings.push(`团队 Skill 清单读取失败：${String(error)}`);
-      }
-      for (const warning of hostSkillSnapshotWarnings) {
-        this.options.log?.(
-          `[host-skill-snapshot] 任务 ${id}: ${warning}`);
-      }
-      if (expectedKnowledgePreview) {
-        const expectedBusiness = expectedKnowledgePreview.business_knowledge
-          .map((item) => ({
-            module_id: item.module_id,
-            module_revision: item.module_revision,
-            id: item.id,
-            version: item.version,
-            digest: item.digest,
-          }));
-        const actualBusiness = businessModules.flatMap((module) =>
-          module.assets.map((asset) => ({
-            module_id: module.id,
-            module_revision: module.revision,
-            id: asset.id,
-            version: asset.version,
-            digest: asset.digest,
-          })));
-        const expectedSkills = expectedKnowledgePreview.team_skills
-          .map((item) => ({
-            path: item.path,
-            digest: item.digest,
-            package_digest: item.package_digest,
-          }));
-        const actualSkills = teamSkills.map((item) => ({
-          path: item.source_path ?? item.path,
-          digest: item.digest,
-          package_digest: item.package_digest,
-        }));
-        if (JSON.stringify({ business: actualBusiness,
-          skills: actualSkills })
-            !== JSON.stringify({ business: expectedBusiness,
-              skills: expectedSkills })) {
-          throw new Error(
-            "发起前知识清单未能按核对版本完整固定，请重新核对后再发起");
-        }
       }
       storeRequirementDocument(workspace, requirement, requirementDocument);
     } catch (error) {
@@ -6905,7 +6437,7 @@ export class TaskService {
           workflowProfile, supplements);
       }
     }
-    const flow_engine = isTsRequirementFlowEnabled() ? "ts" : "python";
+    const flow_engine = "ts";
     const summary: TaskSummary = {
       id, flow_engine, agent_engine: defaultTaskAgentEngine(flow_engine),
       // 旧调用方/历史兼容仍可从首行生成；产品下单界面会明确收任务名称，
@@ -6954,7 +6486,7 @@ export class TaskService {
       parent_task_id: options.parentTaskId,
       ...(analysisParent
         ? { requirement_analysis_requested: true } : {}),
-      ...(options.requirementAnalysisConfirmation === true
+      ...(options.requirementAnalysisConfirmation === true && analysisParent
           && !options.parentTaskId && !options.internalRequirement
           && !options.reuseTaskId
         ? { requirement_analysis_confirmation_required: true } : {}),
@@ -6968,7 +6500,7 @@ export class TaskService {
       // 用户拍板:交付方式下单就定,不让 agent 再问一遍。默认取内核
       // 选项里的第一项(通常是"完整开发"),读不到内核就不预选。
       lane: requestedLane ?? laneChoices[0],
-      ticket,
+      ticket: ticket ?? id,
       baseline,
       product_version: options.productVersion,
       model_choice: options.model,
@@ -6976,7 +6508,7 @@ export class TaskService {
       repository_supplement_resolved: options.repositorySupplementResolved,
       workflow_profile: workflowProfile,
       workflow_profile_warning: workflowProfileWarning,
-      host_skills_pinned: true,
+
       host_skill_snapshot_warnings: hostSkillSnapshotWarnings.length
         ? hostSkillSnapshotWarnings : undefined,
     };
@@ -7340,9 +6872,6 @@ export class TaskService {
     task.lastPersistedStatus = task.summary.status;
     this.writeTaskState(task, strict);
     if (!task.summary.delivery?.final_mr) {
-      if (this.shouldAutoRunPostMergeAnalysis(task)) {
-        this.deliveryExperiences.start(task);
-      }
       if (!isFinalCodeReview(task.summary.waiting) && !(task.summary.delivery?.mr_url
           && task.summary.status === "running" && this.taskProgress(task)?.step_id === "delivery_review")) {
         this.deliverySummaries.start(task);
@@ -7581,7 +7110,6 @@ export class TaskService {
           continue;
         }
         if (this.restoreFailedWaiting(task)) this.writeTaskState(task);
-        this.deliveryExperiences.start(task);
         if (recoverHostPushProjection(summary)) this.writeTaskState(task);
         if (!isFinalCodeReview(summary.waiting)) this.deliverySummaries.start(task, true);
         if (!["completed", "canceled"].includes(summary.status) && validPushReceipt(summary.delivery?.git_push)) {
@@ -7629,6 +7157,14 @@ export class TaskService {
           };
           summary.detail = "需求文档修改被服务重启中断，请重新提交检视意见";
           this.persist(task);
+        }
+        // 已批准或已推送的提交在重启后按同一 SHA 对账。
+        if (!this.isRequirementAnalysis(task) && this.isTsTaskFlow(task) && this.atExternalVerificationWait(task)
+            && ["running", "verifying", "waiting_for_human", "completed"].includes(summary.status)) {
+          this.counter = Math.max(this.counter, Number(name.slice(5)) || 0);
+          restored++;
+          this.bypass(task, "恢复 Git 交付", this.tryDeliver(task, task.controlEpoch));
+          continue;
         }
         // 先迁移内核事实，再让任何恢复队列/对账逻辑观察它。这样旧的
         // await_merge end 不会被当伪终态重跑，真实事故留下的 config
@@ -8387,6 +7923,13 @@ export class TaskService {
         + "请先取消重试或重启服务触发 ownership 清扫",
       );
     }
+    if (status === "failed" && this.isTsTaskFlow(task) && this.atExternalVerificationWait(task)) {
+      task.summary.status = "verifying";
+      task.summary.detail = "正在重试 Git 推送";
+      this.persist(task);
+      this.bypass(task, "重试 Git 推送", this.tryDeliver(task, task.controlEpoch));
+      return { ...task.summary };
+    }
     this.syncWorkspaceReviewResolutions(task);
     // 常规“重跑续推”只续接交付，不因旧 Build-Fix 失败强制再烧一轮。
     // 原结果保留；真正重跑独立验证仍由 retryPrePush / retry_verification 发起。
@@ -8568,9 +8111,8 @@ export class TaskService {
       if (!branch || !baseline) throw new TaskControlError("历史交付缺少工作分支或基准分支，无法继续修改");
       const tsPrepared = this.isTsTaskFlow(task) && pending && !!task.cwd && tsContinuationHasStarted(task.cwd, branch);
       if (task.cwd && existsSync(task.cwd)) {
-        const state = new KernelHost({ kernelRoot: this.options.host.kernelRoot,
-          workspace: task.cwd, taskId: id, transcriptPath: join(previous.workspace, "transcript.jsonl") }).flowState();
-        if (state && !state.terminal && !tsPrepared && !(pending && !this.isTsTaskFlow(task) && state.current === "config_confirm")) {
+        const state = readTsFlowState(task.cwd);
+        if (state && state.current !== "end" && !tsPrepared) {
           throw new TaskControlError(`内核仍在 ${state.current}，不能重置代码目录`);
         }
       }
@@ -8607,12 +8149,8 @@ export class TaskService {
       if (this.shuttingDown) throw new TaskControlError("服务正在关闭，请重启后重试继续修改");
       const original = snapshotContinuation(task.summary, task.cwd, continuation.id);
       archiveContinuationRuntime(task.summary.workspace, continuation.id, new TaskHostLedger(task.summary).path);
-      if (this.isTsTaskFlow(task)) {
-        initializeNextTsDelivery({ cwd: task.cwd!, workspace: previous.workspace, taskId: id,
-          ticket: previous.ticket ?? id, branch, baseline, badge: previous.luban_account ?? actor });
-      } else await new KernelHost({ kernelRoot: this.options.host.kernelRoot, python: this.options.host.python,
-        workspace: task.cwd!, fileAccessRoot: task.summary.workspace,
-        transcriptPath: join(task.summary.workspace, "transcript.jsonl"), taskId: id }).initializeNextDelivery();
+      initializeNextTsDelivery({ cwd: task.cwd!, workspace: previous.workspace, taskId: id,
+        ticket: previous.ticket ?? id, branch, baseline, badge: previous.luban_account ?? actor });
       if (this.shuttingDown) throw new TaskControlError("服务正在关闭，请重启后重试继续修改");
       restoreContinuationReview(task.summary.workspace, continuation);
       if (continuation.review) {
@@ -9908,6 +9446,10 @@ export class TaskService {
     // 正常卡和 push 卡都可能死在 waiting.json 已落袋、批注投影尚未
     // markSent 的窗口。恢复动作首先对账，不能只让 Agent 收到正文却在
     // 页面继续显示“待提交”。失败会由 helper 记日志并保持流程可继续。
+    if (waiting.step === GIT_PUBLISH_STEP) {
+      await this.tryDeliver(task, task.controlEpoch);
+      return;
+    }
     if (waiting.step === MR_DESCRIPTION_STEP) {
       this.continueAfterMrDescription(task, "AR 描述已保存，继续创建 MR");
       return;
@@ -10121,6 +9663,18 @@ export class TaskService {
         notes: normalized.notes,
         requestDigest,
         decidedBy: input.actor,
+      });
+      await this.resumeResolvedDecision(task, resolved);
+      return { ...task.summary };
+    }
+    if (waiting.step === GIT_PUBLISH_STEP) {
+      this.assertOwnerDecides(task, input.actor, "确认推送");
+      const question = GIT_PUBLISH_QUESTION;
+      const choice = answers[question] || decision;
+      if (![PUBLISH_APPROVE, PUBLISH_REWORK].includes(choice)) throw new TaskControlError("请选择确认推送或退回修改");
+      const resolved = task.humanGate.resolve(waiting.waiting_id, {
+        stateVersion: input.state_version, decision: choice, answers: { [question]: choice },
+        notes: normalized.notes, requestDigest, decidedBy: input.actor,
       });
       await this.resumeResolvedDecision(task, resolved);
       return { ...task.summary };
@@ -11208,10 +10762,7 @@ export class TaskService {
         humanFacing: true,
         // 开发助手也能查记忆(§8:所有会话同有);不挂首改目录提醒——
         // 人在接管,提醒是给自动跑的主 Agent 的。
-        extraTools: this.memoryTools(task),
-        componentKnowledge: this.componentKnowledge(task),
-        componentAnalysisContext: () => this.componentAnalysisContext(task),
-        memoryContext: () => this.taskMemoryContext(task),
+        extraTools: [],
         hostSkillsDir: taskHostSkillsDir(this.options.dataDir, task.summary),
         knowledgeModuleDataDir: this.options.dataDir,
         knowledgeContext: task.summary.host_skills_pinned ? undefined : {
@@ -12124,7 +11675,7 @@ export class TaskService {
     snapshot: ReturnType<typeof readDeveloperAssistant>,
     tools: ReturnType<typeof developerAssistantTools>,
   ): UserInterventionReconciliation {
-    if (!task.cwd || !this.options.host) {
+    if (!task.cwd || !this.options.host?.kernelRoot) {
       throw new TaskControlError("用户介入现场缺少内核工作区，暂不能交还");
     }
     const user = [...snapshot.messages].reverse()
@@ -12614,7 +12165,8 @@ export class TaskService {
     task: TaskState,
   ): KernelCompletionAttestation | undefined {
     if (!this.options.host || this.isRequirementAnalysis(task)) return undefined;
-    return (this.isTsTaskFlow(task) || this.continuousReviewTask(task))
+    if (this.isTsTaskFlow(task)) return this.taskCompletionAttestation(task);
+    return this.continuousReviewTask(task)
       ? inspectKernelDeliveryReady(task.cwd, this.options.host.kernelRoot, true,
           { workspace: task.summary.workspace, taskId: task.summary.id, flowEngine: task.summary.flow_engine,
           expectedMr: task.summary.delivery?.final_mr ?? { url: task.summary.delivery?.mr_url, id: task.summary.delivery?.mr_id }, python: this.options.host.python })
@@ -12653,6 +12205,14 @@ export class TaskService {
     task: TaskState,
   ): KernelCompletionAttestation | undefined {
     if (!this.options.host || this.isRequirementAnalysis(task)) return undefined;
+    if (this.isTsTaskFlow(task)) {
+      const receipt = task.summary.delivery?.git_push;
+      const complete = validPushReceipt(receipt) && task.summary.status === "completed"
+        && receipt.ref === "refs/heads/" + task.summary.delivery?.source_branch;
+      return { kind: complete ? "terminal" : "active", terminal: complete, complete,
+        external_required: false, external_passed: false, required_dimensions: [],
+        reason: complete ? "宿主已核对远端提交" : "尚未完成 Git 推送" };
+    }
     if (task.summary.delivery?.final_mr?.state === "merged" && !this.continuousReviewTask(task)) return undefined;
     return inspectKernelTaskCompletion(
       task.cwd,
@@ -13202,8 +12762,6 @@ export class TaskService {
         task.summary.requirement_document,
         requirementPath,
       );
-      let hostHooks;
-      let guardNativeRead = false;
       let useTsFlow = false;
       let repositorySkillPaths: string[] = [];
       let loadedRepositorySkillNames: string[] = [];
@@ -13214,7 +12772,6 @@ export class TaskService {
         entries: [], skill_paths: [], warnings: [],
       };
       let hasDependencyHandoff = false;
-      let knowledgeMaterialized = false;
       let activeWorkflowProfile = task.summary.workflow_profile;
       let workflowProfileMaterialized = !activeWorkflowProfile;
       task.cwd = savedCwd ?? cwd;
@@ -13289,7 +12846,7 @@ export class TaskService {
       } else if (this.options.host) {
         if (resuming) {
           cwd = savedCwd!;
-          try { await applyGitCommitIdentity(cwd, gitIdentity); }
+          try { await applyGitCommitIdentity(cwd, gitIdentity?.email ? gitIdentity : this.options.commitIdentity); }
           finally { this.repairTaskGitOwnership(task, cwd, true); }
         } else {
           const prepared = gitIdentity
@@ -13313,6 +12870,7 @@ export class TaskService {
         requirementPath = materializeRequirementDocument(
           cwd, task.summary.requirement, task.summary.requirement_document,
           Boolean(task.summary.parent_task_id) || isMainTaskDelivery(task.summary));
+        task.summary.baseline ??= readTsFlowState(cwd)?.config.基线分支 ?? readCheckoutGit(cwd, ["symbolic-ref", "--short", "HEAD"]);
         this.hardenAgentGitBoundary(agentDir, cwd, task);
         let deliveryUnitReady = false;
         let missingDeliveryDocuments: string[] = [];
@@ -13361,18 +12919,6 @@ export class TaskService {
             this.options.log?.(`[repository-skill] 任务 ${task.summary.id}: ${warning}`);
           }
         }
-        // 先把任务固定知识投影到代码现场，再让内核 current 展示最终
-        // 方案。否则 current 会点名一个尚不存在、甚至已损坏的路径。
-        businessModuleKnowledge = materializeBusinessModuleKnowledge({
-          selected: task.summary.business_modules,
-          taskWorkspace: workspace,
-          runtimeWorkspace: cwd,
-        });
-        for (const warning of businessModuleKnowledge.warnings) {
-          this.options.log?.(
-            `[business-module-knowledge] 任务 ${task.summary.id}: ${warning}`);
-        }
-        knowledgeMaterialized = true;
         // 仓库可在受版本控制的 .mae-flow-defaults.json 里声明一条
         // 「执行补充」。只在首次 clone 后读取一次,作为 repository 层
         // supplement 固定进 workflow_profile 并回写 task.json;之后
@@ -13588,42 +13134,7 @@ export class TaskService {
           task.progressPulse = undefined;
           guidance = this.requirementStageGuidance(task, tsBoot.state);
           repairKernelOwnership();
-        } else {
-          const kernel = new KernelHost({
-            kernelRoot: this.options.host.kernelRoot,
-            workspace: cwd,
-            fileAccessRoot: workspace,
-            transcriptPath,
-            taskId: task.summary.id,
-            python: this.options.host.python,
-            log: this.options.log,
-          });
-          // Cloud 已经明确创建了交付任务：宿主先机械 init/current，再让
-          // 模型入场。检视/流水线/冲突返工必须在此之前由可信宿主执行
-          // feedback-open；bootstrap 永远不从 terminal 重开配置单。
-          const bootstrap = kernel.bootstrapManaged(requirementForAgent);
-          task.kernelBootstrap = bootstrap;
-          try { guidance = await bootstrap; }
-          finally { if (task.kernelBootstrap === bootstrap) task.kernelBootstrap = undefined; }
-          repairKernelOwnership();
-          if (!this.current(task, epoch)) return;
-          guardNativeRead = kernel.canUseCloudReadGuard();
-          hostHooks = {
-            preTool: async (event) => {
-              if (guardNativeRead && kernel.isOrdinaryRead(event)) return undefined;
-              const result = await kernel.preTool(event);
-              repairKernelOwnership();
-              return result;
-            },
-            postTool: async (event) => {
-              if (guardNativeRead && kernel.isOrdinaryRead(event) && kernel.hasCurrentPanel()) return undefined;
-              const result = await kernel.postTool(event);
-              repairKernelOwnership();
-              return result;
-            },
-            flush: kernel.flush.bind(kernel),
-          };
-        }
+        } else throw new TaskControlError("只能在 TypeScript 需求工作区继续此任务");
         if (!this.current(task, epoch)) return;
         prompt = guidance
           ? `${requirementForAgent}\n\n${guidance}`
@@ -13672,21 +13183,6 @@ export class TaskService {
                + unsaid.join("\n\n")]
             : []),
         ].filter(Boolean).join("\n\n");
-      }
-      if (!knowledgeMaterialized) {
-        businessModuleKnowledge = materializeBusinessModuleKnowledge({
-          selected: task.summary.business_modules,
-          taskWorkspace: workspace,
-          runtimeWorkspace: cwd,
-        });
-        for (const warning of businessModuleKnowledge.warnings) {
-          this.options.log?.(
-            `[business-module-knowledge] 任务 ${task.summary.id}: ${warning}`);
-        }
-        activeWorkflowProfile = reconcileWorkflowProfileAssets(
-          task.summary.workflow_profile,
-          businessModuleKnowledge.entries.map((item) => item.relative_path),
-        );
       }
       const workflowSupplement = workflowProfilePrompt(
         activeWorkflowProfile);
@@ -13867,21 +13363,17 @@ export class TaskService {
         },
         onICodeFallback: () => { actualAgentEngine = "pi"; },
         managedRequirementWorkflow: Boolean(this.options.host && !analysisOnly),
-        guardNativeRead: guardNativeRead || (analysisOnly && Boolean(this.options.host)),
+        guardNativeRead: analysisOnly && Boolean(this.options.host),
         repositoryResourceBlocks: () =>
           readResourceBlocks(this.options.dataDir),
-        // 任务记忆随需求、步骤或失败变化在后台检索，也可以主动查询。
         // 拆分提议:只给单仓直接开发的主任务。
-        extraTools: [...(this.memoryTools(task) ?? []), ...this.splitTools(task),
+        extraTools: [...this.splitTools(task),
           ...containerTools, ...tsFlowTools, ...(analysisOnly && this.isTsTaskFlow(task) ? [createTsAnalysisOutputTool(cwd, task.summary.ticket ?? task.summary.id, () => {
             if (!this.current(task, epoch) || this.takeoverOwnsWorkspace(task, true)) throw new TaskControlError("会话已暂停或交接，停止保存分析材料");
           })] : []),
           ...createTaskHostTools(this.taskHostRuntime(task, epoch)),
           ...(analysisOnly && this.options.host && !this.options.host.repoPinned ? [createAnalysisRepositoryTool(task, () => this.current(task, epoch)
             && task.summary.requirement_graph?.stage !== "confirmed")] : [])],
-        componentKnowledge: this.componentKnowledge(task),
-        memoryContext: () => this.taskMemoryContext(task, "on-change"),
-        componentAnalysisContext: () => this.componentAnalysisContext(task),
         // 分析卡上残留的 repo-N 序号机械换成仓库名(prompt 已按名称呼,
         // 这是第二道)。编码会话没有序号清单,不挂。
         humanizeQuestionText: analysisOnly
@@ -13896,19 +13388,6 @@ export class TaskService {
         humanFacing: true,
         // 宿主级 skill:<数据目录>/skills 放一次,每个任务都带
         // (团队的 UT 写法指南在私有网络,老宿主靠手动集成进子 agent)。
-        hostSkillsDir: taskHostSkillsDir(this.options.dataDir, task.summary),
-        knowledgeModuleDataDir: this.options.dataDir,
-        knowledgeContext: task.summary.host_skills_pinned ? undefined : {
-          repositories: task.summary.repositories ?? [],
-          technologies: [...new Set((task.summary.repository_profiles ?? [])
-            .flatMap((profile) => profile.technologies))],
-          businessModuleIds: (task.summary.business_modules ?? [])
-            .map((module) => module.id),
-        },
-        repositorySkillPaths,
-        repositorySkillResources,
-        businessModuleKnowledge,
-        knowledgeTrace: this.knowledgeTrace(task, cwd),
         currentStep: (expectedStep) => this.currentStepLabel(task, expectedStep),
         compactAnchor: useTsFlow ? undefined : () => this.kernelAnchor(task),
         progressiveBashCompaction: !useTsFlow && !analysisOnly,
@@ -13940,7 +13419,7 @@ export class TaskService {
           managedFeedbackReceipts: Boolean((useTsFlow || this.options.host?.continuousReview) && !analysisOnly),
         }),
         humanGate: task.humanGate,
-        hostHooks: withLiveReviewReceipts(hostHooks, {
+        hostHooks: withLiveReviewReceipts(undefined, {
           current: () => this.current(task, epoch),
           list: () => this.annotations(task).list(),
           files: [join(workspace, "annotations.jsonl"), this.reviewReceiptsPath(task)],
@@ -14992,9 +14471,7 @@ export class TaskService {
         taskId: `${task.summary.id}:prepush:${request.round}`,
         agentEngine: this.taskAgentEngine(task),
         thinkingLevel: () => this.taskThinkingLevel(task),
-        componentKnowledge: this.componentKnowledge(task),
-        componentAnalysisContext: () => this.componentAnalysisContext(task),
-        extraTools: [...(this.memoryTools(task)?.filter((tool: any) => tool.name === "knowledge") ?? []),
+        extraTools: [
           ...createTaskContainerTools({ task: task.summary, cwd: task.cwd, analysis: false, assertActive: () => {
             if (abortController.signal.aborted) throw new TaskControlError("Build-Fix 已停止");
           }, container: async () => ({
@@ -15988,355 +15465,63 @@ export class TaskService {
     task: TaskState,
     epoch: number,
   ): Promise<"review_reply_blocked" | undefined> {
-    // 多仓父任务只负责需求理解和人工检视，不产生分支/MR。
-    if (this.isRequirementAnalysis(task)) return;
-    if (task.prepushActive && !await task.prepushActive) return;
-    if (!this.current(task, epoch)) return;
-    if (this.current(task, epoch) && !task.driver && this.atExternalVerificationWait(task)
-        && ["running", "queued"].includes(task.summary.status)) {
-      task.summary.status = "verifying"; task.summary.detail = "宿主正在接续交付与流水线验证"; this.persist(task);
-    }
-    // task-40：已知 MR 可能已被人在远端合入，本地却仍是“验证中”。
-    // 这类必须先查同一个 MR，不能先 rebase/push。首次交付尚无 MR 时
-    // 则在真正推送前做同样的远端发现与核验。按需编译通过独立入口执行。
-    const knownMr = Boolean(task.summary.delivery?.mr_url?.trim()
-      || String(task.summary.delivery?.mr_id ?? "").trim());
-    if (knownMr
-        && !await this.existingMergeRequestAllowsDelivery(task, epoch)) return;
-    // settle 在调用交付前已经释放修复会话并清空 mission。此刻开始处理
-    // 的是修复结果验证，不再是“Agent 正在修复”；远端访问可能耗时很长，
-    // 这条转换必须在任何外部 I/O 之前持久化，重启和页面才能同一口径。
-    if (enterRepairVerification(task)) this.persist(task);
-    // 按需验证由独立入口恢复；常规交付等待外部平台就绪。
-    const platformUrl = this.effectivePlatformUrl();
-    if (!platformUrl || !this.options.host) {
-      if (this.atExternalVerificationWait(task)) {
-        this.holdWithRecovery(
-          task, "等待权威流水线：MR / 流水线服务未就绪", epoch);
-      }
-      return;
-    }
-    if (!task.cwd) {
-      // active_attempt 是死进程留下的确证；启用 prepush 的当前部署也有
-      // 责任说清环境缺口。两者都没有时可能只是旧版只读台账，保持兼容。
-      if (task.summary.delivery?.prepush?.active_attempt
-          || this.options.prepush?.enabled) {
-        this.failPendingPrePush(task, "代码现场路径缺失");
-      }
-      return;
-    }
+    const cwd = task.cwd;
+    const state = readTsFlowState(cwd);
+    if (!cwd || !state || state.current !== "external_verify" || this.isRequirementAnalysis(task)) return;
     try {
-      const statePath = join(task.cwd, ".mae-flow.json");
-      if (!existsSync(statePath)) {
-        const reason = "流程未初始化,无可交付";
-        task.summary.delivery = { ...task.summary.delivery, skipped: reason };
-        if (task.summary.delivery.prepush
-            && !["passed", "user_skipped", "blocked", "environment_error"]
-              .includes(task.summary.delivery.prepush.state)) {
-          this.failPendingPrePush(task, reason);
-        } else {
-          this.persist(task);
-        }
-        return;
+      const branch = state.config.分支名;
+      const sha = readCheckoutGit(cwd, ["rev-parse", "--verify", "HEAD"]);
+      if (!sha || branch !== deriveTsDeliveryBranch(task.summary.baseline!, state.config.工号, task.summary.ticket ?? task.summary.id) || branch === task.summary.baseline
+          || readCheckoutGit(cwd, ["symbolic-ref", "--quiet", "HEAD"]) !== "refs/heads/" + branch) {
+        throw new Error("工作区未检出本任务的交付分支");
       }
-      const state = JSON.parse(readFileSync(statePath, "utf-8"));
-      const branch = String(state?.config?.["分支名"] ?? "");
-      const baseline = String(state?.config?.["基线分支"] ?? "");
-      if (!branch || !baseline) {
-        const reason = "配置未确认,无分支可交付";
-        task.summary.delivery = { ...task.summary.delivery, skipped: reason };
-        if (state.current === "external_verify") {
-          // 这一条重试没有意义:配置不会自己长出来。直接如实停下喊人,
-          // 别用预算空转半小时再说同一句话。
-          this.markVerificationStalled(task, reason, "contract");
-        } else if (task.summary.delivery.prepush
-            && !["passed", "user_skipped", "blocked", "environment_error"]
-              .includes(task.summary.delivery.prepush.state)) {
-          this.failPendingPrePush(task, reason);
-        } else {
-          this.persist(task);
-        }
-        return;
-      }
-      // 远端分支被人推过就先把自己的提交接到它后面。这必须走在最前:
-      // 后面的范围整理、推送确认全都绑 HEAD,接续换了 HEAD
-      // 就得整条链重来一遍(task-40 实锤:不接续只会拿同一个 SHA 撞
-      // non-fast-forward 一百多次)。
-      if (await this.absorbForeignRemoteCommits(task, branch, true, epoch) === "blocked") {
-        return;
-      }
-      if (!this.current(task, epoch)) return;
-      try {
-        await this.syncTargetBeforePush(task, task.summary.delivery?.target_branch ?? baseline, epoch);
-      } catch (error) {
-        if (!this.current(task, epoch)) return;
-        const conflicts = runSafeWorktreeGit(task.cwd, ["diff", "--name-only", "--diff-filter=U"]);
-        // 网络或凭据故障沿用交付恢复；只有真实代码冲突才唤醒 Agent。
-        if (conflicts.status !== 0 || !String(conflicts.stdout ?? "").trim()) throw error;
-        task.pendingMainSteers = [...(task.pendingMainSteers ?? []), String(error)];
-        this.queueMainSession(task, "推送前分支同步未完成，继续处理后再推送");
-        return;
-      }
-      // 定格基线祖先门禁必须走在一切交付动作(范围整理/推送)
-      // 之前:历史脱离基线时后面每一步都在错的合同上白烧。
-      const baselineGate =
-        await this.reconcileFrozenBaselineAncestry(task, true);
-      if (baselineGate === "blocked") return;
-      // 清理历史目录限制卡，继续现有验证和交付确认。
-      if (!await this.deliveryScopeAllowsPush(task)) return;
-      await this.checkCodecheckBeforePush(task, epoch, task.summary.delivery?.target_branch ?? baseline);
-      if (!this.current(task, epoch)) return;
-      // 平台注入目录不能发布；业务文件按本轮需求修复，不受旧勾选限制。
-      if (await this.reconcileDeliveryPlatformBoundary(task) === "blocked") return;
-      if (!await this.agentPlatformChangesAllowPush(task)) return;
-      if (await this.ensureCommitMessagePolicy(task) === "blocked") return;
-      // 独立 Build-Fix 仅由显式验证请求启动。交付不再补跑编译或 UT，
-      // 已有按需验证的结果保留供人判断，不能当成推送授权的前提。
-      // 首次交付仍须在人工确认和 push 前核对远端 MR/分支事实。
-      if (!knownMr
-          && !await this.existingMergeRequestAllowsDelivery(task, epoch)) return;
-      if (task.summary.delivery?.loop?.workspace_review_pending) {
-        task.summary.delivery.loop.workspace_review_pending = false;
-        this.persist(task);
-      }
-      if (!this.current(task, epoch)) return;
-      // 从这里开始才需要外部交付平台。prepush 已经有明确收口，不会因
-      // 平台配置在部署窗口暂缺而留下“准备中但没有 owner”的僵尸状态。
-      if (!platformUrl || !this.options.host) {
-        const reason = "等待权威流水线：MR / 流水线服务未就绪";
-        if (this.atExternalVerificationWait(task)) {
-          this.holdWithRecovery(task, reason, epoch);
-        } else {
-          task.summary.delivery = {
-            ...task.summary.delivery,
-            skipped: reason,
-          };
-          this.persist(task);
-        }
-        return;
-      }
-      // 推送和流水线验证均绑定当前提交，保留远端核对。
-      const observedRevision = await this.prePushRevision(task);
-      let expectedPushSha = observedRevision.sha;
-      if (!await this.existingMergeRequestAllowsDelivery(task, epoch)) return;
-      const previousPush = task.summary.delivery?.git_push;
-      const existingPushReceipt = previousPush?.sha === expectedPushSha
-        && previousPush.ref === `refs/heads/${branch}`
-        && receiptTargetsRepository(previousPush.url, task.summary.repo_url ?? this.effectiveDefaultRepo())
-        ? previousPush : undefined;
-      const arTicket = String(task.summary.ticket ?? state?.config?.["单号"] ?? branch).trim();
-      // 推送前最后一道基线复核:Build-Fix/确认期间若历史又被改写,
-      // 只如实停下(fail-closed),不在这个时点做任何机械改写。
-      if (!existingPushReceipt
-          && await this.reconcileFrozenBaselineAncestry(task, false)
-          === "blocked") return;
-      const previous = task.summary.delivery;
-      // 自动恢复时，同 SHA 必须复用既有流水线，避免无故烧钱；但任务已
-      // 因外部配置/权限问题停机、责任人明确点“重跑续推”时，旧红灯正是
-      // 人要重新验证的对象。此时不能先查询到旧 failed 又原样停机，应该
-      // 触发一条新的同 SHA 流水线。retry() 写入的标记只活到本次交付。
-      const manualPipelineRetry = previous?.pipeline
-        === "人工重跑,待重新验证";
-      const pushReceipt = existingPushReceipt ?? await pushWithFreshBranch(async () => {
-        if (!await this.existingMergeRequestAllowsDelivery(task, epoch)) return undefined;
-        await assertNoCodecheckCommits(task.cwd!, await frozenTaskBaseline(task.cwd!));
-        if (!this.current(task, epoch)) return undefined;
-        return this.pushFromHost(task, branch, expectedPushSha);
-      }, async () => {
-        if (!await this.existingMergeRequestAllowsDelivery(task, epoch)) return false;
-        if (await this.absorbForeignRemoteCommits(task, branch, true, epoch) === "blocked") return false;
-        await this.syncTargetBeforePush(task, task.summary.delivery?.target_branch ?? baseline, epoch);
-        await this.checkCodecheckBeforePush(task, epoch, task.summary.delivery?.target_branch ?? baseline);
-        if (!this.current(task, epoch) || await this.reconcileDeliveryPlatformBoundary(task) === "blocked") return false;
-        if (await this.reconcileFrozenBaselineAncestry(task, false) === "blocked") return false;
-        expectedPushSha = (await this.prePushRevision(task)).sha;
-        return this.current(task, epoch);
+      const generation = state.rework_history?.length ?? 0;
+      // 编码退回设计时，上一次规格批准仍然有效。
+      const spec = task.humanGate.resolved().findLast(row => tsStageConfirmationContext(row.question)?.step === "open");
+      if (!spec || spec.continuation?.stage_decision !== "approve" || !this.isDevelopmentOwner(task, spec.decided_by)
+          || !this.checkStageConfirmation(task, "story", generation).ok) throw new Error("缺少责任人的阶段批准");
+      const question = GIT_PUBLISH_QUESTION;
+      const waiting = task.humanGate.createWaiting({
+        step: GIT_PUBLISH_STEP, taskId: task.summary.id, callId: `git-publish:${branch}:${sha}:${generation}:${state.publish_review_round ?? 0}`,
+        questionInput: { questions: [{ question, options: [PUBLISH_APPROVE, PUBLISH_REWORK] }] },
+        preface: `${branch} · ${sha}\n${readCheckoutGit(cwd, ["log", "-1", "--format=%s"])}`,
       });
-      if (!pushReceipt) return;
-      const sha = pushReceipt.sha;
-      if (!this.current(task, epoch)) {
-        if (!existingPushReceipt) {
-          const log = new EventLog(this.eventLogPath(task.summary.id), event => this.bypass(
-            task, "记录已结束交付的推送收据", this.options.projection?.appendEvent(event)));
-          log.append({ eventId: log.lastEventId() + 1, taskId: task.summary.id, sessionId: "main",
-            ts: new Date().toISOString(), kind: "git_push_receipt", payload: { ...pushReceipt } });
-        }
-        return;
-      }
-      projectPushReceipt(task.summary, pushReceipt);
-      // push 已经发生就先落账；即使随后 MR/流水线接口抖动，恢复时也能
-      // 复核同一 SHA，不会把传输事实误当成 Agent 自述。
-      this.persist(task);
-      scopePipelineArtifacts(join(task.summary.workspace, "pipeline"), pushReceipt.sha, manualPipelineRetry);
-      this.recordPublishedPush(task, pushReceipt);
-      if (!this.current(task, epoch)) return;
-      const reviewLoop = task.summary.delivery?.loop;
-      if (this.isTsTaskFlow(task) || (reviewLoop?.kind === "review" && reviewLoop.review_source === "platform")) {
-        const staged = await this.stageReviewReplies(task, sha);
-        if (!this.current(task, epoch)) return;
-        if (reviewLoop) reviewLoop.diagnosis = staged.ok ? undefined : staged.detail;
-        if (staged.detail) this.options.log?.(`任务 ${task.summary.id} MR 回复尚未准备好：${staged.detail}`);
-        this.persist(task);
-      }
-      // 检视回复只能在对应代码可从远端看见后发送。部分失败保留在
-      // outbox，后续监控/重启继续；不重派 Agent、不删除失败项。
-      if (!await this.flushReviewReplyOutbox(task)) {
-        this.scheduleDeliveryRecovery(task, epoch);
-        return "review_reply_blocked";
-      }
-      if (!this.current(task, epoch)) return;
-      const published = task.summary.delivery!;
-      const reuseMr = this.hasDeliveryMr(task)
-        && (!published.source_branch || published.source_branch === branch)
-        && (!published.target_branch || published.target_branch === baseline);
-      if (reuseMr && existingPushReceipt && published.sha === sha && published.pipeline
-          && (!published.pipeline_trigger || samePublication(published.pipeline_trigger, publicationScope(task.summary)))) {
-        const passed = published.pipeline === "success";
-        const observedRun = passed || published.pipeline.startsWith("failed") || published.pipeline.startsWith("running");
-        const waiting = published.pipeline === "not_found" || published.pipeline === "查询失败，正在重试";
-        // 后台只查过且没有查到运行。正式交付需先查再按需触发；旧正式等待继续观察。
-        if (observedRun || (waiting && published.pipeline_background !== true)) {
-          task.summary.status = "verifying";
-          published.pipeline_background = false;
-          this.persist(task);
-          if (passed) {
-            await this.pipelineVerdict(task, sha, "success", "", published.checks, epoch);
-          } else {
-            // 旧修复轮的报错可能属于上一次提交。实际失败详情随本次流水线一起读取。
-            this.bypass(task, "流水线轮询", this.pollPipeline(task, epoch, { immediately: true }));
-          }
-          return;
-        }
-      }
-      const ledger = (action: Omit<ExternalAction, "taskId">) =>
-        this.bypass(task, "投影动作", this.options.projection?.recordAction(
-          { taskId: task.summary.id, ...action }));
-      const repo = task.summary.repo_url ?? this.effectiveDefaultRepo();
-      const mrDescription = savedMrDescription(task.humanGate, task.summary.id, arTicket);
-      if (!reuseMr && !mrDescription) {
-        task.summary.waiting = askMrDescription(task.humanGate, task.summary.id, arTicket);
+      if (waiting.status === "waiting") {
         task.summary.status = "waiting_for_human";
-        task.summary.detail = "代码已推送至远端分支；首次创建 MR 前，请填写 MR 标题";
-        this.persist(task); this.notifyWaiting(task);
-        return;
-      }
-      if (!reuseMr) {
-        const mrRequest = {
-          // 任务级仓进了场,适配层必须知道这单落在哪个仓——
-          // repo 字段随 MR/流水线请求走,假件(单仓)忽略它无害。
-          repo,
-          source_branch: branch,
-          target_branch: baseline,
-          // AR 描述是合入标题契约，不能再拼单号或编译状态后缀。
-          title: mrDescription ?? task.summary.title ?? taskTitle(task.summary.requirement),
-          // E2E 单号关联(私有网络诉求 2026-08-19):单号只拼进 title 平台看
-          // 不见,要走 codehub-cli 的 --e2e-issues 才可追踪。取值优先
-          // **用户下单填的需求号**(用户拍板"直接关联开始填入的那个"),
-          // 回落内核配置确认的定稿(老单/无表单形态);REQ/DTS 都走这个
-          // 参数,平台不区分类型(toolkit 源码里两类混传)。字段名跟
-          // 私有网络 adapter.json 已定的 {dts_no} 占位符,不折腾他们返工。
-          dts_no: task.summary.ticket
-            ?? String(state?.config?.["单号"] ?? ""),
-        };
-        const mrKey = `mr:${branch}->${baseline}`;
-        const mrStarted = new Date().toISOString();
-        ledger({ idemKey: mrKey, kind: "mr_create", request: mrRequest,
-                 sha, startedAt: mrStarted });
-        // MR 创建走公共客户端(与问题流共用同一格式):适配层负责
-        // codehub CLI、单号关联与输出抽取,这里只递身份与事实。
-        const mr = await this.createDeliveryMr(task, {
-          platformUrl,
-          repo: repo ?? pushReceipt.url ?? undefined,
-          sourceBranch: branch,
-          targetBranch: baseline,
-          title: mrRequest.title,
-          ...(mrRequest.dts_no ? { dtsNo: mrRequest.dts_no } : {}),
-          credential: this.options.gitCredential?.(task.summary.luban_account),
-        });
+        task.summary.waiting = waiting;
+        task.summary.detail = "等待责任人确认推送";
+      } else if (waiting.status === "resolved" && waiting.answers?.[question] === PUBLISH_REWORK) {
+        state.current = "build";
+        state.publish_review_round = (state.publish_review_round ?? 0) + 1;
+        task.mission = waiting.notes || "责任人要求调整本次提交，请核对改动后重新送审";
+        writeTsFlowState(cwd, state);
+        task.summary.waiting = undefined;
+        this.queueMainSession(task, waiting.notes || "请按责任人的意见调整提交后重新送审");
+      } else if (waiting.status === "resolved" && waiting.answers?.[question] === PUBLISH_APPROVE
+          && waiting.decided_by && this.isDevelopmentOwner(task, waiting.decided_by)) {
+        task.summary.waiting = undefined;
+        task.summary.status = "verifying";
+        this.persist(task);
+        const receipt = await this.pushFromHost(task, branch, sha);
         if (!this.current(task, epoch)) return;
-        ledger({ idemKey: mrKey, kind: "mr_create", request: mrRequest,
-                 sha, startedAt: mrStarted,
-                 // 入账用平台的原始响应,不是抽剩的 url/id:台账是恢复时
-                 // "先查远端真实状态"的底账,裁字段等于自断证据。
-                 result: mr.raw,
-                 finishedAt: new Date().toISOString() });
-        task.summary.delivery = { ...task.summary.delivery, initial_mr: captureOriginalMr(task.summary, mr.url, sha),
-          mr_url: mr.url, mr_id: mr.id, mr_participants: mr.participants };
-      } else if (published.mr_url) {
-        published.initial_mr = captureOriginalMr(task.summary, published.mr_url, sha);
-      }
-      task.summary.delivery = { ...task.summary.delivery, source_branch: branch,
-        target_branch: baseline, git_push: pushReceipt, mr_state: "验证中" };
-      this.persist(task);
-      this.ensureMergeWatch(task, !reuseMr);
-      this.deliveryExperiences.capture(task);
-      const runKey = `pipeline:${sha}`;
-      const legacyTrigger = !task.summary.delivery.pipeline_trigger
-        && new TaskHostLedger(task.summary).read().operations.some(op =>
-          !op.repo_url && op.sha === sha && op.trigger_started
-            && (!op.pipeline_scope || samePublication(op.pipeline_scope, publicationScope(task.summary))));
-      const runStarted = new Date().toISOString();
-      const runRequest = { sha, repo };
-      const acceptedRun = await requestPublishedPipeline({
-        summary: task.summary,
-        call: { platformUrl, sha, repo, mr: deliveryMrIid(task.summary.delivery),
-          credential: this.options.gitCredential?.(task.summary.luban_account) },
-        mode: manualPipelineRetry ? "rerun" : legacyTrigger ? "observe" : existingPushReceipt ? "ensure" : "start",
-        assertActive: () => { if (!this.current(task, epoch)) throw new TaskControlError("交付执行权已变化"); },
-        persist: () => this.persist(task, true),
-        beforeTrigger: () => ledger({ idemKey: runKey, kind: "pipeline_trigger", request: runRequest, sha, startedAt: runStarted }),
-        onTriggered: result => ledger({ idemKey: runKey, kind: "pipeline_trigger", request: runRequest, sha,
-          startedAt: runStarted, result: { ...result }, finishedAt: new Date().toISOString() }),
-      });
-      if (!this.current(task, epoch)) return;
-      await this.acceptPipelineRun(task, sha, acceptedRun, epoch);
+        projectPushReceipt(task.summary, receipt);
+        task.summary.delivery!.source_branch = branch;
+        task.summary.delivery!.target_branch = state.config.基线分支;
+        recordTsPublishedPush(cwd, receipt);
+        const published = readTsFlowState(cwd)!;
+        published.current = "end";
+        task.summary.status = "completed";
+        task.summary.detail = `已推送 ${branch} · ${receipt.sha}`;
+        this.persist(task);
+        writeTsFlowState(cwd, published);
+      } else throw new Error("没有当前提交的有效推送批准");
     } catch (error) {
       if (!this.current(task, epoch)) return;
-      // 嵌套的 "Error: Error: …" 前缀对人是噪声,剥掉再进卡片/日志。
-      if (error instanceof StaleTaskPublicationError || error instanceof MergeWorktreeBlockedError) return;
-      if (error instanceof CodecheckArtifactCommitError) {
-        this.markVerificationStalled(task, error.message, "contract"); return;
-      }
-      if (error instanceof RemoteBranchBusyError) {
-        this.markVerificationStalled(task, error.message, "safety"); return;
-      }
-      const rawCause = String(error).replace(/^(Error:\s*)+/, "");
-      const conflict = ownerDecisionConflict(error);
-      if (conflict) {
-        this.markVerificationStalled(task, conflict, "safety");
-        return;
-      }
-      const cause = userFacingDeliveryFailure(error);
-      if (cause !== rawCause) {
-        this.options.log?.(`任务 ${task.summary.id} 交付原始异常:${rawCause}`);
-      }
-      const reason = `交付动作失败: ${cause}`;
-      task.summary.delivery = { ...task.summary.delivery, skipped: reason };
-      const prepush = task.summary.delivery.prepush;
-      if (prepush
-          && !["passed", "user_skipped", "blocked", "environment_error"]
-            .includes(prepush.state)) {
-        this.failPendingPrePush(task, cause);
-        this.options.log?.(`任务 ${task.summary.id} ${reason}`);
-        return;
-      }
-      if (this.atExternalVerificationWait(task)) {
-        // 该重试还是该停下喊人,只由 deliveryFailure 判一次:
-        // push 504 / MR 网关 500 这类多半是一阵子的事,自己再试几轮;
-        // 确定性 4xx 和契约损坏例外——同一请求再发一百次还是那个结果,
-        // 不烧重试预算(MFC-020 实测同文 MR-400 刷了 86 条日志两轮预算)。
-        const verdict = classifyDeliveryFailure(cause);
-        const message = deliveryFailureMessage(cause, reason);
-        if (verdict.disposition === "stall") {
-          this.markVerificationStalled(task, message, verdict.stall_class);
-        } else {
-          this.holdWithRecovery(task, message, epoch);
-        }
-        this.options.log?.(`任务 ${task.summary.id} 交付失败判为 `
-          + `${verdict.disposition}:${verdict.why}`);
-      }
-      this.logDeliveryFailure(task, reason);
+      task.summary.status = "failed";
+      task.summary.detail = String(error);
     }
+    this.persist(task);
+    return undefined;
   }
 
   /** 同因交付失败按指纹聚合:首次全文,其后每 10 次记一条计数——
@@ -19220,7 +18405,7 @@ export class TaskService {
     // push 前确认卡是用户**显式开启**的"我要亲自看一眼",月光免审批
     // 不得代答它——两者都是用户意志,更具体的那个赢。
     // 拆分提议同理:拆不拆是责任人的一票,月光不代答。
-    if (waiting.step === ANALYSIS_REPOSITORY_STEP || waiting.step === HOST_PUSH_CONFIRM_STEP
+    if (waiting.step === GIT_PUBLISH_STEP || waiting.step === ANALYSIS_REPOSITORY_STEP || waiting.step === HOST_PUSH_CONFIRM_STEP
         || waiting.step === CLOUD_PUSH_CONFIRM_STEP
         || waiting.step === CLOUD_REQUIREMENT_ANALYSIS_CONFIRM_STEP
         || waiting.step === CLOUD_SPLIT_PROPOSAL_STEP) {
@@ -19255,7 +18440,7 @@ export class TaskService {
       }
     }
     const workflowMenu = !contractStep || ["workflow_select", "config_confirm"].includes(contractStep);
-    const kernelRoot = lane && workflowMenu ? this.options.host?.kernelRoot ?? discoverKernelRoot(resolve(process.cwd())) : undefined;
+    const kernelRoot = lane && workflowMenu ? this.options.host?.kernelRoot : undefined;
     const reasons = new Set<string>();
     const answers: Record<string, string> = {};
     for (const item of questions) {
@@ -19732,6 +18917,15 @@ export class TaskService {
       if (head.status !== 0 || !sha) {
         throw new Error(`读取待推送 HEAD 失败: ${String(head.stderr ?? "")}`);
       }
+      if (this.isTsTaskFlow(task)) {
+        const state = readTsFlowState(cwd);
+        const call = `git-publish:${branch}:${sha}:${state?.rework_history?.length ?? 0}:${state?.publish_review_round ?? 0}`;
+        const approval = task.humanGate.get(`${task.summary.id}:${call}`);
+        if (auxiliary || metadataOnlySha || state?.current !== "external_verify"
+            || approval?.step !== GIT_PUBLISH_STEP || approval.status !== "resolved"
+            || approval.answers?.[GIT_PUBLISH_QUESTION] !== PUBLISH_APPROVE
+            || !this.isDevelopmentOwner(task, approval.decided_by)) throw new Error("当前提交尚未获得 Web 推送批准");
+      }
       if (expectedSha && sha !== expectedSha) {
         throw new Error(
           `传输准备后 HEAD 从 ${expectedSha.slice(0, 12)} 变为 ${sha.slice(0, 12)}，`
@@ -19739,14 +18933,6 @@ export class TaskService {
       }
       // 提交说明属于编码指导，传输层只核对授权目标与真实 SHA。
       // 平台远端自身拒绝时仍如实回报，不在这里另设格式否决权。
-      // 组件知识检查只观察不裁决(mode=observe)：它自身的任何故障都不能
-      // 变成推送失败——旁路一律 fail-open,原因进日志。
-      if (!metadataOnlySha && !auxiliary) {
-        try { await this.componentKnowledge(task)?.check({ target: sha, trigger: "mr" }); }
-        catch (error) {
-          this.options.log?.(`任务 ${task.summary.id} 组件知识检查未完成（不影响推送）：${String(error)}`);
-        }
-      }
       const objects = gitView.objectDirectory;
       const staging = join(sandbox.dir, "transport.git");
       const initialized = await transportGit(["init", "--quiet", "--bare", staging]);
@@ -19940,7 +19126,7 @@ export class TaskService {
         { cwd: target, timeoutMs: 30_000 });
     }
     // 每次克隆写入个人署名；复用旧克隆时也刷新，个人邮箱更新不必重新拉仓。
-    if (existsSync(join(target, ".git"))) await applyGitCommitIdentity(target, identity);
+    if (existsSync(join(target, ".git"))) await applyGitCommitIdentity(target, identity?.email ? identity : this.options.commitIdentity);
     return target;
   }
 

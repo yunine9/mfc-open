@@ -105,7 +105,7 @@ export function componentCards(assets: SearchableKnowledge[]) {
   }
   return { cards, warnings };
 }
-export function componentCardHit(card: ComponentCard, retrieval: "memsearch" | "local" | "full"): KnowledgeHit {
+export function componentCardHit(card: ComponentCard, retrieval: "index" | "local" | "full"): KnowledgeHit {
   const { source, paradigm: p } = card;
   const excerpt = (value: string, max: number) => {
     const text = value.replace(/[\s\u0000-\u001f\u007f]+/g, " ").trim(), omitted = "…（已省略，详见原文）";
@@ -131,7 +131,7 @@ function tokens(text: string) {
   const words = text.toLowerCase().match(/[a-z_][a-z0-9_:.$+-]*|[\p{Script=Han}]+/gu) ?? [];
   return words.flatMap(w => /^\p{Script=Han}+$/u.test(w) ? w.length < 2 ? [w] : Array.from({length:w.length-1},(_,i)=>w.slice(i,i+2)) : [w, ...w.split(/::|\./)]);
 }
-/** 索引未就绪或 memsearch 故障时，在相同的正式用法正文上做本地 BM25 检索。 */
+/** 索引未就绪或 检索 故障时，在相同的正式用法正文上做本地 BM25 检索。 */
 export function localComponentCards(cards: ComponentCard[], query: string, limit = 5): KnowledgeHit[] {
   const language = componentQueryLanguage(query);
   const documents = new Map<string, number>();

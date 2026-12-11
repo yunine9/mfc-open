@@ -12,7 +12,7 @@ import { knowledgeGitFailure } from "./knowledgeProductionErrors.ts";
 
 export type { ComponentResearch, DomainKnowledgeExtraction };
 
-export function createDomainKnowledgeExtraction(options: DomainAgentOptions & ConstructorParameters<typeof KnowledgeMrPublisher>[0] & { onIndexed: () => void; capacity?: KnowledgeTaskCapacity }) {
+export function createDomainKnowledgeExtraction(options: DomainAgentOptions & ConstructorParameters<typeof KnowledgeMrPublisher>[0] & { onIndexed?: () => void; capacity?: KnowledgeTaskCapacity }) {
   const publisher = new KnowledgeMrPublisher(options);
   return new DomainKnowledgeExtraction(options.dataDir, input => runDomainKnowledge(input, options), {
     publish: (...args) => publisher.publish(...args),
@@ -25,7 +25,7 @@ export function createDomainKnowledgeExtraction(options: DomainAgentOptions & Co
   });
 }
 
-export function createComponentKnowledgeExtraction(options: Parameters<typeof runComponentResearch>[1] & { dataDir: string; onIndexed: () => void; capacity?: KnowledgeTaskCapacity; archiveFor?: ConstructorParameters<typeof ComponentResearch>[3] }) {
+export function createComponentKnowledgeExtraction(options: Parameters<typeof runComponentResearch>[1] & { dataDir: string; onIndexed?: () => void; capacity?: KnowledgeTaskCapacity; archiveFor?: ConstructorParameters<typeof ComponentResearch>[3] }) {
   return new ComponentResearch(options.dataDir, input => runComponentResearch(input, options), options.onIndexed, options.archiveFor, options.capacity);
 }
 

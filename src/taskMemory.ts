@@ -48,7 +48,7 @@ export interface MemoryInput {
   /** 可回溯到现场的指针:annotation:<id> / prepush:<sha> / withdraw:<id>。 */
   evidence: string;
   author?: string;
-  /** 什么情况下——记录标题,也是 memsearch 切出来的第一块。 */
+  /** 什么情况下——记录标题,也是 检索 切出来的第一块。 */
   trigger: string;
   /** 圈选或锚定的原文快照。 */
   quote?: string;
@@ -182,7 +182,7 @@ function contained(root: string, candidate: string): boolean {
     && !isAbsolute(path));
 }
 
-/** 正文四段固定。空段不写,免得 memsearch 切出一堆空块。 */
+/** 正文四段固定。空段不写,免得 检索 切出一堆空块。 */
 export function renderMemoryMarkdown(record: MemoryRecord): string {
   const front: Array<[string, string]> = [
     ["id", yamlScalar(record.id)],

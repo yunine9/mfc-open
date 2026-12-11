@@ -1,14 +1,11 @@
 import type { Annotation, ArtifactMeta, AuthUser, ConversationItem, MemoryRecord, MemoryUsageRow, ReviewRequest, TaskSummary } from "./api";
 import type { ArchitectureNode } from "../../src/architectureDetails";
 import type { StoryViewCoverage } from "../../src/storyViewCoverage";
-import phaseCatalog from "../../kernel/flow/phases.json";
+import { requirementPhaseCatalog as phaseCatalog, TS_REQUIREMENT_STAGES } from "../../src/requirementStages";
 
 export const TASK_DEMO_ANALYSIS_PHASE = phaseCatalog.placeholders.analysis;
-/** 演示的「写代码」段:名字取内核词表占位,组件不写阶段字面量。 */
 export const TASK_DEMO_BUILD_PHASE = phaseCatalog.placeholders.delivering;
-/** 演示的「检视与验证」段:按所属步骤从内核词表取名,组件不写阶段字面量。 */
-export const TASK_DEMO_REVIEW_PHASE = phaseCatalog.phases
-  .find((phase) => phase.steps.includes("delivery_review"))!.name;
+export const TASK_DEMO_REVIEW_PHASE = TS_REQUIREMENT_STAGES.external_verify.phase;
 
 export interface TaskDemoSnapshot {
   schema: "mae-flow-demo-snapshot/1";
@@ -72,8 +69,8 @@ export function taskDemoPhaseSteps(task: TaskSummary, phase: string, phaseSteps?
   // build 在 1293ac53 更名；历史确认卡仍保存原题名，仅用于演示读取。
   if (steps.includes("build")) matches.add("编码实现");
   if (phase === phaseCatalog.placeholders.queued) matches.add("cloud_requirement_analysis_confirm");
-  if (phaseCatalog.phases.find(row => row.steps.includes("push"))?.name === phase) {
-    for (const step of ["host_push_confirm", "cloud_push_confirm", "cloud_mr_description"]) matches.add(step);
+  if (TASK_DEMO_REVIEW_PHASE === phase) {
+    for (const step of ["cloud_git_publish", "host_push_confirm", "cloud_push_confirm", "cloud_mr_description"]) matches.add(step);
   }
   if (task.split_escalation?.phase === phase) matches.add("cloud_split_proposal");
   if (phase === TASK_DEMO_ANALYSIS_PHASE) {

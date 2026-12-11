@@ -61,8 +61,6 @@ import { OverlayDialog, WarmupBadge, WarmupPanel } from "./WarmupPanel";
 import { TaskStatusBadge } from "./StatusBadge";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "cn";
-import { listTaskMemories, type MemoryRecord } from "./api";
-import { memoryCounts } from "./memoryPresentation";
 import { TaskJourney } from "./TaskJourney";
 import { TaskInspector, type TaskInspectorKind } from "./TaskInspector";
 import { taskHealthFacts } from "./taskHealth";
@@ -665,19 +663,6 @@ export function TaskWorkspace({
   const [documentsDownloading, setDocumentsDownloading] = useState(false);
   const [documentsDownloadError, setDocumentsDownloadError] = useState("");
   const [taskInspector, setTaskInspector] = useState<TaskInspectorKind>();
-  const isTaskOwner = viewerUsername === (task.luban_account ?? "本地用户");
-  const readExperiences = isTaskOwner || taskInspector === "details" || taskInspector === "knowledge";
-  const [experienceSnapshot, setExperienceSnapshot] = useState<{ taskId: string; rows: MemoryRecord[] }>();
-  useEffect(() => {
-    if (!readExperiences) return;
-    const polling = startVisibleRequestPolling(async signal => {
-      const rows = await listTaskMemories(task.id, signal);
-      if (!signal.aborted) setExperienceSnapshot({ taskId: task.id, rows });
-    }, 15_000, document);
-    return polling.stop;
-  }, [task.id, readExperiences, demoRevision]);
-  const experiences = experienceSnapshot?.taskId === task.id ? experienceSnapshot.rows : [];
-  const pendingExperiences = isTaskOwner ? memoryCounts(experiences).pending : 0;
   const [warmupOpen, setWarmupOpen] = useState(false);
   const [changePeriod, setChangePeriod] = useState<ChangePeriod>();
   const [archiveRetry, setArchiveRetry] = useState(0);
@@ -2195,7 +2180,6 @@ export function TaskWorkspace({
       {demo && <TaskDemoGuide phase={demo.phase} decomposition={demoAnalysis} />}
       {taskInspector && <TaskInspector task={task} canOperate={canOperate} onChanged={onChanged} kind={taskInspector} onClose={() => setTaskInspector(undefined)}
         canContinue={canOperate && (!canOverride || !!demo) && viewerUsername === (task.luban_account ?? "本地用户")}
-        experiences={experiences} canSyncSkills={isTaskOwner}
         onInspect={setTaskInspector} />}
       {warmupOpen && <OverlayDialog ariaLabel="开工前编译详情" title="开工前编译与准备状态" onClose={() => setWarmupOpen(false)}>
         <WarmupPanel task={task} />
@@ -2574,10 +2558,7 @@ export function TaskWorkspace({
               try { localStorage.removeItem(SIDE_WIDTH_KEY); } catch { /* 私密模式 */ }
             }} />
           <div className="ws-side-notices">
-            {pendingExperiences > 0 && <a className="flex items-center justify-between gap-3 rounded-md px-3 py-2 text-sm text-primary hover:bg-accent-soft"
-              href={`/?kbPage=experience&source_task=${encodeURIComponent(task.id)}`}>
-              {pendingExperiences} 条经验待确认 <ArrowRightIcon size={14} aria-hidden />
-            </a>}
+
       {(pauseFeedback || controlError) && (
         <div className="task-control-feedback" aria-live="polite">
           {/* #227 换装:控制反馈行改工具类皮(.task-control-feedback 容器

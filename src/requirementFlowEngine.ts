@@ -1,29 +1,15 @@
-/**
- * 纯 TypeScript 需求交付阶段引擎（对齐问题流 stageRegistry 思路，替代本地 CLI 插件的 Python 状态机壳）。
- *
- * 设计原则：
- * 1. 保质量、拆壳子：保留调研勘察、8 维 Grill+Critic、Spec 确认、Story+实施设计+联合检视、
- *    编码/单测/设计一致性检视、MR/流水线/持续检视、交付报告与改进分析；
- * 2. 人的决策权一个不减：Agent 只有建议权、没有决定权；Spec、Story、MR 标题与合入仍由责任人拍板；
- * 3. 宿主机械活全收归 Cloud：单号（统一支持 AR/REQ/DTS）、工号、基线、分支创建、diff 清单、推送与流水线
- *    由 Cloud 机械完成，取消 config_confirm / workflow_select / branch_create / manifest / 空跑归档；
- * 4. 单一工作目录 `.mae-flow-work/<真实单号>/` + 单一真相文档链 + 结构化检视证据落盘；
- * 5. 向下兼容写入精简 `.mae-flow.json` 与 `.mae-flow-work/panel-pulse.js`，Web UI 7 段进度条、
- *    artifacts、terminalAttestation、deliverySummary 与 deliveryImprovement 零改动即兼容。
- */
+/** TypeScript 需求阶段、产物检查与责任人决定。 */
 
-import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { assertRegularMaterial, assertSafeTicketSegment, atomicWrite, ensureTicketWorkDir, readTaskMaterial, writeTaskMaterial } from "./taskWorkMaterials.ts";
 import { feedbackRequiresSourceAcceptance } from "./feedbackStore.ts";
-export { assertSafeTicketSegment, ensureContainedWorkSubdir } from "./taskWorkMaterials.ts";
 import type { TaskSummary } from "./taskSummary.ts";
 import { clearTsProofs, readTsProof, tsHostProofDirectory, writeTsProof, type TsProofContext, type TsAttestationTrust, type FlowEngine } from "./tsDeliveryProof.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { Type } from "typebox";
-import { isICodeEngineEnabled } from "./icodeSessionDriver.ts";
 import { healPlatformToolGitignoreDirt } from "./codecheckArtifacts.ts";
 import { mapCorrectionReferences } from "./ticketCorrection.ts";
 import { createSafeGitView, runSafeWorktreeGit, runSafeWorktreeGitAsync, safeGitArguments, safeGitEnvironment } from "./safeGit.ts";
@@ -32,6 +18,10 @@ import type { StepChoiceEffect } from "./kernelChoices.ts";
 import type { WaitingRecord } from "./humanGate.ts";
 import type { DecisionSubmission } from "./taskDecisionSubmission.ts";
 import type { KernelDeliveryRecord, KernelFeedbackBatch, KernelFeedbackItem, KernelFeedbackResultItem } from "./kernelDelivery.ts";
+export { assertSafeTicketSegment, ensureContainedWorkSubdir } from "./taskWorkMaterials.ts";
+
+import { TS_REQUIREMENT_PHASE_NAMES, TS_REQUIREMENT_STAGES, type TsRequirementStep } from "./requirementStages.ts";
+export { TS_REQUIREMENT_PHASE_NAMES, TS_REQUIREMENT_STAGES, type TsRequirementStep, type TsStepSpec } from "./requirementStages.ts";
 
 export interface TsPipelineCheck {
   dimension?: string;
@@ -41,82 +31,6 @@ export interface TsPipelineCheck {
   detail?: string;
   url?: string;
 }
-
-export type TsRequirementStep =
-  | "grill"
-  | "open"
-  | "story"
-  | "build"
-  | "external_verify"
-  | "delivery_watch"
-  | "feedback_triage"
-  | "end";
-
-export interface TsStepSpec {
-  readonly id: TsRequirementStep;
-  readonly title: string;
-  readonly phase: string;
-  readonly terminal?: boolean;
-  readonly humanDecision?: boolean;
-  readonly allowedNext: readonly TsRequirementStep[];
-}
-
-/** 阶段注册表：与 kernel/flow/phases.json 的 7 段展示词表完全同源。 */
-export const TS_REQUIREMENT_STAGES: Record<TsRequirementStep, TsStepSpec> = {
-  grill: {
-    id: "grill",
-    title: "代码勘察与需求澄清",
-    phase: "澄清需求",
-    allowedNext: ["open"],
-  },
-  open: {
-    id: "open",
-    title: "Spec定义与业务确认",
-    phase: "定规格",
-    humanDecision: true,
-    allowedNext: ["story"],
-  },
-  story: {
-    id: "story",
-    title: "Story架构与实施设计确认",
-    phase: "写设计",
-    humanDecision: true,
-    allowedNext: ["build", "open"],
-  },
-  build: {
-    id: "build",
-    title: "编码、单测与设计一致性检视",
-    phase: "写代码",
-    allowedNext: ["external_verify", "story", "open"],
-  },
-  external_verify: {
-    id: "external_verify",
-    title: "MR创建与权威流水线验证",
-    phase: "检视与验证",
-    allowedNext: ["delivery_watch", "feedback_triage", "story", "open", "end"],
-  },
-  delivery_watch: {
-    id: "delivery_watch",
-    title: "持续检视与等待合入",
-    phase: "检视与验证",
-    allowedNext: ["external_verify", "feedback_triage", "story", "open", "end"],
-  },
-  feedback_triage: {
-    id: "feedback_triage",
-    title: "反馈修复与回执闭环",
-    phase: "检视与验证",
-    allowedNext: ["external_verify", "delivery_watch", "story", "open"],
-  },
-  end: {
-    id: "end",
-    title: "交付完成",
-    phase: "已合入",
-    terminal: true,
-    allowedNext: [],
-  },
-};
-
-export const TS_REQUIREMENT_PHASE_NAMES = ["启动", "澄清需求", "定规格", "写设计", "写代码", "检视与验证", "已合入"] as const;
 
 export function projectTsRequirementProgress(state: TsRequirementFlowState, milestone?: TaskProgress["milestone"]): TaskProgress {
   const stage = TS_REQUIREMENT_STAGES[state.current];
@@ -260,6 +174,7 @@ export interface TsRequirementFlowState {
   revision: number;
   updated_at: string;
   ticket?: string;
+  publish_review_round?: number;
   last_rework?: TsRequirementRework;
   rework_history?: TsRequirementRework[];
   config: {
@@ -306,19 +221,6 @@ export interface ReviewEvidenceRecord {
   head_sha?: string;
 }
 
-/**
- * 开关判定：
- * - 显式 `MFC_TS_FLOW=0|false|off` 关闭；
- * - 显式 `MFC_TS_FLOW=1|true|on` 开启；
- * - 默认随 `MFC_AGENT_ENGINE=icode` 自动开启，老的 `pi` 路径保持原 Python 内核不变。
- */
-export function isTsRequirementFlowEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const raw = String(env.MFC_TS_FLOW ?? "").trim().toLowerCase();
-  if (raw === "0" || raw === "false" || raw === "off") return false;
-  if (raw === "1" || raw === "true" || raw === "on") return true;
-  return isICodeEngineEnabled(env);
-}
-
 export function tsFlowStatePath(cwd: string): string {
   return join(cwd, ".mae-flow.json");
 }
@@ -343,7 +245,7 @@ export function isTsRequirementFlowWorkspace(cwd: string | undefined): boolean {
 
 /** Existing tasks keep their original engine when deployment defaults change. */
 export function usesTsRequirementFlow(cwd?: string): boolean {
-  return cwd && existsSync(tsFlowStatePath(cwd)) ? isTsRequirementFlowWorkspace(cwd) : isTsRequirementFlowEnabled();
+  return cwd && existsSync(tsFlowStatePath(cwd)) ? isTsRequirementFlowWorkspace(cwd) : true;
 }
 
 export function inferTaskFlowEngine(summary: TaskSummary, cwd?: string): FlowEngine {
@@ -353,7 +255,7 @@ export function inferTaskFlowEngine(summary: TaskSummary, cwd?: string): FlowEng
   if (readTsFlowState(cwd)) return "ts";
   if (summary.status === "queued" && !summary.delivery
       && !(cwd && existsSync(tsFlowStatePath(cwd))) && !(lstatSync(join(summary.workspace, "events.jsonl"), { throwIfNoEntry: false })?.size)) {
-    return isTsRequirementFlowEnabled() ? "ts" : "python";
+    return "ts";
   }
   return "python";
 }
@@ -595,7 +497,7 @@ export function renderStageGuidance(state: TsRequirementFlowState, confirmed = f
     `单号=${ticket}｜工号=${badge}｜基线=${baseline}｜工作分支=${branch}｜工作目录=${dir}｜UT策略=${utMethod}`,
     `用 \`advance_stage\` 推进。每阶段独立一轮 Turn，调用成功后用 1~2 句话总结并结束发言，下一阶段留到新一轮。若下游发现 Spec 或架构需要修改，带 \`rework_reason\` 回到 \`open\`（Spec定义）或 \`story\`（写设计）。`,
     `用 \`record_review_evidence\` 登记独立子代理的检视结论，需要责任人决定时用 \`AskUserQuestion\`。禁止运行 \`mae-flow.py\`。`,
-    `编码或修复期间，在工作分支 ${branch} 干净提交后可随时用 \`task_control(action="push", reason="...")\` 推送，无需推送确认。禁止直接推受保护基线分支或提交 \`.mae-flow*\`。宿主仅在首次创建 MR 时要求填写 MR 标题。`,
+    `在工作分支 ${branch} 提交代码并运行测试。完成后通过 advance_stage 交给宿主，责任人在 Web 核对提交后由宿主推送。流程材料留在本地。`,
     ...(rework?.to === state.current
       ? [`【上游返工背景】由 ${rework.from} 回退至 ${state.current}：${rework.reason}。请针对该原因修订本阶段产物并重新发起确认。`]
       : []),
@@ -634,7 +536,7 @@ export function renderStageGuidance(state: TsRequirementFlowState, confirmed = f
         header,
         `1. 按 \`story.md\` 与 \`implementation.md\` 实现生产代码及单测（UT策略=${utMethod}）。执行仓内编译或类型检查及单测，核对断言是否覆盖 \`AC-xx\`。若发现设计或业务规则不可行，带 \`rework_reason\` 回到 \`story\` 或 \`open\`。`,
         `2. 需求复杂或变更风险较高时，建议请独立子代理对照 \`spec.md\`（\`AC-xx\`）、\`story.md\`、真实 \`git diff\` 和测试结果，检查实现一致性及代码质量。发现偏差先修复并复测，可以用 \`record_review_evidence(kind="design_consistency_review", ...)\` 登记。`,
-        `3. 只暂存并提交本单的业务代码和测试，提交信息带 \`[${ticket}][${state.config.单号类型}]\`。完成干净提交即可推送工作分支。全部完成后调 \`advance_stage(target="external_verify", summary="...")\` 并结束本轮。宿主确认推送后，首次创建 MR 时才请责任人填写标题。已有 MR 时宿主更新推送并触发流水线。`,
+        `3. 只暂存并提交本单的业务代码和测试，提交信息带 \`[${ticket}][${state.config.单号类型}]\`。提交后由责任人在 Web 核对，只有宿主负责推送。完成后调 \`advance_stage(target="external_verify", summary="...")\` 并结束本轮。宿主会展示提交供责任人核对。`,
       ].join("\n");
 
     case "feedback_triage":
@@ -650,11 +552,11 @@ export function renderStageGuidance(state: TsRequirementFlowState, confirmed = f
       return [
         header,
         "",
-        "当前阶段由 Cloud 宿主执行推送、流水线验证与合入监控。收到修改意见时先处理并回复，有代码改动则提交后交给宿主复验；没有新改动时结束本轮。",
+        "等待责任人在 Web 确认本次提交，由宿主推送并核对远端工作分支。",
       ].join("\n");
 
     case "end":
-      return `${header}\n\n本任务已交付完成并合入。`;
+      return `${header}\n\n本任务已推送工作分支。`;
   }
 }
 
@@ -810,7 +712,7 @@ export function createRequirementFlowTools(runtime: RequirementFlowToolRuntime) 
     label: "推进交付阶段",
     description:
       "完成本阶段工作及必要确认后推进交付。需要修订上游 Spec 或 Story 时，带 rework_reason 回退。"
-      + "处理反馈后，有代码改动进入 external_verify，无代码改动进入 delivery_watch。",
+      + "完成本地提交后进入 external_verify，由宿主展示 Web 推送确认卡。",
     parameters: Type.Object({
       target: Type.Union(ADVANCE_TARGETS.map(step => Type.Literal(step))),
       summary: Type.String({ description: "本阶段完成摘要（1~3 句，说明关键产出与验证事实）" }),
@@ -877,7 +779,7 @@ export function createRequirementFlowTools(runtime: RequirementFlowToolRuntime) 
 
       const toTitle = TS_REQUIREMENT_STAGES[args.target].title;
       const next = args.target === "external_verify"
-        ? "【交接宿主】由 Cloud 宿主接手续推和权威流水线验证，首次建 MR 时会要求填写标题。"
+        ? "【交接宿主】等待 Web 批准后由宿主推送此提交。"
         : args.target === "delivery_watch"
           ? "【交接宿主】由 Cloud 宿主继续等待检视与合入。"
           : `【独立轮次交接】Cloud 宿主将在新一轮 Turn 注入「${toTitle}」阶段指引。`;

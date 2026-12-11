@@ -1,17 +1,17 @@
 import type { KnowledgeSearch } from "./knowledgeSearch.ts";
-import type { MemorySidecar } from "./memorySidecar.ts";
+import type { KnowledgeIndex } from "./knowledgeIndex.ts";
 import type { SystemCheckResult } from "./taskService.ts";
 
 export type KnowledgeIndexHealth = ReturnType<KnowledgeSearch["indexHealth"]> & {
   configured: boolean;
   available: boolean;
   oldest_failure_age_ms: number;
-  sidecar?: ReturnType<MemorySidecar["ingestStatus"]>;
-  recovery?: ReturnType<MemorySidecar["recoveryStatus"]>;
+  sidecar?: ReturnType<KnowledgeIndex["ingestStatus"]>;
+  recovery?: ReturnType<KnowledgeIndex["recoveryStatus"]>;
 };
 
 export function withKnowledgeIndexHealth(result: SystemCheckResult, index: ReturnType<KnowledgeSearch["indexHealth"]>,
-  sidecar?: MemorySidecar): SystemCheckResult {
+  sidecar?: KnowledgeIndex): SystemCheckResult {
   const recovery = sidecar?.recoveryStatus?.();
   const knowledge_index: KnowledgeIndexHealth = { ...index, configured: !!sidecar,
     available: recovery?.available ?? sidecar?.available ?? false, sidecar: sidecar?.ingestStatus?.(), recovery,

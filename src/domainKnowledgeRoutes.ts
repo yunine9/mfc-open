@@ -59,7 +59,7 @@ export async function domainKnowledgeRoute(request: IncomingMessage, response: S
         if (parts[2] === "archive" && parts[3] === "retry") return json(response, 200, await manager.retryArchive(id, operator, body));
         if (parts[2] === "publish") {
           const published = await manager.publish(id, operator, body);
-          service.prepareKnowledgeIndex();
+
           return json(response, 200, published);
         }
       }

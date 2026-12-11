@@ -523,26 +523,3 @@ test("任务记忆兼容契约:取消批注去向选择，保留历史记忆列�
   assert.match(memory, /MEMORY_BODY_LIMIT = 2000/);
   assert.match(memory, /appendFileSync\(this\.indexPath/, "索引只追加");
 });
-
-test("任务记忆第二期契约:sidecar 可选、工具挂主会话与开发助手、首改目录钩子、知识使用记录只读", () => {
-  const service = readFileSync(join(process.cwd(), "src/taskService.ts"), "utf-8");
-  assert.match(service, /memoryContext: \(\) => this\.taskMemoryContext\(task, "on-change"\)/,
-    "主会话只在任务输入变化时后台检索");
-  assert.match(service, /memoryContext: \(\) => this\.taskMemoryContext\(task\)/,
-    "开发助手仍使用原有每轮召回");
-  assert.doesNotMatch(service, /maybePushPhaseMemories|onMemoryFileIntent|memoryBriefing/,
-    "旧阶段、目录、开局推送路径已收掉");
-  const driver = readFileSync(join(process.cwd(), "src/sessionDriver.ts"), "utf-8");
-  assert.match(driver, /pi.on\("context"/);
-  const tools = readFileSync(join(process.cwd(), "src/memoryTools.ts"), "utf-8");
-  assert.match(tools, /name: "corpus_search"/);
-  assert.doesNotMatch(tools, /repo: Type\./, "repo 由宿主固定,Agent 传不了");
-  const serve = readFileSync(join(process.cwd(), "src/executionRuntime.ts"), "utf-8");
-  assert.match(serve, /flag\("--memsearch"\)/);
-  const footprint = readFileSync(join(process.cwd(), "web/src/KnowledgeFootprint.tsx"), "utf-8");
-  assert.match(footprint, /知识使用记录/);
-  const inspector = readFileSync(join(process.cwd(), "web/src/TaskInspector.tsx"), "utf-8");
-  assert.match(inspector, /listTaskMemoryUsage\(task.id, signal\)/);
-  const server = readFileSync(join(process.cwd(), "src/server.ts"), "utf-8");
-  assert.match(server, /parts\[3\] === "usage"/);
-});

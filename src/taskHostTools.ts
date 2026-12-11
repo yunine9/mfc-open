@@ -788,7 +788,7 @@ const GUIDANCE = "原始答复可用 task_context(view=instructions, keyword=来
 const EARLY_PIPELINE_CONTINUATION = "提前验证由宿主在后台监听，继续按 current 完成当前步骤；build 的实现、自检和提交完成后执行 done，流水线通过不是 build done 的前提。到 current 明确的宿主等待点再结束回合等待。";
 
 function pipelineContinuation(host: TaskHostRuntime): string {
-  return host.tsFlow ? '后台流水线由宿主监听；编码与自测提交完成后调用 advance_stage(target="external_verify") 交接宿主验证。'
+  return host.tsFlow ? '编码、自测、提交后调用 advance_stage(target="external_verify")，由责任人在 Web 核对推送。'
     : EARLY_PIPELINE_CONTINUATION;
 }
 
@@ -806,7 +806,7 @@ export function createTaskHostTools(host: TaskHostRuntime) {
   return [
     defineTool({ name: "task_context", label: "任务现场", description: host.tsFlow ? "查询任务进度、反馈、责任人要求和平台状态。" : "查询任务现场。view=work 用于标记即将开始的检视批次（review）或临时修改（request_id），临时修改完成用 resume=true 接回原工作。", promptGuidelines: host.tsFlow ? undefined : host.analysisOnly ? [DECISION_SYNC_GUIDANCE] : [DECISION_SYNC_GUIDANCE, GUIDANCE],
       parameters: Type.Unsafe<{ view: string; keyword?: string; review?: { id: string; revision: number }; request_id?: string; resume?: boolean }>(Type.Object({
-        view: Type.Union(["overview", "instructions", "feedback", "platform", "related", "knowledge", "operations", "reviews", ...(host.tsFlow ? [] : ["work"])].map(value => Type.Literal(value))),
+        view: Type.Union(["overview", "instructions", "feedback", "related", "operations", ...(host.tsFlow ? [] : ["platform", "reviews", "knowledge", "work"])].map(value => Type.Literal(value))),
         keyword: Type.Optional(Type.String()),
         ...(host.tsFlow ? {} : {
           review: Type.Optional(Type.Object({ id: Type.String(), revision: Type.Integer({ minimum: 0 }) })),
@@ -846,7 +846,7 @@ export function createTaskHostTools(host: TaskHostRuntime) {
           instructions: instructions.slice(-15),
           auxiliary_repositories: host.summary.auxiliary_repositories,
           target: signedTaskTarget(host, instructions) ?? host.summary.requirement, operations: ledger.operations.slice(-5),
-          capabilities: host.analysisOnly ? { scope: "只读分析候选代码仓，写入需求方案与检视回执" } : { read: ["task_context", "task_pipeline", "task_knowledge", ...(host.document ? ["task_document"] : []), ...(host.diagramDocument ? ["task_diagram_check"] : []), ...(host.diagnostics ? ["task_diagnostics"] : [])], control: HOST_ACTIONS,
+          capabilities: host.tsFlow && !host.analysisOnly ? { delivery: "本地编码和自测，Web 确认后由宿主推送 Git 工作分支" } : host.analysisOnly ? { scope: "只读分析候选代码仓，写入需求方案与检视回执" } : { read: ["task_context", "task_pipeline", "task_knowledge", ...(host.document ? ["task_document"] : []), ...(host.diagramDocument ? ["task_diagram_check"] : []), ...(host.diagnostics ? ["task_diagnostics"] : [])], control: HOST_ACTIONS,
             code_and_ut: "通过任务容器的文件/Bash 工具执行；Story、Spec、架构图均可按授权修订", feedback: ["task_feedback_reply", ...(!host.tsFlow && host.activeFeedback ? ["task_feedback_result"] : [])],
             collaboration: host.collaborate ? "task_collaborate" : "未配置", acceptance: "责任人最终验收不由 Agent 代签",
             kernel_configured: Boolean(host.kernel), platform_configured: Boolean(host.platformUrl) } };
@@ -936,7 +936,8 @@ export function createTaskHostTools(host: TaskHostRuntime) {
         if (!input.text.trim()) throw new Error("协作消息不能为空");
         return host.collaborate!(input.text);
       }) })] : []),
-  ].filter(tool => !host.analysisOnly || !["task_control", "task_pipeline", "task_feedback_result", "task_collaborate"].includes(tool.name));
+  ].filter(tool => !(host.tsFlow && ["task_control", "task_pipeline", "task_knowledge"].includes(tool.name)))
+    .filter(tool => !host.analysisOnly || !["task_control", "task_pipeline", "task_feedback_result", "task_collaborate"].includes(tool.name));
 }
 
 

@@ -13,7 +13,7 @@ import { KnowledgeAnswerSubmissionError, type KnowledgeAnswerModelRequest, type 
 import { KnowledgeAnswers } from "../src/knowledgeAnswers.ts";
 import { KnowledgeSearch } from "../src/knowledgeSearch.ts";
 import { saveKnowledgeDocument } from "../src/knowledgeDocuments.ts";
-import type { MemorySidecar } from "../src/memorySidecar.ts";
+import type { KnowledgeIndex } from "../src/knowledgeIndex.ts";
 
 const SOURCE = "只有条件满足时才允许使用；其他情况未规定。";
 const composition = (body = "本资料所述的场景，且条件满足时允许使用；其他情况尚未核实。", quote = SOURCE) => ({
@@ -26,7 +26,7 @@ const evidence = (content = SOURCE): KnowledgeAnswerEvidence[] => [{ id: "e1", k
 for (const unavailable of [true, false]) test(`真实问答流程区分检索故障与正常无命中（故障=${unavailable}）`, async () => {
   const dir = mkdtempSync(join(tmpdir(), "qa-search-state-"));
   const search = new KnowledgeSearch(dir, { ingest: async () => true, remove: async () => true,
-    search: async () => unavailable ? undefined : [] } as unknown as MemorySidecar);
+    search: async () => unavailable ? undefined : [] } as unknown as KnowledgeIndex);
   let modelCalls = 0;
   const answers = new KnowledgeAnswers(dir, createKnowledgeAnswerRunner({ dataDir: dir, search: () => search,
     model: () => ({ provider: "test", model: "test", json: {} }),

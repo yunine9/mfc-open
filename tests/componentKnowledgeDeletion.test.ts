@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { consumptionFixture } from "./componentConsumptionFixture.ts";
 import { componentDeletionView, deleteComponentDocuments } from "../src/componentKnowledgeDeletion.ts";
@@ -11,7 +11,6 @@ import { KnowledgeSearch } from "../src/knowledgeSearch.ts";
 import { componentKnowledgeCatalog } from "../src/componentKnowledgeCatalog.ts";
 import { componentKnowledgeArtifacts } from "../src/componentKnowledgeArtifacts.ts";
 import { componentKnowledgeRoute } from "../src/componentKnowledgeRoutes.ts";
-import { MemorySidecar } from "../src/memorySidecar.ts";
 
 const mirror = (dir: string, id: string) => join(dir, "corpus", "_knowledge", `${createHash("sha256").update(id).digest("hex")}.md`);
 function seedMirror(dir: string, id: string) { const path = mirror(dir, id); mkdirSync(join(dir, "corpus", "_knowledge"), { recursive: true }); writeFileSync(path, `---\nknowledge_id: "${id}"\nasset_status: published\n---\n# 线程池\n使用线程池执行后台任务。\n`); return path; }
@@ -84,24 +83,4 @@ test("删除发生在旧格式知识索引途中：迟到完成和旧检索命�
     await deleteComponentDocuments(f.data, [doc], "owner", search); finish(true);
     assert.deepEqual((await query).hits, []); assert.equal(existsSync(mirror(f.data, doc.id)), false);
   } finally { finish?.(true); f.cleanup(); }
-});
-
-test("真实 memsearch 删除：索引后删除来源，重建索引与旧路径查询均不能恢复", { timeout: 60000 }, async t => {
-  const python = process.env.MFC_MEMSEARCH_PYTHON;
-  if (!python) return t.skip("设置 MFC_MEMSEARCH_PYTHON 运行真实 memsearch");
-  const f = consumptionFixture();
-  const sidecar = new MemorySidecar({ python, script: join(process.cwd(), "harness/memsearch-sidecar.py"), corpusDir: join(f.data, "corpus"), milvusPath: join(f.data, "index.db"), env: { HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1" }, budgets: { ingestMs: 20000 } });
-  try {
-    const doc = saveKnowledgeDocument(f.data, { title: "线程池", content: "# 线程池\n使用线程池执行后台任务，结束前等待所有任务完成。", research_source: { job_id: "cr-legacy" } }, "user");
-    const service = new KnowledgeSearch(f.data, sidecar); await service.prepare();
-    const path = mirror(f.data, doc.id);
-    assert.ok(sidecar.indexedSections(path)! > 0, "真实数据库已有索引块");
-    assert.ok(readFileSync(path, "utf8").includes(doc.id));
-    const removed = await deleteComponentDocuments(f.data, [doc], "owner", service);
-    assert.equal(removed.pending.length, 0, "只有确认数据库来源块为空才算完成");
-    assert.equal(sidecar.indexedSections(path), undefined);
-    assert.equal(await sidecar.reindex(), 0);
-    assert.deepEqual(await sidecar.search({ query: "线程池", repo: "", sources: [{ id: doc.id, path }] }), []);
-    assert.equal(await sidecar.remove(path), true, "重复删除确认数据库仍为空");
-  } finally { sidecar.stop(); f.cleanup(); }
 });

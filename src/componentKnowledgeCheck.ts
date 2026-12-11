@@ -1,6 +1,5 @@
 import { componentPathMatches } from "./componentKnowledgePolicy.ts";
 import { execFile } from "node:child_process";
-import { createRequire } from "node:module";
 import { mkdtemp, mkdir, writeFile, rm, readFile, realpath, lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -10,7 +9,7 @@ import type { ComponentKnowledgeCatalog, PublishedComponentParadigm } from "./co
 import type { ComponentKnowledgeFinding, ComponentKnowledgeCheckReport } from "./componentKnowledgeTypes.ts";
 export type { ComponentKnowledgeCheckReport } from "./componentKnowledgeTypes.ts";
 export const componentAstGrepBinary = () => process.env.MFC_AST_GREP_BIN
-  || createRequire(import.meta.url)("@ast-grep/cli/postinstall.js").resolveBinaryPath();
+  || "ast-grep";
 type ChangedFile = { path: string; oldPath?: string; untracked?: boolean };
 type Source = { path: string; language: string; content: string; added: Array<[number, number]> };
 

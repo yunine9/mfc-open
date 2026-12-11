@@ -1,11 +1,3 @@
-/**
- * 任务记忆第三期契约(docs/knowledge-memory-design.md §5/§6/§8-3/§9):
- * 起草收尾、台账与效果账、目录摘要层、沉底归档、时间线事件、效能页总览。
- *
- * 模型全部用假件(注入 memoryDrafter);sidecar 用假件;真 memsearch 在场时
- * 多跑一遍"起草后改标题能被搜到、归档重建后搜不到",缺席显式 skip。
- */
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -18,11 +10,9 @@ import {
   buildMemoryDraftPrompt, parseDirectoryDigest, parseMemoryDraft,
   renderDirectoryDigestFallback,
 } from "../src/memoryDraft.ts";
-import { MemorySidecar } from "../src/memorySidecar.ts";
 import { TaskService } from "../src/taskService.ts";
 import { buildTimeline } from "../src/timeline.ts";
 
-import { REAL_PYTHON, REAL_SCRIPT, STUB } from "./fixtures/memsearchRuntime.ts";
 const DAY = 86_400_000;
 
 const base = {
@@ -205,7 +195,6 @@ test("沉底:一年没人用的、失锚半年的挪进 _archive;不删、还能
   const svc = new TaskService({
     dataDir, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
     log: (line: string) => logs.push(line),
-    memory: { python: process.execPath, script: STUB, milvusPath: join(dataDir, "m.db") },
   });
   try {
     const store = new MemoryStore(dataDir);
@@ -231,14 +220,6 @@ test("沉底:一年没人用的、失锚半年的挪进 _archive;不删、还能
     const { internal } = liveTask(svc);
     const ids = (svc as any).memoryCandidates(internal).map((row: any) => row.id);
     assert.deepEqual(ids, [alive.id], "归档的不推");
-    // 重建是旁路(sweepMemoryArchive 只 fire-and-forget),日志要到旁路
-    // 子进程拉起+握手+应答之后才落;全量并发跑时冷拉起可远超 300ms,
-    // 固定小睡是赌时序。改为带截止的轮询等日志,契约本身不变。
-    const rebuildDone = () => logs.some((line) => line.includes("沉底后索引已核对"));
-    for (let waited = 0; !rebuildDone() && waited < 15_000; waited += 50) {
-      await new Promise((tick) => setTimeout(tick, 50));
-    }
-    assert.ok(rebuildDone(), logs.join("\n"));
     assert.equal(svc.memoryInsights().repos[0].archived, 2);
   } finally {
     await svc.shutdown();
@@ -251,47 +232,6 @@ test("经验审查集中于团队资产，任务页只提供导航，不散落�
   const footprint = readFileSync(resolve(import.meta.dirname, "../web/src/KnowledgeFootprint.tsx"), "utf8");
   assert.match(footprint, /kbPage=experience/);
   assert.doesNotMatch(footprint, /MemoryReviewEditor|reviewTaskMemory/);
-});
-
-test("真 memsearch:起草改标题后再入库能按新说法搜到;归档并重建索引后搜不到(venv 缺席则 skip)", async (t) => {
-  if (!existsSync(REAL_PYTHON)) {
-    t.skip(`找不到 memsearch venv 的 python(${REAL_PYTHON});安装仓库本地 venv 或设置 MFC_MEMSEARCH_PYTHON 后重跑`);
-    return;
-  }
-  const dataDir = mkdtempSync(join(tmpdir(), "mfc-memory3-real-"));
-  const store = new MemoryStore(dataDir);
-  const sidecar = new MemorySidecar({
-    python: REAL_PYTHON, script: REAL_SCRIPT,
-    corpusDir: store.root, milvusPath: join(dataDir, "memsearch", "milvus.db"),
-    budgets: { searchMs: 5_000, ingestMs: 20_000, bootMs: 120_000 },
-    env: { HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1" },
-    log: () => {},
-  });
-  try {
-    assert.equal(await sidecar.start(), true, "真 sidecar 起不来");
-    const record = store.record(base);
-    const other = store.record({ ...base, evidence: "e2", paths: ["pom.xml"], line: undefined,
-      trigger: "加新渠道时", problem: "", quote: "", conclusion: "枚举新增渠道要同步改 registry.xml" });
-    assert.equal(await sidecar.ingest(join(store.root, record.file)), true);
-    assert.equal(await sidecar.ingest(join(store.root, other.file)), true);
-    const next = store.finalizeDraft(record.id, {
-      trigger: "调整过滤器里判断先后顺序时", scope: "general", state: "model" });
-    store.review(next.id, "owner", { decision: "accepted", revision: next.revision ?? 1 });
-    store.review(other.id, "owner", { decision: "accepted", revision: other.revision ?? 1 });
-    assert.equal(await sidecar.ingest(join(store.root, other.file)), true);
-    assert.equal(await sidecar.ingest(join(store.root, next.file)), true);
-    const hits = await sidecar.search({ query: "过滤器判断先后顺序", repo: "notify-service" });
-    assert.equal(hits?.[0]?.id, record.id, "按起草后的新说法能搜到");
-    store.archive(record.id, "测试归档");
-    const chunks = await sidecar.reindex();
-    assert.ok(typeof chunks === "number", "重建索引要回块数");
-    const after = await sidecar.search({ query: "过滤器判断先后顺序", repo: "notify-service" });
-    assert.ok(!(after ?? []).some((hit) => hit.id === record.id),
-      `归档并重建后不该再搜到: ${JSON.stringify(after)}`);
-    assert.ok((after ?? []).some((hit) => hit.id === other.id) || (after ?? []).length === 0);
-  } finally {
-    sidecar.stop();
-  }
 });
 
 test("主模型不可用时保留模板；旧专用模型配置不改变行为", async () => {

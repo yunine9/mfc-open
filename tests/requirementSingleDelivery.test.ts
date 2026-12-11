@@ -1,3 +1,4 @@
+import { readWorkflowStandardSnapshot } from "../src/workflowCatalog.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -113,14 +114,14 @@ test("单单元开发承接已发布分析 Story，重启保留增量修改和�
   const source = readStoryState(summary.workspace);
   const lookup = { task: (id: string) => f.internal.tasks.get(id), artifactRoot: (id: string) => f.service.artifactRoot(id) };
   const input = collectStoryInput(f.state, lookup);
-  const story = join(f.code, ".mae-flow-work", "REQ-DELIVERY", "story.md");
+  const story = join(f.code, ".mae-flow-work", "REQ-DELIVERY", "analysis-plan.md");
   const prompt = mainTaskDeliveryContext(summary, f.code);
   assert.ok(existsSync(story), "交付 Story 应承接已确认分析稿，不再从零生成");
   assert.equal(readFileSync(story, "utf8"), published);
   assert.equal(storyHash(published), summary.requirement_graph.chain_sha256);
   assert.match(published, /mae-flow-plan-revision: r1/);
-  assert.match(prompt, /story-review/);
-  assert.match(prompt, /不从零重写/);
+  assert.match(prompt, /analysis-plan.md/);
+  assert.match(prompt, /实施|implementation.md/);
   const edited = `${published}\n补充实现细节和测试场景。\n`;
   writeFileSync(story, edited);
   const restored = f.recover();
@@ -165,10 +166,10 @@ for (const candidates of [1, 2]) test(`${candidates} 个候选仓收敛为一个
   assert.equal(f.state.cwd, f.code, "沿用已分析的实际开发仓，不能把聚合分析目录交给内核");
   assert.equal(readFileSync(join(f.code, "README.md"), "utf8"), "原始代码\n");
   assert.match(readFileSync(join(result.workspace, "chain-plan.md"), "utf8"), /已确认设计/);
-  assert.match(readFileSync(join(result.workspace, "unit-brief.md"), "utf8"), /已确认|已经确认/);
+  assert.equal(existsSync(join(result.workspace, "unit-brief.md")), false);
   assert.equal(f.state.summary.waiting, undefined);
   const prompt = mainTaskDeliveryContext(result, f.code);
-  assert.match(prompt, /不重新进行拆分分析/);
+  assert.match(prompt, /已确认单仓不拆分方案/);
   const decisions = JSON.parse(readFileSync(join(f.code, ".mae-flow-work", "REQ-DELIVERY", "inherited-decisions.json"), "utf8"));
   assert.ok(decisions.records.some((record: any) => record.text.includes("确认方案")));
   await f.confirm();
@@ -309,7 +310,7 @@ test("单单元继续开发后：过程文档与批注读取开发 Story，保�
 test("候选仓收敛后重编执行方案，只使用实际开发仓的固定 Skill", async t => {
   const f = fixture(t, 2);
   f.service.options.host!.kernelRoot = discoverKernelRoot(process.cwd())!;
-  const standard = f.service.launchOptions().workflow_standard!;
+  const standard = readWorkflowStandardSnapshot(f.service.options.host!.kernelRoot)!;
   const stage = standard.stages.find(item => item.id === "platform.construction")!;
   const skills = f.repos.map((repository, i) => ({ id: `skill-${i}`, repository, revision: "fixed-revision", name: `skill-${i}`, description: "仓库专用测试技能",
     relative_path: `.claude/skills/skill-${i}/SKILL.md`, source: ".claude", digest: "c".repeat(64) }));
@@ -379,6 +380,7 @@ test(`${answer} 经 ${mode} 入口在主任务交付，旧的单子任务不被�
 test("分析确认后真实启动开发会话：工作区进入代码仓，内核初始化，继承设计和人工答复", async t => {
   const f = fixture(t, 2);
   const root = f.service.options.host!.kernelRoot;
+  assert.ok(root);
   for (const name of ["scripts", "hooks", "flow"]) mkdirSync(join(root, name), { recursive: true });
   writeFileSync(join(root, "flow", "flow.json"), JSON.stringify({ start: "config_confirm", steps: { config_confirm: { terminal: false }, end: { terminal: true } } }));
   writeFileSync(join(root, "hooks", "dispatch.py"), "import sys\nsys.exit(0)\n");
@@ -411,14 +413,12 @@ test("分析确认后真实启动开发会话：工作区进入代码仓，内�
   const order = JSON.parse(readFileSync(join(f.code, ".mae-flow-order.json"), "utf8"));
   assert.equal(order["单号"], "REQ-DELIVERY");
   assert.equal(order["工号"], "developer");
-  assert.equal(order["需求文档"], ".mae-flow-unit.md");
-  assert.match(readFileSync(join(f.code, ".mae-flow-chain.md"), "utf8"), /已确认设计/);
-  assert.equal(readFileSync(join(f.parent.workspace, "chain-plan.md"), "utf8"), readCurrentStory(f.parent.workspace));
-  assert.equal(readFileSync(join(f.code, ".mae-flow-work", "REQ-DELIVERY", "story.md"), "utf8"),
+  assert.equal(order["需求文档"], ".mae-flow-chain.md");
+  assert.equal(readFileSync(join(f.code, ".mae-flow-work", "REQ-DELIVERY", "analysis-plan.md"), "utf8"),
     readCurrentStory(f.state.summary.workspace), "首次模型调用前已写入原始分析稿");
   const opening = JSON.stringify(model.requests[0]);
-  assert.match(opening, /需求分析与方案确认已完成/);
-  assert.match(opening, /不从零重写/);
+  assert.match(opening, /已确认单仓不拆分方案/);
+  assert.match(opening, /analysis-plan.md/);
   assert.match(opening, /inherited-decisions.json/);
   assert.doesNotMatch(opening, /你正在执行云端平台的需求分析/);
 });

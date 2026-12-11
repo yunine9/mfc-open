@@ -54,3 +54,7 @@ instance.lock
 
 # video-agent-kit 插件的机器本地标记(内容指向本机插件缓存路径)
 .video_agent/
+
+.env
+.env.*
+!.env.example

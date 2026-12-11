@@ -1,5 +1,4 @@
 import { test } from "node:test";
-import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,38 +8,12 @@ import { saveKnowledgeDocument } from "../src/knowledgeDocuments.ts";
 import { collectSearchableKnowledge, KnowledgeSearch, knowledgeProductVersions } from "../src/knowledgeSearch.ts";
 import { createKnowledgeTool } from "../src/knowledgeTools.ts";
 import { knowledgeDocumentCatalog } from "../src/knowledgeDocumentCatalog.ts";
-import { MemorySidecar } from "../src/memorySidecar.ts";
-import { MemoryStore } from "../src/taskMemory.ts";
+import type { KnowledgeIndex } from "../src/knowledgeIndex.ts";
 import { seedTechnologyStacks } from "./fixtures/technologyStacks.ts";
 import { gitKnowledgeDocument, removeGitKnowledgeDocument } from "./fixtures/gitKnowledge.ts";
 
 const context = { repo: "a", repositories: ["https://code.example/a.git"], moduleIds: [], productVersion: "2.7B" };
 
-test("检索进程重启较慢时，不把启动耗时算进查询预算而丢弃正常结果", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "knowledge-cold-search-"));
-  const children: Array<ReturnType<typeof spawn>> = [], exits: Promise<void>[] = [];
-  const sidecar = new MemorySidecar({ python: process.execPath, script: join(process.cwd(), "tests/fixtures/memsearch-sidecar-stub.mjs"),
-    corpusDir: join(dir, "corpus"), milvusPath: join(dir, "index.db"), env: { STUB_BOOT_DELAY_MS: "150" },
-    budgets: { searchMs: 75, bootMs: 3000 },
-    spawnProcess(command, args, env) {
-      const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"] });
-      children.push(child); exits.push(new Promise(resolve => child.once("close", () => resolve())));
-      return child;
-    },
-  });
-  try {
-    saveKnowledgeDocument(dir, { title: "数据库", content: "数据库插入数据" }, "owner");
-    const search = new KnowledgeSearch(dir, sidecar);
-    await search.prepare();
-    children[0].kill(); await exits[0];
-    assert.equal(await sidecar.start(), false, "异常退出后先退避，不立即重启");
-    await new Promise(resolve => setTimeout(resolve, 120));
-    const result = await search.searchDocuments(context, "数据库插入数据", { all: true });
-    assert.equal(children.length, 2);
-    assert.equal(result.available, true, "进程正常启动后返回的查询结果不能变成不可用");
-    assert.deepEqual(result.warnings, []);
-  } finally { sidecar.stop(); await Promise.all(exits); rmSync(dir, { recursive: true, force: true }); }
-});
 function seed(dir: string) {
   seedTechnologyStacks(dir, ["cpp"]);
   createBusinessModule(dir, { id: "alarm", name: "告警模块", description: "跨仓告警", owner: "owner",
@@ -79,7 +52,7 @@ test("等待索引期间被停用的模块不返回；工具只回当前来源�
     const fake = { ingest: async () => true, search: async () => {
       updateBusinessModule(dir, "alarm", { status: "archived" }, "owner");
       return [{ id: ids.dedup, snippet: "过期正文", score: 1 }];
-    } } as unknown as MemorySidecar;
+    } } as unknown as KnowledgeIndex;
     const service = new KnowledgeSearch(dir, fake);
     assert.deepEqual((await service.search(context, "告警去重")).hits, []);
     assert.equal(service.read(context, ids.dedup), undefined);
@@ -102,50 +75,6 @@ test("统一工具提示词含明确动作示例；正文可离线读，停用�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("真实统一工具串行索引、模块召回、版本筛选、经验搜索及停用；本机实测", { timeout: 60000 }, async t => {
-  const python = process.env.MFC_MEMSEARCH_PYTHON;
-  if (!python) { t.skip("设置 MFC_MEMSEARCH_PYTHON 运行真实模型"); return; }
-  const dir = mkdtempSync(join(tmpdir(), "knowledge-real-"));
-  const sidecar = new MemorySidecar({ python, script: join(process.cwd(), "harness/memsearch-sidecar.py"),
-    corpusDir: join(dir, "corpus"), milvusPath: join(dir, "index.db"),
-    env: { HF_HUB_OFFLINE: "1", HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9",
-      NO_PROXY: "corp.example", no_proxy: "internal.example" } });
-  try {
-    const ids = seed(dir);
-    const store = new MemoryStore(dir);
-    const row = store.record({ source: "agent_note", judged_by: "human", scope: "platform", repo: "other", paths: [],
-      task: "task-1", evidence: "example", trigger: "C++ 异步回调访问已销毁对象", conclusion: "使用弱引用，并在访问前检查对象是否仍有效。" });
-    store.review(row.id, "owner", { decision: "accepted", revision: 1 });
-    assert.equal(await sidecar.start(), true);
-    const service = new KnowledgeSearch(dir, sidecar);
-    await service.prepare();
-    const tool: any = createKnowledgeTool({ service: () => service, context: () => context });
-    const module = await tool.execute("module", { action: "search", query: "告警重复事件如何去重" });
-    assert.ok((module.details as any).hits?.some((h: any) => h.id === ids.dedup), JSON.stringify(module));
-    const version = await service.search(context, "2.7B 超时参数的配置单位");
-    assert.ok(version.hits.some(h => h.id === ids.current));
-    assert.ok(!version.hits.some(h => h.id === ids.old));
-    const callback = await service.search(context, "回调还没结束对象就释放了怎么办");
-    assert.equal(callback.hits[0]?.id, row.id, JSON.stringify(callback));
-    const updated = store.review(row.id, "teammate", { decision: "accepted", revision: store.find(row.id)!.revision!,
-      module: "alarm", product_versions: ["2.7B"], conclusion: "先核对回调生命周期。弱引用需判空；共享所有权场景保留强引用。" });
-    await service.prepare();
-    const revised = await service.search(context, "回调还没结束对象就释放了怎么办");
-    assert.ok(revised.hits.some(hit => hit.id === row.id));
-    assert.match(JSON.stringify(service.read(context, row.id)), /共享所有权/);
-    assert.equal(service.read({ ...context, productVersion: "2.6B" }, row.id), undefined);
-    store.review(row.id, "teammate", { decision: "rejected", revision: updated.revision! });
-    assert.ok(!(await service.search(context, "回调还没结束对象就释放了怎么办")).hits.some(hit => hit.id === row.id));
-    assert.equal(service.read(context, row.id), undefined);
-
-    assert.deepEqual((await service.search(context, "办公室盆栽多久浇一次水")).hits, []);
-    removeGitKnowledgeDocument(dir, "alarm", ids.dedup);
-    assert.ok(!(await service.search(context, "告警重复事件如何去重")).hits.some(h => h.id === ids.dedup));
-    const read = await tool.execute("read-old", { action: "read", id: ids.dedup });
-    assert.match(read.content[0].text, /已停用/);
-  } finally { sidecar.stop(); rmSync(dir, { recursive: true, force: true }); }
-});
-
 test("索引缓慢有时间上限且不重复排队；完成后下一次查询可正常使用", async () => {
   const dir = mkdtempSync(join(tmpdir(), "knowledge-budget-"));
   let finish!: (value: boolean) => void;
@@ -153,7 +82,7 @@ test("索引缓慢有时间上限且不重复排队；完成后下一次查询�
   const waiting = new Promise<boolean>(resolve => { finish = resolve; });
   try {
     seed(dir);
-    const fake = { ingest: async () => { calls++; return waiting; }, search: async () => [] } as unknown as MemorySidecar;
+    const fake = { ingest: async () => { calls++; return waiting; }, search: async () => [] } as unknown as KnowledgeIndex;
     const service = new KnowledgeSearch(dir, fake), before = Date.now();
     const result = await service.search(context, "超时配置");
     assert.equal(result.available, false);
@@ -172,7 +101,7 @@ test("同一版本索引失败后冷却，100 次触发不重发，到期退避�
   let now = Date.parse("2026-11-12T00:00:00Z"), calls = 0, recovered = false;
   t.mock.method(Date, "now", () => now);
   const sidecar = { ingest: async () => { calls++; return recovered; }, health: async () => true,
-    search: async () => [] } as unknown as MemorySidecar;
+    search: async () => [] } as unknown as KnowledgeIndex;
   const doc = saveKnowledgeDocument(dir, { title: "缓存策略", content: "# 缓存策略\n退避和失效" }, "owner");
   const search = new KnowledgeSearch(dir, sidecar);
   const asset = search.read(context, doc.id)!;
@@ -220,7 +149,7 @@ test("文档新版本可以立即入库，人工重试只放行所选文档且�
     calls.push(name);
     if (name === "更新内容甲" && !allowUpdated) throw new Error("暂时不可用");
     return name === "更新内容甲";
-  } } as unknown as MemorySidecar;
+  } } as unknown as KnowledgeIndex;
   const search = new KnowledgeSearch(dir, fake);
   await assert.rejects(search.prepare(), /2 份资料未完成索引/);
   now += 1000;
@@ -251,7 +180,7 @@ test("索引途中发布新版本，旧作业的失败不覆盖新版本状态",
     }
     assert.match(text, /新版本正文/);
     calls.push("new"); return true;
-  } } as unknown as MemorySidecar;
+  } } as unknown as KnowledgeIndex;
   const search = new KnowledgeSearch(dir, fake);
   const old = search.prepare();
   await started;
@@ -300,7 +229,7 @@ test("旁路退出时保留未尝试的资料，冷却后分批接续并保留�
       available = false; nextRecoveryAt = now + 60_000;
       return false;
     },
-  } as unknown as MemorySidecar;
+  } as unknown as KnowledgeIndex;
   const search = new KnowledgeSearch(dir, fake);
   await assert.rejects(search.prepare(), /1 份资料未完成索引/);
   assert.equal(calls.length, 1);
@@ -334,7 +263,7 @@ test("入库过程中源文件改变，最新内容保留待处理并由后台�
       throw new Error("旧版本入库失败");
     }
     return true;
-  } } as unknown as MemorySidecar;
+  } } as unknown as KnowledgeIndex;
   const search = new KnowledgeSearch(dir, fake);
   await search.prepare();
   assert.ok(search.read(context, doc.id));
@@ -351,7 +280,7 @@ test("文档在索引进程冷却期间停用，后台恢复跳过旧镜像", as
   let cooling = true, ingests = 0;
   const fake = { recoveryStatus: () => ({ available: !cooling,
     next_recovery_at: cooling ? new Date(Date.now() + 60_000).toISOString() : undefined }),
-    ingest: async () => { ingests++; return true; } } as unknown as MemorySidecar;
+    ingest: async () => { ingests++; return true; } } as unknown as KnowledgeIndex;
   const doc = saveKnowledgeDocument(dir, { title: "资料", content: "正式正文" }, "owner");
   const search = new KnowledgeSearch(dir, fake);
   await search.prepare();
@@ -368,7 +297,7 @@ test("停机中止的入库保留待处理状态，不算文件索引失败", as
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let stopped = false;
   const fake = { recoveryStatus: () => ({ available: !stopped, stopped }),
-    ingest: async () => { stopped = true; return false; } } as unknown as MemorySidecar;
+    ingest: async () => { stopped = true; return false; } } as unknown as KnowledgeIndex;
   saveKnowledgeDocument(dir, { title: "资料", content: "正式正文" }, "owner");
   const search = new KnowledgeSearch(dir, fake);
   await search.prepare();
@@ -437,7 +366,7 @@ test("搜索保留章节原文行号，read 定位规则和例外并拒绝旧版
       const line = lines.findIndex(row => row.includes("配置 request_timeout_seconds")) + 1;
       return [{ id: ids.current, score: 1, heading: "手册 > 超时", start_line: line, end_line: line, snippet: "单位秒" },
         { id: ids.current, score: 1, heading: "索引元数据", start_line: 5, end_line: 9 }];
-    } } as unknown as MemorySidecar;
+    } } as unknown as KnowledgeIndex;
     const service = new KnowledgeSearch(dir, fake);
     await service.prepare();
     const hits = (await service.search(context, "超时")).hits;
@@ -466,7 +395,7 @@ test("单份手册索引慢时已就绪知识仍可检索，并明确说明范�
       search: async ({ sources }: any) => {
         assert.equal(sources.length, 1);
         return [{ id: sources[0].id, score: 1, snippet: "已就绪内容" }];
-      } } as unknown as MemorySidecar;
+      } } as unknown as KnowledgeIndex;
     const service = new KnowledgeSearch(dir, fake);
     const result = await service.search(context, "超时");
     assert.equal(result.available, true);

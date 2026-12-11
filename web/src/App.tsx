@@ -1,8 +1,6 @@
 import { issueSessionPath } from "./issues/issueLink";
 import { isReviewTaskEnded } from "../../src/reviewParticipation";
 import { taskAwaitingDecision } from "../../src/requirementRevisionState";
-import { KnowledgeAnswerPage, openKnowledgeAnswer } from "./KnowledgeAnswerPage";
-import { KnowledgeLibrary } from "./KnowledgeLibrary";
 import { PeopleProvider, PersonName, usePersonName } from "./People";
 import { defaultDeliveryAnalyticsTab, DeliveryAnalytics, type DeliveryAnalyticsTab } from "./DeliveryAnalytics";
 /**
@@ -33,15 +31,14 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
-  createUser, deleteUser, getBuildInfo, getIssueAutoClaimNextRun, getIssueListCounts, getLaunchOptions, getSession, getTask, listIssueCards, listMyReviews, listTasks, listUsers,
-  login, logout, putCommitter, putMyIssueAutoClaim, putUserDisplayName, resetUserPassword, searchRequirementIds, TaskReadError,
+  createUser, deleteUser, getBuildInfo, getIssueListCounts, getLaunchOptions, getSession, getTask, listIssueCards, listMyReviews, listTasks, listUsers,
+  login, logout, putCommitter, putUserDisplayName, resetUserPassword, searchRequirementIds, TaskReadError,
   type AuthUser, type IssueListCounts, type IssueListRow, type TaskStatus, type TaskSummary,
   type ReviewRequest, type UserRole,
 } from "./api";
 import type { IssueChildTab } from "./issues/IssueBoard";
-import { ConfirmDialogHost, confirmDialog } from "./ConfirmDialog";
+import { ConfirmDialogHost } from "./ConfirmDialog";
 import { TaskCard } from "./TaskCard";
 import { TeamIssueArchive, TeamIssueWorld } from "./TeamIssueWorld";
 import { HistoryBoard } from "./HistoryBoard";
@@ -49,14 +46,7 @@ import { LaunchWorkspace } from "./LaunchWorkspace";
 import { TaskWorkspace } from "./TaskWorkspace";
 import { SettingsBoard } from "./SettingsView";
 import { GitTokenCard } from "./GitTokenCard";
-import { LubanTokenCard } from "./LubanTokenCard";
-import { PersonalModelsCard } from "./PersonalModelsCard";
 import { PersonalThinkingSetting } from "./PersonalThinkingSetting";
-import {
-  getMoonlightPreview,
-  putMoonlight,
-  putIssueInterventionTier,
-} from "./api";
 import { ConfigurationCenter } from "./ConfigurationCenter";
 import { byNewest, byUrgency } from "./taskTime";
 import { orderHierarchyBy, orderTaskHierarchy, keepFamiliesTogether } from "./taskHierarchy";
@@ -79,16 +69,8 @@ import {
   type LaunchGateState,
 } from "./launchGate";
 import { startVisiblePolling, startVisibleRequestPolling } from "./visiblePolling";
-import { KnowledgeAssetsWorkspace } from "./KnowledgeAssets";
 import { WishWall, type WishWallDraft } from "./WishWall";
-import { QuickWishButton } from "./WishQuickCreate";
 import { userLabel } from "./UserPicker";
-import { BusinessModuleLibrary } from "./BusinessModuleLibrary";
-import {
-  knowledgeAssetPath,
-  readKnowledgeAssetFocus,
-  type KnowledgeAssetFocus,
-} from "./knowledgeNavigation";
 
 // 问题处理页独立分包(懒加载):问题流与需求流互不拖累,改哪边都不
 // 用动另一边的构建产物。
@@ -105,29 +87,22 @@ const HelpCenter = lazy(() =>
 // 只装需求)与团队问题(teamIssues,只装问题会话);页内领域切换器随
 // 之退场,问题处理(issues)仍是个人操作台,与"我的需求"对位。
 type View = "team" | "teamIssues" | "mine" | "issues" | "profile" | "users"
-  | "settings" | "library" | "answers" | "knowledge" | "wishes" | "help" | "environments" | "deliveryAnalysis";
+  | "settings" | "wishes" | "help" | "environments" | "deliveryAnalysis";
 type Theme = "light" | "dark";
 type Density = "comfortable" | "compact";
 type MineScope = "all" | "waiting" | "intervention" | "active" | "delivered";
 type TeamTaskTab = "current" | "archive";
-/** 原"团队资产"视图 2026-10 已拆散（经验进知识库、工作流进配置中心、使用效能进交付分析）；
- * 只剩发起页知识清单深链的全文查看，随消费批次退役模块资产时一并删除。 */
-type TeamAssetTab = "knowledge" | "modules";
-
 const APP_VIEWS = new Set<View>([
   "team", "teamIssues", "mine", "issues", "profile", "users", "settings",
-  "library", "answers", "knowledge", "wishes", "help", "environments", "deliveryAnalysis",
+  "wishes", "help", "environments", "deliveryAnalysis",
 ]);
-const TEAM_ASSET_TABS = new Set<TeamAssetTab>(["knowledge", "modules"]);
-
-function appHistoryState(view: View, teamAssetTab?: TeamAssetTab,
+function appHistoryState(view: View,
   issueChildTab?: IssueChildTab) {
   const current = history.state && typeof history.state === "object"
     ? history.state as Record<string, unknown> : {};
   return {
     ...current,
     maeFlowView: view,
-    maeFlowTeamAssetTab: teamAssetTab,
     maeFlowIssueChildTab: issueChildTab,
   };
 }
@@ -137,16 +112,6 @@ function viewFromHistoryState(state: unknown): View | undefined {
   const candidate = (state as Record<string, unknown>).maeFlowView;
   return typeof candidate === "string" && APP_VIEWS.has(candidate as View)
     ? candidate as View : undefined;
-}
-
-function teamAssetTabFromHistoryState(
-  state: unknown,
-): TeamAssetTab | undefined {
-  if (!state || typeof state !== "object") return undefined;
-  const candidate = (state as Record<string, unknown>).maeFlowTeamAssetTab;
-  return typeof candidate === "string"
-      && TEAM_ASSET_TABS.has(candidate as TeamAssetTab)
-    ? candidate as TeamAssetTab : undefined;
 }
 
 /** 问题处理子页签:问题会话、登记、DTS 列表与独立流水线修复。选择记住
@@ -221,11 +186,8 @@ function readEnvironmentRoute(): boolean {
 }
 
 function initialView(user: AuthUser): View {
-  if (new URLSearchParams(location.search).get("kbPage") === "ask") return "answers";
   if (new URLSearchParams(location.search).has("deliveryAnalysis")) return "deliveryAnalysis";
-  if (["kbPage"].some(key => new URLSearchParams(location.search).has(key))) return "library";
   if (/^\/help(?:\/|$)/.test(location.pathname)) return "help";
-  if (readKnowledgeAssetFocus()) return "knowledge";
   // 环境管理深链:对全部角色生效(台账登录即可读写,ADR-0020)。
   if (readEnvironmentRoute()) return "environments";
   // 问题登记深链(裸 /issues):服务端/vite 判别式已把浏览器导航让给
@@ -241,28 +203,6 @@ function initialView(user: AuthUser): View {
   return "mine";
 }
 
-const INTERVENTION_PRESETS = [
-  { moonlight: false, title: "全程把关", isDefault: true,
-    detail: "过程节点等你确认，代码自动推送" },
-  { moonlight: true, title: "全自动", isDefault: false,
-    detail: "自动处理可代答的过程节点，代码自动推送" },
-] as const;
-
-/** 问题处理介入档位(ADR-0019):三档,与需求交付独立,
- * 缺省二档。 */
-const ISSUE_INTERVENTION_TIERS = [
-  { key: "1", title: "全自动", isDefault: false,
-    detail: "零介入 · 缺服务环境仍举卡 · 一路跑到 MR 变绿才提醒" },
-  { key: "2", title: "优先报告", isDefault: true,
-    detail: "只在报告检视停一次 · 其余直达变绿" },
-  { key: "3", title: "优先对齐", isDefault: false,
-    detail: "主动对齐、结论确认" },
-] as const;
-
-// 介入档位卡(#228 工具类化):选中=accent 描边+soft 底,左 icon 盒反色;
-// 两张设置卡(需求交付/问题处理)共用同一套配方。
-const approvalCard = "grid min-h-[74px] grid-cols-[28px_minmax(0,1fr)] items-center gap-2.5 rounded-[11px] border p-3 text-left transition-colors disabled:cursor-wait disabled:opacity-65";
-const approvalCardIcon = "grid size-7 place-items-center rounded-[8px] border text-sm not-italic [&_svg]:size-[15px]";
 // 我的任务摘要分段筛选 chip(#228 工具类化):胶囊描边钮,选中=描边+底色;
 // 计数色随语气(attention/danger),其余中性。
 const pulseChip = "inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-transparent px-2.5 text-sm font-medium text-(--muted) transition-colors hover:border-(--line) hover:bg-(--surface-2) hover:text-(--text-strong)";
@@ -270,226 +210,6 @@ const pulseChipSelected = "border-(--line) bg-(--surface) text-(--accent) shadow
 const pulseChipCount = "text-sm font-semibold leading-none tabular-nums text-(--text-strong)";
 // 账号表行内操作钮(#228 工具类化):描边小钮,危险态(删除)另着色。
 const userActionButton = "rounded-[8px] border border-(--line) bg-(--surface) px-2.5 py-[7px] text-sm text-(--muted) transition-colors hover:border-(--line-strong) hover:text-(--text-strong) disabled:cursor-not-allowed disabled:opacity-45";
-
-function InterventionSetting({
-  session,
-  onChanged,
-}: {
-  session: AuthUser;
-  onChanged: (patch: Partial<AuthUser>) => Promise<void>;
-}) {
-  const [moon, setMoon] = useState(!!session.moonlight);
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState("");
-  const current = INTERVENTION_PRESETS.find(preset => preset.moonlight === moon)!;
-  async function select(preset: typeof INTERVENTION_PRESETS[number]) {
-    if (busy || preset.moonlight === moon) return;
-    setBusy(true);
-    try {
-      let includeCurrent = false;
-      let expectedEligible: number | undefined;
-      if (preset.moonlight) {
-        const preview = await getMoonlightPreview();
-        expectedEligible = preview.eligible;
-        if (preview.eligible > 0) {
-          includeCurrent = await confirmDialog({
-            title: "切换到「全自动」",
-            message: <>过程节点默认只对后续自动处理。当前有 {preview.eligible} 项可以一并自动处理
-              {preview.blocked_annotations > 0 && <>，另有 {preview.blocked_annotations} 项含检视意见的待办仍需人工处理</>}。</>,
-            cancelLabel: "仅对后续生效",
-            confirmLabel: "同时处理当前待办",
-          });
-        }
-      }
-      const result = await putMoonlight(preset.moonlight, includeCurrent, expectedEligible);
-      setMoon(result.moonlight);
-      setNote(result.moonlight
-        ? result.swept > 0
-          ? `已自动处理 ${result.swept} 项当前待办`
-          : "后续可代答的过程节点将自动处理"
-        : "过程节点恢复等你确认");
-      await onChanged({ moonlight: result.moonlight });
-    } catch (cause) {
-      setNote(String((cause as Error).message ?? cause));
-    } finally { setBusy(false); }
-  }
-  return <section className="rounded-[12px] border border-(--line) bg-[radial-gradient(circle_at_100%_0,color-mix(in_srgb,var(--accent)_10%,transparent),transparent_42%),var(--surface)] p-[22px] shadow-sm max-[480px]:p-[17px]" aria-labelledby="approval-setting-title">
-    <header className="grid grid-cols-[42px_minmax(0,1fr)_auto] items-center gap-3 max-[480px]:grid-cols-[38px_minmax(0,1fr)]">
-      <span className="grid size-[42px] place-items-center rounded-xl border border-(--accent)/20 bg-(--accent-soft) text-(--accent) [&_svg]:size-5 max-[480px]:size-[38px]" aria-hidden><svg viewBox="0 0 20 20"><path d="M15.5 12.5A6.5 6.5 0 0 1 7.5 4.5a6.5 6.5 0 1 0 8 8Z" /></svg></span>
-      <div><h2 id="approval-setting-title" className="m-0 text-[19px] tracking-[-0.025em] text-(--text-strong)">人工介入程度 · 需求交付</h2></div>
-      <span className="rounded-full border border-(--accent)/20 bg-(--accent-soft) px-[9px] py-[5px] text-sm font-bold text-(--accent) max-[480px]:col-start-2 max-[480px]:justify-self-start">当前：{current.title}</span>
-    </header>
-    <div className="mt-4 grid grid-cols-2 gap-[9px] max-[760px]:grid-cols-1" role="group" aria-label="人工介入程度 · 需求交付">
-      {INTERVENTION_PRESETS.map((preset) => <button type="button" key={preset.title}
-        className={cn(approvalCard, current.moonlight === preset.moonlight
-          ? "border-(--accent)/40 bg-(--accent-soft) text-(--text)"
-          : "border-(--line) bg-(--surface-soft) text-(--muted) hover:border-(--accent)/35")}
-        disabled={busy}
-        onClick={() => void select(preset)}>
-        <i aria-hidden className={cn(approvalCardIcon, current.moonlight === preset.moonlight
-          ? "border-(--accent) bg-(--accent) text-(--accent-fg)"
-          : "border-(--line) bg-(--surface) text-(--faint)")}>{preset.moonlight
-          ? <svg viewBox="0 0 20 20"><path d="M15.5 12.5A6.5 6.5 0 0 1 7.5 4.5a6.5 6.5 0 1 0 8 8Z" /></svg>
-          : "✓"}</i>
-        <span className="grid min-w-0 gap-[3px]">
-          <strong className="text-[13.5px] text-(--text-strong)">{preset.title}
-            {preset.isDefault && <i className="ml-1.5 rounded-full bg-(--accent-soft) px-1.5 py-px align-[1px] text-xs font-medium not-italic text-(--accent)">默认</i>}
-          </strong>
-          <small className="text-sm leading-[1.45] text-(--muted)">{preset.detail}</small>
-        </span>
-      </button>)}
-    </div>
-    {note && <p className="mt-[11px] text-sm text-(--success)" role="status">{note}</p>}
-  </section>;
-}
-
-function IssueInterventionSetting({
-  session,
-  onChanged,
-}: {
-  session: AuthUser;
-  onChanged: (patch: Partial<AuthUser>) => Promise<void>;
-}) {
-  const [tier, setTier] = useState(session.issue_intervention_tier ?? "2");
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState("");
-  const current = ISSUE_INTERVENTION_TIERS
-    .find((item) => item.key === tier)!;
-  async function select(next: typeof ISSUE_INTERVENTION_TIERS[number]) {
-    if (busy || next.key === tier) return;
-    setBusy(true);
-    try {
-      // 现读现判:切档即刻生效,不追溯已挂起的卡(ADR-0019)。
-      const user = await putIssueInterventionTier(next.key);
-      const applied = user.issue_intervention_tier ?? "2";
-      setTier(applied);
-      setNote(applied === "1"
-        ? "问题处理已切到全自动:不再向你提问,缺服务环境时仍会举配置卡等你补配或拒绝,一路跑到 MR 变绿(或办不了停下)才提醒你"
-        : applied === "2"
-          ? "问题处理只在分析报告检视时停一次,其余直达变绿"
-          : "问题处理恢复优先对齐:现象对齐、结论确认");
-      await onChanged({ issue_intervention_tier: applied });
-    } catch (cause) {
-      setNote(String((cause as Error).message ?? cause));
-    } finally { setBusy(false); }
-  }
-  return <section className="rounded-[12px] border border-(--line) bg-[radial-gradient(circle_at_100%_0,color-mix(in_srgb,var(--accent)_10%,transparent),transparent_42%),var(--surface)] p-[22px] shadow-sm max-[480px]:p-[17px]" aria-labelledby="issue-intervention-title">
-    <header className="grid grid-cols-[42px_minmax(0,1fr)_auto] items-center gap-3 max-[480px]:grid-cols-[38px_minmax(0,1fr)]">
-      <span className="grid size-[42px] place-items-center rounded-xl border border-(--accent)/20 bg-(--accent-soft) text-(--accent) [&_svg]:size-5 max-[480px]:size-[38px]" aria-hidden><svg viewBox="0 0 20 20"><path d="M15.5 12.5A6.5 6.5 0 0 1 7.5 4.5a6.5 6.5 0 1 0 8 8Z" /></svg></span>
-      <div><h2 id="issue-intervention-title" className="m-0 text-[19px] tracking-[-0.025em] text-(--text-strong)">人工介入程度 · 问题处理</h2></div>
-      <span className="rounded-full border border-(--accent)/20 bg-(--accent-soft) px-[9px] py-[5px] text-sm font-bold text-(--accent) max-[480px]:col-start-2 max-[480px]:justify-self-start">当前：{current.title}</span>
-    </header>
-    <p className="my-3.5 text-sm text-(--muted)">一处设定，问题处理全程生效，与需求交付的档位互不影响。检视回合确认卡、流水线人工闸这些只有真人能答的卡不受档位影响，始终等你；切换只对之后的卡生效，已在等待的卡仍需你处理。需要个别单子用不同档位时，在 DTS 列表「介入档位」列按单特例（发起前选定，发起后定格，不再跟随这里）。</p>
-    <div className="grid grid-cols-2 gap-[9px] max-[760px]:grid-cols-1" role="group" aria-label="人工介入程度 · 问题处理">
-      {ISSUE_INTERVENTION_TIERS.map((item) => <button type="button" key={item.key}
-        className={cn(approvalCard, current.key === item.key
-          ? "border-(--accent)/40 bg-(--accent-soft) text-(--text)"
-          : "border-(--line) bg-(--surface-soft) text-(--muted) hover:border-(--accent)/35")}
-        disabled={busy}
-        onClick={() => void select(item)}>
-        <i aria-hidden className={cn(approvalCardIcon, current.key === item.key
-          ? "border-(--accent) bg-(--accent) text-(--accent-fg)"
-          : "border-(--line) bg-(--surface) text-(--faint)")}>{item.key === "3"
-          ? <svg viewBox="0 0 20 20"><path d="M15.5 12.5A6.5 6.5 0 0 1 7.5 4.5a6.5 6.5 0 1 0 8 8Z" /></svg>
-          : item.key === "1" ? <svg viewBox="0 0 20 20"><path d="M15.5 12.5A6.5 6.5 0 1 1 7.5 4.5a6.5 6.5 0 0 0 8 8Zm-6 .5 3.5 3.5L18 8" /></svg>
-          : "✓"}</i>
-        <span className="grid min-w-0 gap-[3px]">
-          <strong className="text-[13.5px] text-(--text-strong)">{item.title}
-            {item.isDefault && <i className="ml-1.5 rounded-full bg-(--accent-soft) px-1.5 py-px align-[1px] text-xs font-medium not-italic text-(--accent)">默认</i>}
-          </strong>
-          <small className="text-sm leading-[1.45] text-(--muted)">{item.detail}</small>
-        </span>
-      </button>)}
-    </div>
-    {note && <p className="mt-[11px] text-sm text-(--success)" role="status">{note}</p>}
-  </section>;
-}
-
-/** 下次发起时刻的界面格式(本地时区,YYYY-MM-DD HH:mm:ss)。 */
-function formatNextRunAt(iso: string): string {
-  const at = new Date(iso);
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} `
-    + `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
-}
-
-/** 自动接单(ADR-0061;2026-10-10 修订迁入个人设置):个人自助开关,
- *  缺省关闭。说明只留一句,「符合条件」的规则与下次发起时间收进问号
- *  悬停;管理员保留两根全局杠杆:扫描间隔(0=全停,悬停显示已暂停)
- *  与配置中心按版本组勾选「参与自动接单」。 */
-function IssueAutoClaimSetting({
-  session,
-  onChanged,
-}: {
-  session: AuthUser;
-  onChanged: (patch: Partial<AuthUser>) => Promise<void>;
-}) {
-  const [on, setOn] = useState(session.issue_auto_claim === true);
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState("");
-  const [nextRunAt, setNextRunAt] = useState<string | null | undefined>(
-    undefined);
-  useEffect(() => {
-    let alive = true;
-    getIssueAutoClaimNextRun()
-      .then((view) => { if (alive) setNextRunAt(view.next_run_at); })
-      .catch(() => { /* 调度缺席(测试/旁路形态)时悬停卡显示已暂停 */ });
-    return () => { alive = false; };
-  }, []);
-  async function toggle(next: boolean) {
-    if (busy || next === on) return;
-    setBusy(true);
-    try {
-      const user = await putMyIssueAutoClaim(next);
-      const applied = user.issue_auto_claim === true;
-      setOn(applied);
-      setNote(applied
-        ? "自动接单已开启:下一拍扫描起,名下符合条件的新问题单由平台代你发起"
-        : "自动接单已关闭:不再自动发起名下新单,进行中的会话照常推进");
-      await onChanged({ issue_auto_claim: applied });
-    } catch (cause) {
-      setNote(String((cause as Error).message ?? cause));
-    } finally { setBusy(false); }
-  }
-  return <section className="rounded-[12px] border border-(--line) bg-[radial-gradient(circle_at_100%_0,color-mix(in_srgb,var(--accent)_10%,transparent),transparent_42%),var(--surface)] p-[22px] shadow-sm max-[480px]:p-[17px]" aria-labelledby="issue-auto-claim-title">
-    <header className="grid grid-cols-[42px_minmax(0,1fr)_auto] items-center gap-3 max-[480px]:grid-cols-[38px_minmax(0,1fr)]">
-      <span className="grid size-[42px] place-items-center rounded-xl border border-(--accent)/20 bg-(--accent-soft) text-(--accent) [&_svg]:size-5 max-[480px]:size-[38px]" aria-hidden><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" /><path d="M10 5.5V10l3 1.8" /></svg></span>
-      <div><h2 id="issue-auto-claim-title" className="m-0 text-[19px] tracking-[-0.025em] text-(--text-strong)">自动接单</h2></div>
-      <label className="flex items-center gap-[9px] text-sm font-bold text-(--muted)">
-        <Switch size="sm" checked={on} disabled={busy}
-          onCheckedChange={(value) => void toggle(value === true)} />
-        <span className={on ? "text-(--accent)" : undefined}>{on ? "已开启" : "已关闭"}</span>
-      </label>
-    </header>
-    <p className="my-3.5 text-sm text-(--muted)">
-      开启后,平台定时扫描你名下符合条件的新问题单并自动发起问题会话
-      <Tooltip>
-        <TooltipTrigger render={
-          <button type="button" aria-label="什么单会被自动发起,下次发起是什么时候"
-            className="ml-1.5 inline-grid size-[17px] place-items-center rounded-full border border-(--faint) text-[11px] font-bold leading-none text-(--faint) transition-colors hover:border-(--accent) hover:text-(--accent)">?</button>
-        } />
-        <TooltipContent side="bottom" align="start"
-          className="block max-w-sm rounded-lg border border-(--line) bg-(--surface) p-3.5 text-left leading-[1.7] text-(--text) shadow-md">
-          <span className="font-semibold">「符合条件」指同时满足:</span>
-          <ul className="ml-4 list-disc text-(--muted)">
-            <li>单据状态为「开发人员实施修改」</li>
-            <li>单据版本所在版本组已在配置中心勾选「参与自动接单」</li>
-            <li>单据特性名与某个业务模块完全匹配</li>
-          </ul>
-          {/* 读取完成才显示这一行:加载中不占位,读取失败不误显「已暂停」。 */}
-          {nextRunAt !== undefined && <span
-            className="mt-2 block border-t border-(--line-soft) pt-2 text-(--muted)">
-            下次发起:{nextRunAt === null
-              ? "已暂停(管理员关闭了扫描)"
-              : formatNextRunAt(nextRunAt)}
-          </span>}
-        </TooltipContent>
-      </Tooltip>
-      。
-    </p>
-    {note && <p className="mt-[11px] text-sm text-(--success)" role="status">{note}</p>}
-  </section>;
-}
 
 function ThemeSwitch({ theme, onChange }: {
   theme: Theme;
@@ -572,43 +292,25 @@ function TaskSyncIndicator({
 export function PersonalSettingsPage({
   session,
   onSessionPatch,
-  onTasksChanged,
 }: {
   session: AuthUser;
   onSessionPatch: (patch: Partial<AuthUser>) => void;
-  onTasksChanged: () => Promise<void>;
 }) {
   return <div className="grid gap-6">
     <PersonalThinkingSetting session={session} onChanged={onSessionPatch} />
-    <InterventionSetting session={session} onChanged={async (patch) => {
-      onSessionPatch(patch);
-      await onTasksChanged();
-    }} />
-    <IssueInterventionSetting session={session} onChanged={async (patch) => {
-      onSessionPatch(patch);
-      await onTasksChanged();
-    }} />
-    {/* 自动接单是问题处理侧的个人开关:管理员不写问题会话,不给这张卡。 */}
-    {session.role !== "admin" && <IssueAutoClaimSetting session={session}
-      onChanged={async (patch) => { onSessionPatch(patch); }} />}
     <section aria-labelledby="personal-connections-title">
       <div className="mb-[11px] flex items-end justify-between gap-[18px] px-0.5 max-[760px]:flex-col max-[760px]:items-start max-[760px]:gap-[5px]">
         <div><h2 id="personal-connections-title" className="mt-[5px] text-[19px] leading-[1.2] tracking-[-0.025em] text-(--text-strong)">个人接入</h2></div>
-        <p className="m-0 text-sm text-(--muted)">配置一次，后续任务自动使用你的代码身份、消息通知和模型接入。</p>
+        <p className="m-0 text-sm text-(--muted)">HTTPS 私有仓库使用这里的 Git 凭据。</p>
       </div>
       <div className="grid grid-cols-2 items-start gap-[11px] max-[760px]:grid-cols-1">
         <GitTokenCard session={session} onChanged={onSessionPatch} />
-        <LubanTokenCard session={session} onChanged={onSessionPatch} />
-        {/* 个人模型网关(ADR-0068):四字段表单比令牌卡宽,占满整行。
-            配齐即名下任务主模型调用整体走本人接入,清空回落平台网关。 */}
-        <PersonalModelsCard session={session} onChanged={onSessionPatch} />
       </div>
     </section>
   </div>;
 }
 
 function NavIcon({ name }: { name: View }) {
-  if (name === "answers") return <svg viewBox="0 0 24 24" aria-hidden><path d="M5 4.75h14a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5h-8l-5 3v-3H5a1.5 1.5 0 0 1-1.5-1.5v-10A1.5 1.5 0 0 1 5 4.75Z" /><path d="M8 9h8M8 13h5" /></svg>;
   if (name === "deliveryAnalysis") return <svg viewBox="0 0 24 24" aria-hidden><path d="M4 19V5M4 19h16M8 15v-4M12 15V7M16 15v-6" /></svg>;
   if (name === "team") return <svg viewBox="0 0 24 24" aria-hidden><path d="M4.75 19.25V11.5h4v7.75h-4Zm5.75 0V4.75h4v14.5h-4Zm5.75 0V8h4v11.25h-4Z" /></svg>;
   if (name === "teamIssues") return <svg viewBox="0 0 24 24" aria-hidden><circle cx="12" cy="13.5" r="4.25" /><path d="M12 9.25V6.5M7 11 5.25 9.5M17 11l1.75-1.5M6.25 16.5H4M20 16.5h-2.25M8 18.5 6.5 20M16 18.5l1.5 1.5" /></svg>;
@@ -765,12 +467,6 @@ export function App() {
   const [issueCounts, setIssueCounts] = useState<IssueListCounts>();
   const issueCountPolling = useRef<ReturnType<typeof startVisibleRequestPolling> | undefined>(undefined);
   const [teamUsers, setTeamUsers] = useState<AuthUser[]>([]);
-  const [teamAssetTab, setTeamAssetTab] = useState<TeamAssetTab>(() =>
-    readKnowledgeAssetFocus()?.kind === "business" ? "modules" : "knowledge");
-  const [knowledgeFocus, setKnowledgeFocus] = useState<KnowledgeAssetFocus | undefined>(
-    readKnowledgeAssetFocus,
-  );
-  /** 下单选择器"查看方案"带过来的直达目标;资产库挂载时消费。 */
   const [helpArticleId, setHelpArticleId] = useState(() => {
     const match = location.pathname.match(/^\/help(?:\/([^/]+))?\/?$/);
     if (!match?.[1]) return "getting-started";
@@ -843,25 +539,14 @@ export function App() {
   }, [session?.role]);
 
   useEffect(() => {
-    const syncKnowledgeRoute = (event: PopStateEvent) => {
-      const focus = readKnowledgeAssetFocus();
-      setKnowledgeFocus(focus);
-      if (!focus) {
-        const kbPage = new URLSearchParams(location.search).get("kbPage");
-        const restoredView = kbPage ? (kbPage === "ask" ? "answers" : "library") : viewFromHistoryState(event.state);
-        const restoredTab = teamAssetTabFromHistoryState(event.state);
-        const restoredIssueChild = issueChildTabFromHistoryState(event.state);
-        if (restoredView) setView(restoredView);
-        if (restoredTab) setTeamAssetTab(restoredTab);
-        // 后退/前进还原问题处理子页签;admin 的强制口径在渲染处兜底。
-        if (restoredIssueChild) setIssueChildTab(restoredIssueChild);
-        return;
-      }
-      setTeamAssetTab(focus.kind === "business" ? "modules" : "knowledge");
-      setView("knowledge");
+    const restoreNavigation = (event: PopStateEvent) => {
+      const restoredView = viewFromHistoryState(event.state);
+      if (restoredView) setView(restoredView);
+      const child = issueChildTabFromHistoryState(event.state);
+      if (child) setIssueChildTab(child);
     };
-    addEventListener("popstate", syncKnowledgeRoute);
-    return () => removeEventListener("popstate", syncKnowledgeRoute);
+    addEventListener("popstate", restoreNavigation);
+    return () => removeEventListener("popstate", restoreNavigation);
   }, []);
 
   // FAQ 支持把具体文章链接直接发给别人；浏览器前进/后退也要真的切页，
@@ -1247,7 +932,6 @@ export function App() {
 
   const waitingCount = tasks.filter(taskAwaitingDecision).length;
   const issueWaitingCount = issueCounts?.team_waiting ?? 0;
-  const myActiveIssueCount = issueCounts?.my_active ?? 0;
   const myTasks = [...assignedToMe, ...discussingWithMe];
   const myWaiting = myTasks.filter(taskAwaitingDecision);
   const pendingReviews = myReviews.filter((review) => review.status === "pending"
@@ -1317,7 +1001,7 @@ export function App() {
     setIssueChildTab(id.startsWith("mr-repair-") ? "pipeline" : "sessions");
     const next = issueSessionPath(id);
     if (location.pathname !== next) {
-      history.pushState(appHistoryState("issues", undefined, id.startsWith("mr-repair-") ? "pipeline" : "sessions"),
+      history.pushState(appHistoryState("issues", id.startsWith("mr-repair-") ? "pipeline" : "sessions"),
         "", next);
     }
   };
@@ -1328,7 +1012,7 @@ export function App() {
    * leaveIssueRoute。 */
   const closeIssueSession = () => {
     const repair = issueRouteId.startsWith("mr-repair-");
-    history.pushState(appHistoryState("issues", undefined, repair ? "pipeline" : "sessions"),
+    history.pushState(appHistoryState("issues", repair ? "pipeline" : "sessions"),
       "", repair ? "/pipeline-repairs" : "/issues");
     setIssueRouteId("");
   };
@@ -1339,8 +1023,7 @@ export function App() {
    * 分工:这里管"点侧栏走了",那里管"从工作台回列表"。 */
   const normalizeIssueRoute = (target: View) => {
     if (!readIssueRoute() && !/^\/(?:issues|pipeline-repairs)\/?$/.test(location.pathname)) return;
-    history.replaceState(appHistoryState(target,
-      target === "knowledge" ? teamAssetTab : undefined), "", "/");
+    history.replaceState(appHistoryState(target), "", "/");
     setIssueRouteId("");
   };
   const openRelatedTask = (taskId: string) => {
@@ -1369,10 +1052,7 @@ export function App() {
     issues: { title: "问题处理", description: session.role === "admin"
       ? "全员问题会话只读查看:进入单个会话围观现场,操作仍属归属人。"
       : "登记问题并指派责任人，或处理指派到你名下的问题：先定位，后补单，非问题也是合法结论。" },
-    profile: { title: "个人设置", description: "集中管理任务审批方式、CodeHub 提交身份和小协作平台通知。" },
-    library: { title: "知识库", description: "" },
-    answers: { title: "知识问答", description: "" },
-    knowledge: { title: "知识全文", description: "下单时匹配到的模块知识或 Skill 原文。" },
+    profile: { title: "个人设置", description: "设置模型思考强度和 HTTPS 仓库凭据。" },
     wishes: { title: "许愿墙", description: "汇聚真实诉求和使用问题；每一个声音都应该被看见、被回应、被闭环。" },
     users: { title: "账号管理", description: "创建本地账号并分配管理员或开发权限。" },
     settings: { title: "服务设置", description: "集中管理模型网关和团队运行策略；部署链路在此只读自检。" },
@@ -1397,7 +1077,7 @@ export function App() {
     : header;
   const isDeliveryAnalysis = view === "deliveryAnalysis";
   const wideLayout = (view === "issues" && activeIssueChild === "dts")
-    || isDeliveryAnalysis || view === "library" || view === "answers";
+    || isDeliveryAnalysis;
   const pageWidth = wideLayout ? "max-w-none" : "max-w-(--page-width)";
   const pageGutter = isDeliveryAnalysis ? "px-6" : "px-10 max-[1080px]:px-7";
   const relevantWaiting = view === "mine"
@@ -1421,14 +1101,14 @@ export function App() {
     setIssueChildTab(tab);
     if (issueRouteId) {
       setIssueRouteId("");
-      history.pushState(appHistoryState("issues", undefined, tab), "", tab === "pipeline" ? "/pipeline-repairs" : "/issues");
+      history.pushState(appHistoryState("issues", tab), "", tab === "pipeline" ? "/pipeline-repairs" : "/issues");
     }
     if (view !== "issues") {
       selectView("issues");
     } else if (location.pathname === "/" || location.pathname === "/issues" || location.pathname === "/pipeline-repairs") {
       // 根路径或裸 /issues(工作台回列表/登记入站深链后的落点):原地
       // 改写快照,前进/后退还原到最新选择——/issues 不再推新历史项。
-      history.replaceState(appHistoryState("issues", undefined, tab), "",
+      history.replaceState(appHistoryState("issues", tab), "",
         location.pathname + location.search);
     }
   };
@@ -1437,21 +1117,13 @@ export function App() {
    * 职责,两条深链路径互不重叠,各管各的归位。 */
   const leaveEnvironmentRoute = (target: View) => {
     if (!readEnvironmentRoute()) return;
-    history.pushState(appHistoryState(target,
-      target === "knowledge" ? teamAssetTab : undefined), "", "/");
+    history.pushState(appHistoryState(target), "", "/");
   };
   const selectView = (next: View) => {
-    const leavingKnowledgeFocus = readKnowledgeAssetFocus();
-    if (leavingKnowledgeFocus) setKnowledgeFocus(undefined);
-    if (next === "answers") { openKnowledgeAnswer(); setIssueRouteId(""); setView("answers"); return; }
-    if (next === "library") {
-      history.pushState(appHistoryState("library"), "", "/?kbPage=home"); setIssueRouteId(""); setView("library"); return;
-    }
     if (next === "help") {
       const nextPath = `/help/${encodeURIComponent(helpArticleId)}`;
       if (location.pathname !== nextPath) {
-        history.replaceState(appHistoryState(view,
-          view === "knowledge" ? teamAssetTab : undefined), "",
+        history.replaceState(appHistoryState(view), "",
           location.pathname + location.search);
         history.pushState(appHistoryState("help"), "", nextPath);
       }
@@ -1463,15 +1135,9 @@ export function App() {
       }
     } else if (/^\/help(?:\/|$)/.test(location.pathname)) {
       history.pushState(appHistoryState(next,
-        next === "knowledge" ? teamAssetTab : undefined,
-        next === "issues" ? activeIssueChildRef.current : undefined), "", "/");
-    } else if (leavingKnowledgeFocus) {
-      history.pushState(appHistoryState(next,
-        next === "knowledge" ? teamAssetTab : undefined,
         next === "issues" ? activeIssueChildRef.current : undefined), "", "/");
     } else if (location.pathname === "/") {
       history.replaceState(appHistoryState(next,
-        next === "knowledge" ? teamAssetTab : undefined,
         next === "issues" ? activeIssueChildRef.current : undefined), "",
         location.pathname + location.search);
     } else {
@@ -1481,11 +1147,6 @@ export function App() {
     // 不变量对表:进出页签、history 同步写完后按当前 URL 重读快照——
     // 进入问题处理拿到深链 id(有则直达工作台),离开则随归位清成空串。
     // Board 重挂时的 initialOpenId 从此与地址栏一致。
-    if (["kbPage"].some(key => new URLSearchParams(location.search).has(key))) {
-      const url = new URL(location.href);
-      for (const key of ["kbPage", "kbAsk", "kbModule", "kbKind", "kbTask", "kbReview", "knowledgeDocument", "source_task", "memory_id"]) url.searchParams.delete(key);
-      history.replaceState(appHistoryState(next, next === "knowledge" ? teamAssetTab : undefined), "", url);
-    }
     setIssueRouteId(readIssueRoute());
     setView(next);
   };
@@ -1512,8 +1173,6 @@ export function App() {
                   childTab={activeIssueChild} onSelectChild={selectIssueChild}
                   onSelect={selectView} />
                 <NavButton view="wishes" current={view} onSelect={selectView} label="许愿墙" />
-                <NavButton view="library" current={view} onSelect={selectView} label="知识库" />
-                <NavButton view="answers" current={view} onSelect={selectView} label="知识问答" />
 
                 <NavButton view="deliveryAnalysis" current={view} onSelect={next => { setDeliveryAnalyticsTab(defaultDeliveryAnalyticsTab); selectView(next); }} label="交付分析" />
                 {/* 台账对 admin 同样是团队资源而非系统工具(ADR-0020:admin 可
@@ -1537,30 +1196,11 @@ export function App() {
             <SidebarGroupContent>
               <SidebarMenu>
                 <NavButton view="mine" current={view} onSelect={selectView} label="我的需求" badge={personalActionItems.length} />
-                <IssueNavGroup view="issues" current={view} badge={myActiveIssueCount}
-                  childTab={activeIssueChild} onSelectChild={selectIssueChild}
-                  onSelect={selectView} />
                 <NavButton view="profile" current={view} onSelect={selectView} label="个人设置" />
               </SidebarMenu>
             </SidebarGroupContent>
           </SidebarGroup>
-          <SidebarGroup>
-            <SidebarGroupLabel>团队信息</SidebarGroupLabel>
-            <SidebarGroupContent>
-              <SidebarMenu>
-                <NavButton view="team" current={view} onSelect={selectView} label="团队需求" />
-                <NavButton view="teamIssues" current={view} onSelect={selectView} label="团队DTS" badge={issueWaitingCount} />
-                <NavButton view="wishes" current={view} onSelect={selectView} label="许愿墙" />
-                <NavButton view="library" current={view} onSelect={selectView} label="知识库" />
-                <NavButton view="answers" current={view} onSelect={selectView} label="知识问答" />
 
-                <NavButton view="deliveryAnalysis" current={view} onSelect={next => { setDeliveryAnalyticsTab(defaultDeliveryAnalyticsTab); selectView(next); }} label="交付分析" />
-                {/* 环境台账是全局团队资源(登录即可读写,ADR-0020):与团队资产
-                    同组,不进 admin 专属的「系统管理」——那组是管理员工具。 */}
-                <NavButton view="environments" current={view} onSelect={selectView} label="配置中心" />
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
         </>}
       </SidebarContent>
       <SidebarFooter>
@@ -1576,10 +1216,10 @@ export function App() {
     </Sidebar>
     <SidebarInset>
     <div className={cn("min-h-screen min-w-0 bg-(--canvas)", isDeliveryAnalysis && "delivery-page-shell")}>
-      {view !== "library" && view !== "answers" && !isDeliveryAnalysis && <header className={cn("mx-auto flex w-full items-end justify-between gap-6 pb-[26px] pt-8",
+      {!isDeliveryAnalysis && <header className={cn("mx-auto flex w-full items-end justify-between gap-6 pb-[26px] pt-8",
         pageWidth, pageGutter,
         "max-[760px]:flex-col max-[760px]:items-start max-[760px]:gap-3.5 max-[760px]:px-[18px] max-[760px]:pt-[26px] max-[480px]:px-[13px]")}>
-        <div className={view === "knowledge" ? "team-assets-heading" : undefined}>
+        <div>
           <h1 className="mb-2 text-[28px] font-[650] leading-[1.25] tracking-[-0.035em] text-(--text-strong) max-[760px]:text-xl">{viewHeader.title}</h1>
           {viewHeader.description && <p className={cn("m-0 text-sm text-(--muted)", view === "mine" && "flex flex-wrap items-center gap-2")}>{view === "mine" && <span className="font-mono text-sm font-medium leading-[1.4] text-(--muted) after:ml-2 after:content-['·'] after:text-(--faint)"><PersonName account={session.username} /></span>}<span>{viewHeader.description}</span></p>}
 
@@ -1613,7 +1253,7 @@ export function App() {
         </div>
       </header>}
       <main className={cn("mx-auto w-full pb-[72px]", pageWidth, pageGutter,
-        "max-[760px]:px-[18px] max-[760px]:pb-[52px] max-[480px]:px-[13px]", view === "library" && "knowledge-app-main", view === "answers" && "ka-app-main")}>
+        "max-[760px]:px-[18px] max-[760px]:pb-[52px] max-[480px]:px-[13px]")}>
         {view === "team" && <section className="min-w-0">
           <TeamWorldTabs domain="requirement" tab={teamTaskTab}
             onSelect={setTeamTaskTab}>
@@ -1653,25 +1293,6 @@ export function App() {
                 }} />
             </TabsContent>}
           </TeamWorldTabs>
-        </section>}
-
-        {view === "answers" && <KnowledgeAnswerPage />}
-        {view === "library" && <KnowledgeLibrary
-          onOpenTask={id => { const target = tasks.find(task => task.id === id); if (target) openArtifacts(target); else location.assign(`/work/${encodeURIComponent(id)}`); }}
- />}
-
-        {view === "knowledge" && <section className="team-assets-workspace">
-          <Button variant="outline" className="self-start" onClick={() => selectView("mine")}>← 返回我的需求</Button>
-          {teamAssetTab === "knowledge" ? <KnowledgeAssetsWorkspace
-            admin={session.role === "admin"}
-            initialAsset={knowledgeFocus}
-            onOpenTask={(taskId) => {
-              const target = tasks.find((task) => task.id === taskId);
-              if (target) openArtifacts(target);
-            }}
-          /> : <BusinessModuleLibrary
-            initialAsset={knowledgeFocus?.kind === "business"
-              ? knowledgeFocus : undefined} />}
         </section>}
 
         {view === "wishes" && <WishWall viewer={session} draft={wishDraft}
@@ -1716,7 +1337,6 @@ export function App() {
         {view === "profile" && session.role !== "admin" && <PersonalSettingsPage
           session={session}
           onSessionPatch={patchSession}
-          onTasksChanged={refresh}
         />}
         {view === "users" && session.role === "admin"
           && <UsersBoard me={session.username} />}
@@ -1739,37 +1359,7 @@ export function App() {
         // 下单成功当场打开新任务工作台:比"弹窗一关、任务沉进列表中段"
         // 直接得多——人立刻看到"已创建,排队中"(2026-08-30 审计)。
         openArtifacts(created);
-      }} onClose={() => setLaunchOpen(false)}
-      onOpenKnowledgeAsset={(target) => {
-        // 当前历史项记住打开全文前所在视图；返回根路径时 popstate 才能
-        // 恢复“我的需求”，而不是只去掉高亮却仍滞留在团队资产。
-        history.replaceState(appHistoryState(view,
-          view === "knowledge" ? teamAssetTab : undefined), "",
-          location.pathname + location.search);
-        setLaunchOpen(false);
-        if (target.kind === "business" && /^kg-[a-f0-9]{64}$/.test(target.assetId)) {
-          setKnowledgeFocus(undefined);
-          history.pushState(appHistoryState("library"), "", knowledgeAssetPath(target));
-          setView("library");
-          return;
-        }
-        setKnowledgeFocus(target);
-        setTeamAssetTab(target.kind === "business" ? "modules" : "knowledge");
-        setView("knowledge");
-        const next = knowledgeAssetPath(target);
-        if (location.pathname + location.search !== next) {
-          history.pushState(appHistoryState("knowledge",
-            target.kind === "business" ? "modules" : "knowledge"), "", next);
-        }
-      }} />}
-    <QuickWishButton onOpenWall={() => {
-      // 快速许愿的「查看许愿墙」也可能从 /issues/X 工作台点出,同样
-      // 先归位(不变量守门),再切页签。
-      leaveIssueRoute("wishes");
-      setView("wishes");
-      setLaunchOpen(false);
-      closeArtifacts();
-    }} />
+      }} onClose={() => setLaunchOpen(false)} />}
     {artifactTask && <TaskWorkspace
       onOpenFeedbackWall={() => {
         leaveIssueRoute("wishes");

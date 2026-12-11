@@ -3,7 +3,7 @@ import type { KnowledgeSearch } from "./knowledgeSearch.ts";
 
 /** 编码前组件分析的方法正文随任务进入专门的子会话。 */
 export const COMPONENT_ANALYST = "component-plan-agent";
-export const COMPONENT_ANALYST_MISSION = readFileSync(new URL("../skills/component-plan/SKILL.md", import.meta.url), "utf8").replace(/^---\n[\s\S]*?\n---\n/, "");
+export const componentAnalystMission = () => readFileSync(new URL("../skills/component-plan/SKILL.md", import.meta.url), "utf8").replace(/^---\n[\s\S]*?\n---\n/, "");
 export const COMPONENT_PLANNING_GUIDANCE = [
   "实施时沿用已核实的调用和依赖，局部改动直接完成。已有调查且适用条件未变时复用结论，只补查受变化影响的部分。",
   "需要引入或替换组件、调整依赖，或遇到影响实现的复用取舍时，按需调用 Task(subagent_type=component-plan-agent, read_only=true)。提供受影响的工作项、已确认约束、相关代码和依赖路径、现有 implementation 路径及待判断问题。继续推进无需依赖选型结果的工作。",
@@ -24,7 +24,7 @@ export function componentAnalysisPrompt(task: string, directory?: ComponentAnaly
       + "\n这是正式知识派生的候选目录，不代表本次需求需要其中任何组件。"
       + (directory.next_offset === null ? "当前目录已列完。" : `当前只展示一页；用 knowledge(action=component_context, offset=${directory.next_offset}) 继续浏览。`)
     : `【组件能力目录】${error ? "启动目录读取未完成。" : "启动目录未提供。"}用 knowledge(action=component_context) 获取；查阅不可用时如实说明知识缺口。`;
-  return [COMPONENT_ANALYST_MISSION, "【本次实施任务】\n" + task, catalog].join("\n\n");
+  return [componentAnalystMission(), "【本次实施任务】\n" + task, catalog].join("\n\n");
 }
 
 /** 子会话可以查知识、渲染当前任务的图。改变流程或登记修复结果只由主会话操作。 */

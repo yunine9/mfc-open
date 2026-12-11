@@ -1,12 +1,4 @@
 import { addDataIntegrityNotice, dataIntegrityDiagnostics, publicIntegrityFields, reportDataIntegrity } from "./dataIntegrity.ts";
-import { listKnowledgeDocuments } from "./knowledgeDocuments.ts";
-import { readHostSkillPackage, readSkillSubmissionPackage } from "./hostSkillLibrary.ts";
-import { readKnowledgeSkillContext, saveKnowledgeSkillContext } from "./knowledgeSkillContext.ts";
-import { listKnowledgeTasks } from "./knowledgeTaskCenter.ts";
-import { listHostSkillShelf } from "./hostSkillShelf.ts";
-import { projectKnowledgeProduction } from "./knowledgeProductionState.ts";
-import { listKnowledgeReviewNotes, saveKnowledgeReviewNote, applyKnowledgeReviewNotes, resolveKnowledgeReviewNotes, type KnowledgeReviewKind, type KnowledgeReviewNoteInput } from "./knowledgeReviewNotes.ts";
-import { componentKnowledgeRoute } from "./componentKnowledgeRoutes.ts";
 import { readFinalMrComparison } from "./deliveryAnalytics.ts";
 import { readPlGroupAnalytics } from "./plGroupAnalyticsReader.ts";
 import { exportPlGroupAnalytics } from "./plGroupAnalytics.ts";
@@ -16,47 +8,19 @@ import type { DtsStatisticsCollector } from "./dtsStatisticsCollector.ts";
 import { normalizeRepairMrUrl } from "./mrImportTypes.ts";
 import { continuationHistoryZip } from "./taskContinuation.ts";
 import { finalMrContinuationBlock } from "./finalMrContinuationPolicy.ts";
-import { domainKnowledgeRoute } from "./domainKnowledgeRoutes.ts";
-import { extractionConfigurationRoute } from "./knowledgeExtractionRoutes.ts";
-import { componentResearchRoute } from "./componentResearchRoutes.ts";
-import { knowledgeDocumentRoute } from "./knowledgeDocumentRoutes.ts";
-import { knowledgeAnswerRoute, lubanKnowledgeRoute } from "./knowledgeAnswerRoutes.ts";
 import { KnowledgeAnswerError, type KnowledgeAnswers } from "./knowledgeAnswers.ts";
-import { randomUUID } from "node:crypto";
 import { traceHttpRequest, sanitizeBrowserTimings } from "./runtimeDiagnostics.ts";
-import { MemoryStore } from "./taskMemory.ts";
 import { listProductVersions, saveProductVersion, deleteProductVersion } from "./configurationCenter.ts";
 import { listPlGroups, savePlGroup, deletePlGroup, listRepositoryOwners, saveRepositoryOwner, exportPlGroups } from "./teamConfiguration.ts";
 import { completedInRange, validateCompletionRange } from "./completionRange.ts";
-import { listTechnologyStacks, createTechnologyStack, updateTechnologyStack, requireTechnologyStacks, TechnologyStackError } from "./technologyStacks.ts";
+import { listTechnologyStacks, createTechnologyStack, updateTechnologyStack } from "./technologyStacks.ts";
 import { deleteTechnologyStack } from "./technologyStackDeletion.ts";
-import { readKnowledgeRepoConfig, saveKnowledgeRepoConfig, clearKnowledgeRepoConfig } from "./knowledgeRepoConfig.ts";
-import { resolveModuleKnowledgeLocation, saveModuleKnowledgeLocation } from "./businessModuleKnowledge.ts";
-import { readModuleKnowledgeSync } from "./knowledgeRepositorySync.ts";
-import { listModuleRepositoryKnowledgePaths } from "./knowledgeRepositorySnapshots.ts";
 import { readResourceBlocks } from "./repositoryResourcePolicy.ts";
 /**
  * 任务 API(主 spec §5.1/§5.2):REST 命令 + SSE 事件流,零框架依赖。
  *
  *   POST /tasks                {requirement}            → 201 摘要
  *   GET  /tasks                                         → 列表
- *   GET  /knowledge-insights                            → 团队知识效能(只读)
- *   GET  /memory-insights                               → 任务记忆总览(只读,可见不可管)
- *   GET  /memory-insights/:mid                          → 一条记忆的原文(归档的也能读)
- *   GET  /business-modules                              → 业务模块、Owner 与知识目录
- *   POST /business-modules                              → 团队成员创建模块
- *   PUT  /business-modules/:id                          → 团队成员维护模块与仓库映射
- *   GET/PUT/DELETE /business-modules/:id/assets/:asset  → 查看/发布/归档模块知识
- *   GET  /skills                                        → Skill 货架 + 操作留痕
- *   GET  /skills/:dir/versions                          → 归档版本痕(可回退点)
- *   GET  /skills/submissions                            → 待审/已裁决提交台账(登录即可)
- *   POST /skills/:dir/submissions {files:[…]}           → 开发者提交待审(登录即可,同一道验收闸)
- *   POST /skills/:dir/submissions/:id/approve           → 审核通过并上架(管理员)
- *   POST /skills/:dir/submissions/:id/reject {reason?}  → 驳回留痕(管理员)
- *   DELETE /skills/:dir                                 → 下线并归档(管理员)
- *   POST /skills/:dir/rollback {version}                → 回退归档版本(管理员)
- *   POST /knowledge/skill-extract {repo,intent,path_hint?} → 定向提取起草(登录即可)
- *   GET  /knowledge/skill-extract/:id                   → 提取任务状态/草稿
  *   GET  /tasks/:id                                     → 详情(含待办)
  *   POST /tasks/:id/decision   {state_version,decision,notes?}
  *        → 200;版本冲突/已被抢先 → 409 "任务状态已变化"(先到决定生效)
@@ -67,9 +31,6 @@ import { readResourceBlocks } from "./repositoryResourcePolicy.ts";
  *   POST /tasks/:id/rerun                               → 200;原位清空并从头重跑
  *   DELETE /tasks/:id                                   → 200;责任人/管理员彻底删除真终态历史
  *   GET  /tasks/:id/interrupts                          → 发过的插话 + 送达与否
- *   GET  /tasks/:id/memories                            → 本单落下的记忆(只读)
- *   GET  /tasks/:id/memories/usage                      → 这单用到的记忆(推送/检索足迹)
- *   POST /tasks/:id/memories/:mid/withdraw              → 撤回自己圈的记忆
  *   GET  /tasks/:id/annotations                         → 待送出批注 + 锚点现状
  *   POST /tasks/:id/annotations {artifact,file,line,anchor,note,kind} → 201
  *   PATCH /tasks/:id/annotations/:annId {note}        → 修改(只能改自己的)
@@ -94,7 +55,6 @@ import { readResourceBlocks } from "./repositoryResourcePolicy.ts";
  */
 
 import { createServer, type Server } from "node:http";
-import { readTaskKnowledgeSource } from "./taskKnowledgeSource.ts";
 import { isIssueInterventionTier } from "./auth.ts";
 import { currentStoryFile, selectStoryArchitecture } from "./overallStoryStore.ts";
 import { readArchitectureStory } from "./storyArchitectureSource.ts";
@@ -136,7 +96,6 @@ import {
   readPipelineEvidenceSource,
   readArtifactFileDiffAsync,
 } from "./artifacts.ts";
-import { WEB_PAGE } from "./webPage.ts";
 import { readTaskDemoSnapshot } from "./taskDemoSnapshot.ts";
 import { generateTaskDemoCard, TaskDemoCardError } from "./taskDemoCard.ts";
 import {
@@ -165,7 +124,6 @@ import {
   type WishStatus,
 } from "./wishWall.ts";
 import type { LubanApprovalGateway } from "./lubanApproval.ts";
-import { buildRequirementMaterials } from "./requirementMaterials.ts";
 import { handleIssueRoutes } from "./issueFlow/routes.ts";
 import { autoClaimNextRunAt } from "./issueFlow/autoClaim.ts";
 import { DEFAULT_ISSUE_AUTO_CLAIM_INTERVAL_S } from "./issueFlow/autoClaim.ts";
@@ -179,40 +137,17 @@ import { EnvironmentRegistry } from "./environmentRegistry.ts";
 import { handleEnvironmentRoutes } from "./environmentRegistryRoutes.ts";
 import {
   SkillLibraryError,
-  SkillVersionConflictError,
-  updateHostSkillPackage,
-  approveSkillSubmission,
-  listSkillOperations,
-  listSkillSubmissions,
-  listSkillVersions,
-  offlineHostSkill,
-  readHostSkillDocument,
-  rejectSkillSubmission,
-  rollbackHostSkill,
-  submitHostSkill,
-  updateHostSkillKnowledgeMetadata,
-  uploadHostSkill,
 } from "./hostSkillLibrary.ts";
 import {
   BusinessModuleError,
-  archiveBusinessKnowledgeAsset,
-  canManageBusinessModule,
-  createBusinessModule,
   listBusinessModules,
-  migrateBusinessModule,
-  publishBusinessKnowledgeAsset,
-  readBusinessKnowledgeAsset,
   readBusinessModule,
-  updateBusinessModule,
 } from "./businessModuleLibrary.ts";
 import {
   normalizeKnowledgeAssetMetadata,
-  repositoryIdentity,
   type KnowledgeAssetMetadata,
 } from "./knowledgeAssetModel.ts";
 import {
-  normalizeRepositoryProfile,
-  requireRepositoryProfiles,
   RepositoryProfileError,
   resolveRepositoryProfiles,
   saveRepositoryProfile,
@@ -224,7 +159,6 @@ import {
   canPublish as canPublishWorkflow,
   canView as canViewWorkflow,
 } from "./workflowAssetLibrary.ts";
-import type { WorkflowSourceRef } from "./workflowDefinition.ts";
 import { listWorkflowAssetCatalog } from "./workflowAssetRegistry.ts";
 import { readWorkflowStandardSnapshot } from "./workflowCatalog.ts";
 
@@ -428,17 +362,10 @@ export function createTaskServer(
   const workflowKernelRoot = service.options?.host?.kernelRoot
     ?? service.options?.workflowCatalogRoot;
   const browserTimingLast = new Map<string, number>();
-  let knowledgeTaskSummary: { at: number; summary: ReturnType<typeof listKnowledgeTasks>["summary"] } | undefined;
   return createServer(async (request, response) => {
     traceHttpRequest(request, response, options.log ?? service.options?.log);
     const url = new URL(request.url ?? "/", "http://localhost");
     const parts = url.pathname.split("/").filter(Boolean);
-    if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method ?? "")
-        && ["business-modules", "skills", "memories"].includes(parts[0])) {
-      response.once("finish", () => {
-        if (response.statusCode < 300) service.prepareKnowledgeIndex?.();
-      });
-    }
     try {
       if (options.startup && request.method === "GET" && url.pathname === "/health") {
         return json(response, options.startup.state === "ready" ? 200 : 503,
@@ -503,49 +430,6 @@ export function createTaskServer(
           ...(reply.replayed ? { replayed: true } : {}),
         });
       }
-      if (parts[0] === "integrations" && parts[1] === "luban" && parts[2] === "knowledge" && parts.length === 3) {
-        return lubanKnowledgeRoute(request, response, () => options.knowledgeAnswers ?? service.getKnowledgeAnswers(), {
-          token: options.lubanKnowledgeToken,
-          accountEnabled: account => !!options.auth?.sessionView(account),
-        }, readBody, json);
-      }
-      /** 当前登录者自己缺的配置。两样都是"以本人身份做事"的凭据:
-       * Git 令牌决定 push 与 MR 发起人是谁,通知令牌决定消息以谁的
-       * 身份发——管理员代配不了(密钥只写不读),所以只能各人自己配,
-       * 没配就别让他下单(用户 2026-08-18 拍板)。 */
-      const personalBlockers = (
-        who: { username: string; role?: string } | undefined,
-      ): Array<{ key: string; label: string; where: "admin" | "me" }> => {
-        if (!options.auth || !who) return [];
-        // 管理员不发起任务,个人令牌对他不咬人——别拿"你缺 Git 令牌"
-        // 去烦一个本来就不下单的角色。
-        if (who.role === "admin") return [];
-        const needs = service.launchOptions().needs;
-        const missing: Array<
-          { key: string; label: string; where: "admin" | "me" }> = [];
-        const credential = needs.git_token
-          ? options.auth.gitCredential(who.username) : undefined;
-        if (needs.git_token && !credential) {
-          missing.push({ key: "git_token", where: "me",
-            label: "CodeHub Token 未配置（个人设置 → 个人接入），"
-              + "没有它无法用你的身份推送代码" });
-        }
-        // 邮箱与令牌同级必填(用户拍板):commit 署名要它,平台按邮箱
-        // 对人——缺它推上去的提交是无主的。老账号只配过令牌没配邮箱,
-        // 在这儿被逮住补配,而不是等提交推上去才发现署名残缺。
-        if (needs.git_token && credential && !credential.email) {
-          missing.push({ key: "git_email", where: "me",
-            label: "个人邮箱未配置（个人设置 → 个人接入），"
-              + "Git 提交署名和 CodeHub 归属需要它" });
-        }
-        if (needs.luban_token && !options.auth.lubanToken(who.username)) {
-          missing.push({ key: "luban_token", where: "me",
-            label: "小协作平台 Token 未配置（个人设置 → 个人接入），"
-              + "没有它就无法及时提醒你处理任务" });
-        }
-        return missing;
-      };
-
       // 登录页资产公开，身份 API 自己决定是否需要会话。
       if (parts[0] === "auth") {
         if (request.method === "POST" && parts[1] === "login") {
@@ -972,7 +856,7 @@ export function createTaskServer(
           }
           if (request.method === "PUT" && parts[1] === "runtime") {
             settings.updateRuntime(await readBody(request));
-            service.refreshKnowledgeIndexSetting?.();
+
             return json(response, 200, settingsView());
           }
           if (request.method === "PUT" && parts[1] === "execution-policy") {
@@ -1128,52 +1012,12 @@ export function createTaskServer(
         }
         // 表单展示的"这单会用谁跑"按登录人解析:配了个人网关的成员
         // 显示其个人网关(ADR-0068);无认证部署 viewer 缺席=平台口径。
-        const launch = service.launchOptions(viewer?.username);
-        return json(response, 200, {
-          ...launch,
-          blockers: [...launch.blockers, ...personalBlockers(viewer)],
-        });
+        return json(response, 200, service.launchOptions(viewer?.username));
       }
 
       if (request.method === "GET" && url.pathname === "/repository-resource-policy") {
         if (options.auth && !viewer) return json(response, 401, { error: "请先登录" });
         return json(response, 200, { rules: readResourceBlocks(service.options.dataDir) });
-      }
-
-      // 仓库 Skill 目录属于下单前的显式只读动作：用户填好仓和基线后
-      // 才触发，服务端用本人的 Git 凭据读取；不把路径/正文交给浏览器
-      // 决定。管理员没有下单入口，也不替开发者读取私仓。
-      if (request.method === "POST"
-          && url.pathname === "/repository-skills/scan") {
-        if (options.auth && !viewer) {
-          return json(response, 401, { error: "请先登录" });
-        }
-        if (viewer?.role === "admin") {
-          return json(response, 403, { error: "管理员不发起任务，不能读取仓内能力" });
-        }
-        const blockers = personalBlockers(viewer)
-          .filter((item) => item.key === "git_token" || item.key === "git_email");
-        if (blockers.length) {
-          return json(response, 409, {
-            error: "请先完成个人 CodeHub 接入，再读取私有仓库能力",
-            blockers,
-          });
-        }
-        try {
-          const body = await readBody(request);
-          const repositories = Array.isArray(body.repositories)
-            ? body.repositories.map(String) : [];
-          const baseline = body.baseline === undefined
-            ? undefined : String(body.baseline);
-          return json(response, 200, await service.scanRepositorySkills({
-            repositories,
-            baseline,
-            previewBlocked: body.preview_blocked === true,
-            account: viewer?.username,
-          }));
-        } catch (error) {
-          return json(response, 400, { error: humanError(error) });
-        }
       }
 
       // 仓库地址在下单前就做轻量可达性探测。探测使用服务端的个人
@@ -1252,11 +1096,6 @@ export function createTaskServer(
             { error: "未配置 PostgreSQL 投影(--pg),没有历史可查" });
         }
         return json(response, 200, await projection.listTaskHistory());
-      }
-      // 团队知识运营同样先于静态前端兜底；否则这个非 /tasks 的 GET
-      // 会被当成前端资源并返回 404。只读口径与团队任务可见性一致。
-      if (request.method === "GET" && url.pathname === "/knowledge-insights") {
-        return json(response, 200, service.knowledgeInsights());
       }
       if (parts[0] === "delivery-analytics" && parts[1] === "dts-statistics") {
         const collector = options.dtsStatistics;
@@ -1362,104 +1201,6 @@ export function createTaskServer(
           }
         }
       }
-      // 登录成员共同维护经验；修改只影响知识复用，不授予任务操作权限。
-      if (parts[0] === "memory-insights") {
-        const store = new MemoryStore(service.options.dataDir);
-        const mid = parts[1] ? decodeURIComponent(parts[1]) : undefined;
-        const actor = viewer?.username ?? "本地用户";
-        if (request.method === "POST") {
-          try {
-            const body = await readBody(request);
-            if (!mid) {
-              const record = store.record({ source: "user_note", judged_by: "human", scope: "platform",
-                repo: "_platform", task: "", paths: [], evidence: "manual", author: actor,
-                trigger: String(body.trigger ?? ""), conclusion: String(body.conclusion ?? "") });
-              return json(response, 201, record);
-            }
-            if (parts.length === 3 && parts[2] === "review") {
-              if (body.module && body.module !== store.find(mid)?.module) {
-                const module = readBusinessModule(service.options.dataDir, String(body.module));
-                if (module.status !== "active") return json(response, 400, { error: "请选择配置中心中有效的业务模块" });
-              }
-              return json(response, 200, store.review(mid, actor, body));
-            }
-          } catch (error) { return json(response, 400, { error: humanError(error) }); }
-        }
-        if (request.method === "GET" && !mid) {
-          const insights = service.memoryInsights();
-          return json(response, 200, { ...insights, memories: insights.memories.map(row => ({ ...row, can_review: true })) });
-        }
-        if (request.method === "GET" && mid && parts[2] === "history") return json(response, 200, store.history(mid));
-        if (request.method === "GET" && mid) {
-          const found = service.readMemoryInsight(mid);
-          return found ? json(response, 200, { ...found, record: { ...found.record, can_review: true } })
-            : json(response, 404, { error: "这条记忆不存在" });
-        }
-      }
-      // 发起页权威知识预匹配：只回元数据与固定身份，不分配 task id、
-      // 不写任务现场。保存的工作流选择必须在服务端解析已发布版本，
-      // 浏览器不能自报它引用了哪些知识来影响自动匹配。
-      if (request.method === "POST"
-          && url.pathname === "/launch-knowledge-preview") {
-        try {
-          const body = await readBody(request);
-          let workflowDefinition = body.workflow_definition;
-          const workflowSelection = body.workflow_selection
-              && typeof body.workflow_selection === "object"
-            ? body.workflow_selection as Record<string, unknown> : undefined;
-          if (workflowSelection && workflowDefinition !== undefined) {
-            return json(response, 400, {
-              error: "工作流方案选择与本任务临时定制不能同时提交",
-            });
-          }
-          if (workflowSelection) {
-            const id = String(workflowSelection.id ?? "").trim();
-            const detail = getWorkflowAssets().get(id);
-            const operator = viewer?.username ?? "本地部署";
-            if (!canViewWorkflow(detail.asset, operator)
-                || !detail.asset.selectable_for_tasks) {
-              return json(response, 409, {
-                error: "所选工作流方案不可用、未发布或已归档，请重新选择",
-              });
-            }
-            const rawVersion = workflowSelection.version;
-            const version = rawVersion == null || rawVersion === ""
-              ? undefined : Number(String(rawVersion).replace(/^v/, ""));
-            if (version !== undefined
-                && (!Number.isInteger(version) || version < 1)) {
-              return json(response, 400, { error: "工作流方案版本不合法" });
-            }
-            const published = getWorkflowAssets().getPublished(id, version);
-            requireTechnologyStacks(service.options.dataDir, published.definition.applicability.technologies);
-            workflowDefinition = published.definition;
-          }
-          const repositories = Array.isArray(body.repos)
-            ? body.repos.map(String)
-            : Array.isArray(body.repositories)
-              ? body.repositories.map(String)
-              : body.repo === undefined ? [] : [String(body.repo)];
-          const repositoryProfiles = Array.isArray(body.repository_profiles)
-            ? body.repository_profiles.map((item: Record<string, unknown>) => ({
-                repository: String(item.repository ?? ""),
-                technologies: Array.isArray(item.technologies)
-                  ? item.technologies.map(String) : [],
-                confirmed: item.confirmed !== false,
-              })) : undefined;
-          return json(response, 200, service.previewLaunchKnowledge({
-            repositories,
-            selectedBusinessModuleIds:
-              Array.isArray(body.selected_business_module_ids)
-                ? body.selected_business_module_ids.map(String) : undefined,
-            selectedHostSkillPaths:
-              Array.isArray(body.selected_host_skill_paths)
-                ? body.selected_host_skill_paths.map(String) : undefined,
-            repositoryProfiles,
-            workflowDefinition,
-          }));
-        } catch (error) {
-          return json(response, 400, { error: humanError(error) });
-        }
-      }
       if (parts[0] === "repository-profiles") {
         const operator = viewer?.username ?? "本地部署";
         try {
@@ -1489,37 +1230,6 @@ export function createTaskServer(
         }
         return json(response, 404, { error: "未知仓库技术画像接口" });
       }
-      if (parts[0] === "knowledge-tasks" && request.method === "GET" && parts.length === 1) {
-        const summaryOnly = url.searchParams.get("summary") === "1";
-        if (summaryOnly && knowledgeTaskSummary && Date.now() - knowledgeTaskSummary.at < 10_000) {
-          return json(response, 200, { summary: knowledgeTaskSummary.summary });
-        }
-        const data = listKnowledgeTasks({ dataDir: service.options.dataDir,
-          domain: service.getDomainKnowledgeExtraction(), component: service.getComponentResearch(),
-          skillExtractionJob: id => service.skillExtractionJob(id), warnings: () => service.knowledgeRecordWarnings() });
-        knowledgeTaskSummary = { at: Date.now(), summary: data.summary };
-        return json(response, 200, summaryOnly ? { summary: data.summary } : data);
-      }
-      if (parts[0] === "knowledge-review") {
-        const sources = { dataDir: service.options.dataDir, domain: service.getDomainKnowledgeExtraction(), component: service.getComponentResearch() };
-        const kind = parts[1] as KnowledgeReviewKind, id = decodeURIComponent(parts[2] ?? "");
-        try {
-          if (request.method === "GET" && parts.length === 3) return json(response, 200, listKnowledgeReviewNotes(sources, kind, id));
-          if (request.method === "POST" && parts.length === 3) return json(response, 200, saveKnowledgeReviewNote(sources, kind, id, await readBody(request) as unknown as KnowledgeReviewNoteInput, viewer?.username ?? "本地部署"));
-          if (request.method === "POST" && parts.length === 4 && parts[3] === "apply") return json(response, 202, applyKnowledgeReviewNotes(sources, kind, id, await readBody(request) as { note_ids: string[] }, viewer?.username ?? "本地部署"));
-          if (request.method === "POST" && parts.length === 4 && parts[3] === "resolve") return json(response, 200, resolveKnowledgeReviewNotes(sources, kind, id, await readBody(request) as { note_ids: string[] }, viewer?.username ?? "本地部署"));
-          return json(response, 404, { error: "未知知识审阅接口" });
-        } catch (error) { return json(response, 400, { error: (error as Error).message }); }
-      }
-      if (parts[0] === "component-knowledge") return componentKnowledgeRoute(request, response, parts, service, viewer?.username ?? "本地部署", readBody, json);
-      if (["component-repositories", "component-research"].includes(parts[0])) return componentResearchRoute(request, response, parts, service, viewer?.username ?? "本地部署", readBody, json);
-      if (["domain-extraction", "knowledge-materials"].includes(parts[0])) return domainKnowledgeRoute(request, response, parts, service,
-        viewer?.username ?? "本地部署", readBody, json);
-      if (parts[0] === "knowledge-extraction") return extractionConfigurationRoute(request, response, parts, service.options.dataDir,
-        viewer?.username ?? "本地部署", readBody, json);
-      if (parts[0] === "knowledge-documents") return knowledgeDocumentRoute(request, response, parts, service, viewer?.username ?? "本地部署", readBody, json);
-      if (parts[0] === "knowledge-answers") return knowledgeAnswerRoute(request, response, parts,
-        options.knowledgeAnswers ?? service.getKnowledgeAnswers(), service.options.dataDir, viewer?.username ?? "本地部署", readBody, json, service.getKnowledgeSearch());
       // 许愿墙是团队公共入口，但不是公共互联网资源：正文和截图都要求
       // 登录。每个人可发布、点赞和移除自己的内容；管理员负责明确接纳
       // 与闭环，拒绝必须说明原因。
@@ -1650,33 +1360,6 @@ export function createTaskServer(
         } catch (error) { return json(response, 400, { error: humanError(error) }); }
       }
 
-      // 知识仓(#286,ADR-0033):配置中心唯一的管理员专属页签——强制
-      // 全局影响所有人的所有会话,是运营决策不是团队协作资产,读写都过
-      // admin 闸(非管理员 403:前端页签本就不渲染,这是直连 API 的兜闸)。
-      if (parts[0] === "knowledge-repo") {
-        const admin = !options.auth || viewer?.role === "admin";
-        if (!admin) {
-          return json(response, 403, { error: "知识仓配置仅管理员可维护" });
-        }
-        const dataDir = service.options.dataDir;
-        try {
-          if (request.method === "GET" && parts.length === 1) {
-            return json(response, 200,
-              { config: readKnowledgeRepoConfig(dataDir) ?? null });
-          }
-          if (request.method === "PUT" && parts.length === 1) {
-            const body = await readBody(request);
-            return json(response, 200,
-              { config: saveKnowledgeRepoConfig(dataDir, body.url, { branch: body.branch, docs_path: body.docs_path }) });
-          }
-          if (request.method === "DELETE" && parts.length === 1) {
-            clearKnowledgeRepoConfig(dataDir);
-            return json(response, 200, { ok: true });
-          }
-          return json(response, 405, { error: "不支持的配置操作" });
-        } catch (error) { return json(response, 400, { error: humanError(error) }); }
-      }
-
       if (parts[0] === "pl-groups" || parts[0] === "repository-owners") {
         try {
           const dataDir = service.options.dataDir;
@@ -1705,386 +1388,6 @@ export function createTaskServer(
           }
           return json(response, 405, { error: "不支持的团队配置操作" });
         } catch (error) { return json(response, 400, { error: humanError(error) }); }
-      }
-
-      // 模块 Owner 是整体业务负责人；配置与知识维护权限仍对团队成员开放。
-      if (parts[0] === "business-modules") {
-        const dataDir = service.options.dataDir;
-        const operator = viewer?.username ?? "本地部署";
-        const admin = !options.auth || viewer?.role === "admin";
-        const existingUsers = () => new Set(
-          options.auth?.listUsers().map((user) => user.username) ?? [operator]);
-        const assertMembers = (owner: string, maintainers: string[]) => {
-          if (!options.auth) return;
-          const users = existingUsers();
-          for (const username of [owner, ...maintainers]) {
-            if (!users.has(username)) {
-              throw new BusinessModuleError(`账号 ${username} 不存在`);
-            }
-          }
-        };
-        const view = (module: ReturnType<typeof readBusinessModule>) => ({
-          ...module,
-          knowledge_location: resolveModuleKnowledgeLocation(dataDir, module.id),
-          can_manage: canManageBusinessModule(
-            module, viewer?.username, admin),
-        });
-        try {
-          if (request.method === "GET" && parts.length === 1) {
-            const catalog = listBusinessModules(dataDir);
-            return json(response, 200, {
-              ...catalog,
-              modules: catalog.modules.map(view),
-            });
-          }
-          if (request.method === "POST" && parts.length === 1) {
-            const body = await readBody(request);
-            const owner = String(body.owner ?? viewer?.username ?? "local");
-            const maintainers = Array.isArray(body.maintainers)
-              ? body.maintainers.map(String) : [];
-            assertMembers(owner, maintainers);
-            const created = createBusinessModule(dataDir, {
-              id: String(body.id ?? `module-${randomUUID()}`),
-              name: String(body.name ?? ""),
-              description: String(body.description ?? ""),
-              owner,
-              maintainers,
-              repositories: Array.isArray(body.repositories)
-                ? body.repositories.map(String) : [],
-              mr_participants: body.mr_participants,
-              knowledge_path: body.knowledge_path,
-              knowledge_location: body.knowledge_location,
-              reference_component_repos: Array.isArray(
-                body.reference_component_repos)
-                ? body.reference_component_repos.map(String) : [],
-            }, operator);
-            if (resolveModuleKnowledgeLocation(dataDir, created.id)) service.startModuleKnowledgeSync(created.id, operator);
-            return json(response, 201, view(created));
-          }
-          if (parts.length === 3 && parts[2] === "knowledge-scope") {
-            const moduleId = decodeURIComponent(parts[1]);
-            const scopeView = () => {
-              const module = readBusinessModule(dataDir, moduleId);
-              if (module.id !== moduleId || module.status !== "active") throw new BusinessModuleError("模块已迁移或停用，请刷新列表");
-              return { module_revision: module.revision,
-                repositories: listModuleRepositoryKnowledgePaths(dataDir, moduleId).map(entry => {
-                  const excluded_paths = module.repository_knowledge_exclusions?.find(item =>
-                    repositoryIdentity(item.repository) === repositoryIdentity(entry.repository))?.paths ?? [];
-                  return { ...entry, excluded_paths };
-                }) };
-            };
-            response.setHeader("Cache-Control", "no-store");
-            if (request.method === "GET") return json(response, 200, scopeView());
-            if (request.method === "PUT") {
-              const body = await readBody(request, 512 * 1024);
-              if (!body || typeof body !== "object" || Array.isArray(body)) throw new BusinessModuleError("文档筛选格式不正确");
-              const current = readBusinessModule(dataDir, moduleId);
-              if (!canManageBusinessModule(current, viewer?.username, admin)) return json(response, 403, { error: "请登录后修改知识文档筛选" });
-              if (current.id !== moduleId || current.status !== "active") throw new BusinessModuleError("模块已迁移或停用，请刷新列表");
-              if (!Number.isSafeInteger(body.expected_revision) || body.expected_revision !== current.revision) {
-                return json(response, 409, { error: "模块配置已变化，请重新打开筛选后保存" });
-              }
-              if (!Array.isArray(body.repositories) || body.repositories.some((entry: any) =>
-                !entry || typeof entry.repository !== "string" || !Array.isArray(entry.excluded_paths))) {
-                throw new BusinessModuleError("请按关联代码仓保存文档筛选");
-              }
-              updateBusinessModule(dataDir, moduleId, { repository_knowledge_exclusions: body.repositories.map((entry: any) =>
-                ({ repository: entry.repository, paths: entry.excluded_paths })) }, operator);
-              service.prepareKnowledgeIndex();
-              return json(response, 200, scopeView());
-            }
-          }
-          if (parts.length === 3 && ["knowledge-location", "knowledge-sync"].includes(parts[2])) {
-            const moduleId = decodeURIComponent(parts[1]);
-            const current = readBusinessModule(dataDir, moduleId);
-            const locationView = () => ({ knowledge_path: readBusinessModule(dataDir, moduleId).knowledge_path, location: resolveModuleKnowledgeLocation(dataDir, moduleId),
-              configured: !!resolveModuleKnowledgeLocation(dataDir, moduleId),
-              module_revision: readBusinessModule(dataDir, moduleId).revision,
-              sync: readModuleKnowledgeSync(dataDir, moduleId) });
-            if (request.method === "GET" && parts[2] === "knowledge-location") return json(response, 200, locationView());
-            if (request.method === "POST") {
-              if (!canManageBusinessModule(current, viewer?.username, admin)) return json(response, 403, { error: "请登录后修改领域知识配置" });
-              const body = await readBody(request, 8192);
-              if (parts[2] === "knowledge-location") {
-                if (body.expected_revision !== undefined && !Number.isSafeInteger(body.expected_revision)) throw new BusinessModuleError("模块配置版本无效，请刷新后重试");
-                saveModuleKnowledgeLocation(dataDir, moduleId, body, operator, body.expected_revision);
-              }
-              if (resolveModuleKnowledgeLocation(dataDir, moduleId)) service.startModuleKnowledgeSync(moduleId, operator);
-              else if (parts[2] === "knowledge-sync") throw new BusinessModuleError("请先由管理员配置平台领域知识仓库");
-              return json(response, 202, parts[2] === "knowledge-location" ? locationView() : readModuleKnowledgeSync(dataDir, moduleId));
-            }
-          }
-          if (parts.length === 3 && parts[2] === "migration") {
-            const sourceId = decodeURIComponent(parts[1]);
-            const source = readBusinessModule(dataDir, sourceId);
-            if (request.method === "POST") {
-              const body = await readBody(request);
-              if (typeof body.target_id !== "string") throw new BusinessModuleError("请选择目标模块");
-              return json(response, 200, view(migrateBusinessModule(dataDir, sourceId, body.target_id, operator)));
-            }
-            if (request.method === "GET") {
-              if (source.id !== sourceId) throw new BusinessModuleError("模块已迁移，请刷新列表");
-              return json(response, 200, {
-                documents: source.assets.length + listKnowledgeDocuments(dataDir).filter(doc => doc.module_ids.includes(sourceId)).length,
-                extraction_tasks: service.getDomainKnowledgeExtraction().taskRows().filter(job => job.module_id === sourceId).length,
-                delivery_tasks: service.businessModuleTaskCount(sourceId),
-                issue_sessions: options.issueFlow?.list().filter(issue => issue.module_id === sourceId).length ?? 0,
-              });
-            }
-          }
-          if (request.method === "GET" && parts.length === 2) {
-            return json(response, 200,
-              view(readBusinessModule(dataDir, decodeURIComponent(parts[1]))));
-          }
-          if (request.method === "PUT" && parts.length === 2) {
-            const current = readBusinessModule(
-              dataDir, decodeURIComponent(parts[1]));
-            if (!canManageBusinessModule(
-                current, viewer?.username, admin)) {
-              return json(response, 403,
-                { error: "请登录后修改模块" });
-            }
-            const body = await readBody(request);
-            const owner = body.owner === undefined
-              ? current.owner : String(body.owner);
-            const maintainers = body.maintainers === undefined
-              ? current.maintainers
-              : Array.isArray(body.maintainers)
-                ? body.maintainers.map(String) : [];
-            assertMembers(owner, maintainers);
-            const updated = updateBusinessModule(
-              dataDir, decodeURIComponent(parts[1]), {
-                name: body.name === undefined ? undefined : String(body.name),
-                description: body.description === undefined
-                  ? undefined : String(body.description),
-                owner,
-                maintainers,
-                repositories: body.repositories === undefined
-                  ? undefined : Array.isArray(body.repositories)
-                    ? body.repositories.map(String) : [],
-                mr_participants: body.mr_participants,
-                knowledge_path: body.knowledge_path,
-                knowledge_location: body.knowledge_location,
-                reference_component_repos:
-                  body.reference_component_repos === undefined
-                    ? undefined : Array.isArray(body.reference_component_repos)
-                      ? body.reference_component_repos.map(String) : [],
-                status: body.status === undefined
-                  ? undefined : String(body.status) as "active" | "archived",
-              }, operator);
-            if ((body.knowledge_path !== undefined || body.knowledge_location !== undefined) && updated.status === "active" && resolveModuleKnowledgeLocation(dataDir, updated.id)) service.startModuleKnowledgeSync(updated.id, operator);
-            return json(response, 200, view(updated));
-          }
-          if (request.method === "GET" && parts.length === 4
-              && parts[2] === "assets") {
-            const rawVersion = url.searchParams.get("version");
-            const version = rawVersion === null ? undefined : Number(rawVersion);
-            if (version !== undefined
-                && (!Number.isInteger(version) || version < 1)) {
-              return json(response, 400, { error: "知识版本不合法" });
-            }
-            return json(response, 200, readBusinessKnowledgeAsset(
-              dataDir, decodeURIComponent(parts[1]),
-              decodeURIComponent(parts[3]), version));
-          }
-          if (request.method === "PUT" && parts.length === 4
-              && parts[2] === "assets") {
-            const current = readBusinessModule(
-              dataDir, decodeURIComponent(parts[1]));
-            if (!canManageBusinessModule(
-                current, viewer?.username, admin)) {
-              return json(response, 403,
-                { error: "请登录后发布知识" });
-            }
-            const body = await readBody(request);
-            return json(response, 200, view(publishBusinessKnowledgeAsset(
-              dataDir, decodeURIComponent(parts[1]), {
-                id: decodeURIComponent(parts[3]),
-                title: String(body.title ?? ""),
-                summary: String(body.summary ?? ""),
-                when_to_use: String(body.when_to_use ?? ""),
-                form: body.form === undefined
-                  ? undefined : String(body.form) as KnowledgeAssetMetadata["form"],
-                repositories: body.repositories === undefined
-                  ? undefined : Array.isArray(body.repositories)
-                    ? body.repositories.map(String) : [],
-                content: String(body.content ?? ""),
-              }, operator)));
-          }
-          if (request.method === "DELETE" && parts.length === 4
-              && parts[2] === "assets") {
-            const current = readBusinessModule(
-              dataDir, decodeURIComponent(parts[1]));
-            if (!canManageBusinessModule(
-                current, viewer?.username, admin)) {
-              return json(response, 403,
-                { error: "请登录后归档知识" });
-            }
-            return json(response, 200, view(archiveBusinessKnowledgeAsset(
-              dataDir, decodeURIComponent(parts[1]), decodeURIComponent(parts[3]), operator)));
-          }
-        } catch (error) {
-          if (error instanceof BusinessModuleError) {
-            return json(response, 400, { error: error.message });
-          }
-          throw error;
-        }
-        return json(response, 404, { error: "未知业务模块接口" });
-      }
-      // 定向知识提取(登录即可发起):从参考仓读出一份 SKILL.md 草稿,
-      // 回填提交表单由人编辑;上架仍走 /skills 的提交/审核闸,这里只是
-      // 起草。克隆用发起人自己的 git 凭据——他没权限看的仓,平台也不
-      // 替他看。GET 需先于静态托管兜底。
-      if (parts[0] === "knowledge" && parts[1] === "skill-extract") {
-        if (options.auth && !viewer) {
-          return json(response, 401, { error: "请先登录" });
-        }
-        const operator = viewer?.username ?? "本地部署";
-        try {
-          if (request.method === "POST" && parts.length === 2) {
-            const body = await readBody(request);
-            const metadata = body.nature ? skillMetadataFromBody(service.options.dataDir, body) : undefined;
-            if (metadata) requireTechnologyStacks(service.options.dataDir, metadata.technologies);
-            const job = service.startSkillExtraction({
-              repo: String(body.repo ?? ""),
-              intent: String(body.intent ?? ""),
-              pathHint: typeof body.path_hint === "string"
-                ? body.path_hint : undefined,
-              operator,
-            });
-            if (metadata) saveKnowledgeSkillContext(service.options.dataDir, job.id, metadata);
-            return json(response, 200, { ...job, knowledge_scope: metadata, production: projectKnowledgeProduction({ kind: "skill-extraction", record: job }) });
-          }
-          if (request.method === "POST" && parts.length === 4 && parts[3] === "submitted") {
-            const body = await readBody(request, 8192);
-            const job = service.markSkillExtractionSubmitted(decodeURIComponent(parts[2]), String(body.submission_id ?? ""));
-            return json(response, 200, { ...job, knowledge_scope: readKnowledgeSkillContext(service.options.dataDir, job.id), production: projectKnowledgeProduction({ kind: "skill-extraction", record: job }) });
-          }
-          if (request.method === "GET" && parts.length === 3) {
-            const job = service.skillExtractionJob(
-              decodeURIComponent(parts[2]));
-            if (!job) {
-              return json(response, 404, { error: "提取任务不存在" });
-            }
-            return json(response, 200, { ...job, knowledge_scope: readKnowledgeSkillContext(service.options.dataDir, job.id), production: projectKnowledgeProduction({ kind: "skill-extraction", record: job }) });
-          }
-        } catch (error) {
-          if (error instanceof SkillLibraryError || error instanceof TechnologyStackError) return json(response, 400, { error: error.message });
-          if (error instanceof NotFoundError) return json(response, 404, { error: error.message });
-          if (error instanceof TaskControlError) {
-            return json(response, 409, { error: error.message });
-          }
-          throw error;
-        }
-        return json(response, 404, { error: "未知知识提取接口" });
-      }
-      // 团队 Skill 资产库：登录成员可维护已发布包，操作人逐条记录。
-      // 写进数据目录即对下一单生效，
-      // 快照器每任务从源重造——这里不用通知任何运行时组件。
-      // GET 也必须先于静态托管兜底,否则会被当前端资源接管。
-      if (parts[0] === "skills") {
-        const dataDir = service.options.dataDir;
-        if (request.method === "GET" && parts.length === 1) {
-          return json(response, 200, {
-            ...(url.searchParams.get("view") === "directory" ? listHostSkillShelf(dataDir) : service.hostSkillShelf()),
-            operations: listSkillOperations(dataDir),
-          });
-        }
-        try {
-          if (request.method === "GET" && parts.length === 4 && parts[2] === "submissions") {
-            const pack = readSkillSubmissionPackage(dataDir, decodeURIComponent(parts[1]), decodeURIComponent(parts[3]));
-            return json(response, 200, { ...pack, production: projectKnowledgeProduction({ kind: "skill-submission", record: pack.record }) });
-          }
-          if (request.method === "GET" && parts.length === 3 && parts[2] === "package") {
-            return json(response, 200, readHostSkillPackage(dataDir, decodeURIComponent(parts[1])));
-          }
-          if (request.method === "GET" && parts.length === 3
-              && parts[2] === "versions") {
-            return json(response, 200, {
-              versions: listSkillVersions(
-                dataDir, decodeURIComponent(parts[1])),
-            });
-          }
-          // 提交待审(2026-08-27 用户拍板:人人可提交,管理员审核
-          // 上架)。提交走与上架同一道完整验收闸;读列表登录即可
-          // ——谁提交了什么、裁决结果如何是团队可见的台账。
-          if (request.method === "GET" && parts.length === 2
-              && parts[1] === "submissions") {
-            const warnings: string[] = [];
-            return json(response, 200,
-              { submissions: listSkillSubmissions(dataDir, warnings).map(record => ({ ...record, production: projectKnowledgeProduction({ kind: "skill-submission", record }) })), warnings });
-          }
-          if (request.method === "GET" && parts.length === 2) {
-            return json(response, 200, readHostSkillDocument(
-              dataDir, decodeURIComponent(parts[1])));
-          }
-          if (request.method === "POST" && parts.length === 3
-              && parts[2] === "submissions") {
-            const body = await readBody(request);
-            const record = await submitHostSkill(
-              dataDir, decodeURIComponent(parts[1]),
-              Array.isArray(body.files) ? body.files : [],
-              viewer?.username ?? "本地部署",
-              skillMetadataFromBody(dataDir, body));
-            return json(response, 200, { ...record, production: projectKnowledgeProduction({ kind: "skill-submission", record }) });
-          }
-          const operator = viewer?.username ?? "本地部署";
-          if (request.method === "PATCH" && parts.length === 3 && parts[2] === "package") {
-            const body = await readBody(request);
-            return json(response, 200, await updateHostSkillPackage(
-              dataDir, decodeURIComponent(parts[1]), {
-                mode: body.mode,
-                expected_package_digest: body.expected_package_digest,
-                files: body.files,
-              }, operator));
-          }
-          if (request.method === "PATCH" && parts.length === 3
-              && parts[2] === "classification") {
-            const body = await readBody(request);
-            return json(response, 200, await updateHostSkillKnowledgeMetadata(
-              dataDir, decodeURIComponent(parts[1]),
-              skillMetadataFromBody(dataDir, body), operator));
-          }
-          if (request.method === "DELETE" && parts.length === 2) {
-            return json(response, 200, await offlineHostSkill(
-              dataDir, decodeURIComponent(parts[1]), operator));
-          }
-          if (request.method === "POST" && parts.length === 3
-              && parts[2] === "rollback") {
-            const body = await readBody(request);
-            return json(response, 200, await rollbackHostSkill(
-              dataDir, decodeURIComponent(parts[1]),
-              String(body.version ?? ""), operator));
-          }
-          if (request.method === "POST" && parts.length === 5
-              && parts[2] === "submissions" && parts[4] === "approve") {
-            const directory = decodeURIComponent(parts[1]), id = decodeURIComponent(parts[3]);
-            const operation = await approveSkillSubmission(dataDir, directory, id, operator);
-            const { record } = readSkillSubmissionPackage(dataDir, directory, id);
-            return json(response, 200, { ...operation, production: projectKnowledgeProduction({ kind: "skill-submission", record }) });
-          }
-          if (request.method === "POST" && parts.length === 5
-              && parts[2] === "submissions" && parts[4] === "reject") {
-            const body = await readBody(request);
-            const record = await rejectSkillSubmission(
-              dataDir, decodeURIComponent(parts[1]),
-              decodeURIComponent(parts[3]), operator,
-              typeof body.reason === "string" ? body.reason : undefined);
-            return json(response, 200, { ...record, production: projectKnowledgeProduction({ kind: "skill-submission", record }) });
-          }
-        } catch (error) {
-          if (error instanceof SkillVersionConflictError) {
-            return json(response, 409, { error: error.message });
-          }
-          if (error instanceof SkillLibraryError) {
-            return json(response, 400, { error: error.message });
-          }
-          if (error instanceof TaskControlError) {
-            return json(response, 409, { error: error.message });
-          }
-          throw error;
-        }
-        return json(response, 404, { error: "未知 Skill 资产接口" });
       }
       // 工作流方案是 Cloud 团队资产，不是 Mae-Flow 插件主线配置。
       // 定义只保存结构化差异；发布版本不可覆盖，任务选用时再固定为
@@ -2300,7 +1603,6 @@ export function createTaskServer(
       // 文件系统里当然没有这些文件，必须回退 index.html 交给 React
       // 解析。/help/*.png 等有扩展名的截图仍按静态资产处理，缺失就 404，
       // 不能拿 index.html 冒充成功图片。
-      // 没配 webRoot 时零构建演示页兜底——两种形态永远有一个能用。
       if (request.method === "GET"
           && (url.pathname === "/" || parts[0] !== "tasks")) {
         const workspaceRoute = parts[0] === "work" && parts.length >= 2;
@@ -2330,286 +1632,36 @@ export function createTaskServer(
           return response.end(readFileSync(file));
         }
         if (url.pathname === "/" || appRoute) {
-          response.writeHead(200,
-            { "content-type": "text/html; charset=utf-8" });
-          return response.end(WEB_PAGE);
+          response.writeHead(503, { "content-type": "text/plain; charset=utf-8" });
+          return response.end("请在仓库根目录运行 npm run build --prefix web 后刷新页面。");
         }
         return json(response, 404, { error: "未知路径" });
       }
-      if (request.method === "POST" && url.pathname === "/requirement-materials/preview") {
-        if (options.auth && !viewer) return json(response, 401, { error: "请先登录" });
-        try {
-          const body = await readBody(request, 12 * 1024 * 1024);
-          const result = buildRequirementMaterials(join(service.options.dataDir, "knowledge-materials"),
-            body.material_ids, body.requirement);
-          return json(response, 200, {
-            ...result,
-            sources: result.sources.map(({ content: _content, ...source }) => source),
-            assets: result.assets.map(({ content, ...asset }) => ({ ...asset, content_base64: content.toString("base64") })),
-          });
-        } catch (error) {
-          return json(response, 400, { error: humanError(error) });
-        }
-      }
       if (request.method === "POST" && url.pathname === "/tasks") {
-        const body = await readBody(request, 42 * 1024 * 1024);
-        let requirementMaterials: ReturnType<typeof buildRequirementMaterials> | undefined;
+        const body = await readBody(request);
+        const requirement = String(body.requirement ?? "").trim();
+        if (!requirement) return json(response, 400, { error: "请填写需求说明" });
+        if (viewer?.role === "admin") return json(response, 403, { error: "请使用开发者账号下单" });
+
+        const text = (value: unknown) => typeof value === "string" ? value.trim() || undefined : undefined;
+        const account = viewer?.username ?? text(body.account);
+        const repo = text(body.repo);
+        const repos = Array.isArray(body.repos) ? body.repos.map(String) : undefined;
+        const repositories = repos?.length ? repos : repo ? [repo] : [];
         try {
-          if (body.requirement_material_ids !== undefined) {
-            requirementMaterials = buildRequirementMaterials(join(service.options.dataDir, "knowledge-materials"),
-              body.requirement_material_ids, body.requirement);
-          }
-        } catch (error) {
-          return json(response, 400, { error: humanError(error) });
-        }
-        const title = body.title === undefined
-          ? undefined : String(body.title).trim() || undefined;
-        const requirement = String(
-          requirementMaterials?.requirement ?? body.requirement ?? "").trim();
-        if (!requirement) {
-          return json(response, 400, { error: "requirement 不能为空" });
-        }
-        // 管理员不发起任务(用户 2026-08-19 拍板):管理平台与干活是两个
-        // 角色——管理员配服务、建账号、兜底控制,任务由开发者自己发起、
-        // 挂在自己名下。替人下单看似方便,实际是把"以谁的身份推代码/
-        // 收通知"的归属搞混的入口(之前那套"管理员填账号替人下单"的
-        // 逻辑连带它踩过的归属人为空的坑,一并退役)。
-        if (viewer?.role === "admin") {
-          return json(response, 403, {
-            error: "管理员不发起任务——用开发者账号登录下单;"
-              + "管理员负责配置平台、管理账号与兜底控制",
-          });
-        }
-        const businessModuleId = typeof body.business_module_id === "string" ? body.business_module_id.trim() : "";
-        // 归属模块:登录下单且平台已配置模块库时必选——让用户选归属的前提
-        // 是平台真的配置了归属选项。本地单人/测试(无鉴权)与未配置模块库
-        // 的部署不卡创建,否则所有不带模块的既有脚本与测试全部 400。
-        const hasBusinessModules = listBusinessModules(service.options.dataDir).modules.length > 0;
-        if (viewer && hasBusinessModules && !businessModuleId) {
-          return json(response, 400, { error: "请选择所属业务模块" });
-        }
-        // 任务归属人=登录者本人(不许替别人下单);无鉴权形态(本地
-        // 单人/测试)沿用请求体里的账号。
-        const account = viewer?.username
-          ?? (body.account ? String(body.account) : undefined);
-        const requirementDocumentName = requirementMaterials?.document_name
-          ?? (body.requirement_document_name === undefined
-            ? undefined : String(body.requirement_document_name));
-        // 任务级可配(用户拍板):交付代码仓、交付方式(选项来自内核)、修复轮预算。
-        const repo = body.repo === undefined ? undefined : String(body.repo);
-        const repos = Array.isArray(body.repos)
-          ? body.repos.map(String) : undefined;
-        // 兼容旧前端：select 显示了默认项但可能提交空串。空白就是
-        // “未指定”，交给 TaskService 采用内核默认交付方式。
-        const lane = body.lane === undefined
-          ? undefined : String(body.lane).trim() || undefined;
-        const ticket = body.ticket == null
-          ? undefined : String(body.ticket);
-        const repositoryTickets = body.repository_tickets
-            && typeof body.repository_tickets === "object"
-            && !Array.isArray(body.repository_tickets)
-          ? Object.fromEntries(Object.entries(
-              body.repository_tickets as Record<string, unknown>,
-            ).map(([repository, value]) => [repository, String(value ?? "")]))
-          : undefined;
-        const repositoryAssignees = body.repository_assignees
-            && typeof body.repository_assignees === "object"
-            && !Array.isArray(body.repository_assignees)
-          ? Object.fromEntries(Object.entries(
-              body.repository_assignees as Record<string, unknown>,
-            ).map(([repository, value]) => [repository, String(value ?? "")]))
-          : undefined;
-        const collaborators = Array.isArray(body.collaborators)
-          ? body.collaborators.map(String) : undefined;
-        const baseline = body.baseline === undefined ? undefined : String(body.baseline);
-        const model = body.model
-          ? {
-              provider: String((body.model as { provider?: unknown })
-                .provider ?? ""),
-              model: String((body.model as { model?: unknown }).model ?? ""),
-            }
-          : undefined;
-        const repairRounds = body.repair_rounds === undefined
-          || body.repair_rounds === null || body.repair_rounds === ""
-          ? undefined : Number(body.repair_rounds);
-        const taskInstructions = body.task_instructions == null
-          ? undefined : String(body.task_instructions);
-        let workflowDefinition = body.workflow_definition;
-        let workflowSource: WorkflowSourceRef | undefined;
-        const workflowSelection = body.workflow_selection &&
-            typeof body.workflow_selection === "object"
-          ? body.workflow_selection as Record<string, unknown> : undefined;
-        const repositorySkillCatalogToken =
-          body.repository_skill_catalog_token === undefined
-            ? undefined : String(body.repository_skill_catalog_token);
-        const selectedRepositorySkillIds =
-          Array.isArray(body.selected_repository_skill_ids)
-            ? body.selected_repository_skill_ids.map(String) : undefined;
-        const selectedHostSkillPaths =
-          Array.isArray(body.selected_host_skill_paths)
-            ? body.selected_host_skill_paths.map(String) : undefined;
-        const selectedBusinessModuleIds =
-          Array.isArray(body.selected_business_module_ids)
-            ? body.selected_business_module_ids.map(String) : undefined;
-        let knowledgePreviewDigest = body.knowledge_preview_digest === undefined
-          ? undefined : String(body.knowledge_preview_digest).trim();
-        if (body.knowledge_preview_digest !== undefined
-            && !/^[a-f0-9]{64}$/.test(knowledgePreviewDigest ?? "")) {
-          return json(response, 400, { error: "知识清单指纹不合法" });
-        }
-        const providedRepositoryProfiles = Array.isArray(body.repository_profiles)
-          ? body.repository_profiles.flatMap((item: Record<string, unknown>) => {
-              try {
-                return [normalizeRepositoryProfile({
-                  repository: String(item.repository ?? ""),
-                  technologies: Array.isArray(item.technologies)
-                    ? item.technologies.map(String) : [],
-                  confirmed: item.confirmed !== false,
-                }, account ?? "本地部署", service.options.dataDir)];
-              } catch (error) {
-                service.options.log?.(
-                  `仓库技术画像无效(本单不采用): ${String(error)}`);
-                return [];
-              }
-            }) : undefined;
-        const requestedRepositories = repos?.length
-          ? repos : repo ? [repo] : [];
-        let repositoryProfiles = providedRepositoryProfiles;
-        if (requestedRepositories.length) {
-          try {
-            if (repositoryProfiles === undefined) {
-              repositoryProfiles = resolveRepositoryProfiles(
-                service.options.dataDir, requestedRepositories)
-                .flatMap((item) => item.profile ? [{ ...item.profile }] : []);
-            }
-            repositoryProfiles = requireRepositoryProfiles(
-              requestedRepositories, repositoryProfiles, service.options.dataDir);
-            if (providedRepositoryProfiles !== undefined) {
-              repositoryProfiles = repositoryProfiles.map((current) => {
-                try {
-                  return saveRepositoryProfile(
-                    service.options.dataDir, current, account ?? "本地部署");
-                } catch (error) {
-                  // 记忆失败不改变本次选择：预览与任务仍使用同一份画像。
-                  service.options.log?.(
-                    `仓库技术画像保存失败(本单仍采用): ${String(error)}`);
-                  return current;
-                }
-              });
-            }
-          } catch (error) {
-            return json(response, 400, { error: humanError(error) });
-          }
-        }
-        // 配置没配齐不给下单(用户拍板)。前端会把缺项摆在明面上,
-        // 但拦必须在后端——绕过界面直接打接口的一样要被拦住,
-        // 否则任务会带着缺失的令牌一路跑到推送/通知那步才炸。
-        const blockers = [
-          ...service.launchOptions().blockers,
-          ...personalBlockers(viewer),
-        ];
-        if (blockers.length) {
-          return json(response, 409, {
-            error: "配置未完成,先补齐这些再下单:"
-              + blockers.map((item) => item.label).join(";"),
-            blockers,
-          });
-        }
-        try {
-          if (workflowSelection && workflowDefinition !== undefined) {
-            return json(response, 400, {
-              error: "工作流方案选择与本任务临时定制不能同时提交",
+          if (repositories.length) {
+            const probed = await service.probeRepositories({ repositories, account });
+            const failed = probed.repositories.filter(item => !item.reachable);
+            if (failed.length) return json(response, 400, {
+              error: "代码仓不可访问，任务未创建：" + failed.map(item => item.repository + "（" + item.message + "）").join("；"),
+              repositories: probed.repositories,
             });
           }
-          if (workflowSelection) {
-            const id = String(workflowSelection.id ?? "").trim();
-            const detail = getWorkflowAssets().get(id);
-            const operator = viewer?.username ?? account ?? "本地部署";
-            if (!canViewWorkflow(detail.asset, operator)
-                || !detail.asset.selectable_for_tasks) {
-              return json(response, 409, {
-                error: "所选工作流方案不可用、未发布或已归档，请重新选择",
-              });
-            }
-            const rawVersion = workflowSelection.version;
-            const version = rawVersion == null || rawVersion === ""
-              ? undefined : Number(String(rawVersion).replace(/^v/, ""));
-            if (version !== undefined
-                && (!Number.isInteger(version) || version < 1)) {
-              return json(response, 400, { error: "工作流方案版本不合法" });
-            }
-            const published = getWorkflowAssets().getPublished(id, version);
-            requireTechnologyStacks(service.options.dataDir, published.definition.applicability.technologies);
-            workflowDefinition = published.definition;
-            workflowSource = {
-              kind: "workflow",
-              id,
-              label: detail.asset.name,
-              version: `v${published.version}`,
-              digest: published.digest,
-            };
-          }
-          if (!knowledgePreviewDigest) {
-            const preview = service.previewLaunchKnowledge({
-              repositories: repos?.length ? repos : repo ? [repo] : [],
-              selectedBusinessModuleIds,
-              selectedHostSkillPaths,
-              repositoryProfiles,
-              workflowDefinition,
-            });
-            const matched = preview.business_knowledge.length
-              + preview.team_skills.length;
-            if (!preview.complete || matched > 0) {
-              return json(response, 409, {
-                error: "请先在发起页核对自动匹配知识全文与版本，再提交当前清单指纹",
-              });
-            }
-            // 兼容没有平台知识的旧客户端，但仍把权威空清单绑定到创建，
-            // 防止预检后目录新增资产而被静默带入。
-            knowledgePreviewDigest = preview.selection_digest;
-          }
-          // UI 会即时探测，但真正“不让坏地址创建任务”必须由服务端兜底：
-          // 旧页面、脚本或竞态都不能绕过这道闸。固定仓部署没有逐单地址，
-          // 由启动自检负责，不在这里重复探测。知识清单契约先判，保持旧
-          // 客户端拿到“先核对清单”的 409 后能按原流程自愈。
-          if (service.launchOptions().repo.enabled
-              && requestedRepositories.length > 0) {
-            const probed = await service.probeRepositories({
-              repositories: requestedRepositories,
-              account,
-            });
-            const failed = probed.repositories.filter((item) => !item.reachable);
-            if (failed.length) {
-              return json(response, 400, {
-                error: "代码仓不可访问，任务未创建："
-                  + failed.map((item) => `${item.repository}（${item.message}）`).join("；"),
-                repositories: probed.repositories,
-              });
-            }
-          }
-          return json(response, 201, service.create(requirement,
-            {
-              title, account, repo, repos,
-              requirementDocumentName,
-              requirementAssets: requirementMaterials?.assets,
-              requirementSources: requirementMaterials?.sources,
-              requirementWarnings: requirementMaterials?.warnings,
-              lane, ticket, repositoryTickets, repositoryAssignees,
-              collaborators,
-              baseline, productVersion: body.product_version === undefined ? undefined : String(body.product_version), model,
-              repairRounds, taskInstructions,
-              workflowDefinition, workflowSource,
-              repositorySkillCatalogToken,
-              selectedRepositorySkillIds,
-              selectedHostSkillPaths,
-              selectedBusinessModuleIds,
-              businessModuleId,
-              repositoryProfiles,
-              requireRepositoryProfiles: requestedRepositories.length > 0,
-              knowledgePreviewDigest,
-              // 下单后先在工作台检视需求原文；主责任人确认才入队。
-              requirementAnalysisConfirmation: true,
-            }));
+          return json(response, 201, service.create(requirement, {
+            account, repo, repos, title: text(body.title), baseline: text(body.baseline),
+            ticket: text(body.ticket), taskInstructions: text(body.task_instructions),
+            requirementAnalysisConfirmation: true,
+          }));
         } catch (error) {
           return json(response, 400, { error: humanError(error) });
         }
@@ -2678,19 +1730,6 @@ export function createTaskServer(
             : service.getAsync ? await service.getAsync(id) : service.get(id);
           if (!task) return json(response, 404, { error: `任务 ${id} 不存在` });
           return json(response, 200, task);
-        }
-        if (request.method === "GET" && parts.length === 3 && parts[2] === "knowledge-source") {
-          const task = service.getAsync ? await service.getAsync(id) : service.get(id);
-          if (!task) return json(response, 404, { error: `任务 ${id} 不存在` });
-          try {
-            return json(response, 200, readTaskKnowledgeSource({
-              workspace: task.workspace, repositoryRoot: service.artifactRoot(id),
-              hostRulesRoot: process.cwd(), usage: task.knowledge_usage,
-              resourceId: url.searchParams.get("resource") ?? "",
-            }));
-          } catch (error) {
-            return json(response, 404, { error: humanError(error) });
-          }
         }
         if (parts.length === 3 && parts[2] === "attachments") {
           const target = storedTask(service, id);
@@ -3026,35 +2065,6 @@ export function createTaskServer(
           if (!target) return json(response, 404, { error: `任务 ${id} 不存在` });
           return json(response, 200, await service.listInterruptsAsync(id));
         }
-        // 检视批注:圈注权和送达权分开——谁都能圈。作者可提交自己的
-        // 意见；任务责任人还可以原样转交他人的意见，但不能改写或替他
-        // 闭环。这样路过成员留下的有效意见不会成为无人能接的草稿。
-        // 任务记忆:只读列表、原文、撤回。没有编辑——改就是再圈一次。
-        if (parts[2] === "memories") {
-          if (!storedTask(service, id)) return json(response, 404, { error: `任务 ${id} 不存在` });
-          if (request.method === "GET" && parts.length === 3) {
-            return json(response, 200, service.listTaskMemories(id).map(row => ({ ...row,
-              can_review: true })));
-          }
-          // 这单用到的:宿主三次推送 + Agent 自己查/展开的足迹。
-          if (request.method === "GET" && parts.length === 4 && parts[3] === "usage") {
-            return json(response, 200, service.listTaskMemoryUsage(id));
-          }
-          if (request.method === "GET" && parts.length === 4) {
-            const found = service.readTaskMemory(id, decodeURIComponent(parts[3]));
-            return found ? json(response, 200, found)
-              : json(response, 404, { error: "这条记忆不存在" });
-          }
-          if (request.method === "POST" && parts.length === 5 && parts[4] === "review") {
-            const body = await readBody(request);
-            return json(response, 200, service.reviewTaskMemory(id, decodeURIComponent(parts[3]), viewer?.username ?? "本地用户", body, !options.auth || viewer?.role === "admin"));
-          }
-          if (request.method === "POST" && parts.length === 5
-              && parts[4] === "withdraw") {
-            return json(response, 200, service.withdrawTaskMemory(
-              id, decodeURIComponent(parts[3]), viewer?.username ?? "本地用户"));
-          }
-        }
         if (parts[2] === "delivery-improvement" && parts.length === 4 && parts[3] === "evidence" && request.method === "GET") {
           if (!storedTask(service, id)) return json(response, 404, { error: `任务 ${id} 不存在` });
           response.setHeader("cache-control", "no-store");
@@ -3256,14 +2266,6 @@ export function createTaskServer(
         if (request.method === "POST" && parts.length === 5 && parts[2] === "feedback" && parts[4] === "close") {
           service.closeMrFeedback(id, decodeURIComponent(parts[3]), viewer?.username ?? "本地用户");
           return json(response, 200, { ok: true });
-        }
-        // 当前任务会话可用于 `/` 斜杠命令补全的 iCode Skill 列表。
-        if (request.method === "GET" && parts.length === 3 && parts[2] === "skills") {
-          return json(response, 200, await service.listTaskSkills(id));
-        }
-        // 任务责任人显式补充新上架的团队技能，保留原快照版本。
-        if (request.method === "POST" && parts.length === 4 && parts[2] === "skills" && parts[3] === "sync") {
-          return json(response, 200, await service.syncTaskSkills(id, viewer?.username ?? "本地用户"));
         }
         // 跑动中插话(本地 CLI 的 ESC 等价物):发送即打断,模型把手头
         // 统一人工介入通道（插话 + 检视意见交办 + 确认卡退回修改）
@@ -3478,7 +2480,7 @@ export function createTaskServer(
           }
           const branchError = target.status === "completed" && finalMrContinuationBlock(target);
           if (branchError) return json(response, 409, { error: branchError });
-          const blockers = [...service.launchOptions().blockers, ...personalBlockers(viewer)];
+          const blockers = service.launchOptions().blockers;
           if (blockers.length) return json(response, 409, { error: "配置未完成，请先补齐：" + blockers.map(item => item.label).join("；"), blockers });
           const body = await readBody(request);
           const result = await service.continueDelivery(id, String(body.text ?? ""),
@@ -3495,10 +2497,7 @@ export function createTaskServer(
               || viewer.username !== target.luban_account)) {
             return json(response, 403, { error: "只有该任务责任人可以从头重跑" });
           }
-          const blockers = [
-            ...service.launchOptions().blockers,
-            ...personalBlockers(viewer),
-          ];
+          const blockers = service.launchOptions().blockers;
           if (blockers.length) {
             return json(response, 409, {
               error: "配置未完成,先补齐这些再从头重跑:"

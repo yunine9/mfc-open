@@ -1,12 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KnowledgeSearch } from "../src/knowledgeSearch.ts";
-import { MemorySidecar } from "../src/memorySidecar.ts";
+import type { KnowledgeIndex } from "../src/knowledgeIndex.ts";
 import { saveKnowledgeDocument } from "../src/knowledgeDocuments.ts";
 import { createBusinessModule } from "../src/businessModuleLibrary.ts";
 import { gitKnowledgeDocument } from "./fixtures/gitKnowledge.ts";
@@ -44,7 +43,7 @@ function indexedSearch(dir: string, beforeSearch?: () => void) {
         return { id: source.id, snippet: "搜索摘要不能冒充正文", score: 1, start_line: line || undefined, end_line: line || undefined };
       });
     },
-  } as unknown as MemorySidecar;
+  } as unknown as KnowledgeIndex;
   const search = new KnowledgeSearch(dir, sidecar);
   return { search, ingested, queried };
 }
@@ -195,45 +194,6 @@ for (const mode of ["offline", "indexed"] as const) test(`#516 长用法保留�
   } finally { f.cleanup(); }
 });
 
-test("#516 真实向量索引联合长指南，命中用法读取配置与约束而不携带其他用法配置", { timeout: 60_000 }, async t => {
-  const python = process.env.MFC_MEMSEARCH_PYTHON;
-  if (!python) return t.skip("设置 MFC_MEMSEARCH_PYTHON 运行真实向量检索");
-  const f = consumptionFixture(), exits: Promise<void>[] = [], logs: string[] = [];
-  const sidecar = new MemorySidecar({ python, script: join(process.cwd(), "harness/memsearch-sidecar.py"),
-    corpusDir: join(f.data, "corpus"), milvusPath: join(f.data, "index.db"),
-    env: { HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1" }, log: line => logs.push(line),
-    spawnProcess(command, args, env) {
-      const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"] });
-      exits.push(new Promise(resolve => child.once("close", () => resolve()))); return child;
-    },
-  });
-  try {
-    const target = componentSection(); target.integration = "配置 target_pool_threads=4，退出前等待任务完成。";
-    const others = Array.from({ length: 40 }, (_, i) => {
-      const item = componentSection("cpp", `other-${i}`); item.title = `文件处理${i}`;
-      item.paradigm!.component = `file${i}`; item.paradigm!.need = `文件读取${i}`;
-      item.integration = `OTHER_CONFIG_${i}：` + "文件模式和编码由调用方显式指定；资源关闭后不能继续读取。".repeat(24);
-      return item;
-    });
-    const doc = f.publish([target, ...others]), search = new KnowledgeSearch(f.data, sidecar);
-    assert.ok(doc.content.length > 40_000);
-    await search.prepare();
-    const q = execution(); q.record.question = "target_pool_threads 怎么配置，后台任务退出有什么限制？";
-    await retrieve(q, f.data, search);
-    assert.ok(q.record.evidence.length > 0, logs.slice(-5).join("\n"));
-    const selected = q.record.evidence.find(e => e.location === "完整用法 pool-submit（含公共配置）");
-    assert.ok(selected, "真实检索须命中目标用法");
-    assert.match(selected.content, /target_pool_threads=4/); assert.match(selected.content, /退出前等待任务完成/);
-    assert.doesNotMatch(selected.content, /OTHER_CONFIG_/);
-    // 多个用法可能同时相关；每份依据只能带入它自己的配置，不能混成同一用法。
-    for (const e of q.record.evidence) {
-      const otherId = /完整用法 other-(\d+)/.exec(e.location ?? "")?.[1];
-      if (otherId) assert.ok([...e.content.matchAll(/OTHER_CONFIG_(\d+)/g)].every(match => match[1] === otherId));
-    }
-    assert.doesNotMatch(q.record.warnings.join(), /本地关键词|索引尚未就绪|检索暂时不可用|超出/);
-  } finally { sidecar.stop(); await Promise.all(exits); f.cleanup(); }
-});
-
 test("组件命中读取已发布的公共配置与完整用法，不调用源码或外部服务", async () => {
   const f = consumptionFixture();
   try {
@@ -262,7 +222,7 @@ test("语义检索失败仍从正式组件用法取得原文，已停用文档�
         if (disable) saveKnowledgeDocument(f.data, { active: false }, "expert", doc.id);
         return undefined;
       },
-    } as unknown as MemorySidecar);
+    } as unknown as KnowledgeIndex);
     await search.prepare();
     const q = execution(); q.record.question = "这个组件怎么接入？有哪些配置和使用限制？后台任务退出";
     await retrieve(q, f.data, search);
@@ -284,7 +244,7 @@ test("组件索引尚未就绪也能检索已发布用法，正常零命中不�
   try {
     f.publish(); let ingests = 0, queries = 0;
     const search = new KnowledgeSearch(f.data, { ingest: async () => { ingests++; return true; }, remove: async () => true,
-      search: async () => { queries++; return []; } } as unknown as MemorySidecar);
+      search: async () => { queries++; return []; } } as unknown as KnowledgeIndex);
     const waiting = execution(); waiting.record.question = "后台任务退出";
     await retrieve(waiting, f.data, search);
     assert.equal(waiting.record.evidence.length, 1);

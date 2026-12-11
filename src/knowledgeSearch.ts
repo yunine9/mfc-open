@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { listBusinessModules } from "./businessModuleLibrary.ts";
 import { repositoryIdentity } from "./knowledgeAssetModel.ts";
 import { MemoryStore, memoryAccessible, repoSlug } from "./taskMemory.ts";
-import { MemorySidecar } from "./memorySidecar.ts";
+import type { KnowledgeIndex } from "./knowledgeIndex.ts";
 import { listFormalKnowledgeDocuments, type KnowledgeDocument } from "./knowledgeDocuments.ts";
 
 export interface KnowledgeApplicability {
@@ -118,7 +118,7 @@ export interface KnowledgeHit {
   id: string; title: string; kind: SearchableKnowledge["kind"]; scope: string;
   revision: string; productVersions: string[]; whenToUse: string;
   summary: string | undefined; versionNote: string;
-  card_id?: string; paradigm_id?: string; retrieval?: "memsearch" | "local" | "full";
+  card_id?: string; paradigm_id?: string; retrieval?: "index" | "local" | "full";
   contracts?: Array<{ id: string; revision: string; start_line: number; end_line: number }>;
   heading?: string;
   start_line?: number;
@@ -156,7 +156,7 @@ export class KnowledgeSearch {
   private stopped = false;
   private states = new Map<string, IndexWork>();
   private lastSuccessAt?: number;
-  constructor(private dataDir: string, private sidecar?: MemorySidecar,
+  constructor(private dataDir: string, private sidecar?: KnowledgeIndex,
     private readonly foregroundBusy: () => boolean = () => false) {}
 
   stop(): void {
@@ -378,7 +378,7 @@ export class KnowledgeSearch {
         hits, warnings: [...warnings, ...extra, ...(preparedOnly && hits.length
           ? ["本次改用已发布组件用法的本地关键词检索，并读取正式原文；普通文档和不同说法的相关内容可能遗漏。"] : [])] };
     };
-    if (!this.sidecar) return fallback([preparedOnly ? "知识检索服务未配置，暂时无法搜索文档。" : "memsearch 暂不可用；组件改用本地正式用法检索，普通文档仍可按 ID 读取。继续当前任务，不反复等待。"]);
+    if (!this.sidecar) return fallback([preparedOnly ? "知识检索服务未配置，暂时无法搜索文档。" : "检索 暂不可用；组件改用本地正式用法检索，普通文档仍可按 ID 读取。继续当前任务，不反复等待。"]);
     const deferIndex = !preparedOnly && this.busy();
     if (deferIndex && !this.preparing) void this.prepare().catch(() => undefined);
     const sources = inputs.map(asset => {
@@ -394,12 +394,12 @@ export class KnowledgeSearch {
     if (!searchable.length) return fallback([preparedOnly ? "文档索引尚未就绪，请在知识库查看索引状态或重试索引后再提问。" : "索引尚未就绪，组件使用本地正式用法检索。"]);
     // 侧车分别限制启动与查询时间，外层再用查询预算计时会把正常冷启动的结果提前丢掉。
     const hits = await this.sidecar.search({ query, repo: context.repo, limit, sources: searchable }).catch(() => undefined);
-    if (!hits) return fallback([preparedOnly ? "文档检索暂时不可用，请稍后重试。" : "memsearch 查询未完成，组件使用本地正式用法检索。"]);
+    if (!hits) return fallback([preparedOnly ? "文档检索暂时不可用，请稍后重试。" : "检索 查询未完成，组件使用本地正式用法检索。"]);
     const byCard = new Map(derived.cards.map(c => [c.asset.id, c]));
     const found: KnowledgeHit[] = hits.flatMap(hit => {
       if (!searchable.some(source => source.id === hit.id)) return [];
       const card = byCard.get(hit.id);
-      if (card) return [componentCardHit(card, "memsearch")];
+      if (card) return [componentCardHit(card, "index")];
       const asset = ordinary.find(a => a.id === hit.id);
       if (!asset) return [];
       const path = sources.find(s => s.id === asset.id)?.path;

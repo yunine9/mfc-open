@@ -1,3 +1,5 @@
+import { isAbsolute } from "node:path";
+
 /** 拒绝部署方配置为仅供网页或 API 使用的域名。实际可达性由 Git 检查。 */
 export function assertRepositoryCloneAddress(repository: string): void {
   if (!/^https?:\/\//i.test(repository)) return;
@@ -11,17 +13,14 @@ export function assertRepositoryCloneAddress(repository: string): void {
 }
 
 export function validateRepositoryAddress(candidate: string): void {
-  if (/\s/.test(candidate)) {
-    throw new Error("代码仓地址不能含空白字符");
+  if (!isAbsolute(candidate) && /\s/.test(candidate)) {
+    throw new Error("远端代码仓地址不能含空白字符");
   }
-  if (!candidate || candidate.startsWith("-") || /[\0\r\n]/.test(candidate)) {
+  if (!candidate || candidate.startsWith("-") || /[\x00-\x1f\x7f]/.test(candidate)) {
     throw new Error("代码仓地址不能含控制字符或以 - 开头");
   }
   if (/^(?:ssh:\/\/|git\+ssh:\/\/|[\w.-]+@[\w.-]+:)/i.test(candidate)) {
-    throw new Error(
-      `代码仓请填 HTTPS 地址(收到 SSH 形式: ${candidate})。`
-      + `宿主推送与 MR 用个人令牌走 HTTPS,SSH 没有可用凭据,`
-      + `会在交付推送时 Permission denied`);
+    throw new Error("请填写本地代码仓绝对路径或 HTTPS 克隆地址。");
   }
   if (/^https?:\/\//i.test(candidate)) {
     const parsed = new URL(candidate);

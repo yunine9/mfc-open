@@ -202,7 +202,6 @@ test("生产线验收14/F22：正式文稿 HTTP 正文、范围、标题与启�
   const dir = mkdtempSync(join(tmpdir(), "knowledge-write-contract-"));
   const service = new TaskService({ dataDir: dir, provider: "", model: "", modelsJson: {}, maxConcurrent: 0 });
   // 本例只核对正式文稿 HTTP 写入与磁盘版本；索引准备不连接外部服务。
-  service.prepareKnowledgeIndex = () => {};
   const server = createTaskServer(service);
   await within(new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve)), "测试 HTTP 服务未在5秒内启动");
   const base = `http://127.0.0.1:${(server.address() as any).port}/knowledge-documents`;

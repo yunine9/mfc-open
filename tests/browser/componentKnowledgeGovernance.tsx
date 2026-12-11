@@ -1,4 +1,3 @@
-import React from "react";
 import { createRoot } from "../../web/node_modules/react-dom/client";
 import { flushSync } from "../../web/node_modules/react-dom";
 import { ComponentKnowledgeWorkspace } from "../../web/src/ComponentKnowledgeWorkspace";
@@ -111,7 +110,7 @@ async function main() {
   if (!document.body.textContent?.includes("索引清理待重试")) throw new Error("未显示索引清理失败");
   if (document.querySelectorAll('[aria-label="组件列表"] button').length) throw new Error("已删除知识仍在列表");
   button("重试清理索引"); await delay(); await delay();
-  if (!document.body.textContent?.includes("memsearch 索引已清理")) throw new Error("未完成索引清理");
+  if (!document.body.textContent?.includes("检索索引已清理")) throw new Error("未完成索引清理");
   document.getElementById("result")!.textContent = JSON.stringify({ passed: true, width: innerWidth });
 }
 main().catch(error => { document.getElementById("result")!.textContent = JSON.stringify({ error: String(error) }); });

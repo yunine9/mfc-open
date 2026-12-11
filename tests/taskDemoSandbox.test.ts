@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createTaskDemoSandbox, resolveTaskDemoAsset } from "../web/src/taskDemoSandbox";
 import type { Annotation, ConversationItem, TaskSummary } from "../web/src/api";
 import { suggestedDemoMessage, taskDemoPhaseSteps, type TaskDemoSnapshot } from "../web/src/taskDemoTypes";
-import phaseCatalog from "../kernel/flow/phases.json";
+import { requirementPhaseCatalog as phaseCatalog } from "../src/requirementStages.ts";
 
 function fixture() {
   const task: TaskSummary = {
@@ -95,7 +95,7 @@ test("有图与无图都严格沿用原任务七阶段，缺失进度时不伪�
   const phases = phaseCatalog.phases.map(phase => phase.name);
   assert.equal(phases.length, 7);
   assert.deepEqual(f.sandbox.task.progress, original.progress);
-  assert.deepEqual(f.sandbox.task.progress?.phases, phases);
+  assert.deepEqual(f.sandbox.task.progress?.phases, [...phases.slice(0, -1), "已合入"]);
   assert.throws(() => f.sandbox.selectPhase("需求拆分"), /不在当前演示/);
   let view = f.sandbox.selectPhase(phaseCatalog.placeholders.analysis);
   assert.equal(view.progress?.current_index, 1);

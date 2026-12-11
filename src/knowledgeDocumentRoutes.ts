@@ -75,7 +75,7 @@ export async function knowledgeDocumentRoute(request: IncomingMessage, response:
       if (typeof body.expected_revision !== "string") throw new Error("请提供当前知识版本");
       const old = readKnowledgeDocumentVersion(dir, id, String(body.revision));
       const doc = saveKnowledgeDocument(dir, { ...old.document }, operator, id, { expectedRevision: body.expected_revision, maxContentBytes: 16 * 1024 * 1024 });
-      service.prepareKnowledgeIndex(); return json(response, 200, { ...doc, module_ids: resolveBusinessModuleIds(dir, doc.module_ids) });
+      return json(response, 200, { ...doc, module_ids: resolveBusinessModuleIds(dir, doc.module_ids) });
     }
     if (request.method === "GET" && id && parts.length === 2) {
       const doc = readCatalogKnowledgeDocument(dir, id);
@@ -96,7 +96,7 @@ export async function knowledgeDocumentRoute(request: IncomingMessage, response:
       if (typeof body.expected_revision !== "string") throw new Error("请提供编辑时的知识版本，避免覆盖他人修改");
       const input = { ...body, source: body.content !== undefined ? undefined : previous?.source };
       const doc = saveKnowledgeDocument(dir, input, operator, id, { expectedRevision: body.expected_revision });
-      service.prepareKnowledgeIndex();
+
       return json(response, 200, { ...doc, module_ids: resolveBusinessModuleIds(dir, doc.module_ids) });
     }
     return json(response, 404, { error: "未知知识文档操作" });

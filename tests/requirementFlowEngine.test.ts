@@ -5,9 +5,6 @@ import { confirmMrReplyResolutions, projectTsFeedbackReply } from "../src/taskTs
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { FakeGitPlatform } from "../src/gitPlatform.ts";
-import { askMrDescription, MR_DESCRIPTION_STEP } from "../src/mrDescription.ts";
-import { continueRetainedSession } from "../src/hostSessionContinuity.ts";
 import { consumeQueuedInterventions } from "../src/taskInterventionRuntime.ts";
 import { openCompletedRequirementReview } from "../src/requirementPlanSubmission.ts";
 import { execFileSync } from "node:child_process";
@@ -19,7 +16,6 @@ import {
   closeTsDelivery,
   checkTsStageConfirmation, prepareTsStageQuestion, projectTsRequirementProgress,
   createRequirementFlowTools, createTsAnalysisOutputTool,
-  isTsRequirementFlowEnabled,
   isTsRequirementFlowWorkspace,
   usesTsRequirementFlow, inferTaskFlowEngine, initializeNextTsDelivery, openTsFeedbackBatch, recordTsFeedbackResult,
   readReviewEvidenceRecords,
@@ -38,7 +34,7 @@ import { collectReportEvidence } from "../src/deliveryReportEvidence.ts";
 import { listArtifactDocuments, readArtifact } from "../src/artifacts.ts";
 import { CloudSession } from "../src/sessionDriver.ts";
 import { TaskService } from "../src/taskService.ts";
-import { createTaskHostTools, finishTaskHostOperation, TaskHostLedger } from "../src/taskHostTools.ts";
+import { createTaskHostTools } from "../src/taskHostTools.ts";
 import {
   inspectKernelDeliveryReady,
   inspectKernelPosition,
@@ -62,11 +58,8 @@ function makeTempGitRepo(): { root: string; repo: string; workspace: string } {
   return { root, repo, workspace };
 }
 
-test("isTsRequirementFlowEnabled defaults to MFC_AGENT_ENGINE=icode and respects explicit override", () => {
-  assert.equal(isTsRequirementFlowEnabled({}), false);
-  assert.equal(isTsRequirementFlowEnabled({ MFC_AGENT_ENGINE: "icode" }), true);
-  assert.equal(isTsRequirementFlowEnabled({ MFC_AGENT_ENGINE: "icode", MFC_TS_FLOW: "0" }), false);
-  assert.equal(isTsRequirementFlowEnabled({ MFC_AGENT_ENGINE: "pi", MFC_TS_FLOW: "1" }), true);
+test("新工作区默认运行 TS 需求流程", () => {
+  assert.equal(usesTsRequirementFlow(), true);
 });
 
 test("bootstrapTsRequirementFlow accepts AR ticket, auto-creates branch, and starts directly at grill", async () => {
@@ -458,60 +451,14 @@ test("feedback re-verification checks Git hygiene without requiring a new review
   }
 });
 
-test("task_control pushes the working branch during build and feedback without raising a card", async t => {
-  const { root, repo, state, git } = await flowAt("build");
-  const bare = join(root, "remote.git");
-  git("init", "--bare", bare);
-  const service = new TaskService({
-    dataDir: join(root, "data"), provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
-    host: { kernelRoot: join(process.cwd(), "kernel"), repoPath: bare },
-    delivery: { platformUrl: "http://platform.invalid" },
-  });
+test("TS 编码会话只提交本地工作区，工具列表不提供直接推送或索引", async t => {
+  const { root, repo } = await flowAt("build");
+  const service = new TaskService({ dataDir: root, provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0, host: {} });
   t.after(async () => { await service.shutdown(); rmSync(root, { recursive: true, force: true }); });
-  const summary = service.create("发布阶段性提交", { account: "dev", baseline: "main" });
-  const task = service["tasks"].get(summary.id)!;
-  task.summary.flow_engine = "ts";
-  task.cwd = repo;
-  const internals = service as unknown as {
-    pollPipeline: typeof service["pollPipeline"];
-    tryDeliver: typeof service["tryDeliver"];
-    ensureMergeWatch: typeof service["ensureMergeWatch"];
-  };
-  const observe = t.mock.method(internals, "pollPipeline", async () => undefined);
-  const deliver = t.mock.method(internals, "tryDeliver", async () => undefined);
-  t.mock.method(internals, "ensureMergeWatch", () => undefined);
-  for (const stage of ["build", "feedback_triage"] as const) {
-    task.summary.status = "running";
-    writeTsFlowState(repo, { ...readTsFlowState(repo)!, current: stage });
-    if (stage === "feedback_triage") task.summary.delivery!.mr_id = 18;
-    writeFileSync(join(repo, "math.js"), "// " + stage + "\n");
-    git("add", "math.js");
-    git("commit", "-m", "update " + stage);
-    const host = {
-      ...service["taskHostRuntime"](task),
-      allowPush: async () => true, preparePush: undefined,
-      push: async (branch: string, sha: string) => {
-        const ref = "refs/heads/" + branch;
-        git("push", "--quiet", bare, sha + ":" + ref);
-        assert.equal(git("--git-dir", bare, "rev-parse", ref), sha);
-        assert.equal(branch, state.config.分支名);
-        return { sha, remote: "origin", ref };
-      },
-    };
-    const push = createTaskHostTools(host).find(item => item.name === "task_control")!;
-    const request = await push.execute("push-" + stage, { action: "push", reason: "发布已提交的本阶段改动" },
-      undefined, undefined, {} as Parameters<typeof push.execute>[4]);
-    assert.equal(request.isError, false);
-    assert.equal(await finishTaskHostOperation(host), true);
-    assert.match(task.pendingMainSteers?.at(-1) ?? "", /已发布到远端/);
-    assert.equal(task.summary.waiting, undefined);
-    assert.deepEqual(task.humanGate.all(), []);
-    const latest = readTsFlowState(repo)!;
-    assert.equal(latest.current, stage);
-    assert.equal(latest.delivery_loop.published_pushes.at(-1)?.sha, git("rev-parse", "HEAD"));
-  }
-  assert.equal(deliver.mock.callCount(), 0);
-  assert.equal(observe.mock.callCount(), 2);
+  const task = service["tasks"].get(service.create("编码", { account: "dev", repo }).id)!;
+  const tools = createTaskHostTools(service["taskHostRuntime"](task)).map(tool => tool.name);
+  assert.ok(tools.includes("task_context"));
+  for (const name of ["task_control", "task_pipeline", "task_knowledge"]) assert.ok(!tools.includes(name));
 });
 
 test("task_feedback_reply records a TS feedback batch before returning to merge watch", async t => {
@@ -711,7 +658,7 @@ test("TS owner decisions close feedback idempotently and ticket correction stays
   assert.deepEqual(corrected.delivery_loop.close_events, closed.delivery_loop.close_events);
 });
 
-test("#684 TS external_verify with a pushed new SHA waits for its own pipeline record", async t => {
+test("旧流水线和未经责任人批准的推送记录不能完成公开交付", async t => {
   const { root, repo, git } = await flowAt("external_verify");
   const service = new TaskService({
     dataDir: join(root, "data"), provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0,
@@ -731,14 +678,11 @@ test("#684 TS external_verify with a pushed new SHA waits for its own pipeline r
   writeTsFlowState(repo, state);
   task.summary.delivery = { mr_id: 91, sha: old, git_push: { sha: old, remote: "origin", ref: "refs/heads/work" } };
   const ready = service["deliveryReadyAttestation"](task)!;
-  assert.equal(ready.kind, "external_verify");
   assert.equal(ready.complete, false);
-  assert.match(ready.reason, /新一轮流水线尚未产出核验记录/);
+  assert.equal(ready.external_required, false);
   assert.equal(service["waitForPublishedPipeline"](task, ready), false);
   task.summary.delivery.git_push!.sha = head;
-  assert.equal(service["waitForPublishedPipeline"](task, ready), true);
-  assert.equal(task.summary.status, "verifying");
-  assert.equal(task.summary.delivery.sha, head);
+  assert.equal(service["deliveryReadyAttestation"](task)?.complete, false);
 });
 
 for (const status of ["success", "failed"] as const) {
@@ -774,7 +718,7 @@ for (const status of ["success", "failed"] as const) {
     const verdict = status === "success" ? "PASS" : "RED";
     const persisted = JSON.parse(readFileSync(join(summary.workspace, "task.json"), "utf8"));
     assert.equal(persisted.summary.delivery.attested, verdict + "@" + sha.slice(0, 12));
-    assert.equal(persisted.summary.status, status === "success" ? "await_merge" : "verifying");
+    assert.equal(persisted.summary.status, "verifying");
     assert.equal(readTsFlowState(repo)?.quality.external_verification?.verdict, verdict);
     assert.deepEqual(task.queuedInterventions, [item]);
     if (status === "failed") assert.match(persisted.summary.delivery.waiting_on, /自动修复已关闭/);
@@ -969,7 +913,7 @@ test("mixed TS feedback uses one reply tool and the MR draft is ready for the pu
   const context = tools.find(item => item.name === "task_context")!;
   const schema = JSON.stringify(context.parameters);
   assert.doesNotMatch(schema, /"work"|"review"|"request_id"|"resume"/);
-  assert.doesNotMatch(tools.find(tool => tool.name === "task_pipeline")!.description, /\b(?:current|done)\b/);
+  assert.equal(tools.find(tool => tool.name === "task_pipeline"), undefined);
   const invoke = async (tool: typeof context, args: unknown) =>
     tool.execute("mock-tool", args as never, undefined, undefined, {} as Parameters<typeof context.execute>[4]);
   const overview = await invoke(context, { view: "overview" });
@@ -1000,184 +944,19 @@ test("mixed TS feedback uses one reply tool and the MR draft is ready for the pu
   assert.equal(store.list().find(item => item.id === local.id)?.status, "draft");
 });
 
-for (const viaTool of [false, true]) test(`first TS delivery pushes to the remote before asking for a title, then creates one MR (${viaTool ? "host tool" : "automatic"})`, async t => {
+test("没有规格和设计批准时不能推送，即使工作分支已有新提交", async t => {
   const { root, repo, state, git } = await flowAt("external_verify");
-  const platform = new FakeGitPlatform();
-  git("checkout", "-q", "main");
-  const bare = platform.initBare(repo, join(root, "platform"));
-  git("checkout", "-q", state.config.分支名);
-  git("remote", "add", "origin", bare);
-  writeFileSync(join(repo, "math.js"), "export const add = (a, b) => a + b + 1;\n");
-  git("add", "math.js");
-  git("commit", "-m", "[AR20261204011][feat] update arithmetic");
-  await platform.start();
-  const service = new TaskService({ dataDir: join(root, "data"), provider: "test", model: "test",
-    modelsJson: {}, maxConcurrent: 0, host: { kernelRoot: join(root, "missing-kernel"), repoPath: bare },
-    delivery: { platformUrl: platform.baseUrl, pollIntervalMs: 50 } });
-  t.after(async () => { await service.shutdown(); await platform.stop(); rmSync(root, { recursive: true, force: true }); });
-  const summary = service.create("需要交付的改动", { account: "dev", ticket: "AR20261204011", baseline: "main" });
-  const task = service["tasks"].get(summary.id)!;
-  task.summary.flow_engine = "ts";
+  const remote = join(root, "origin.git");
+  git("init", "--bare", remote);
+  const service = new TaskService({ dataDir: join(root, "data"), provider: "test", model: "test", modelsJson: {}, maxConcurrent: 0, host: {} });
+  t.after(async () => { await service.shutdown(); rmSync(root, { recursive: true, force: true }); });
+  const task = service["tasks"].get(service.create("推送", { account: "dev", ticket: state.config.单号, repo: remote, baseline: "main" }).id)!;
   task.cwd = repo;
-  task.summary.status = "verifying";
-  if (viaTool) {
-    const control = createTaskHostTools(service["taskHostRuntime"](task)).find(tool => tool.name === "task_control")!;
-    const queued = await control.execute("formal-mr", { action: "create_mr", reason: "开始正式交付" },
-      undefined, undefined, {} as Parameters<typeof control.execute>[4]);
-    assert.equal(queued.isError, false, JSON.stringify(queued.content));
-    await service["finishHostAction"](task);
-  } else {
-    await service["tryDeliver"](task, task.controlEpoch);
-  }
-  const waiting = task.summary.waiting!;
-  assert.equal(waiting?.step, MR_DESCRIPTION_STEP, task.summary.detail);
-  assert.equal(task.summary.status, "waiting_for_human");
-  const sha = git("rev-parse", "HEAD");
-  assert.equal(git("--git-dir", bare, "rev-parse", "refs/heads/" + state.config.分支名), sha);
-  assert.equal(task.summary.delivery?.git_push?.sha, sha);
-  assert.equal(platform.mergeRequests.length, 0);
-  await assert.rejects(service.intervene(summary.id, { text: "普通补充" }, "dev"), /决定卡/);
-  assert.equal(task.humanGate.get(waiting.waiting_id)?.status, "waiting");
-  if (viaTool) {
-    const run = await fetch(`${platform.baseUrl}/pipeline/trigger`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sha, repo: bare }),
-    });
-    assert.equal(run.status, 201);
-  } else {
-    const pipeline = createTaskHostTools(service["taskHostRuntime"](task)).find(tool => tool.name === "task_pipeline")!;
-    const early = await pipeline.execute("early-check", { action: "trigger" }, undefined, undefined, {} as Parameters<typeof pipeline.execute>[4]);
-    assert.equal(early.isError, false, JSON.stringify(early.content));
-  }
-  assert.equal(platform.pipelines.length, 1);
-  assert.equal(task.summary.status, "waiting_for_human");
-
-  await service.decide(summary.id, { waiting_id: waiting.waiting_id, state_version: waiting.state_version, actor: "dev", decision: "修改算术计算" });
-  for (let i = 0; i < 160 && task.summary.status !== "await_merge"; i++) await new Promise(resolve => setTimeout(resolve, 25));
-  assert.equal(task.summary.status, "await_merge", task.summary.detail);
-  assert.equal(platform.mergeRequests.length, 1);
-  assert.equal(platform.mergeRequests[0].title, "修改算术计算");
-  assert.equal(platform.pipelines.length, 1);
-  assert.equal(task.humanGate.all().filter(card => card.step === MR_DESCRIPTION_STEP).length, 1);
-  assert.equal(new TaskHostLedger(summary).pending(), undefined);
-  assert.equal(task.pendingMainSteers, undefined);
+  await service["tryDeliver"](task, task.controlEpoch);
+  assert.equal(task.summary.status, "failed");
+  assert.match(task.summary.detail ?? "", /阶段批准/);
+  assert.equal(git("--git-dir", remote, "for-each-ref", "refs/heads"), "");
 });
-
-for (const scenario of ["saved title", "title card", "HEAD changed during title card"]) {
-  test(`creating an MR during build resumes the original coding session (${scenario})`, async t => {
-    const hasSavedTitle = scenario === "saved title";
-    const headChanged = scenario === "HEAD changed during title card";
-    const { root, repo, state, git } = await flowAt("build");
-    const platform = new FakeGitPlatform();
-    const branch = state.config.分支名;
-    git("checkout", "-q", "main");
-    const bare = platform.initBare(repo, join(root, "platform"));
-    git("checkout", "-q", branch);
-    writeFileSync(join(repo, "math.js"), "export const add = (a, b) => a + b + 1;\n");
-    git("add", "math.js");
-    git("commit", "-m", "[AR20261204011][feat] update arithmetic");
-    git("push", "--quiet", bare, branch);
-    const sha = git("rev-parse", "HEAD");
-    platform.pipelines.push({ id: 123, sha, repo: bare, status: "success" });
-    await platform.start();
-    const service = new TaskService({ dataDir: join(root, "data"), provider: "test", model: "test",
-      modelsJson: {}, maxConcurrent: 0, host: { kernelRoot: join(root, "missing-kernel"), repoPath: bare },
-      delivery: { platformUrl: platform.baseUrl, pollIntervalMs: 50 } });
-    t.after(async () => {
-      try { await service.shutdown(); }
-      finally {
-        await platform.stop();
-        rmSync(root, { recursive: true, force: true });
-      }
-    });
-    const summary = service.create("在编码期间创建 MR", { account: "dev", ticket: "AR20261204011", baseline: "main" });
-    const task = service["tasks"].get(summary.id)!;
-    task.summary.flow_engine = "ts";
-    task.cwd = repo;
-    task.summary.repo_url = bare;
-    task.summary.status = "running";
-    task.summary.delivery = { sha, git_push: { sha, remote: "origin", ref: `refs/heads/${branch}` } };
-    const continueWith = t.mock.fn(async (_message: string) => ({ status: "turn_finished" as const }));
-    const codingSession = {
-      isIdle: true, continueWith, takeUndeliveredSteers: () => [], async abort() {}, dispose() {},
-    } as unknown as NonNullable<typeof task.driver>;
-    task.driver = codingSession;
-    const title = "修改算术计算";
-    if (hasSavedTitle) {
-      const card = askMrDescription(task.humanGate, summary.id, summary.ticket!);
-      task.humanGate.resolve(card.waiting_id, { stateVersion: card.state_version, decision: title });
-    }
-    const host = service["taskHostRuntime"](task);
-    const tool = createTaskHostTools(host).find(item => item.name === "task_control")!;
-    const queued = await tool.execute("early-mr", { action: "create_mr", reason: "提前邀请代码检视" },
-      undefined, undefined, {} as Parameters<typeof tool.execute>[4]);
-    assert.equal(queued.isError, false, JSON.stringify(queued.content));
-
-    let posts = 0;
-    let onPost!: () => void, releasePost!: () => void;
-    const posted = new Promise<void>(resolve => { onPost = resolve; });
-    const allowPost = new Promise<void>(resolve => { releasePost = resolve; });
-    const fetch = globalThis.fetch;
-    t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
-      if (args[0] === `${platform.baseUrl}/mr` && args[1]?.method === "POST") {
-        posts++;
-        onPost();
-        if (hasSavedTitle) await allowPost;
-      }
-      return fetch(...args);
-    });
-    const finishing = service["finishHostAction"](task);
-    if (hasSavedTitle) {
-      try {
-        await Promise.race([finishing, posted]);
-        assert.equal(posts, 1, task.summary.detail);
-        const overlapping = service["createDeliveryMr"](task, {
-          platformUrl: platform.baseUrl, repo: bare, sourceBranch: branch, targetBranch: "main", title,
-        });
-        releasePost();
-        await overlapping;
-      } finally {
-        releasePost();
-      }
-      await finishing;
-    } else {
-      await finishing;
-      assert.equal(task.summary.status, "waiting_for_human", task.summary.detail);
-      assert.equal(task.retainedSession?.driver, codingSession);
-      assert.equal(posts, 0);
-      const card = task.summary.waiting!;
-      assert.equal(card.step, MR_DESCRIPTION_STEP);
-      if (headChanged) git("commit", "--allow-empty", "-m", "继续当前编码");
-      await service.decide(summary.id, { waiting_id: card.waiting_id, state_version: card.state_version, actor: "dev", decision: title });
-    }
-    for (let i = 0; i < 160 && (service.get(summary.id)?.status !== "queued" || (!headChanged && task.summary.delivery.pipeline !== "success")); i++) {
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-    assert.equal(service.get(summary.id)?.status, "queued", task.summary.detail);
-    assert.equal(readTsFlowState(repo)?.current, "build");
-    assert.equal(posts, headChanged ? 0 : 1);
-    assert.equal(platform.mergeRequests.length, posts);
-    const operation = new TaskHostLedger(summary).read().operations.find(op => op.input.action === "create_mr");
-    if (headChanged) {
-      assert.equal(operation?.state, "failed");
-      assert.equal(task.summary.delivery.pipeline, undefined);
-    } else {
-      assert.equal(operation?.state, "succeeded");
-      assert.equal(platform.mergeRequests[0].title, title);
-      assert.equal(task.summary.delivery.pipeline, "success");
-      assert.equal(task.summary.delivery.pipeline_background, true);
-      assert.equal(task.summary.delivery.attested, undefined);
-    }
-    await continueRetainedSession(task, task.controlEpoch, {
-      launch: async () => assert.fail("应继续原编码会话"),
-      persist: () => service["writeTaskState"](task, true),
-      settle: async turn => { await turn; },
-    });
-    assert.equal(task.driver, codingSession);
-    assert.equal(continueWith.mock.callCount(), 1);
-    assert.ok(continueWith.mock.calls[0].arguments[0].includes(headChanged
-      ? "工作分支或当前提交已变化" : platform.mergeRequests[0].url));
-  });
-}
 
 test("analysis hashes Story only on submission and reopens unchanged deferred work", async t => {
   const { root, repo } = await flowAt("grill");
@@ -1421,7 +1200,7 @@ test("pausing waits for the registered stage write and blocks its late mutation 
   assert.equal(advanced, 0);
 });
 
-test("TS completion after restart requires a host proof for the same task, MR and SHA", async t => {
+test("历史 MR 核销证明只属于原任务，不能替代公开 Git 交付回执", async t => {
   const { root, repo, git } = await flowAt("delivery_watch");
   const dataDir = join(root, "data");
   const host = { kernelRoot: join(process.cwd(), "kernel"), repoPath: repo };
@@ -1470,8 +1249,8 @@ test("TS completion after restart requires a host proof for the same task, MR an
   const confirmed = create();
   try {
     confirmed.recover();
-    assert.equal(confirmed.get(summary.id)?.status, "completed");
-    assert.equal(confirmed.get(summary.id)?.delivery?.mr_state, "已合入");
+    assert.equal(confirmed.get(summary.id)?.status, "verifying");
+    assert.equal(confirmed.get(summary.id)?.delivery?.git_push, undefined);
   } finally { await confirmed.shutdown(); }
 
   const engine = { ...task.summary, flow_engine: undefined };

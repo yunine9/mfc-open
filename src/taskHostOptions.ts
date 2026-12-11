@@ -25,15 +25,6 @@ export interface TaskServiceOptions {
    * 平台/prepush 不加载,create() 直接拒绝,launchOptions 摆出明面
    * 的 blocker。历史任务台账仍可读(管理/兜底不受影响)。 */
   requirementDisabled?: boolean;
-  /** 可选语义索引；未配置时记忆仍能写入、展开和按索引推送。 */
-  memory?: {
-    python: string;
-    script: string;
-    milvusPath: string;
-    provider?: string;
-    model?: string;
-    env?: NodeJS.ProcessEnv;
-  };
   /** @deprecated 兼容旧调用方；经验整理始终使用任务主模型，此配置不再生效。 */
   memoryDraftModel?: { provider: string; model: string };
   /** @deprecated 兼容旧调用方；过程中不再进行单条模型提炼。 */
@@ -57,7 +48,7 @@ export interface TaskServiceOptions {
    * 全部经 kernelHost 走内核 dispatch。不配则为纯会话模式(演练)。 */
   /** repoPath 仅用于 --repo 钉死单仓的演示/测试形态；正式下单逐单填仓。 */
   host?: {
-    kernelRoot: string;
+    kernelRoot?: string;
     repoPath?: string;
     python?: string;
     /** 仅 serve 启动握手确认能力后置真。缺席保持旧契约，绝不假装
@@ -176,6 +167,7 @@ export interface TaskServiceOptions {
    * 直接推送)、revert、或某些仓额外要求的前缀——平台钩子照样会按
    * 正则拒收 push,而那时代码早写完了,重来一遍纯浪费。 */
   commitConvention?: string;
+  commitIdentity?: import("./gitCommitIdentity.ts").GitCommitIdentity;
   /** 运行时设置覆盖(管理页):并发/修复轮/轮询/通知/模型网关。
    * 部署配置是底,这层是热改;各消费点即时读,生效边界见 settings.ts。 */
   settings?: RuntimeSettings;

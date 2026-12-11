@@ -5,7 +5,7 @@ import { componentCards, componentCardText } from "../src/componentKnowledgeCard
 import { KnowledgeSearch } from "../src/knowledgeSearch.ts";
 import { createKnowledgeTool } from "../src/knowledgeTools.ts";
 import { saveKnowledgeDocument } from "../src/knowledgeDocuments.ts";
-import type { MemorySidecar } from "../src/memorySidecar.ts";
+import type { KnowledgeIndex } from "../src/knowledgeIndex.ts";
 import { componentSection, consumptionFixture } from "./componentConsumptionFixture.ts";
 
 test("组件目录超过一页仍可发现所有候选，每页至多12条，普通浏览不要求写计划", async () => {
@@ -136,7 +136,7 @@ test("离线搜索能按正式正文的场景、接口、约束、误用和接�
   } finally { f.cleanup(); }
 });
 
-test("memsearch收到当前正式正文，旧短卡片镜像重新索引；索引片段不能代替源文档返回", async () => {
+test("检索收到当前正式正文，旧短卡片镜像重新索引；索引片段不能代替源文档返回", async () => {
   const f = consumptionFixture();
   try {
     const doc = f.publish([detailedSection()]);
@@ -147,7 +147,7 @@ test("memsearch收到当前正式正文，旧短卡片镜像重新索引；索�
       search: async ({ sources, query }: { sources: Array<{ id: string; path: string }>; query: string }) => sources
         .filter(source => readFileSync(source.path, "utf8").includes(query))
         .map(source => ({ id: source.id, score: 1, start_line: 900, end_line: 999, snippet: "不可信的旧索引正文" })),
-    } as unknown as MemorySidecar;
+    } as unknown as KnowledgeIndex;
     const service = new KnowledgeSearch(f.data, sidecar);
     await service.prepare();
     assert.equal(indexed.length, 1); assert.match(indexed[0].content, /channel_backpressure|取消回调/);
@@ -157,7 +157,7 @@ test("memsearch收到当前正式正文，旧短卡片镜像重新索引；索�
     const upgraded = new KnowledgeSearch(f.data, sidecar);
     const result = await upgraded.search(f.context, "挂起句柄", 5, true);
     assert.equal(indexed.length, 2); assert.match(indexed[1].content, /挂起句柄/);
-    assert.equal(result.hits.length, 1); assert.equal(result.hits[0].retrieval, "memsearch");
+    assert.equal(result.hits.length, 1); assert.equal(result.hits[0].retrieval, "index");
     assert.equal(result.hits[0].start_line, card.paradigm.start_line);
     assert.equal(result.hits[0].end_line, card.paradigm.end_line);
     assert.doesNotMatch(JSON.stringify(result.hits), /不可信的旧索引正文|BODY_SENTINEL/);
@@ -176,7 +176,7 @@ test("组件索引查询期间被撤回或更新时丢弃旧结果", async () =>
       const sidecar = { ingest: async () => true, search: async ({ sources }: any) => {
         saveKnowledgeDocument(f.data, change === "withdraw" ? { active: false } : { content: doc.content.replace("挂起句柄", "续传句柄") }, "expert", doc.id);
         return [{ id: sources[0].id, score: 1 }];
-      } } as unknown as MemorySidecar;
+      } } as unknown as KnowledgeIndex;
       const service = new KnowledgeSearch(f.data, sidecar);
       assert.deepEqual((await service.search(f.context, "挂起句柄", 5, true)).hits, []);
     } finally { f.cleanup(); }

@@ -39,7 +39,7 @@ import {
 } from "./requirementFlowEngine.ts";
 
 export interface KernelDeliveryHost {
-  kernelRoot: string;
+  kernelRoot?: string;
   python?: string;
   flowEngine?: FlowEngine;
 }
@@ -421,6 +421,8 @@ export function refreshKernelPanel(input: {
       return Promise.resolve(false);
     }
   }
+  const kernelRoot = input.host.kernelRoot;
+  if (!kernelRoot) return Promise.resolve(false);
   return new Promise((resolve) => {
     const gitView = createSafeGitView(input.cwd);
     let settled = false;
@@ -435,7 +437,7 @@ export function refreshKernelPanel(input: {
     try {
       child = spawn(
         input.host.python ?? "python3",
-        [join(input.host.kernelRoot, "scripts", "mae-flow.py"), "panel"],
+        [join(kernelRoot, "scripts", "mae-flow.py"), "panel"],
         { cwd: input.cwd, env: gitView.environment(), stdio: "ignore" },
       );
     } catch {
@@ -481,6 +483,7 @@ function spawnKernelDelivery(input: {
   /** 每次尝试重新准备参数——凭据是一次性 nonce,重试必须换新。 */
   attempt: () => { args: string[]; cleanup(): void };
 }): { status: number; stdout: string; stderr: string } {
+  if (!input.host.kernelRoot) throw new KernelDeliveryError("该命令需要 Python 内核");
   let infraFailure = "";
   for (let attempt = 1; attempt <= INFRA_ATTEMPTS; attempt += 1) {
     if (attempt > 1) pauseSync(200 * (attempt - 1));
@@ -763,6 +766,7 @@ export function controlKernelFeedback(input: {
   const ts = input.host.flowEngine === "python" ? undefined : controlTsFeedback(input);
   if (ts) return ts;
   if (input.host.flowEngine === "ts") throw new KernelDeliveryError("任务的 TS 流程状态缺失或无效");
+  if (!input.host.kernelRoot) throw new KernelDeliveryError("该命令需要 Python 内核");
   const capability = probeKernelCapabilities({ kernelRoot: input.host.kernelRoot, python: input.host.python, cwd: input.cwd });
   if (!capability.agent_host_control) throw new KernelDeliveryError("当前内核版本尚不支持 Agent 目标调整，请同步部署 Cloud 配套内核；未改变原目标");
   const payload = { schema: "mae-flow-feedback-batch/1", mode: "control",

@@ -69,7 +69,7 @@ test("有组件目录的需求会话：沿用已确认调用的局部改动直�
   } finally { session?.dispose(); await model.stop(); f.cleanup(); }
 });
 
-for (const indexed of [true, false]) test(`编码前组件分析：启动目录、${indexed ? "memsearch" : "本地检索"}、完整用法及报告交回主会话`, async () => {
+for (const indexed of [true, false]) test(`编码前组件分析：启动目录、${indexed ? "index" : "本地检索"}、完整用法及报告交回主会话`, async () => {
   const f = consumptionFixture(), doc = f.publish();
   let searches = 0, directories = 0;
   const search = new KnowledgeSearch(f.data, indexed ? {

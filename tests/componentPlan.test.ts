@@ -1,19 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { consumptionFixture, componentSection } from "./componentConsumptionFixture.ts";
 import { ComponentPlan, COMPONENT_PLAN_TEMPLATE } from "../src/componentPlan.ts";
 import { KnowledgeSearch } from "../src/knowledgeSearch.ts";
 import { createKnowledgeTool } from "../src/knowledgeTools.ts";
-import { componentCards, componentCardId } from "../src/componentKnowledgeCards.ts";
 import { exportComponentArtifacts } from "../src/componentParadigms.ts";
-import { componentIndexSources } from "../src/componentCardIndex.ts";
 import { deleteComponentDocuments } from "../src/componentKnowledgeDeletion.ts";
 import { saveKnowledgeDocument } from "../src/knowledgeDocuments.ts";
 import { ComponentKnowledgeConsumption } from "../src/componentKnowledgeConsumption.ts";
-import { MemorySidecar } from "../src/memorySidecar.ts";
-import { COMPONENT_ANALYST_MISSION } from "../src/componentKnowledgePlanning.ts";
+import { componentAnalystMission } from "../src/componentKnowledgePlanning.ts";
 
 function setup(f: ReturnType<typeof consumptionFixture>, search = new KnowledgeSearch(f.data)) {
   const events: any[] = [], path = join(f.cwd, "implementation.md"); writeFileSync(path, "# 实施计划\n\n保留原有任务\n\n" + COMPONENT_PLAN_TEMPLATE);
@@ -30,9 +27,9 @@ test("编码前分析技能交回职责和依据，派生卡片仅含推荐范�
   const files = Object.keys(out.files).filter(path => path.startsWith("derived/cards/"));
   assert.equal(files.length, 1); assert.match(out.files[files[0]], /card-id: cpp\/pool\/pool-submit/);
   assert.match(out.files[files[0]], /要做的事：执行后台任务/); assert.match(out.files[files[0]], /替代的原始写法：std::thread/);
-  assert.match(COMPONENT_ANALYST_MISSION, /判断哪些工作可以由已有组件或封装承担/);
-  assert.match(COMPONENT_ANALYST_MISSION, /不直接修改计划或业务代码/);
-  assert.match(COMPONENT_ANALYST_MISSION, /主 Agent 负责整合所选资料并验证实际实现/);
+  assert.match(componentAnalystMission(), /判断哪些工作可以由已有组件或封装承担/);
+  assert.match(componentAnalystMission(), /不直接修改计划或业务代码/);
+  assert.match(componentAnalystMission(), /主 Agent 负责整合所选资料并验证实际实现/);
 });
 
 test("同一 knowledge 工具完成 context/search/read/validate，真实检索记录写回原计划且幂等", async () => {
@@ -104,25 +101,6 @@ test("实现对照发现遗漏、计划外接口；提交检查复用原计划�
     await deleteComponentDocuments(f.data, [doc], "expert", s.search);
     assert.match((await consumer.check({trigger:"mr",target:f.git("rev-parse","HEAD")})).plans![0].findings.join(), /不存在/);
   } finally { f.cleanup(); }
-});
-
-test("真实 memsearch 索引正式用法，换说法返回短卡片；删除后派生索引一起清理", { timeout: 60000 }, async t => {
-  const python = process.env.MFC_MEMSEARCH_PYTHON; if (!python) return t.skip("需要真实 memsearch 环境");
-  const f = consumptionFixture(), sidecar = new MemorySidecar({ python, script: join(process.cwd(), "harness/memsearch-sidecar.py"), corpusDir: join(f.data, "corpus"), milvusPath: join(f.data, "index.db"), env: {HF_HUB_OFFLINE:"1",TRANSFORMERS_OFFLINE:"1"}, budgets: {ingestMs:20000} });
-  try {
-    const doc = f.publish(), search = new KnowledgeSearch(f.data, sidecar); await search.prepare();
-    const result = await search.search(f.context, "C++ 把工作放到线程池异步执行，关闭时等待结束", 5, true);
-    assert.equal(result.hits[0]?.id, doc.id); assert.equal(result.hits[0].retrieval, "memsearch");
-    assert.equal(result.hits[0].card_id, "cpp/pool/pool-submit"); assert.match(search.read(f.context, doc.id)!.content, /完整示例|最佳示例/);
-    const sources = componentIndexSources(f.data, doc.id)!; assert.deepEqual(sources, [`component-card:${doc.id}:pool-submit`]);
-    const { createHash } = await import("node:crypto");
-    const path = join(f.data, "corpus/_knowledge", `${createHash("sha256").update(sources[0]).digest("hex")}.md`);
-    assert.ok((sidecar.indexedSections(path) ?? 0) >= 1); assert.match(readFileSync(path,"utf8"), /```cpp/);
-    assert.match(readFileSync(path,"utf8"), /接入配置/); assert.doesNotMatch(JSON.stringify(result.hits), /```cpp/);
-    assert.equal((await deleteComponentDocuments(f.data, [doc], "expert", search)).pending.length, 0);
-    assert.equal(existsSync(path), false); assert.equal(componentIndexSources(f.data, doc.id), undefined);
-    assert.equal(await sidecar.reindex(), 0); assert.deepEqual((await search.search(f.context,"线程池")).hits, []);
-  } finally { sidecar.stop(); f.cleanup(); }
 });
 
 test("真实萃取的完整 API 签名按函数名对照，不把参数类型当接口", async () => {

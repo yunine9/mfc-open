@@ -1,4 +1,3 @@
-import React from "../../web/node_modules/react";
 import { createRoot } from "../../web/node_modules/react-dom/client";
 import { KnowledgeLibrary } from "../../web/src/KnowledgeLibrary";
 import type { DomainKnowledgeJob } from "../../src/domainKnowledgeTypes";
@@ -180,7 +179,7 @@ async function run() {
   await click("返回选择");
   check(!calls.some(call => call.path === "/component-knowledge/delete"), "cancelling confirmation sends no delete request");
   await click("删除所选（1）"); await click("确认删除知识及索引");
-  check(document.querySelector('[role="dialog"][data-open]')?.textContent?.includes("知识及 memsearch 索引已删除"), "completed deletion remains visible after the reader refreshes");
+  check(document.querySelector('[role="dialog"][data-open]')?.textContent?.includes("知识及 检索索引已删除"), "completed deletion remains visible after the reader refreshes");
   await clickSelector('[role="dialog"][data-open] [data-slot="dialog-close"]');
   await fill('input[aria-label="搜索组件或 Skill"]', "");
   check(document.querySelectorAll('[aria-label="基础组件"] button').length === 1 && !document.querySelector('[aria-label="基础组件"]')?.textContent?.includes("日期组件指南"), "deleted component disappears without a page reload");

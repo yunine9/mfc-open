@@ -6,7 +6,6 @@ import { test } from 'node:test';
 import { TaskService } from '../src/taskService.ts';
 import { createTaskServer } from '../src/server.ts';
 import { saveKnowledgeDocument } from '../src/knowledgeDocuments.ts';
-import { MemorySidecar } from '../src/memorySidecar.ts';
 
 test('部署自检暴露索引积压，人工重试只恢复指定文档', async t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'mfc-index-health-'));
@@ -61,39 +60,4 @@ test('持续不可用在部署自检显示警告，恢复后自动撤下', async
   assert.equal(up.knowledge_index?.available, true);
   assert.equal(up.items.some(item => item.key === 'knowledge_index' && item.status === 'warning'), false);
   assert.equal(up.overall, 'ok');
-});
-
-test('宿主冷启动索引进程失败后，既有知识调度自动补索引', async t => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'mfc-index-recovery-startup-'));
-  const now = Date.now(), recoveryAt = now + 10 * 60_000;
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now });
-  let available = false, attempts = 0, ingests = 0;
-  t.mock.method(MemorySidecar.prototype, 'start', async () => {
-    attempts++;
-    available = Date.now() >= recoveryAt;
-    return available;
-  });
-  t.mock.method(MemorySidecar.prototype, 'recoveryStatus', () => ({ available, degraded: !available,
-    restart_failures: available ? 0 : 5, stopped: false,
-    ...(available ? {} : { next_recovery_at: new Date(recoveryAt).toISOString() }) }));
-  t.mock.method(MemorySidecar.prototype, 'ingest', async () => { ingests++; return true; });
-  const doc = saveKnowledgeDocument(dataDir, { title: '冷启动文档', content: '# 已发布资料' }, 'tester');
-  const service = new TaskService({ dataDir, provider: 'test', model: 'test', modelsJson: {}, maxConcurrent: 0,
-    memory: { python: process.execPath, script: 'unused', milvusPath: join(dataDir, 'index.db') } });
-  t.after(async () => { await service.shutdown(); rmSync(dataDir, { recursive: true, force: true }); });
-  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
-  await settle();
-  t.mock.timers.tick(5000);
-  await settle();
-  const search = service.getKnowledgeSearch();
-  const asset = search.read({ repo: '', repositories: [], moduleIds: [] }, doc.id, true)!;
-  assert.equal(attempts, 1);
-  assert.equal(ingests, 0);
-  assert.equal(search.indexHealth().queued_sources, 1);
-  assert.equal(search.indexHealth().failed_sources, 0);
-  t.mock.timers.tick(10 * 60_000 + 1000);
-  await settle();
-  assert.equal(attempts, 2);
-  assert.equal(ingests, 1);
-  assert.equal(search.documentStatus(asset).state, 'ready');
 });

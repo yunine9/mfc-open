@@ -1,14 +1,9 @@
-import phaseCatalogText from "../../kernel/flow/phases.json?raw";
+import { requirementPhaseCatalog as phaseCatalog } from "../../src/requirementStages";
 import TaskDemoWorkspace from "./TaskDemoWorkspace";
 import TaskDemoDeliveryPreview from "./TaskDemoDeliveryPreview";
 import type { ArtifactMeta, AuthUser, ConversationItem, TaskKnowledgeResource, TaskKnowledgeUsage, TaskSummary } from "./api";
 import type { TaskDemoArchitectureFixture, TaskDemoPreviewInput, TaskDemoSnapshot } from "./taskDemoTypes";
 
-/** 仅用于 DEV 预览的示例数据；阶段顺序取自内核，生产演示使用任务快照。 */
-const phaseCatalog = JSON.parse(phaseCatalogText) as {
-  phases: Array<{ name: string; steps: string[] }>;
-  placeholders: { analysis: string };
-};
 const sourceId = "demo-preview-source";
 const basePath = `/tasks/${sourceId}`;
 const createdAt = "2026-10-22T01:00:00.000Z";
@@ -317,7 +312,7 @@ export function createTaskDemoPreviewInput(): TaskDemoPreviewInput {
   const actor: AuthUser = { username: "demo-admin", display_name: "演示管理员", role: "admin", committer: true };
   const owner: AuthUser = { username: "demo-owner", display_name: "示例需求负责人", role: "developer" };
   const reviewer: AuthUser = { username: "demo-reviewer", display_name: "示例检视人", role: "developer", committer: true };
-  const phases = phaseCatalog.phases.map(item => item.name);
+  const phases: string[] = phaseCatalog.phases.map(item => item.name);
   const phaseSteps = Object.fromEntries(phaseCatalog.phases.map(item => [item.name, [...item.steps]]));
   phaseSteps[phaseCatalog.placeholders.analysis].push("requirement_analysis");
   const conversation: ConversationItem[] = phaseCatalog.phases.flatMap((phase, index): ConversationItem[] => {
