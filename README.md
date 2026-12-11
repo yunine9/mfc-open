@@ -15,7 +15,7 @@ flowchart LR
 
 ## 5 分钟快速启动
 
-macOS / Linux · **Node.js ≥ 24**（含 npm）· **Git ≥ 2.28** · **OpenAI 兼容模型 API Key**（支持流式 Chat Completions 和工具调用）。无需 Python、Docker 或外部托管平台。
+**Node.js ≥ 24**（含 npm）· **Git ≥ 2.28** · **OpenAI 兼容模型 API Key**（支持流式 Chat Completions 和工具调用）。无需 Python、Docker 或外部托管平台。
 
 ### 安装与配置
 
